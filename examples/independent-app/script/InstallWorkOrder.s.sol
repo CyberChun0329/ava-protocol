@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity ^0.8.26;
+
+import {WorkOrder, WorkOrderModule, WorkOrderLedger} from "../src/WorkOrder.sol";
+import {AVACoreTypes} from "@ava-protocol/contracts/src/core/AVACoreTypes.sol";
+import {AVAGovernanceKernel} from "@ava-protocol/contracts/src/core/AVAGovernanceKernel.sol";
+import {
+    AVARequestAllocation,
+    AVARequestCorrectionActions
+} from "@ava-protocol/contracts/src/extensions/requests/AVARequestAllocation.sol";
+import {AVAChallengeExtension} from "@ava-protocol/contracts/src/extensions/challenge/AVAChallengeExtension.sol";
+import {AVAApplicationRegistry} from "@ava-protocol/contracts/src/AVAApplicationRegistry.sol";
+import {AVAIdentityRegistry} from "@ava-protocol/contracts/src/core/AVAIdentityRegistry.sol";
+import {AVAAuthorityMatrix} from "@ava-protocol/contracts/src/core/AVAAuthorityMatrix.sol";
+import {AVACoreRulePackageRegistry} from "@ava-protocol/contracts/src/core/AVACoreRulePackageRegistry.sol";
+import {DefaultAVACorePolicyBundle} from "@ava-protocol/contracts/src/core/modules/DefaultAVACoreRuleModules.sol";
+import {
+    DefaultAVAExtensionPolicyModule
+} from "@ava-protocol/contracts/src/extensions/shared/DefaultAVAExtensionPolicyModule.sol";
+import {AVABoundRequestPolicy} from "@ava-protocol/contracts/src/extensions/requests/AVABoundRequestPolicy.sol";
+import {AVADefaultBindings} from "@ava-protocol/contracts/script/AVADefaultBindings.sol";
+import {AVADefaultPolicies} from "@ava-protocol/contracts/script/AVADefaultPolicies.sol";
+
+interface WorkOrderVm {
+    function startBroadcast(address) external;
+    function stopBroadcast() external;
+}
+
+/// @notice Installs WorkOrder using Core contracts and policies from the installed package.
+contract InstallWorkOrder {
+    WorkOrderVm private constant vm = WorkOrderVm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    bytes32 private constant PUBLISHER = keccak256("independent.work-order.bootstrap.v1");
+
+    struct Installation {
+        AVAGovernanceKernel kernel;
+        AVARequestAllocation requests;
+        AVAChallengeExtension challenges;
+        address admin;
+        address requester;
+        address inspector;
+        address manager;
+    }
+
+    function run(
+        address admin,
+        AVAGovernanceKernel kernel,
+        AVARequestAllocation requests,
+        AVAChallengeExtension challenges,
+        address requester,
+        address inspector,
+        address manager
+    ) external {
+        _install(
+            Installation(kernel, requests, challenges, admin, requester, inspector, manager),
+            DefaultAVACorePolicyBundle(address(0)),
+            DefaultAVAExtensionPolicyModule(address(0))
+        );
+    }
+
+    /// @notice Share only the verified stateless defaults. Deploy policies bound to this application separately.
+    function runWithPolicies(
+        address admin,
+        AVAGovernanceKernel kernel,
+        AVARequestAllocation requests,
+        AVAChallengeExtension challenges,
+        address requester,
+        address inspector,
+        address manager,
+        DefaultAVACorePolicyBundle corePolicy,
+        DefaultAVAExtensionPolicyModule extensionPolicy
+    ) external {
+        AVADefaultPolicies.requireExact(corePolicy, extensionPolicy);
+        _install(Installation(kernel, requests, challenges, admin, requester, inspector, manager), corePolicy, extensionPolicy);
+    }
+
+    function _install(
+        Installation memory d,
+        DefaultAVACorePolicyBundle corePolicy,
+        DefaultAVAExtensionPolicyModule extensionPolicy
+    ) private {
+        require(block.chainid == 31337, "Local chain only");
+        WorkOrder.requireDistinctActors([d.admin, d.requester, d.inspector, d.manager]);
+        require(
+            address(d.requests.GOVERNANCE_KERNEL()) == address(d.kernel)
+                && address(d.challenges.GOVERNANCE_KERNEL()) == address(d.kernel),
+            "Mixed Core"
+        );
+        AVAIdentityRegistry identities = d.kernel.IDENTITY_REGISTRY();
+        AVAApplicationRegistry applications = identities.APPLICATION_REGISTRY();
+        AVAAuthorityMatrix authority = d.kernel.AUTHORITY_MATRIX();
+        require(applications.ADMIN() == d.admin, "Wrong Core admin");
+        vm.startBroadcast(d.admin);
+        WorkOrderModule module = new WorkOrderModule();
+        WorkOrderLedger ledger = new WorkOrderLedger(d.requests);
+        if (address(corePolicy) == address(0)) corePolicy = new DefaultAVACorePolicyBundle();
+        if (address(extensionPolicy) == address(0)) extensionPolicy = new DefaultAVAExtensionPolicyModule();
+        AVABoundRequestPolicy allocation = new AVABoundRequestPolicy(
+            address(d.requests), WorkOrder.APP, WorkOrder.WORKFLOW, address(ledger), WorkOrder.CLOSE, WorkOrder.BURDEN
+        );
+        applications.registerApplication(
+            WorkOrder.APP,
+            keccak256("work-order.schema.v1"),
+            keccak256("work-order.authority.v1"),
+            d.admin,
+            "local:independent-work-order"
+        );
+        d.kernel.CORRECTIONS().bindRequestOrigin(WorkOrder.APP, address(d.requests));
+        bytes32 publisher = _assign(identities, d.admin, PUBLISHER, "local:bootstrap");
+        _publisherPermissions(authority, true);
+        uint256 packageId = d.kernel.RULE_PACKAGE_REGISTRY().registerRulePackage(
+            AVACoreRulePackageRegistry.PackageRegistrationInput(
+                WorkOrder.APP,
+                WorkOrder.WORKFLOW,
+                PUBLISHER,
+                publisher,
+                1,
+                keccak256("work-order.compatibility.v1"),
+                "local:work-order/rules"
+            ),
+            AVADefaultBindings.bindings(
+                address(module), address(corePolicy), address(extensionPolicy), address(allocation)
+            )
+        );
+        d.kernel.DISCLOSURE_REGISTRY().registerPolicy(
+            WorkOrder.APP,
+            PUBLISHER,
+            publisher,
+            keccak256("work-order.public-commitments.v1"),
+            "Synthetic public inspections",
+            "local:disclosure"
+        );
+        d.kernel.bindSourceBoundTransitionRequester(packageId, address(d.challenges));
+        d.kernel.bindTransitionGuard(packageId, address(d.challenges));
+        _publisherPermissions(authority, false);
+        identities.deactivateSubject(publisher);
+        _assign(identities, d.requester, WorkOrder.REQUESTER, "local:requester");
+        _assign(identities, d.inspector, WorkOrder.INSPECTOR, "local:inspector");
+        _assign(identities, d.manager, WorkOrder.MANAGER, "local:manager");
+        AVAAuthorityMatrix.PermissionUpdate[] memory permissions = new AVAAuthorityMatrix.PermissionUpdate[](10);
+        permissions[0] = _grant(WorkOrder.REQUESTER, AVACoreTypes.ACTION_REGISTER_EVIDENCE);
+        permissions[1] = _grant(WorkOrder.REQUESTER, d.kernel.EVIDENCE_REGISTRY().ACTION_REGISTER_CORRECTION_EVIDENCE());
+        permissions[2] = _grant(WorkOrder.REQUESTER, AVACoreTypes.ACTION_REGISTER_GOVERNED_OBJECT);
+        permissions[3] = _grant(WorkOrder.REQUESTER, d.requests.ACTION_CREATE_REQUEST());
+        permissions[4] = _grant(WorkOrder.REQUESTER, AVARequestCorrectionActions.FILE);
+        permissions[5] = _grant(WorkOrder.INSPECTOR, AVACoreTypes.ACTION_FORM_RECOGNISED_STATE);
+        permissions[6] = _grant(WorkOrder.INSPECTOR, AVACoreTypes.ACTION_TRANSITION_RECOGNISED_STATE);
+        permissions[7] = _grant(WorkOrder.INSPECTOR, AVACoreTypes.ACTION_VEST_RECOGNISED_STATE);
+        permissions[8] = _grant(WorkOrder.MANAGER, AVACoreTypes.ACTION_RECORD_ALLOCATION);
+        permissions[9] = _grant(WorkOrder.INSPECTOR, AVARequestCorrectionActions.RESOLVE);
+        authority.setPermissions(WorkOrder.APP, permissions);
+        vm.stopBroadcast();
+    }
+
+    function _assign(AVAIdentityRegistry identities, address actor, bytes32 role, string memory uri)
+        private
+        returns (bytes32 id)
+    {
+        id = WorkOrder.subject(actor, role);
+        identities.assignSubject(actor, WorkOrder.APP, role, id, uri);
+    }
+
+    function _grant(bytes32 role, bytes32 action) private pure returns (AVAAuthorityMatrix.PermissionUpdate memory) {
+        return AVAAuthorityMatrix.PermissionUpdate(role, action, true);
+    }
+
+    function _publisherPermissions(AVAAuthorityMatrix authority, bool allowed) private {
+        AVAAuthorityMatrix.PermissionUpdate[] memory updates = new AVAAuthorityMatrix.PermissionUpdate[](2);
+        updates[0] = AVAAuthorityMatrix.PermissionUpdate(PUBLISHER, AVACoreTypes.ACTION_REGISTER_RULE_PACKAGE, allowed);
+        updates[1] =
+            AVAAuthorityMatrix.PermissionUpdate(PUBLISHER, AVACoreTypes.ACTION_REGISTER_DISCLOSURE_POLICY, allowed);
+        authority.setPermissions(WorkOrder.APP, updates);
+    }
+}

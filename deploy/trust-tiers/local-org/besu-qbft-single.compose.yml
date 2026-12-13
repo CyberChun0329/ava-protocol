@@ -1,0 +1,105 @@
+# Tier 1 Besu QBFT reference template
+#
+# One organisation runs validator-1. Keep its sealing key separate from Core root,
+# application administration and operational execution keys. The operator can
+# rewrite the chain. External reliance requires periodic state-root anchors to
+# Tier 2 or Tier 3 and independent verification.
+#
+# The observer service has its own data directory and loopback RPC and holds no
+# validator signing key. Arrange independent operation for external reliance.
+#
+# Store the validator key outside the repository and set VALIDATOR_1_KEY_FILE.
+# The read-only mount must be readable by container UID and GID 1000:1000.
+# With direct host identity mapping, owner 1000:1000 and mode 0400 suffice.
+# Encode the actual validator list into genesis extraData.
+#   besu rlp encode --from=validators.json --type=QBFT_EXTRA_DATA
+# Set STATIC_NODES_FILE to a file outside version control containing the validator's
+# actual enode URL (for example enode://<pubkey>@validator-1:30303).
+# BESU_IMAGE may point to a vetted Besu image. Keep QBFT management RPC on a separate
+# authenticated endpoint. The template exposes ETH,NET,WEB3.
+
+services:
+  validator-1:
+    image: ${BESU_IMAGE:-hyperledger/besu:26.11.3}
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    command:
+      - --genesis-file=/opt/besu/config/genesis.json
+      - --data-path=/opt/besu/data
+      - --node-private-key-file=/opt/besu/keys/node.key
+      - --static-nodes-file=/opt/besu/config/static-nodes.json
+      - --Xdns-enabled=true
+      - --Xdns-update-enabled=true
+      - --min-gas-price=0
+      - --p2p-host=0.0.0.0
+      - --p2p-port=30303
+      - --discovery-enabled=false
+      - --rpc-http-enabled=true
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,WEB3
+      - --rpc-http-cors-origins=none
+      - --host-allowlist=validator-1,localhost,127.0.0.1
+    ports:
+      - "127.0.0.1:8545:8545"
+    volumes:
+      - ./genesis-local-qbft.json:/opt/besu/config/genesis.json:ro
+      - ${STATIC_NODES_FILE:-./static-nodes.json}:/opt/besu/config/static-nodes.json:ro
+      - ${VALIDATOR_1_KEY_FILE:-./keys/validator-1/key}:/opt/besu/keys/node.key:ro
+      - validator_1_data:/opt/besu/data
+    networks:
+      - ava_local_qbft
+
+  observer-verifier:
+    image: ${BESU_IMAGE:-hyperledger/besu:26.11.3}
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    depends_on:
+      - validator-1
+    command:
+      - --genesis-file=/opt/besu/config/genesis.json
+      - --data-path=/opt/besu/data
+      - --static-nodes-file=/opt/besu/config/static-nodes.json
+      - --Xdns-enabled=true
+      - --Xdns-update-enabled=true
+      - --min-gas-price=0
+      - --p2p-host=0.0.0.0
+      - --p2p-port=30303
+      - --discovery-enabled=false
+      - --sync-mode=FULL
+      - --rpc-http-enabled=true
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,WEB3
+      - --rpc-http-cors-origins=none
+      - --host-allowlist=observer-verifier,localhost,127.0.0.1
+    ports:
+      - "127.0.0.1:8546:8545"
+    volumes:
+      - ./genesis-local-qbft.json:/opt/besu/config/genesis.json:ro
+      - ${STATIC_NODES_FILE:-./static-nodes.json}:/opt/besu/config/static-nodes.json:ro
+      - observer_verifier_data:/opt/besu/data
+    networks:
+      - ava_local_qbft
+
+volumes:
+  validator_1_data:
+  observer_verifier_data:
+
+networks:
+  ava_local_qbft:
+    driver: bridge

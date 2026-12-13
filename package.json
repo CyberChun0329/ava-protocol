@@ -1,0 +1,45 @@
+{
+  "name": "ava-protocol",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "abi": "node scripts/generate_sdk_abi.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/run_tests.mjs",
+    "test:ts": "node scripts/run_tests.mjs",
+    "test:ts:coverage": "node scripts/run_tests.mjs --experimental-test-coverage",
+    "test:sol": "forge test --offline --threads 0",
+    "test:sol:fast": "FOUNDRY_PROFILE=fast forge test --offline --threads 0 --no-match-contract 'DecisionGas.*Maximum'",
+    "test:sol:gas": "forge snapshot --offline --no-match-path 'test/invariant/*' --no-match-test 'testFuzz' --check .gas-snapshot",
+    "gas:snapshot": "forge snapshot --offline --no-match-path 'test/invariant/*' --no-match-test 'testFuzz' --snap .gas-snapshot",
+    "test:rust": "CARGO_TARGET_DIR=.build/rust-target cargo test --manifest-path rust/ava-custody/Cargo.toml --locked",
+    "test:lean": "cd formal/lean && PATH=\"$HOME/.elan/bin:$PATH\" lake build",
+    "bench:tiers": "node scripts/benchmark_trust_tiers.mjs --markdown",
+    "test:all": "npm run test:sol && npm run abi -- --check && npm run typecheck && npm test && npm run test:rust",
+    "pack:sdk": "node scripts/pack_sdk.mjs",
+    "test:consumer:new-app": "node scripts/check_contract_app.mjs",
+    "pretypecheck": "npm run build:runtime",
+    "pretest": "npm run build:runtime",
+    "pretest:ts": "npm run build:runtime",
+    "pretest:ts:coverage": "npm run build:runtime",
+    "build:runtime": "node scripts/build_runtime.mjs"
+  },
+  "dependencies": {
+    "fastify": "^5.0.0",
+    "viem": "^2.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "openai": "^7.45.1",
+    "stream-json": "3.7.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0"
+  },
+  "license": "Apache-2.0"
+}

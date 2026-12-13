@@ -1,0 +1,174 @@
+# Tier 2 Besu QBFT staging template
+#
+# Three organisations run separate validators. A quorum of two tolerates one honest
+# offline validator. Two colluding validators can commit blocks in this template.
+# For f = 1 Byzantine fault, use at least four validators with a quorum of three.
+#
+# Each validator mounts only its own sealing key and has HTTP RPC disabled.
+# Keep sealing keys separate from Core root, application administration and
+# operational execution keys. The observer holds no validator signing key and
+# serves loopback RPC at 127.0.0.1:8555. Arrange independent operation for audits.
+#
+# Store the validator keys outside the repository and set ORG_A_KEY_FILE,
+# ORG_B_KEY_FILE and ORG_C_KEY_FILE. Each read-only mount must be readable by
+# container UID and GID 1000:1000. With direct host identity mapping, owner
+# 1000:1000 and mode 0400 suffice.
+# Encode the three actual validator addresses into genesis extraData.
+#   besu rlp encode --from=validators.json --type=QBFT_EXTRA_DATA
+# Set STATIC_NODES_FILE to a file outside version control with the actual validator
+# enode URLs, using org-a-validator, org-b-validator and org-c-validator as hostnames.
+# BESU_IMAGE may point to a vetted Besu image. Keep QBFT management RPC on a separate
+# authenticated endpoint. The observer exposes ETH,NET,WEB3.
+
+services:
+  org-a-validator:
+    image: ${BESU_IMAGE:-hyperledger/besu:26.11.3}
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    command:
+      - --genesis-file=/opt/besu/config/genesis.json
+      - --data-path=/opt/besu/data
+      - --node-private-key-file=/opt/besu/keys/node.key
+      - --static-nodes-file=/opt/besu/config/static-nodes.json
+      - --Xdns-enabled=true
+      - --Xdns-update-enabled=true
+      - --min-gas-price=0
+      - --p2p-host=0.0.0.0
+      - --p2p-port=30303
+      - --discovery-enabled=false
+      - --rpc-http-enabled=false
+    volumes:
+      - ./genesis-consortium-qbft.json:/opt/besu/config/genesis.json:ro
+      - ${STATIC_NODES_FILE:-./static-nodes.json}:/opt/besu/config/static-nodes.json:ro
+      - ${ORG_A_KEY_FILE:-./keys/org-a/key}:/opt/besu/keys/node.key:ro
+      - org_a_data:/opt/besu/data
+    networks:
+      - ava_consortium_p2p
+
+  org-b-validator:
+    image: ${BESU_IMAGE:-hyperledger/besu:26.11.3}
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    depends_on:
+      - org-a-validator
+    command:
+      - --genesis-file=/opt/besu/config/genesis.json
+      - --data-path=/opt/besu/data
+      - --node-private-key-file=/opt/besu/keys/node.key
+      - --static-nodes-file=/opt/besu/config/static-nodes.json
+      - --Xdns-enabled=true
+      - --Xdns-update-enabled=true
+      - --min-gas-price=0
+      - --p2p-host=0.0.0.0
+      - --p2p-port=30303
+      - --discovery-enabled=false
+      - --rpc-http-enabled=false
+    volumes:
+      - ./genesis-consortium-qbft.json:/opt/besu/config/genesis.json:ro
+      - ${STATIC_NODES_FILE:-./static-nodes.json}:/opt/besu/config/static-nodes.json:ro
+      - ${ORG_B_KEY_FILE:-./keys/org-b/key}:/opt/besu/keys/node.key:ro
+      - org_b_data:/opt/besu/data
+    networks:
+      - ava_consortium_p2p
+
+  org-c-validator:
+    image: ${BESU_IMAGE:-hyperledger/besu:26.11.3}
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    depends_on:
+      - org-a-validator
+    command:
+      - --genesis-file=/opt/besu/config/genesis.json
+      - --data-path=/opt/besu/data
+      - --node-private-key-file=/opt/besu/keys/node.key
+      - --static-nodes-file=/opt/besu/config/static-nodes.json
+      - --Xdns-enabled=true
+      - --Xdns-update-enabled=true
+      - --min-gas-price=0
+      - --p2p-host=0.0.0.0
+      - --p2p-port=30303
+      - --discovery-enabled=false
+      - --rpc-http-enabled=false
+    volumes:
+      - ./genesis-consortium-qbft.json:/opt/besu/config/genesis.json:ro
+      - ${STATIC_NODES_FILE:-./static-nodes.json}:/opt/besu/config/static-nodes.json:ro
+      - ${ORG_C_KEY_FILE:-./keys/org-c/key}:/opt/besu/keys/node.key:ro
+      - org_c_data:/opt/besu/data
+    networks:
+      - ava_consortium_p2p
+
+  consortium-observer:
+    image: ${BESU_IMAGE:-hyperledger/besu:26.11.3}
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    depends_on:
+      - org-a-validator
+      - org-b-validator
+      - org-c-validator
+    command:
+      - --genesis-file=/opt/besu/config/genesis.json
+      - --data-path=/opt/besu/data
+      - --static-nodes-file=/opt/besu/config/static-nodes.json
+      - --Xdns-enabled=true
+      - --Xdns-update-enabled=true
+      - --min-gas-price=0
+      - --p2p-host=0.0.0.0
+      - --p2p-port=30303
+      - --discovery-enabled=false
+      - --sync-mode=FULL
+      - --rpc-http-enabled=true
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,WEB3
+      - --rpc-http-cors-origins=none
+      - --host-allowlist=consortium-observer,localhost,127.0.0.1
+    ports:
+      - "127.0.0.1:8555:8545"
+    volumes:
+      - ./genesis-consortium-qbft.json:/opt/besu/config/genesis.json:ro
+      - ${STATIC_NODES_FILE:-./static-nodes.json}:/opt/besu/config/static-nodes.json:ro
+      - consortium_observer_data:/opt/besu/data
+    networks:
+      - ava_consortium_p2p
+      - ava_consortium_rpc
+
+volumes:
+  org_a_data:
+  org_b_data:
+  org_c_data:
+  consortium_observer_data:
+
+networks:
+  ava_consortium_p2p:
+    driver: bridge
+    internal: true
+  ava_consortium_rpc:
+    driver: bridge

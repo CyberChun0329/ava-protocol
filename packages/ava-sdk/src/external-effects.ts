@@ -1,0 +1,818 @@
+import {
+  encodeAbiParameters,
+  keccak256,
+  isHash,
+  stringToHex,
+  zeroHash,
+  type Address,
+  type Hex,
+} from 'viem';
+import { copyFields, isNonZeroAddress, isRecord } from './validation.js';
+
+const COMPENSABILITY_VALUES = ['Compensable', 'Irreversible', 'ExternallyAuditable'] as const;
+const RISK_TIERS = ['Low', 'Medium', 'High', 'Critical'] as const;
+export type ExternalEffectCompensability = typeof COMPENSABILITY_VALUES[number];
+export type ExternalEffectRiskTier = typeof RISK_TIERS[number];
+
+/** Exact match to `AVAExecutionLifecycle.ReportKind` enum values. */
+export const SplitReportKind = {
+  None: 0,
+  FailedNoEffect: 1,
+  PartialEffect: 2,
+  OutcomeUnknown: 3,
+  ContradictoryEffect: 4,
+} as const;
+
+export type SplitReportKind = (typeof SplitReportKind)[keyof typeof SplitReportKind];
+export type NonZeroSplitReportKind = Exclude<SplitReportKind, typeof SplitReportKind.None>;
+
+export interface ExternalEffectDescriptor {
+  readonly chainId: number;
+  readonly requestsAddress: Address;
+  readonly appId: Hex;
+  readonly requestId: bigint;
+  readonly responseClass: Hex;
+  readonly parametersHash: Hex;
+  readonly compensability: ExternalEffectCompensability;
+  readonly riskTier: ExternalEffectRiskTier;
+  readonly externalTarget?: string;
+  readonly requiresCrossKernelConfirmation?: boolean;
+}
+
+export interface EffectIdempotencyKeyInput {
+  readonly chainId: number;
+  readonly requestsAddress: Address;
+  readonly appId: Hex;
+  readonly requestId: bigint;
+  readonly attemptId: bigint;
+  readonly responseClass: Hex;
+  readonly parametersHash: Hex;
+}
+
+export type ExternalEffectOutcome =
+  | { readonly kind: 'Completed'; readonly effectHash: Hex; readonly externalReceiptId?: string }
+  | { readonly kind: 'FailedNoEffect'; readonly reportHash: Hex; readonly provenNoEffect: true; readonly reason?: string }
+  | { readonly kind: 'PartialEffect'; readonly reportHash: Hex; readonly reason?: string }
+  | { readonly kind: 'OutcomeUnknown'; readonly reportHash: Hex; readonly reason?: string }
+  | { readonly kind: 'ContradictoryEffect'; readonly reportHash: Hex; readonly reason?: string };
+
+export type ExternalExecutionRawResult =
+  | { readonly status: 'completed'; readonly effectHash: Hex; readonly externalReceiptId?: string }
+  | { readonly status: 'failed_no_effect'; readonly provenNoEffect: boolean; readonly reportHash?: Hex; readonly reason?: string }
+  | { readonly status: 'partial_effect'; readonly reportHash?: Hex; readonly reason?: string }
+  | { readonly status: 'outcome_unknown'; readonly reportHash?: Hex; readonly reason?: string }
+  | { readonly status: 'contradictory_effect'; readonly reportHash?: Hex; readonly reason?: string };
+
+export type ExternalStateProbe =
+  | { readonly state: 'confirmed_completed'; readonly effectHash: Hex; readonly externalReceiptId?: string }
+  | { readonly state: 'confirmed_no_effect'; readonly provenNoEffect: boolean; readonly reportHash?: Hex; readonly reason?: string }
+  | { readonly state: 'confirmed_partial_effect'; readonly reportHash?: Hex; readonly reason?: string }
+  | { readonly state: 'contradictory'; readonly reportHash?: Hex; readonly reason?: string }
+  | { readonly state: 'unknown'; readonly reportHash?: Hex; readonly reason?: string };
+
+export interface ClassifyOutcomeContext {
+  readonly idempotencyKey?: Hex;
+  readonly probe?: ExternalStateProbe;
+}
+
+export interface SupportCheckResult {
+  readonly usable: boolean;
+  readonly reason?: string;
+}
+
+export interface RecoveryAuthorization {
+  readonly recoveryId: bigint;
+  readonly expectedReportId: bigint;
+  readonly authoriser: Address;
+}
+
+export interface AttemptFence {
+  readonly attemptId: bigint;
+  readonly recoveryId?: bigint;
+}
+
+export interface ExternalExecutionContext {
+  readonly descriptor: ExternalEffectDescriptor;
+  readonly attemptId: bigint;
+  readonly idempotencyKey: Hex;
+  readonly recoveryId?: bigint;
+}
+
+export interface CompletionRecordInput {
+  readonly requestId: bigint;
+  readonly attemptId: bigint;
+  readonly effectHash: Hex;
+  readonly idempotencyKey: Hex;
+}
+
+export interface AttemptReportInput {
+  readonly requestId: bigint;
+  readonly attemptId: bigint;
+  readonly kind: NonZeroSplitReportKind;
+  readonly reportHash: Hex;
+  readonly idempotencyKey: Hex;
+}
+
+export interface FencedExecutionDriver {
+  checkSupport(descriptor: ExternalEffectDescriptor): Promise<SupportCheckResult>;
+  beginAttempt(params: { readonly descriptor: ExternalEffectDescriptor; readonly recovery?: RecoveryAuthorization }): Promise<AttemptFence>;
+  /**
+   * Read the active on-chain attempt. Include the matching `recoveryId` only for a recovery attempt.
+   * Omit the field for an ordinary attempt. A zero ID is invalid.
+   * Return `null` when the chain confirms there is no active attempt.
+   * Return `undefined` or omit this method if the status is unknown.
+   */
+  readActiveAttempt?(params: { readonly descriptor: ExternalEffectDescriptor; readonly recovery?: RecoveryAuthorization }): Promise<AttemptFence | null | undefined>;
+  executeExternal(context: ExternalExecutionContext): Promise<ExternalExecutionRawResult>;
+  recordCompletion(input: CompletionRecordInput): Promise<{ readonly txHash?: Hex } | void>;
+  reportAttempt(input: AttemptReportInput): Promise<{ readonly reportId?: bigint; readonly txHash?: Hex } | void>;
+  probeExternalState?(context: ExternalExecutionContext, error: unknown): Promise<ExternalStateProbe | undefined>;
+}
+
+export type PendingFinalizationRecord =
+  | {
+      readonly finalizationType: 'completion';
+      readonly requestId: bigint;
+      readonly attemptId: bigint;
+      readonly idempotencyKey: Hex;
+      readonly effectHash: Hex;
+      readonly externalReceiptId?: string;
+    }
+  | {
+      readonly finalizationType: 'report';
+      readonly requestId: bigint;
+      readonly attemptId: bigint;
+      readonly idempotencyKey: Hex;
+      readonly reportKind: NonZeroSplitReportKind;
+      readonly reportHash: Hex;
+      readonly reason?: string;
+    };
+
+export type FencedRequestStatus =
+  | 'idle'
+  | 'in_flight'
+  | 'completed'
+  | 'failed_no_effect'
+  | 'frozen'
+  | 'pending_finalization';
+
+export type MaybePromise<T> = T | Promise<T>;
+
+export interface InFlightAttemptRecord {
+  /** Before an attempt ID exists, concatenate responseClass and parametersHash as two lowercase 0x-prefixed bytes32 strings. */
+  readonly terms?: string;
+  readonly attemptId: bigint | null;
+  readonly idempotencyKey: Hex | null;
+  readonly committed: boolean;
+  readonly previousStatus: Exclude<FencedRequestStatus, 'in_flight'>;
+  readonly recoveryId?: bigint;
+}
+
+export interface FencedRequestRecord {
+  readonly status: FencedRequestStatus;
+  readonly frozen: boolean;
+  readonly completed: boolean;
+  readonly latestAttemptId: bigint | null;
+  readonly latestReportId: bigint | null;
+  readonly latestReportKind: SplitReportKind | null;
+  readonly effectHash: Hex | null;
+  readonly pendingFinalization: PendingFinalizationRecord | null;
+  readonly inFlight?: InFlightAttemptRecord | null;
+}
+
+export interface FencedExecutionStore {
+  getRequest(requestKey: string): MaybePromise<FencedRequestRecord | undefined>;
+  setRequest(requestKey: string, record: FencedRequestRecord): MaybePromise<void>;
+  hasIdempotencyKey(idempotencyKey: Hex): MaybePromise<boolean>;
+  markIdempotencyKeyUsed(idempotencyKey: Hex): MaybePromise<void>;
+  hasConsumedRecovery(requestKey: string, recoveryId: bigint): MaybePromise<boolean>;
+  markRecoveryConsumed(requestKey: string, recoveryId: bigint): MaybePromise<void>;
+}
+
+export interface ReconcileInFlightResult {
+  /** `'in_flight'` means the local attempt ID was not saved and its on-chain status is unknown. */
+  readonly action: 'noop' | 'restored' | 'finalized' | 'pending_finalization' | 'frozen' | 'in_flight';
+  readonly state: FencedRequestRecord;
+  readonly result?: FencedExecutionResult;
+}
+
+export interface FencedExecutionOptions {
+  readonly adapter?: FencedExecutionAdapter;
+  readonly store?: FencedExecutionStore;
+  readonly recovery?: RecoveryAuthorization;
+  readonly allocator?: Address;
+  readonly executor?: Address;
+  readonly crossKernelConfirmed?: boolean;
+  readonly checkDuplicateIdempotencyKey?: (idempotencyKey: Hex) => Promise<boolean> | boolean;
+}
+
+export interface FencedExecutionResult {
+  readonly status: 'completed' | 'failed_no_effect' | 'frozen' | 'pending_finalization';
+  readonly outcome: ExternalEffectOutcome;
+  readonly requestId: bigint;
+  readonly attemptId: bigint;
+  readonly idempotencyKey: Hex;
+  readonly frozen: boolean;
+  readonly retryAdmissible: boolean;
+  readonly requiresIndependentCorrection: boolean;
+  readonly reportId?: bigint;
+  readonly txHash?: Hex;
+  readonly pendingFinalization: PendingFinalizationRecord | null;
+  readonly finalizationError?: string;
+}
+
+export type FencedExecutionErrorCode =
+  | 'invalid_descriptor'
+  | 'cross_kernel_confirmation_required'
+  | 'pending_finalization_required'
+  | 'no_pending_finalization'
+  | 'request_frozen'
+  | 'request_already_completed'
+  | 'attempt_already_in_flight'
+  | 'recovery_authorisation_required'
+  | 'unexpected_recovery_authorisation'
+  | 'invalid_recovery_authorisation'
+  | 'recovery_already_consumed'
+  | 'recovery_mismatch'
+  | 'support_unavailable'
+  | 'invalid_attempt_id'
+  | 'duplicate_idempotency_key'
+  | 'async_store_unsupported';
+
+type FencedErrorMeta = {
+  readonly frozen?: boolean;
+  readonly retryAdmissible?: boolean;
+  readonly requiresIndependentCorrection?: boolean;
+  readonly pendingFinalization?: PendingFinalizationRecord | null;
+  readonly idempotencyKey?: Hex;
+};
+
+const absent = undefined;
+// The store, drivers and result objects share these wire names.
+const FROZEN = 'frozen';
+const COMPLETED = 'completed';
+const LATEST_ATTEMPT = 'latestAttemptId';
+const LATEST_REPORT = 'latestReportId';
+const LATEST_KIND = 'latestReportKind';
+const EFFECT_HASH = 'effectHash';
+const PENDING_RECORD = 'pendingFinalization';
+const IN_FLIGHT_RECORD = 'inFlight';
+const COMPENSABILITY = 'compensability';
+const RISK_TIER = 'riskTier';
+const EXPECTED_REPORT = 'expectedReportId';
+const AUTHORISER = 'authoriser';
+const HAS_IDEMPOTENCY_KEY = 'hasIdempotencyKey';
+const IDEMPOTENCY_KEY = 'idempotencyKey';
+const ATTEMPT_ID = 'attemptId';
+const REPORT_HASH = 'reportHash';
+const REQUEST_ID = 'requestId';
+const RETRY = 'retryAdmissible';
+const CORRECTION = 'requiresIndependentCorrection';
+const RECOVERY_ID = 'recoveryId';
+const REQUIRE_CONFIRMATION = 'requiresCrossKernelConfirmation';
+const PROVEN_ABSENT = 'provenNoEffect';
+const EXTERNAL_RECEIPT = 'externalReceiptId';
+const FAILED_NO_EFFECT = 'failed_no_effect';
+const IN_FLIGHT = 'in_flight';
+const PENDING = 'pending_finalization';
+const ATTEMPT_BUSY = 'attempt_already_in_flight';
+const INVALID_DESCRIPTOR = 'invalid_descriptor';
+const NO_SUPPORT = 'support_unavailable';
+const RECOVERY_AUTH = 'recovery_authorisation';
+
+const fenceMeta = (
+  frozen: boolean,
+  retryAdmissible: boolean,
+  requiresIndependentCorrection = frozen,
+  pending: PendingFinalizationRecord | null = null,
+) => ({ [FROZEN]: frozen, [RETRY]: retryAdmissible, [CORRECTION]: requiresIndependentCorrection, [PENDING_RECORD]: pending });
+
+/** Set `provenNoEffect` only when the transport or downstream system establishes that no effect occurred. */
+export class ExternalEffectError extends Error {
+  declare readonly provenNoEffect: boolean;
+  declare readonly reportHash?: Hex;
+
+  constructor(message: string, opts: { provenNoEffect?: boolean; reportHash?: Hex } = {}) {
+    super(message);
+    this.name = 'ExternalEffectError';
+    this[PROVEN_ABSENT] = opts[PROVEN_ABSENT] === true;
+    this[REPORT_HASH] = opts[REPORT_HASH];
+  }
+
+  static noEffect(message: string, reportHash?: Hex): ExternalEffectError {
+    return new ExternalEffectError(message, { [PROVEN_ABSENT]: true, [REPORT_HASH]: reportHash });
+  }
+}
+
+export class FencedExecutionError extends Error {
+  declare readonly code: FencedExecutionErrorCode;
+  declare readonly frozen: boolean;
+  declare readonly retryAdmissible: boolean;
+  declare readonly requiresIndependentCorrection: boolean;
+  declare readonly pendingFinalization: PendingFinalizationRecord | null;
+  declare readonly idempotencyKey?: Hex;
+
+  constructor(code: FencedExecutionErrorCode, message: string = code, meta: FencedErrorMeta = {}) {
+    super(message);
+    Object.assign(
+      this,
+      { name: 'FencedExecutionError', code, [IDEMPOTENCY_KEY]: meta[IDEMPOTENCY_KEY] },
+      fenceMeta(!!meta[FROZEN], !!meta[RETRY], meta[CORRECTION], meta[PENDING_RECORD]),
+    );
+  }
+}
+
+const hashStr = (s: string): Hex => keccak256(stringToHex(s));
+
+export const EFFECT_IDEMPOTENCY_DOMAIN: Hex = /*#__PURE__*/ hashStr('ava.external-effect.idempotency.v1');
+const REPORT_DOMAIN: Hex = /*#__PURE__*/ hashStr('ava.external-effect.report.v1');
+
+const KIND_NAMES = /*#__PURE__*/ Object.keys(SplitReportKind);
+// Index 0 is completion. The other entries follow AVAExecutionLifecycle.ReportKind.
+type OutcomeTags<T> = readonly [completed: T, failedNoEffect: T, partial: T, unknown: T, contradictory: T];
+const RESULTS: OutcomeTags<ExternalExecutionRawResult['status']> =
+  [COMPLETED, FAILED_NO_EFFECT, 'partial_effect', 'outcome_unknown', 'contradictory_effect'];
+const PROBES: OutcomeTags<ExternalStateProbe['state']> =
+  ['confirmed_completed', 'confirmed_no_effect', 'confirmed_partial_effect', 'unknown', 'contradictory'];
+const freeze = Object.freeze;
+const BYTES32 = { type: 'bytes32' } as const;
+const UINT256 = { type: 'uint256' } as const;
+const KEY_FIELDS = [BYTES32, UINT256, { type: 'address' }, BYTES32, UINT256, UINT256, BYTES32, BYTES32] as const;
+const REPORT_FIELDS = [BYTES32, { type: 'uint8' }, BYTES32, BYTES32] as const;
+
+const isStr = (v: unknown): v is string => typeof v === 'string';
+const low = (value?: string | null) => value?.toLowerCase() ?? '';
+const isNonzeroHash = (v: unknown): v is Hex => isStr(v) && isHash(v) && v !== zeroHash;
+const isPositiveUint64 = (v: unknown): v is bigint => typeof v === 'bigint' && v > 0n && v < (1n << 64n);
+const toReason = (v: unknown): string | undefined =>
+  (isStr(v) ? v : v instanceof Error ? `${v.name}: ${v.message}` : '').trim().slice(0, 256) || absent;
+const failFence: (code: FencedExecutionErrorCode, meta?: FencedErrorMeta, reason?: string) => never = (code, meta, reason) => {
+  throw new FencedExecutionError(code, reason, meta);
+};
+const omitUndefined = <T extends Record<string, unknown>>(obj: T): T => {
+  for (const k in obj) if (obj[k] === absent) delete obj[k];
+  return obj;
+};
+const attemptKeys = <Id extends bigint | null, Key extends Hex | null>(attemptId: Id, key: Key) =>
+  ({ [ATTEMPT_ID]: attemptId, [IDEMPOTENCY_KEY]: key });
+
+export const isFreezingSplitReportKind = (kind: SplitReportKind): boolean => kind > 1 && kind < 5;
+
+const RESPONSE_CLASS = 'responseClass';
+const PARAMETERS_HASH = 'parametersHash';
+const REQUEST_FIELDS = ['chainId', 'requestsAddress', 'appId', REQUEST_ID, RESPONSE_CLASS, PARAMETERS_HASH] as const;
+const DESCRIPTOR_FIELDS = [
+  ...REQUEST_FIELDS, COMPENSABILITY, RISK_TIER, 'externalTarget', REQUIRE_CONFIRMATION,
+] as const;
+
+const keyParts = (input: Omit<EffectIdempotencyKeyInput, 'attemptId'>) => {
+  if (!isRecord(input)) return;
+  const values = REQUEST_FIELDS.map(k => input[k]) as [number, Address, Hex, bigint, Hex, Hex];
+  const [chain, address, app, request, response, parameters] = values;
+  if (Number.isSafeInteger(chain) && chain > 0 && isNonZeroAddress(address) && isPositiveUint64(request)
+    && isNonzeroHash(app) && isNonzeroHash(response) && isNonzeroHash(parameters)) return values;
+};
+
+const requestKey = (descriptor: ExternalEffectDescriptor): string => {
+  const parts = keyParts(descriptor);
+  if (
+    !parts
+    || !COMPENSABILITY_VALUES.includes(descriptor[COMPENSABILITY])
+    || !RISK_TIERS.includes(descriptor[RISK_TIER])
+  ) {
+    failFence(INVALID_DESCRIPTOR);
+  }
+  // Attempts share a lock across changes to response or parameters.
+  return low(parts.slice(0, 4).join(':'));
+};
+
+/** Reject an invalid external effect descriptor. */
+export const validateExternalEffectDescriptor = (descriptor: ExternalEffectDescriptor): void => { requestKey(descriptor); };
+
+/**
+ * Derive a deterministic domain-separated idempotency key binding
+ * `(chainId, requestsAddress, appId, requestId, attemptId, responseClass, parametersHash)`.
+ */
+export const deriveEffectIdempotencyKey = (input: EffectIdempotencyKeyInput): Hex =>
+  keyForAttempt(input, input?.[ATTEMPT_ID]);
+
+const keyForAttempt = (input: Omit<EffectIdempotencyKeyInput, 'attemptId'>, attemptId: bigint): Hex => {
+  const parts = keyParts(input);
+  if (!parts || !isPositiveUint64(attemptId)) throw new Error('Invalid input');
+  const [chainId, requests, appId, requestId, responseClass, parametersHash] = parts;
+  return keccak256(encodeAbiParameters(KEY_FIELDS, [
+    EFFECT_IDEMPOTENCY_DOMAIN, BigInt(chainId), requests, appId, requestId, attemptId, responseClass, parametersHash,
+  ]));
+};
+
+/** Derive a deterministic non-zero report hash compatible with `AVAExecutionLifecycle.report`. */
+export const deriveEffectReportHash = (
+  kind: NonZeroSplitReportKind,
+  idempotencyKey?: Hex,
+  reason?: string,
+): Hex => keccak256(encodeAbiParameters(REPORT_FIELDS, [
+  REPORT_DOMAIN, kind, isNonzeroHash(idempotencyKey) ? idempotencyKey : zeroHash, reason ? hashStr(reason) : zeroHash,
+]));
+
+const makeReport = (
+  kind: NonZeroSplitReportKind,
+  providedHash: unknown,
+  key?: Hex,
+  reason?: string,
+): Exclude<ExternalEffectOutcome, { readonly kind: 'Completed' }> => {
+  return omitUndefined({
+    kind: KIND_NAMES[kind],
+    [REPORT_HASH]: isNonzeroHash(providedHash) ? providedHash : deriveEffectReportHash(kind, key, reason),
+    [PROVEN_ABSENT]: kind === 1 || absent,
+    reason,
+  }) as Exclude<ExternalEffectOutcome, { readonly kind: 'Completed' }>;
+};
+
+const makeCompleted = (effectHash: Hex, receiptId?: unknown): Extract<ExternalEffectOutcome, { readonly kind: 'Completed' }> =>
+  omitUndefined({ kind: 'Completed' as const, [EFFECT_HASH]: effectHash, [EXTERNAL_RECEIPT]: isStr(receiptId) && receiptId ? receiptId : absent });
+
+/**
+ * Classify an execution result or a probe of the external system.
+ * Return `OutcomeUnknown` when the available evidence does not establish the outcome.
+ */
+export const classifyExternalEffectOutcome = (
+  input: unknown,
+  context: ClassifyOutcomeContext = {},
+): ExternalEffectOutcome => {
+  const key = context[IDEMPOTENCY_KEY];
+  const wrapper = isRecord(input) && 'error' in input ? input : absent;
+  const value = wrapper ? wrapper.error : input;
+  const status = !wrapper && isRecord(value) && value.status;
+  const raw = isStr(status);
+  const payload = raw ? value : wrapper?.probe ?? context.probe;
+  const reason = raw ? absent : toReason(value);
+  if (isRecord(payload)) {
+    const tags: readonly unknown[] = raw ? RESULTS : PROBES;
+    const code = tags.indexOf(raw ? status : payload.state);
+    if (code === 0) {
+      const hash = payload[EFFECT_HASH];
+      return isNonzeroHash(hash)
+        ? makeCompleted(hash, payload[EXTERNAL_RECEIPT])
+        : makeReport(3, 0, key, 'missing_effect_hash');
+    }
+    if (code > 0) {
+      // Only FailedNoEffect (1) permits recovery. Without proof, record OutcomeUnknown (3).
+      const unproven = code === 1 && payload[PROVEN_ABSENT] !== true;
+      return makeReport(unproven ? 3 : code as NonZeroSplitReportKind, payload[REPORT_HASH], key,
+        toReason(payload.reason) ?? reason ?? (unproven ? 'unproven_no_effect' : absent));
+    }
+  }
+  if (value instanceof ExternalEffectError && value[PROVEN_ABSENT] === true) {
+    return makeReport(1, value[REPORT_HASH], key, reason ?? 'no_effect');
+  }
+  return makeReport(3, 0, key, reason ?? 'unknown');
+};
+
+// The two fixed-width hashes bind the terms before the driver returns an attempt ID.
+const requestTerms = (descriptor: ExternalEffectDescriptor) =>
+  low(descriptor[RESPONSE_CLASS] + descriptor[PARAMETERS_HASH]);
+
+const IDLE: FencedRequestRecord = /*#__PURE__*/ freeze({
+  status: 'idle', [FROZEN]: false, [COMPLETED]: false, [LATEST_ATTEMPT]: null, [LATEST_REPORT]: null, [LATEST_KIND]: null,
+  [EFFECT_HASH]: null, [PENDING_RECORD]: null, [IN_FLIGHT_RECORD]: null,
+});
+
+const STORE_LOCKS = /*#__PURE__*/ new WeakMap<FencedExecutionStore, Set<string>>();
+
+const syncOnly = <T>(v: MaybePromise<T>): T => {
+  if (typeof (v as PromiseLike<unknown> | undefined)?.then === 'function') {
+    (v as PromiseLike<unknown>).then(absent, () => {});
+    failFence('async_store_unsupported');
+  }
+  return v as T;
+};
+
+type SaveFn = (
+  status: FencedRequestStatus,
+  changes?: Partial<FencedRequestRecord>,
+  previous?: FencedRequestRecord,
+) => Promise<FencedRequestRecord>;
+
+const withLock = async <T>(
+  store: FencedExecutionStore,
+  input: ExternalEffectDescriptor,
+  run: (
+    current: FencedRequestRecord, save: SaveFn, key: string, store: FencedExecutionStore, descriptor: ExternalEffectDescriptor,
+  ) => Promise<T>,
+): Promise<T> => {
+  const descriptor = freeze(copyFields(input, DESCRIPTOR_FIELDS));
+  const key = requestKey(descriptor);
+  let locked = STORE_LOCKS.get(store);
+  if (!locked) STORE_LOCKS.set(store, (locked = new Set()));
+  if (locked.has(key)) failFence(ATTEMPT_BUSY);
+  locked.add(key);
+  try {
+    const current = (await store.getRequest(key)) ?? IDLE;
+    const save: SaveFn = async (status, changes, previous = current) => {
+      const next = { ...previous, status, [PENDING_RECORD]: null, [IN_FLIGHT_RECORD]: null, ...changes };
+      await store.setRequest(key, next);
+      return next;
+    };
+    const pending = current[PENDING_RECORD];
+    const flight = current[IN_FLIGHT_RECORD];
+    const saved = pending || (flight?.committed && flight);
+    // The store key identifies the request. The attempt key also binds its response and parameters.
+    if ((flight?.terms !== absent && flight.terms !== requestTerms(descriptor))
+      || (pending && pending[REQUEST_ID] !== descriptor[REQUEST_ID])
+      || (saved && (!saved[ATTEMPT_ID] || low(saved[IDEMPOTENCY_KEY]) !== keyForAttempt(descriptor, saved[ATTEMPT_ID])))) {
+      failFence(INVALID_DESCRIPTOR);
+    }
+    return await run(current, save, key, store, descriptor);
+  } finally { locked.delete(key); }
+};
+
+const makeContext = (
+  descriptor: ExternalEffectDescriptor,
+  attemptId: bigint,
+  key: Hex,
+  recoveryId?: bigint,
+) => freeze(omitUndefined({ descriptor, ...attemptKeys(attemptId, key), [RECOVERY_ID]: recoveryId }));
+
+const checkFence = (
+  fence: AttemptFence | undefined, previousAttempt: bigint | null, recoveryId?: bigint, adopting?: boolean,
+): bigint => {
+  const attemptId = fence?.[ATTEMPT_ID];
+  const actualRecovery = fence?.[RECOVERY_ID];
+  if (!isPositiveUint64(attemptId) || (previousAttempt && attemptId <= previousAttempt)) failFence('invalid_attempt_id');
+  if ((adopting || actualRecovery !== absent) && actualRecovery !== recoveryId) failFence('recovery_mismatch');
+  return attemptId;
+};
+// A new attempt already checked both keys under the lock. A restarted worker may have saved only one.
+const markUsed = async (store: FencedExecutionStore, requestKey: string, key: Hex, recoveryId?: bigint, resuming?: boolean) => {
+  if (!resuming || !(await store[HAS_IDEMPOTENCY_KEY](key))) await store.markIdempotencyKeyUsed(key);
+  if (recoveryId && (!resuming || !(await store.hasConsumedRecovery(requestKey, recoveryId)))) await store.markRecoveryConsumed(requestKey, recoveryId);
+};
+
+const probeOutcome = async (
+  driver: Pick<FencedExecutionDriver, 'probeExternalState'>,
+  context: ExternalExecutionContext,
+  error: unknown,
+): Promise<ExternalEffectOutcome> => {
+  let probe: ExternalStateProbe | undefined;
+  try { probe = await driver.probeExternalState?.(context, error); } catch {}
+  return classifyExternalEffectOutcome({ error, probe }, context);
+};
+
+const toPending = (
+  context: ExternalExecutionContext,
+  outcome: ExternalEffectOutcome,
+): PendingFinalizationRecord => {
+  const { kind, [PROVEN_ABSENT]: _, ...rest } = outcome as ExternalEffectOutcome & { provenNoEffect?: boolean };
+  const isCompletion = kind === 'Completed';
+  return omitUndefined({
+    [REQUEST_ID]: context.descriptor[REQUEST_ID],
+    ...attemptKeys(context[ATTEMPT_ID], context[IDEMPOTENCY_KEY]),
+    ...rest,
+    finalizationType: isCompletion ? 'completion' : 'report',
+    reportKind: isCompletion ? absent : SplitReportKind[kind],
+  }) as PendingFinalizationRecord;
+};
+
+export class InMemoryFencedExecutionStore implements FencedExecutionStore {
+  readonly #records = new Map<string, unknown>();
+  getRequest(key: string) { return this.#records.get(key) as FencedRequestRecord | undefined; }
+  setRequest(key: string, record: FencedRequestRecord) { this.#records.set(key, record); }
+  hasIdempotencyKey(key: Hex) { return this.#records.has(low(key)); }
+  markIdempotencyKeyUsed(key: Hex) { this.#records.set(low(key), 1); }
+  hasConsumedRecovery(key: string, id: bigint) { return this.#records.has(`${key}:${id}`); }
+  markRecoveryConsumed(key: string, id: bigint) { this.#records.set(`${key}:${id}`, 1); }
+}
+
+const finalize = async (
+  save: SaveFn,
+  previous: FencedRequestRecord,
+  pending: PendingFinalizationRecord,
+  driver: Pick<FencedExecutionDriver, 'recordCompletion' | 'reportAttempt'>,
+): Promise<readonly [FencedExecutionResult, FencedRequestRecord]> => {
+  const isCompletion = pending.finalizationType === 'completion';
+  const reportKind = isCompletion ? absent : pending.reportKind;
+  const ids = copyFields(pending, [REQUEST_ID, ATTEMPT_ID, IDEMPOTENCY_KEY]);
+  const outcome = isCompletion
+    ? makeCompleted(pending[EFFECT_HASH], pending[EXTERNAL_RECEIPT])
+    : makeReport(reportKind!, pending[REPORT_HASH], ids[IDEMPOTENCY_KEY], pending.reason);
+  const freezing = isFreezingSplitReportKind(reportKind ?? 0);
+  const latest = { [LATEST_ATTEMPT]: ids[ATTEMPT_ID], [LATEST_KIND]: reportKind ?? previous[LATEST_KIND] };
+  // Persist the outcome before the driver reports it on-chain.
+  const saved = previous.status === PENDING && !previous[IN_FLIGHT_RECORD]
+    ? previous
+    : await save(PENDING, {
+        ...latest, [FROZEN]: freezing || previous[FROZEN], [PENDING_RECORD]: pending,
+      });
+  const result = (
+    status: FencedExecutionResult['status'],
+    extra?: Record<string, unknown>,
+  ): FencedExecutionResult => omitUndefined({ ...ids, status, outcome, ...fenceMeta(freezing, status === FAILED_NO_EFFECT), ...extra }) as FencedExecutionResult;
+
+  try {
+    const receipt = isCompletion
+      ? await driver.recordCompletion({ ...ids, [EFFECT_HASH]: pending[EFFECT_HASH] })
+      : await driver.reportAttempt({ ...ids, kind: reportKind!, [REPORT_HASH]: pending[REPORT_HASH] });
+    const reportId = isCompletion ? absent : (receipt as { readonly reportId?: bigint } | undefined)?.reportId;
+    const status = isCompletion ? COMPLETED : freezing ? FROZEN : FAILED_NO_EFFECT;
+    return [
+      result(status, { reportId, txHash: receipt?.txHash }),
+      await save(status, {
+        ...latest, [FROZEN]: freezing,
+        ...(isCompletion
+          ? { [COMPLETED]: true, [EFFECT_HASH]: pending[EFFECT_HASH] }
+          : { [LATEST_REPORT]: reportId ?? null }),
+      }, isCompletion ? saved : IDLE),
+    ];
+  } catch (err) {
+    return [result(PENDING, { [PENDING_RECORD]: pending, finalizationError: toReason(err) ?? 'finalization_failed' }), saved];
+  }
+};
+
+/**
+ * Check current support and obtain an on-chain attempt ID before performing an external effect.
+ * Record completion or report the outcome against that attempt.
+ */
+export class FencedExecutionAdapter {
+  declare readonly store: FencedExecutionStore;
+
+  constructor(store: FencedExecutionStore = new InMemoryFencedExecutionStore()) {
+    this.store = store;
+  }
+
+  /** Synchronously read request state (throws `async_store_unsupported` if store is async). */
+  getState(descriptor: ExternalEffectDescriptor): FencedRequestRecord {
+    return syncOnly(this.store.getRequest(requestKey(descriptor))) ?? IDLE;
+  }
+
+  /** Read request state from either a synchronous or asynchronous store. */
+  async getStateAsync(descriptor: ExternalEffectDescriptor): Promise<FencedRequestRecord> {
+    return (await this.store.getRequest(requestKey(descriptor))) ?? IDLE;
+  }
+
+  /** Synchronously check idempotency key usage (throws `async_store_unsupported` if store is async). */
+  isIdempotencyKeyUsed(idempotencyKey: Hex): boolean {
+    return syncOnly(this.store[HAS_IDEMPOTENCY_KEY](idempotencyKey));
+  }
+
+  /** Check idempotency key usage against either a synchronous or asynchronous store. */
+  async isIdempotencyKeyUsedAsync(idempotencyKey: Hex): Promise<boolean> {
+    return this.store[HAS_IDEMPOTENCY_KEY](idempotencyKey);
+  }
+
+  /**
+   * Execute one attempt. If the worker catches an error before saving the attempt ID, it restores
+   * the previous local record. A lost `beginAttempt` response can therefore leave an active attempt
+   * on-chain with no record for `reconcileInFlight()`. Retry `execute()` with a driver that implements
+   * `readActiveAttempt` and provide the same recovery authorization if one was used.
+   */
+  execute(
+    input: ExternalEffectDescriptor,
+    driver: FencedExecutionDriver,
+    { recovery, crossKernelConfirmed, allocator, executor, checkDuplicateIdempotencyKey }: Omit<FencedExecutionOptions, 'adapter' | 'store'> = {},
+  ): Promise<FencedExecutionResult> {
+    const authorization = recovery && freeze(copyFields(recovery, [RECOVERY_ID, EXPECTED_REPORT, AUTHORISER]));
+    return withLock(this.store, input, async (current, save, keyForRequest, store, descriptor) => {
+      if (descriptor[REQUIRE_CONFIRMATION] && crossKernelConfirmed !== true) {
+        failFence('cross_kernel_confirmation_required');
+      }
+
+      const {
+        [FROZEN]: frozen, status, [COMPLETED]: completed, [PENDING_RECORD]: pending,
+        [LATEST_ATTEMPT]: previousAttempt, [LATEST_REPORT]: latestReportId,
+      } = current;
+      if (pending) failFence(`${PENDING}_required`, { [FROZEN]: frozen, [PENDING_RECORD]: pending, [IDEMPOTENCY_KEY]: pending[IDEMPOTENCY_KEY] });
+      if (frozen) failFence(`request_${FROZEN}`, { [FROZEN]: true });
+      if (completed) failFence(`request_already_${COMPLETED}`);
+      if (status === IN_FLIGHT) failFence(ATTEMPT_BUSY);
+
+      const recoveryId = authorization?.[RECOVERY_ID];
+      if (status === FAILED_NO_EFFECT) {
+        if (!authorization) failFence(`${RECOVERY_AUTH}_required`, { [RETRY]: true });
+        const { [AUTHORISER]: authoriser, [EXPECTED_REPORT]: expectedReportId } = authorization;
+        if (
+          !isPositiveUint64(recoveryId) || !isPositiveUint64(expectedReportId) || !isNonZeroAddress(authoriser)
+          || low(allocator) === low(authoriser)
+          || low(executor) === low(authoriser)
+          || (latestReportId !== null && expectedReportId !== latestReportId)
+        ) failFence(`invalid_${RECOVERY_AUTH}`);
+        if (await store.hasConsumedRecovery(keyForRequest, recoveryId)) failFence('recovery_already_consumed');
+      } else if (authorization !== absent) {
+        failFence(`unexpected_${RECOVERY_AUTH}`);
+      }
+
+      const saveFlight = (attemptId: bigint | null = null, key: Hex | null = null) =>
+        save(IN_FLIGHT, {
+          [LATEST_ATTEMPT]: attemptId ?? previousAttempt,
+          [IN_FLIGHT_RECORD]: omitUndefined({
+            ...attemptKeys(attemptId, key), committed: !!attemptId, previousStatus: status, [RECOVERY_ID]: recoveryId,
+            terms: attemptId ? absent : requestTerms(descriptor),
+          }),
+        });
+      await saveFlight();
+
+      let context: ExternalExecutionContext;
+      let committed: FencedRequestRecord | undefined;
+      try {
+        let support: SupportCheckResult;
+        try { support = await driver.checkSupport(descriptor); }
+        catch (e) { failFence(NO_SUPPORT, absent, toReason(e)); }
+        if (support?.usable !== true) failFence(NO_SUPPORT, absent, toReason(support?.reason));
+
+        const params = omitUndefined({ descriptor, recovery: authorization });
+        const active = await driver.readActiveAttempt?.(params);
+        const attemptId = checkFence(active ?? (await driver.beginAttempt(params)), previousAttempt, recoveryId, active != null);
+
+        const key = keyForAttempt(descriptor, attemptId);
+        if ((await store[HAS_IDEMPOTENCY_KEY](key)) || (await checkDuplicateIdempotencyKey?.(key))) {
+          failFence('duplicate_idempotency_key', { [IDEMPOTENCY_KEY]: key });
+        }
+
+        committed = await saveFlight(attemptId, key);
+        await markUsed(store, keyForRequest, key, recoveryId);
+        context = makeContext(descriptor, attemptId, key, recoveryId);
+      } catch (err) {
+        if (!committed) await store.setRequest(keyForRequest, current);
+        throw err;
+      }
+
+      let outcome: ExternalEffectOutcome;
+      try {
+        outcome = classifyExternalEffectOutcome(await driver.executeExternal(context), context);
+      } catch (error) {
+        outcome = await probeOutcome(driver, context, error);
+      }
+      return (await finalize(save, committed, toPending(context, outcome), driver))[0];
+    });
+  }
+
+  /**
+   * Retry recording a saved outcome on-chain without repeating the external effect.
+   * Also accepts legacy `in_flight` records that contain a pending finalization.
+   */
+  resumePendingFinalization(
+    descriptor: ExternalEffectDescriptor,
+    driver: Pick<FencedExecutionDriver, 'recordCompletion' | 'reportAttempt'>,
+  ): Promise<FencedExecutionResult> {
+    return withLock(this.store, descriptor, async (current, save) => {
+      const pending = current[PENDING_RECORD];
+      if (!pending) failFence(current.status === IN_FLIGHT ? ATTEMPT_BUSY : `no_${PENDING}`);
+      return (await finalize(save, current, pending, driver))[0];
+    });
+  }
+
+  /**
+   * Recover a saved attempt or pending finalization after a worker stops. Before calling, confirm
+   * that the prior worker can no longer act. On-chain completion and reporting must check
+   * the active attempt ID.
+   * For an attempt saved without its ID, `readActiveAttempt` determines whether to restore the previous
+   * state or continue reconciliation. If the chain status is unknown, the record stays `in_flight`.
+   */
+  reconcileInFlight(
+    input: ExternalEffectDescriptor,
+    driver: Pick<FencedExecutionDriver, 'recordCompletion' | 'reportAttempt' | 'probeExternalState' | 'readActiveAttempt'>,
+  ): Promise<ReconcileInFlightResult> {
+    return withLock(this.store, input, async (current, save, keyForRequest, store, descriptor) => {
+      const done = (
+        action: ReconcileInFlightResult['action'],
+        state: FencedRequestRecord = current,
+        result?: FencedExecutionResult,
+      ): ReconcileInFlightResult => omitUndefined({ action, state, result });
+      const finish = (pending: PendingFinalizationRecord) =>
+        finalize(save, current, pending, driver).then(([result, state]) =>
+          done(result.status === PENDING ? PENDING : 'finalized', state, result));
+      const pending = current[PENDING_RECORD];
+      if (pending) return finish(pending);
+      if (current.status !== IN_FLIGHT) return done('noop');
+      const flight = current[IN_FLIGHT_RECORD];
+      let attemptId = flight?.[ATTEMPT_ID] ?? current[LATEST_ATTEMPT];
+      const recoveryId = flight?.[RECOVERY_ID];
+      let key: Hex = zeroHash;
+      if (flight && !flight.committed) {
+        const active = await driver.readActiveAttempt?.({ descriptor });
+        if (active === null) return done('restored', await save(flight.previousStatus));
+        if (active === absent) return done(IN_FLIGHT);
+        attemptId = checkFence(active, current[LATEST_ATTEMPT], recoveryId, true);
+      }
+      if (attemptId) {
+        // withLock checked the committed key against this descriptor.
+        key = flight?.committed ? flight[IDEMPOTENCY_KEY]! : keyForAttempt(descriptor, attemptId);
+        await markUsed(store, keyForRequest, key, recoveryId, true);
+      }
+      const context = makeContext(descriptor, attemptId ?? 0n, key, recoveryId);
+      const outcome = await probeOutcome(driver, context, `reconcile_${IN_FLIGHT}`);
+      if (!attemptId) {
+        if (outcome.kind === KIND_NAMES[1]) return done('restored', await save('idle'));
+        return done(FROZEN, await save(FROZEN, { [FROZEN]: true, [LATEST_KIND]: 3 }));
+      }
+      return finish(toPending(context, outcome));
+    });
+  }
+}
+
+/** Run a single fenced external effect through `FencedExecutionAdapter`. */
+export const runFencedExternalEffect = (
+  descriptor: ExternalEffectDescriptor,
+  driver: FencedExecutionDriver,
+  options: FencedExecutionOptions = {},
+): Promise<FencedExecutionResult> =>
+  (options.adapter ?? new FencedExecutionAdapter(options.store)).execute(descriptor, driver, options);

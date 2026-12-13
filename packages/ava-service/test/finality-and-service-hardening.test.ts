@@ -1,0 +1,352 @@
+import assert from 'node:assert/strict';
+import { createConnection, type AddressInfo } from 'node:net';
+import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { decodeFunctionData, encodeFunctionResult, parseAbi, zeroHash, type Abi, type Address, type Hex, type PublicClient } from 'viem';
+import { AvaSdk, avaAbis, correctionsAbi, executionAbi, type CoreAddresses } from '@ava-protocol/sdk';
+import { AvaQuery } from '../src/query.ts';
+import { resolveChainPolicy } from '../src/chain-policy.ts';
+import { buildAvaService } from '../src/server.ts';
+
+const SAMPLE_ABI = parseAbi(['event Ping(uint256 indexed id)']);
+const SAMPLE_ADDRESS = '0x0000000000000000000000000000000000000099' as Address;
+const ZERO_BLOOM = `0x${'00'.repeat(256)}` as Hex;
+
+function fakeBlock(number: bigint) {
+  const hash = `0x${number.toString(16).padStart(64, '0')}` as Hex;
+  const parentHash = `0x${(number > 0n ? number - 1n : 0n).toString(16).padStart(64, '0')}` as Hex;
+  return { number, hash, parentHash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_000n + number };
+}
+
+test('resolveChainPolicy validates finalityTag and defaults to latest', () => {
+  assert.equal(resolveChainPolicy().finalityTag, 'latest');
+  assert.equal(
+    resolveChainPolicy({ chainId: 84532, expectedGenesisHash: `0x${'ab'.repeat(32)}`, finalityTag: 'finalized' }).finalityTag,
+    'finalized',
+  );
+  assert.throws(
+    () => resolveChainPolicy({ chainId: 31337, finalityTag: 'pending' as never }),
+    /finalityTag must be latest, safe, or finalized/,
+  );
+});
+
+test('AvaQuery configures WAL/synchronous/user_version pragmas, creates source+event index, and bounds sync by finalityTag', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-finality-'));
+  const databasePath = join(dir, 'query.sqlite');
+  let finalityBlockNum: bigint | null = 4n;
+  const client = {
+    getChainId: async () => 31337,
+    getBlockNumber: async () => 10n,
+    getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) => {
+      if (args.blockTag === 'finalized') {
+        if (finalityBlockNum === null) return { number: null, hash: null };
+        return fakeBlock(finalityBlockNum);
+      }
+      return fakeBlock(args.blockNumber ?? 10n);
+    },
+    getLogs: async () => [],
+  } as unknown as PublicClient;
+
+  const query = new AvaQuery({
+    client,
+    databasePath,
+    sources: { sample: { address: SAMPLE_ADDRESS, abi: SAMPLE_ABI } },
+    confirmations: 2, // depthTarget = 10 - 1 = 9, but finalized = 4 -> target must cap at 4!
+    finalityTag: 'finalized',
+  });
+  try {
+    const health = await query.sync();
+    assert.equal(health.status, 'synced');
+    assert.equal(health.headBlock, '10');
+    assert.equal(health.confirmationTarget, '4');
+    assert.equal(health.indexedBlock, '4');
+
+    // Verify SQLite pragmas and composite index exist on disk.
+    const inspectDb = new DatabaseSync(databasePath);
+    try {
+      const journal = inspectDb.prepare('PRAGMA journal_mode').get() as { journal_mode: string };
+      const userVersion = inspectDb.prepare('PRAGMA user_version').get() as { user_version: number };
+      const idx = inspectDb.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'q_events_source_event_order'",
+      ).get() as { name?: string } | undefined;
+      assert.equal(journal.journal_mode.toLowerCase(), 'wal');
+      assert.equal(userVersion.user_version, 1);
+      assert.equal(idx?.name, 'q_events_source_event_order');
+    } finally {
+      inspectDb.close();
+    }
+
+    // Sync fails if the RPC cannot supply the finalized block.
+    finalityBlockNum = null;
+    await assert.rejects(() => query.sync(), /finalized finality block unavailable/);
+  } finally {
+    query.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildAvaService supports opt-in cached readFreshness, requireAuthOnReads, /metrics, and onError', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-finality-srv-'));
+  const databasePath = join(dir, 'service.sqlite');
+  const token = 'finality-service-bearer-token-32-chars-min';
+  const addresses = Object.fromEntries(Object.keys(avaAbis).map((name, i) =>
+    [name, `0x${(i + 1).toString(16).padStart(40, '0')}`])) as CoreAddresses;
+  const correctionAddr = '0x000000000000000000000000000000000000000a' as Address;
+  const executionAddr = '0x000000000000000000000000000000000000000b' as Address;
+  const links: Record<string, Address> = {
+    APPLICATION_REGISTRY: addresses.applications,
+    IDENTITY_REGISTRY: addresses.identities,
+    AUTHORITY_MATRIX: addresses.authority,
+    RULE_PACKAGE_REGISTRY: addresses.packages,
+    EVIDENCE_REGISTRY: addresses.evidence,
+    DISCLOSURE_REGISTRY: addresses.disclosure,
+    GOVERNANCE_KERNEL: addresses.kernel,
+    REQUEST_ALLOCATION: addresses.requests,
+    CORRECTIONS: correctionAddr,
+    EXECUTION: executionAddr,
+  };
+  const abiByAddr = new Map<string, Abi>(Object.entries(avaAbis).map(([n, a]) =>
+    [addresses[n as keyof CoreAddresses].toLowerCase(), a]));
+  abiByAddr.set(correctionAddr, correctionsAbi);
+  abiByAddr.set(executionAddr, executionAbi);
+
+  let blockNumberCalls = 0;
+  let failNextSync = false;
+  const client = {
+    getChainId: async () => 31337,
+    getCode: async () => '0x6000',
+    getBlockNumber: async () => {
+      blockNumberCalls += 1;
+      if (failNextSync) throw new Error('SYNTHETIC_RPC_DOWN');
+      return 1n;
+    },
+    getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) => {
+      const num = args.blockNumber ?? 1n;
+      return {
+        number: num,
+        hash: num === 0n ? zeroHash : (`0x${'11'.repeat(32)}` as Hex),
+        parentHash: zeroHash,
+        logsBloom: ZERO_BLOOM,
+        timestamp: 1_700_000_000n + num,
+      };
+    },
+    getLogs: async () => [],
+    readContract: async (args: { functionName: string }) => links[args.functionName],
+    request: async (args: { method: string; params?: unknown[] }) => {
+      if (args.method === 'eth_call') {
+        const tx = (args.params?.[0] ?? {}) as { to?: string; data?: Hex };
+        const abi = abiByAddr.get((tx.to ?? '').toLowerCase());
+        if (abi && tx.data) {
+          const { functionName } = decodeFunctionData({ abi, data: tx.data });
+          const target = links[functionName];
+          if (target) return encodeFunctionResult({ abi, functionName, result: target });
+        }
+      }
+      throw new Error(`Unexpected request ${args.method}`);
+    },
+  } as unknown as PublicClient;
+
+  const observedErrors: { method: string; url: string }[] = [];
+  const service = await buildAvaService({
+    client,
+    sdk: new AvaSdk({ chainId: 31337, addresses }),
+    databasePath,
+    token,
+    readFreshness: 'cached',
+    requireAuthOnReads: true,
+    enableMetricsEndpoint: true,
+    onError: (_err, ctx) => observedErrors.push(ctx),
+  });
+  try {
+    const assertSecurityHeaders = (headers: Record<string, unknown>, label: string) => {
+      assert.equal(headers['cache-control'], 'no-store', `${label}: cache-control`);
+      assert.equal(headers['x-content-type-options'], 'nosniff', `${label}: x-content-type-options`);
+      assert.equal(headers['cross-origin-resource-policy'], 'same-origin', `${label}: cross-origin-resource-policy`);
+    };
+
+    // Check that keepAliveTimeout is shorter than headersTimeout and that headersTimeout is at most requestTimeout.
+    assert.equal(service.app.server.keepAliveTimeout, 5_000);
+    assert.equal(service.app.server.headersTimeout, 10_000);
+    assert.equal(service.app.server.requestTimeout, 30_000);
+    assert.ok(service.app.server.keepAliveTimeout < service.app.server.headersTimeout);
+    assert.ok(service.app.server.headersTimeout <= service.app.server.requestTimeout);
+
+    // Health and Prometheus metrics are readable without a token.
+    const healthRes = await service.app.inject({ method: 'GET', url: '/health', headers: { host: '127.0.0.1' } });
+    assert.equal(healthRes.statusCode, 200);
+    assertSecurityHeaders(healthRes.headers, 'GET /health');
+    const metricsRes = await service.app.inject({ method: 'GET', url: '/metrics', headers: { host: '127.0.0.1' } });
+    assert.equal(metricsRes.statusCode, 200);
+    assertSecurityHeaders(metricsRes.headers, 'GET /metrics');
+    assert.match(metricsRes.body, /ava_service_synced 1/);
+    assert.match(metricsRes.body, /ava_service_indexed_block 1/);
+
+    // With read authentication enabled, GET /v1/events rejects unauthenticated requests and includes security headers.
+    // The same applies to a percent-encoded request path.
+    for (const bypassUrl of ['/v1/events', '/%761/events', '/v%31/events']) {
+      const unauth = await service.app.inject({ method: 'GET', url: bypassUrl, headers: { host: '127.0.0.1' } });
+      assert.equal(unauth.statusCode, 401, bypassUrl);
+      assert.deepEqual(unauth.json(), { error: 'bearer_token_required' });
+      assertSecurityHeaders(unauth.headers, `401 GET ${bypassUrl}`);
+    }
+
+    // Check security headers on host rejection, missing authentication, and authenticated missing routes.
+    const badHost = await service.app.inject({ method: 'GET', url: '/health', headers: { host: 'evil.example' } });
+    assert.equal(badHost.statusCode, 403);
+    assertSecurityHeaders(badHost.headers, '403 bad host');
+    const unauthNotFound = await service.app.inject({ method: 'GET', url: '/does-not-exist', headers: { host: '127.0.0.1' } });
+    assert.equal(unauthNotFound.statusCode, 401);
+    assert.deepEqual(unauthNotFound.json(), { error: 'bearer_token_required' });
+    assertSecurityHeaders(unauthNotFound.headers, '401 unknown route');
+    const notFound = await service.app.inject({
+      method: 'GET',
+      url: '/does-not-exist',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${token}` },
+    });
+    assert.equal(notFound.statusCode, 404);
+    assertSecurityHeaders(notFound.headers, '404 unknown route');
+
+    // Authenticated GET /v1/events (including percent-encoded variants) in 'cached' mode
+    // returns 200 without an extra eth_blockNumber request.
+    const callsBefore = blockNumberCalls;
+    for (const validUrl of ['/v1/events', '/%761/events', '/v%31/events']) {
+      const authEvents = await service.app.inject({
+        method: 'GET',
+        url: validUrl,
+        headers: { host: '127.0.0.1', authorization: `Bearer ${token}` },
+      });
+      assert.equal(authEvents.statusCode, 200, validUrl);
+      assertSecurityHeaders(authEvents.headers, `200 GET ${validUrl}`);
+    }
+    assert.equal(blockNumberCalls, callsBefore);
+
+    // Read authentication also applies to absolute-form HTTP request targets.
+    await service.app.listen({ host: '127.0.0.1', port: 0 });
+    const { port } = service.app.server.address() as AddressInfo;
+    const rawHttp = (requestText: string) => new Promise<{ statusLine: string; body: string }>((resolve, reject) => {
+      const socket = createConnection({ host: '127.0.0.1', port });
+      const chunks: Buffer[] = [];
+      socket.once('error', reject);
+      socket.on('data', chunk => chunks.push(chunk as Buffer));
+      socket.once('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const sep = raw.indexOf('\r\n\r\n');
+        const head = sep === -1 ? raw : raw.slice(0, sep);
+        const body = sep === -1 ? '' : raw.slice(sep + 4);
+        resolve({ statusLine: head.split('\r\n', 1)[0] ?? '', body });
+      });
+      socket.write(requestText);
+    });
+    const absUnauth = await rawHttp(
+      `GET http://127.0.0.1:${port}/v1/events HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`,
+    );
+    assert.match(absUnauth.statusLine, /^HTTP\/1\.1 401 /);
+    assert.deepEqual(JSON.parse(absUnauth.body), { error: 'bearer_token_required' });
+    const absAuth = await rawHttp(
+      `GET http://127.0.0.1:${port}/v1/events HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\nConnection: close\r\n\r\n`,
+    );
+    assert.match(absAuth.statusLine, /^HTTP\/1\.1 200 /);
+    const absHealth = await rawHttp(
+      `GET http://127.0.0.1:${port}/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`,
+    );
+    assert.match(absHealth.statusLine, /^HTTP\/1\.1 200 /);
+
+    // Unexpected RPC errors reach the observer while the HTTP response stays generic.
+    failNextSync = true;
+    const syncFail = await service.app.inject({
+      method: 'POST',
+      url: '/v1/sync',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${token}` },
+    });
+    assert.equal(syncFail.statusCode, 503);
+    assertSecurityHeaders(syncFail.headers, '503 POST /v1/sync');
+    assert.doesNotMatch(syncFail.body, /SYNTHETIC_RPC_DOWN/);
+    assert.deepEqual(observedErrors, [{ method: 'POST', url: '/v1/sync' }]);
+  } finally {
+    await service.app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildAvaService rejects an EIP-7702 delegated EOA as standalone offchainAnchorAddress', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-anchor-7702-'));
+  const databasePath = join(dir, 'service.sqlite');
+  const token = 'finality-service-bearer-token-32-chars-min';
+  const addresses = Object.fromEntries(Object.keys(avaAbis).map((name, i) =>
+    [name, `0x${(i + 1).toString(16).padStart(40, '0')}`])) as CoreAddresses;
+  const correctionAddr = '0x000000000000000000000000000000000000000a' as Address;
+  const executionAddr = '0x000000000000000000000000000000000000000b' as Address;
+  const anchorAddr = '0x000000000000000000000000000000000000000c' as Address;
+  const delegationCode = `0xef0100${'11'.repeat(20)}` as Hex;
+  const links: Record<string, Address> = {
+    APPLICATION_REGISTRY: addresses.applications,
+    IDENTITY_REGISTRY: addresses.identities,
+    AUTHORITY_MATRIX: addresses.authority,
+    RULE_PACKAGE_REGISTRY: addresses.packages,
+    EVIDENCE_REGISTRY: addresses.evidence,
+    DISCLOSURE_REGISTRY: addresses.disclosure,
+    GOVERNANCE_KERNEL: addresses.kernel,
+    REQUEST_ALLOCATION: addresses.requests,
+    CORRECTIONS: correctionAddr,
+    EXECUTION: executionAddr,
+  };
+  const abiByAddr = new Map<string, Abi>(Object.entries(avaAbis).map(([n, a]) =>
+    [addresses[n as keyof CoreAddresses].toLowerCase(), a]));
+  abiByAddr.set(correctionAddr, correctionsAbi);
+  abiByAddr.set(executionAddr, executionAbi);
+
+  let anchorKernelReads = 0;
+  const client = {
+    getChainId: async () => 31337,
+    getCode: async (args: { address: Address }) =>
+      args.address.toLowerCase() === anchorAddr.toLowerCase() ? delegationCode : '0x6000',
+    getBlockNumber: async () => 1n,
+    getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) => {
+      const num = args.blockNumber ?? 1n;
+      return {
+        number: num,
+        hash: num === 0n ? zeroHash : (`0x${'11'.repeat(32)}` as Hex),
+        parentHash: zeroHash,
+        logsBloom: ZERO_BLOOM,
+        timestamp: 1_700_000_000n + num,
+      };
+    },
+    getLogs: async () => [],
+    readContract: async (args: { address?: Address; functionName: string }) => {
+      if (args.address?.toLowerCase() === anchorAddr.toLowerCase()) anchorKernelReads += 1;
+      return links[args.functionName];
+    },
+    request: async (args: { method: string; params?: unknown[] }) => {
+      if (args.method === 'eth_call') {
+        const tx = (args.params?.[0] ?? {}) as { to?: string; data?: Hex };
+        const abi = abiByAddr.get((tx.to ?? '').toLowerCase());
+        if (abi && tx.data) {
+          const { functionName } = decodeFunctionData({ abi, data: tx.data });
+          const target = links[functionName];
+          if (target) return encodeFunctionResult({ abi, functionName, result: target });
+        }
+      }
+      throw new Error(`Unexpected request ${args.method}`);
+    },
+  } as unknown as PublicClient;
+
+  try {
+    await assert.rejects(
+      () => buildAvaService({
+        client,
+        sdk: new AvaSdk({ chainId: 31337, addresses }),
+        databasePath,
+        token,
+        enableOffchainReceipts: true,
+        offchainAnchorAddress: anchorAddr,
+      }),
+      err => err instanceof Error && err.message === 'No code at offchainAnchor',
+    );
+    assert.equal(anchorKernelReads, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

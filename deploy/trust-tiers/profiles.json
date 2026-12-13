@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "protocol": "ava-protocol",
+  "coreBytecodePolicy": "identical-immutable",
+  "evmVersion": "cancun",
+  "eip170MaxRuntimeBytes": 24576,
+  "developmentNodePolicy": {
+    "client": "anvil",
+    "defaultChainId": 31337,
+    "allowedEnvironments": ["local-development", "automated-testing"],
+    "productionAllowed": false
+  },
+  "profiles": {
+    "local-org": {
+      "tier": 1,
+      "label": "Local / Single-Organization",
+      "chainKind": "permissioned-poa-qbft-single-org",
+      "referenceChainId": 313371,
+      "finalityModel": "single-validator-immediate-operator-trusted",
+      "minimumValidators": 1,
+      "requiresIndependentObserver": true,
+      "requiresExternalAnchoring": true,
+      "recommendedConfirmations": 1,
+      "maxTimestampSkewSeconds": 15,
+      "executorMustNotHoldBlockProducerKey": true,
+      "executorMustNotHoldAdminKey": true,
+      "accountableRootSubjectRequired": true,
+      "coreBytecodePolicy": "identical-immutable",
+      "templates": {
+        "compose": "deploy/trust-tiers/local-org/besu-qbft-single.compose.yml",
+        "genesis": "deploy/trust-tiers/local-org/genesis-local-qbft.json"
+      }
+    },
+    "consortium": {
+      "tier": 2,
+      "label": "Consortium / Multi-Organization (PoA/QBFT)",
+      "chainKind": "permissioned-qbft-multi-org",
+      "referenceChainId": 313372,
+      "finalityModel": "qbft-supermajority-deterministic",
+      "minimumValidators": 3,
+      "minimumByzantineFaultTolerantValidators": 4,
+      "recommendedByzantineLivenessValidators": 4,
+      "byzantineQuorumFormula": "ceil(2N / 3)",
+      "byzantineFaultToleranceNote": "Besu QBFT uses quorum ceil(2N / 3): N = 3 (quorum 2/3) is crash-only (f = 0, zero BFT safety); N >= 4 (N >= 3f + 1, quorum 3/4) is required for BFT safety (f >= 1).",
+      "requiresIndependentObserver": true,
+      "requiresExternalAnchoring": false,
+      "recommendedConfirmations": 1,
+      "maxTimestampSkewSeconds": 15,
+      "executorMustNotHoldBlockProducerKey": true,
+      "executorMustNotHoldAdminKey": true,
+      "accountableRootSubjectRequired": true,
+      "coreBytecodePolicy": "identical-immutable",
+      "templates": {
+        "compose": "deploy/trust-tiers/consortium/besu-qbft-3val.compose.yml",
+        "genesis": "deploy/trust-tiers/consortium/genesis-consortium-qbft.json"
+      }
+    },
+    "public": {
+      "tier": 3,
+      "label": "Public Chain / Rollup",
+      "chainKind": "public-pos-or-rollup",
+      "referenceChainId": null,
+      "finalityModel": "public-checkpoint-or-l1-settled-rollup",
+      "minimumValidators": null,
+      "requiresIndependentObserver": true,
+      "requiresExternalAnchoring": false,
+      "recommendedConfirmations": 12,
+      "maxTimestampSkewSeconds": 30,
+      "executorMustNotHoldBlockProducerKey": true,
+      "executorMustNotHoldAdminKey": true,
+      "accountableRootSubjectRequired": true,
+      "coreBytecodePolicy": "identical-immutable",
+      "templates": null
+    }
+  }
+}

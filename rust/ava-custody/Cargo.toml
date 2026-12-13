@@ -1,0 +1,38 @@
+[package]
+name = "ava-custody"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Audited pure-Rust privacy custody kernel and standalone evidence store for AVA Protocol"
+
+[lib]
+name = "ava_custody"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ava-custody"
+path = "src/bin/ava-custody.rs"
+
+[[bin]]
+name = "ava-evidence"
+path = "src/bin/ava-evidence.rs"
+
+[dependencies]
+aes = { version = "0.8", features = ["zeroize"] }
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+base64 = "0.22"
+getrandom = "0.2"
+libc = "0.2"
+ml-kem = { version = "0.3.7", default-features = false, features = ["alloc", "zeroize"] }
+ryu = "1"
+sha2 = "0.10"
+subtle = "2.6"
+x25519-dalek = { version = "3.0", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
+zeroize = "1.8"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
