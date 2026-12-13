@@ -453,12 +453,11 @@ impl Vault {
                 let (t, nonce) = t.split_at(t.len().checked_sub(16)?);
                 let before = t.strip_suffix(b",\"dataNonce\":\"")?;
                 (before, nonce, Some(commitment))
-            } else if let Some(t) = tail.strip_suffix(b"\",\"version\":1,\"wrapNonce\":\"") {
+            } else {
+                let t = tail.strip_suffix(b"\",\"version\":1,\"wrapNonce\":\"")?;
                 let (t, nonce) = t.split_at(t.len().checked_sub(16)?);
                 let before = t.strip_suffix(b",\"dataNonce\":\"")?;
                 (before, nonce, None)
-            } else {
-                return None;
             };
 
         // Read the bounded canonical `context` suffix in O(1) time.

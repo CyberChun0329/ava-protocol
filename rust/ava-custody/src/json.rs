@@ -560,8 +560,8 @@ fn scan_unescaped_prefix(bytes: &[u8], stop_non_ascii: bool) -> usize {
     const BACKSLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
 
     let mut i = 0;
-    for chunk in bytes.chunks_exact(8) {
-        let w = u64::from_ne_bytes(chunk.try_into().unwrap());
+    for &chunk in bytes.as_chunks::<8>().0 {
+        let w = u64::from_ne_bytes(chunk);
         let has_ctrl = w.wrapping_sub(CTRL) & !w & HI;
         let q = w ^ QUOTE;
         let has_quote = q.wrapping_sub(LO) & !q & HI;

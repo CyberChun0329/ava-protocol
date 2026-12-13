@@ -525,14 +525,14 @@ fn set_errno(val: i32) {
 pub fn is_mode_dir_0700(info: &libc::stat) -> bool {
     (info.st_mode & libc::S_IFMT) == libc::S_IFDIR
         && info.st_uid == getuid()
-        && (info.st_mode as u32 & 0o7777) == 0o700
+        && (info.st_mode & 0o7777) == 0o700
 }
 
 pub fn is_mode_reg_0600_unique(info: &libc::stat) -> bool {
     (info.st_mode & libc::S_IFMT) == libc::S_IFREG
         && info.st_uid == getuid()
         && info.st_nlink == 1
-        && (info.st_mode as u32 & 0o7777) == 0o600
+        && (info.st_mode & 0o7777) == 0o600
 }
 
 pub fn check_private_dir_fd(fd: RawFd) -> Result<(), PrivateFileError> {

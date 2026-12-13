@@ -390,10 +390,9 @@ fn validate_portable_map(
 
     let mut keys = Vec::with_capacity(key_ids.len());
     keys.push(active.clone());
-    for (chunk, expected_id) in history.chunks_exact(32).zip(key_ids.iter().skip(1)) {
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(chunk);
-        let key = Zeroizing::new(arr);
+    let (history_keys, _) = history.as_chunks::<32>();
+    for (chunk, expected_id) in history_keys.iter().zip(key_ids.iter().skip(1)) {
+        let key = Zeroizing::new(*chunk);
         if key_id(&key) != *expected_id {
             return Err(CustodyError::vault("Credential history mismatch"));
         }
