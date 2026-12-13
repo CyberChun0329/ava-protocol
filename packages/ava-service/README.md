@@ -6,6 +6,20 @@ The Node.js 24+ Local Service indexes AVA events, serves queries, and optionally
 
 ## Install
 
+For a [GitHub preview](https://github.com/CyberChun0329/ava-protocol/releases), download the five archives and `SHA256SUMS` to one directory. The following command verifies the complete set and installs the SDK and the service for your host. The native builds were tested on Ubuntu 24.04 x64 and macOS 15 on Apple Silicon.
+
+```sh
+target=$(node -p 'process.platform + "-" + process.arch') &&
+case "$target" in
+  linux-x64) sha256sum -c SHA256SUMS ;;
+  darwin-arm64) shasum -a 256 -c SHA256SUMS ;;
+  *) echo "Build the service from source on a supported Unix host." >&2; false ;;
+esac &&
+npm install ./ava-protocol-sdk-0.1.0.tgz "./ava-protocol-local-service-0.1.0-$target.tgz"
+```
+
+When you build from source on your own host, the local archive omits the platform suffix.
+
 ```sh
 npm install ./ava-protocol-sdk-0.1.0.tgz ./ava-protocol-local-service-0.1.0.tgz
 ```

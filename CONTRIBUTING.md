@@ -4,7 +4,7 @@ For security concerns, follow the [private reporting instructions](SECURITY.md).
 
 ## Set up a checkout
 
-Use Node.js 24 or later, npm, stable Rust with Cargo, and Foundry with `forge` and `anvil`. The [CI workflow](.github/workflows/ci.yml) pins Foundry 1.5.1. Run from the repository root.
+Use Linux or macOS with Node.js 24 or later, npm, stable Rust with Cargo, and Foundry with `forge` and `anvil`. The [CI workflow](.github/workflows/ci.yml) pins Foundry 1.5.1. Run from the repository root.
 
 ```sh
 npm ci --ignore-scripts --cache .tmp/npm-cache

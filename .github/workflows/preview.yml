@@ -1,0 +1,84 @@
+name: Preview packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x64
+          - runner: macos-15
+            target: darwin-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 24.12.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Build the four archives
+        shell: bash
+        run: |
+          test "$(node -p 'process.platform + "-" + process.arch')" = "$TARGET"
+          export RUSTFLAGS="--remap-path-prefix=$HOME=build-home --remap-path-prefix=$PWD=ava-protocol"
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run pack:sdk
+          version=$(node -p "require('./packages/ava-sdk/package.json').version")
+          mkdir "$RUNNER_TEMP/packages"
+          cp .local/sdk-artifacts/*.tgz "$RUNNER_TEMP/packages/"
+          cd "$RUNNER_TEMP/packages"
+          mv "ava-protocol-local-service-$version.tgz" "ava-protocol-local-service-$version-$TARGET.tgz"
+      - name: Install and exercise the published filenames outside the checkout
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/consumer"
+          cp -R examples/decisions-agent/{run.ts,consumer} "$RUNNER_TEMP/consumer/"
+          cd "$RUNNER_TEMP/consumer"
+          echo '{"private":true,"type":"module"}' > package.json
+          npm install --ignore-scripts --no-audit --no-fund ../packages/*.tgz
+          node run.ts > offline.json
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { randomBytes } from 'node:crypto';
+          import { resolve } from 'node:path';
+          import { LocalMaterialCustody } from '@ava-protocol/local-service/custody';
+
+          const read = file => JSON.parse(readFileSync(file, 'utf8'));
+          const { packages } = read('package-lock.json');
+          for (const name of ['contracts', 'sdk', 'agent-sdk', 'local-service']) {
+            const pkg = packages['node_modules/@ava-protocol/' + name];
+            assert(!pkg.link && pkg.resolved.startsWith('file:../packages/') && pkg.integrity);
+          }
+          const { l1, l2 } = read('offline.json');
+          assert(l1.offchainReceipt.merkleVerified && l2.decodedFunction === 'choose');
+
+          const id = n => '0x' + n.repeat(64);
+          const masterKeyFile = resolve('key');
+          writeFileSync(masterKeyFile, randomBytes(32), { mode: 0o600 });
+          const config = { appId: id('1'), rootDirectory: process.cwd(), vaultPath: resolve('vault'), masterKeyFile };
+          const payload = randomBytes(256);
+          const receipt = await new LocalMaterialCustody(config).stage(id('2'), id('3'), payload, {});
+          assert.deepEqual((await new LocalMaterialCustody(config).read(receipt)).payload, payload);
+          JS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ava-${{ matrix.target }}
+          path: ${{ runner.temp }}/packages/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

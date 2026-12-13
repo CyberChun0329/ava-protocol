@@ -80,6 +80,8 @@ Run all nine checks on the same candidate. [CI](../.github/workflows/ci.yml) dis
 
 ## 3. Local packaging and compatibility
 
+The [preview workflow](../.github/workflows/preview.yml) builds the packages on Linux x64 and macOS arm64 on request. Each runner installs its archives outside the checkout, runs the offline agent example and reads back a test payload using the packaged custody executable. The workflow only uploads candidate archives. Before publishing a preview, check that the three portable archives match across platforms and verify the [release checks](#2-release-checks) on the same commit. Publish one Local Service archive per platform and a SHA-256 manifest for the five downloads.
+
 `npm run pack:sdk` builds four archives in `.local/sdk-artifacts/`. These workspace packages are marked private. The workflow installs local files and makes no registry publication.
 
 - `ava-protocol-contracts-<version>.tgz` contains Solidity sources, deployment scripts, package metadata and notices.

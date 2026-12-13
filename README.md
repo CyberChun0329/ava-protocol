@@ -4,7 +4,7 @@
 
 AVA gives developers Solidity contracts and TypeScript tools to check authority before an action and trace its outcome back to the rules and evidence that justified it.
 
-**Developer preview · 0.1.0** · [Run WorkOrder](#run-it-locally) · [Explore the architecture](docs/architecture.md) · [Check the guarantees](#check-the-guarantees-and-costs)
+**Developer preview · 0.1.0** · [Install the packages](#install-the-packages) · [Run WorkOrder](#run-it-locally) · [Explore the architecture](docs/architecture.md) · [Check the guarantees](#check-the-guarantees-and-costs)
 
 ## Start here
 
@@ -32,9 +32,28 @@ A later report reveals a limitation. The reviewer records a [finding about this 
 | Integrate the SDK | [Connect to an installation](packages/ava-sdk/README.md#install) | [Recover an interrupted transaction](docs/transaction-recovery.md) |
 | Review the guarantees | [Read the specification](docs/spec/protocol-spec.md) | [Find the code and tests](docs/spec/traceability-matrix.md) |
 
+## Install the packages
+
+For an existing application, download the archives and `SHA256SUMS` from the [GitHub preview](https://github.com/CyberChun0329/ava-protocol/releases). Use Node.js 24 or later. The contracts, SDK and agent SDK are the same on both platforms. The Local Service includes a native executable tested on Ubuntu 24.04 x64 and macOS 15 on Apple Silicon.
+
+To install all four packages, download all five archives and the checksum file to one directory in your project. From that directory, verify the downloads and select the service for your host.
+
+```sh
+target=$(node -p 'process.platform + "-" + process.arch') &&
+case "$target" in
+  linux-x64) sha256sum -c SHA256SUMS ;;
+  darwin-arm64) shasum -a 256 -c SHA256SUMS ;;
+  *) echo "Build the service from source on a supported Unix host." >&2; false ;;
+esac &&
+npm install ./ava-protocol-contracts-0.1.0.tgz ./ava-protocol-sdk-0.1.0.tgz \
+  ./ava-protocol-agent-sdk-0.1.0.tgz "./ava-protocol-local-service-0.1.0-$target.tgz"
+```
+
+If you only need the [SDK](packages/ava-sdk/README.md), install its archive alone. When adding the agent SDK or Local Service, include the matching SDK archive in the same command. Keep the referenced files available for future installs from your lockfile.
+
 ## Run it locally
 
-Use Node.js 24 or later with npm, stable Rust with Cargo, and Foundry (`forge` and `anvil`, tested with 1.5.1). From the repository root, run the following commands. The first build may download Solidity 0.8.26.
+To build WorkOrder from source, use Linux or macOS with Node.js 24 or later, npm, stable Rust with Cargo, and Foundry (`forge` and `anvil`, tested with 1.5.1). From the repository root, run the following commands. The first build may download Solidity 0.8.26.
 
 ```sh
 npm ci --ignore-scripts --cache .tmp/npm-cache
