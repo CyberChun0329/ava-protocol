@@ -2903,7 +2903,7 @@ contract CommitmentExtensionsTest is RequestAllocationFixture {
         );
         batchExt.settleBatch(933, badPermDa, twoEp, aBP, sBP);
 
-        // 5. Verify cached domainSeparator() matches EIP-712 on initial chainId and recomputes on chainId change.
+        // 5. Verify domainSeparator() matches EIP-712 on initial chainId and recomputes on chainId change.
         bytes32 typeHash =
             keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
         bytes32 nameHash = keccak256("AVA Batch Commitment Extension");
@@ -2911,7 +2911,7 @@ contract CommitmentExtensionsTest is RequestAllocationFixture {
         uint256 origChainId = 31337;
         require(block.chainid == origChainId, "unexpected default test chainId");
         bytes32 expectedInitialDs = keccak256(abi.encode(typeHash, nameHash, versionHash, origChainId, address(batchExt)));
-        require(batchExt.domainSeparator() == expectedInitialDs, "initial cached domainSeparator mismatch");
+        require(batchExt.domainSeparator() == expectedInitialDs, "initial domainSeparator mismatch");
 
         uint256 forkedChainId = 32674;
         vm.chainId(forkedChainId);

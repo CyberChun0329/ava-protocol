@@ -235,8 +235,6 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
     AVAGovernanceKernel public immutable GOVERNANCE_KERNEL;
     AVAApplicationRegistry public immutable APPLICATION_REGISTRY;
     bytes32 private immutable MODULE_CONFIG_HASH;
-    uint256 private immutable INITIAL_CHAIN_ID;
-    bytes32 private immutable INITIAL_DOMAIN_SEPARATOR;
 
     mapping(bytes32 => StoredSourceConfig) private sources;
     mapping(bytes32 => uint256) public activeSourceCountByApp;
@@ -306,9 +304,6 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
         GOVERNANCE_KERNEL = kernel_;
         APPLICATION_REGISTRY = appRegistry;
         MODULE_CONFIG_HASH = keccak256(abi.encode(address(kernel_), address(appRegistry)));
-        INITIAL_CHAIN_ID = block.chainid;
-        INITIAL_DOMAIN_SEPARATOR =
-            AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     function _moduleConfigurationHash() internal view override returns (bytes32) {
@@ -316,9 +311,7 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
     }
 
     function domainSeparator() public view returns (bytes32) {
-        return block.chainid == INITIAL_CHAIN_ID
-            ? INITIAL_DOMAIN_SEPARATOR
-            : AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
+        return AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     /// @notice ERC-5267 EIP-712 domain introspection for wallets and external verifiers.

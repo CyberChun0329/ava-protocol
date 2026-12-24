@@ -21,13 +21,15 @@
     "test:rust": "CARGO_TARGET_DIR=.build/rust-target cargo test --manifest-path rust/ava-custody/Cargo.toml --locked",
     "test:lean": "cd formal/lean && PATH=\"$HOME/.elan/bin:$PATH\" lake build",
     "bench:tiers": "node scripts/benchmark_trust_tiers.mjs --markdown",
-    "test:all": "npm run test:sol && npm run abi -- --check && npm run typecheck && npm test && npm run test:rust",
+    "test:smoke:tiers": "node deploy/trust-tiers/smoke-trust-tiers.mjs",
+    "test:all": "npm run test:sol && npm run test:sol:gas && forge build --sizes --offline src && npm run abi -- --check && npm run typecheck && npm test && npm run test:smoke:tiers && npm run test:rust",
     "pack:sdk": "node scripts/pack_sdk.mjs",
     "test:consumer:new-app": "node scripts/check_contract_app.mjs",
     "pretypecheck": "npm run build:runtime",
     "pretest": "npm run build:runtime",
     "pretest:ts": "npm run build:runtime",
     "pretest:ts:coverage": "npm run build:runtime",
+    "pretest:smoke:tiers": "npm run build:runtime",
     "build:runtime": "node scripts/build_runtime.mjs"
   },
   "dependencies": {

@@ -204,6 +204,21 @@ test('package gas scripts align with run_sol_shard filter, fuzz-only guard, and 
   const pkg = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'));
   assert.equal(pkg.scripts['test:sol:gas'], 'node scripts/run_sol_shard.mjs --check-gas');
   assert.equal(pkg.scripts['gas:snapshot'], 'node scripts/run_sol_shard.mjs --snap');
+  assert.equal(pkg.scripts['test:smoke:tiers'], 'node deploy/trust-tiers/smoke-trust-tiers.mjs');
+  assert.equal(pkg.scripts['pretest:smoke:tiers'], 'npm run build:runtime');
+  const commands = pkg.scripts['test:all'].split('&&').map(command => command.trim());
+  for (const required of [
+    'npm run test:sol',
+    'npm run test:sol:gas',
+    'forge build --sizes --offline src',
+    'npm run abi -- --check',
+    'npm run typecheck',
+    'npm test',
+    'npm run test:smoke:tiers',
+    'npm run test:rust',
+  ]) {
+    assert.ok(commands.includes(required), `test:all must include "${required}" to match CI`);
+  }
   const gasPlan = runSolShard.buildShardPlan({
     selected: ['test/A.t.sol'],
     skipped: ['test/B.t.sol'],

@@ -148,8 +148,6 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
     AVAIdentityRegistry private immutable IDENTITY_REGISTRY;
     AVACoreRulePackageRegistry private immutable RULE_PACKAGE_REGISTRY;
     bytes32 private immutable MODULE_CONFIG_HASH;
-    uint256 private immutable INITIAL_CHAIN_ID;
-    bytes32 private immutable INITIAL_DOMAIN_SEPARATOR;
 
     mapping(uint256 => StoredAnchoredBatch) private batches;
     mapping(uint256 => PackageScope) private packageScopes;
@@ -189,9 +187,6 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
         IDENTITY_REGISTRY = host.IDENTITY_REGISTRY();
         RULE_PACKAGE_REGISTRY = host.RULE_PACKAGE_REGISTRY();
         MODULE_CONFIG_HASH = keccak256(abi.encode(address(host)));
-        INITIAL_CHAIN_ID = block.chainid;
-        INITIAL_DOMAIN_SEPARATOR =
-            AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     function _moduleConfigurationHash() internal view override returns (bytes32) {
@@ -199,9 +194,7 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
     }
 
     function domainSeparator() public view returns (bytes32) {
-        return block.chainid == INITIAL_CHAIN_ID
-            ? INITIAL_DOMAIN_SEPARATOR
-            : AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
+        return AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     /// @notice Expose the signing domain to wallets and independent verifiers (ERC-5267).

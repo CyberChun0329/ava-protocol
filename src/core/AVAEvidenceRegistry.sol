@@ -124,8 +124,6 @@ contract AVAEvidenceRegistry {
     AVAIdentityRegistry public immutable IDENTITY_REGISTRY;
     AVACoreRulePackageRegistry public immutable RULE_PACKAGE_REGISTRY;
     AVADisclosurePolicyRegistry public immutable DISCLOSURE_REGISTRY;
-    uint256 private immutable INITIAL_CHAIN_ID;
-    bytes32 private immutable INITIAL_DOMAIN_SEPARATOR;
 
     mapping(uint256 => StoredEvidenceRecord) private evidenceRecords;
     mapping(uint256 => PackageScope) private packageScopes;
@@ -194,8 +192,6 @@ contract AVAEvidenceRegistry {
         IDENTITY_REGISTRY = identityRegistry_;
         RULE_PACKAGE_REGISTRY = rulePackageRegistry_;
         DISCLOSURE_REGISTRY = disclosureRegistry_;
-        INITIAL_CHAIN_ID = block.chainid;
-        INITIAL_DOMAIN_SEPARATOR = _computeDomainSeparator();
     }
 
     function registerEvidence(EvidenceRegistrationInput calldata input) external returns (uint256 evidenceId) {
@@ -229,13 +225,22 @@ contract AVAEvidenceRegistry {
     }
 
     function domainSeparator() public view returns (bytes32) {
-        return block.chainid == INITIAL_CHAIN_ID ? INITIAL_DOMAIN_SEPARATOR : _computeDomainSeparator();
+        return _computeDomainSeparator();
     }
 
-    function _computeDomainSeparator() private view returns (bytes32) {
-        return keccak256(
-            abi.encode(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH, block.chainid, address(this))
-        );
+    function _computeDomainSeparator() private view returns (bytes32 separator) {
+        bytes32 typeHash = EIP712_DOMAIN_TYPEHASH;
+        bytes32 nameHash = EIP712_NAME_HASH;
+        bytes32 versionHash = EIP712_VERSION_HASH;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, typeHash)
+            mstore(add(ptr, 0x20), nameHash)
+            mstore(add(ptr, 0x40), versionHash)
+            mstore(add(ptr, 0x60), chainid())
+            mstore(add(ptr, 0x80), address())
+            separator := keccak256(ptr, 0xa0)
+        }
     }
 
     /// @notice ERC-5267 EIP-712 domain introspection for wallets and external verifiers.

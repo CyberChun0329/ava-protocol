@@ -1,6 +1,6 @@
 # AVA Protocol performance and deployment costs
 
-On local Anvil (Cancun), deploying Core and the standard extensions uses **51,050,965 gas** across 16 transactions. Application and rule-package setup uses **1,881,423 gas** across 9 transactions. Each full workflow uses **7 transactions** and **2,204 bytes of calldata**, costing **2,207,120 gas** on the first run and a median of **1,910,218 gas** across subsequent runs on consecutive recognised states with stable package terms.
+On local Anvil (Cancun), deploying Core and the standard extensions uses **51,009,751 gas** across 16 transactions. Application and rule-package setup uses **1,881,423 gas** across 9 transactions. Each full workflow uses **7 transactions** and **2,204 bytes of calldata**, costing **2,207,120 gas** on the first run and a median of **1,910,218 gas** across subsequent runs on consecutive recognised states with stable package terms.
 
 ## Benchmark the current build
 
@@ -14,7 +14,7 @@ node scripts/benchmark_trust_tiers.mjs --json --iterations 100 --crypto-iteratio
 
 The [benchmark](../scripts/benchmark_trust_tiers.mjs) runs on local Anvil. Check `evm.executorMode` and `evm.firstLoop` before comparing runs. `PackingExecutorFixture` consumes and completes in one call; without it, the workflow takes eight writes and 2,240 bytes of calldata.
 
-The deployment, workflow-stage, and [Rust custody](#rust-custody) tables below come from one 100-iteration `benchmark_trust_tiers.mjs` run against the `0.2.0` sources (2026-12-24, git tree `src` `762360958c3312f431e6ba03b5968e8bc5617b9f`, `rust/ava-custody` `e693e551c9122e8335c9a6d08a1065f3f012ff15`, Apple M4 Pro, macOS arm64, Node v24.12.0, solc 0.8.26, default Foundry profile, Cancun on chain `313379`, `PackingExecutorFixture`, 7 transactions / 2,204 bytes calldata on `firstLoop`), using the default deadline offset (latest block timestamp plus one day). Zero bytes in the encoded timestamp or deadline can slightly change calldata gas (for example, ±12 gas per zero byte). Later sections note their own fixtures and measurement runs.
+The deployment, workflow-stage, and [Rust custody](#rust-custody) tables below come from one 100-iteration `benchmark_trust_tiers.mjs` run against the `0.2.0` sources (2026-12-24, git tree `src` `e8138856bd7f8c3feaca514704f204240ab564ca`, `rust/ava-custody` `e693e551c9122e8335c9a6d08a1065f3f012ff15`, Apple M4 Pro, macOS arm64, Node v24.12.0, solc 0.8.26, default Foundry profile, Cancun on chain `313379`, `PackingExecutorFixture`, 7 transactions / 2,204 bytes calldata on `firstLoop`), using the default deadline offset (latest block timestamp plus one day). Zero bytes in the encoded timestamp or deadline can slightly change calldata gas (for example, ±12 gas per zero byte). Later sections note their own fixtures and measurement runs.
 
 ## Deployment and daily use
 
@@ -22,7 +22,7 @@ The [request contract](../src/extensions/requests/AVARequestAllocation.sol) pack
 
 | Operation | Transactions | Gas |
 | --- | ---: | ---: |
-| Core and standard extensions | 16 | 51,050,965 |
+| Core and standard extensions | 16 | 51,009,751 |
 | Application and rule setup | 9 | 1,881,423 |
 | First workflow | 7 | 2,207,120 |
 | Workflows 2–100, median | 7 each | 1,910,218 |
@@ -33,15 +33,15 @@ The benchmark uses `DefaultAVACorePolicyBundle`, `DefaultAVAExtensionPolicyModul
 
 | Stage | First gas | Later median gas | Local p50 ms | Local p95 ms |
 | --- | ---: | ---: | ---: | ---: |
-| Register evidence | 269,937 | 187,882 | 14.22 | 15.05 |
-| Register governed object | 315,886 | 253,777 | 13.58 | 15.32 |
-| Form Challengeable state | 433,420 | 418,252 | 15.85 | 17.31 |
-| Vest recognised state | 245,977 | 245,989 | 14.16 | 15.75 |
-| Create request | 414,751 | 297,215 | 14.78 | 16.63 |
-| Approve Allocation | 254,426 | 234,368 | 15.17 | 16.76 |
-| Consume and complete | 272,723 | 272,735 | 15.28 | 17.12 |
-| Explain request | — | — | 3.01 | 5.25 |
-| Full workflow | 2,207,120 | 1,910,218 | 107.22 | 113.40 |
+| Register evidence | 269,937 | 187,882 | 13.76 | 15.19 |
+| Register governed object | 315,886 | 253,777 | 13.81 | 15.13 |
+| Form Challengeable state | 433,420 | 418,252 | 15.81 | 17.94 |
+| Vest recognised state | 245,977 | 245,989 | 14.30 | 16.64 |
+| Create request | 414,751 | 297,215 | 15.13 | 17.39 |
+| Approve Allocation | 254,426 | 234,368 | 15.35 | 17.22 |
+| Consume and complete | 272,723 | 272,735 | 15.77 | 17.20 |
+| Explain request | — | — | 3.33 | 7.30 |
+| Full workflow | 2,207,120 | 1,910,218 | 106.03 | 117.78 |
 
 Latency includes RPC and receipt observation across all 100 workflows with a 10 ms polling interval. Local Anvil timings reflect single-host execution and do not predict network inclusion or finality.
 
@@ -62,7 +62,7 @@ The [WorkOrder consumer](../examples/independent-app/check.ts) installed the 0.2
 | Revoke and restore manager role Allocation permission | 2 | 264 | 76,975 |
 | Register correction evidence, challenge effect and record limited finding | 3 | 1,100 | 1,295,735 |
 
-Together these 12 transactions used **3,777,761 gas** and **3,504 bytes** of calldata. In a separate run (`AVA_WORK_ORDER_RULE_LIFECYCLE=1`), the manager approved a second order under the original package. The executor closed it after the successor took effect. The `rule-lifecycle` phase alone used **6,726,491 gas** and **11,340 bytes** across 19 transactions.
+Together these 12 transactions used **3,777,761 gas** and **3,504 bytes** of calldata. In a separate run (`AVA_WORK_ORDER_RULE_LIFECYCLE=1`), the manager approved a second order under the original package. The executor closed it after the successor took effect. The `rule-lifecycle` phase alone used **6,726,503 gas** and **11,340 bytes** across 19 transactions.
 
 ### Optional batch costs
 
@@ -86,7 +86,7 @@ Budget separately for any later item review (`materializeLeaf`), deferred notice
 
 ### Recovery and correction
 
-`npm run test:sol:gas` verifies the [Foundry gas snapshot](../.gas-snapshot) covering **796** deterministic tests across 63 suites. Whole-test figures include test setup and assertions; use transaction receipts above for fee estimates.
+`npm run test:sol:gas` verifies the [Foundry gas snapshot](../.gas-snapshot) covering **800** deterministic tests across 64 suites. Whole-test figures include test setup and assertions; use transaction receipts above for fee estimates.
 
 | Whole-test gas | Gas |
 | --- | ---: |
@@ -96,26 +96,26 @@ Budget separately for any later item review (`materializeLeaf`), deferred notice
 
 ## Contract sizes
 
-Runtime headroom is relative to the 24,576-byte EIP-170 limit. Creation size excludes constructor arguments. Measured with `forge build --sizes --skip test --skip script --offline` against the same `src` tree (`762360958c3312f431e6ba03b5968e8bc5617b9f`). See [release checks](versioning-and-stability.md#2-release-checks) for required margins.
+Runtime headroom is relative to the 24,576-byte EIP-170 limit. Creation size excludes constructor arguments. Measured with `forge build --sizes --skip test --skip script --offline` against the same `src` tree (`e8138856bd7f8c3feaca514704f204240ab564ca`). See [release checks](versioning-and-stability.md#2-release-checks) for required margins.
 
 | Contract | Runtime B | Headroom B | Creation B |
 | --- | ---: | ---: | ---: |
-| `AVABatchCommitmentExtension` | 22,319 | 2,257 | 25,446 |
-| `AVAEvidenceRegistry` | 21,797 | 2,779 | 23,150 |
+| `AVABatchCommitmentExtension` | 22,193 | 2,383 | 25,142 |
+| `AVAEvidenceRegistry` | 21,702 | 2,874 | 22,877 |
 | `AVAGovernanceKernel` | 21,031 | 3,545 | 35,774 |
 | `AVARequestAllocation` | 20,972 | 3,604 | 29,110 |
 | `AVADecisionRegistry` | 20,582 | 3,994 | 22,677 |
-| `AVAHierarchicalDelegation` | 20,562 | 4,014 | 22,161 |
+| `AVAHierarchicalDelegation` | 20,487 | 4,089 | 21,928 |
 | `AVADecisionWitnessValidation` | 20,223 | 4,353 | 20,256 |
 | `AVACoreRulePackageRegistry` | 19,030 | 5,546 | 19,516 |
 | `AVAChallengeExtension` | 18,081 | 6,495 | 19,623 |
 | `AVARequestSupport` | 17,874 | 6,702 | 18,675 |
 | `AVACorrectionRegistry` | 17,849 | 6,727 | 18,082 |
 | `AVACrossKernelEvidencePolicy` | 15,581 | 8,995 | 17,045 |
-| `AVACrossKernelAnchor` | 14,401 | 10,175 | 15,140 |
+| `AVACrossKernelAnchor` | 14,326 | 10,250 | 14,908 |
 | `AVANoticeObligationExtension` | 13,734 | 10,842 | 14,735 |
 | `AVARecognitionDependencies` | 12,021 | 12,555 | 12,298 |
-| `AVAOffchainAnchorExtension` | 9,380 | 15,196 | 10,190 |
+| `AVAOffchainAnchorExtension` | 9,305 | 15,271 | 9,957 |
 | `AVALivenessGuard` | 8,564 | 16,012 | 9,691 |
 | `AVAWorkflowPolicyRouter` | 8,475 | 16,101 | 9,164 |
 | `AVALeasePolicy` | 8,238 | 16,338 | 9,175 |
@@ -162,14 +162,14 @@ The [benchmark](../scripts/benchmark_trust_tiers.mjs) mirrors [`LocalMaterialCus
 | `firstPutMs` | First `put` request to response, including encryption, file sync, exclusive publication, and directory sync. Also included in `operations.vaultPutAes256Gcm`. |
 | `timeToFirstPutMs` | End-to-end time from launch through the first write receipt, including both intervals and caller overhead. |
 
-Measured with a release build (700,528 bytes, `x25519-mlkem768`) over 100 iterations (4,096-byte plaintext payload, 10,522-byte sealed bundle) on a persistent `--worker` process (`startupAndCheckMs`: 2.75 ms, `firstPutMs`: 0.54 ms, `timeToFirstPutMs`: 3.32 ms):
+Measured with a release build (700,528 bytes, `x25519-mlkem768`) over 100 iterations (4,096-byte plaintext payload, 10,522-byte sealed bundle) on a persistent `--worker` process (`startupAndCheckMs`: 8.97 ms, `firstPutMs`: 0.54 ms, `timeToFirstPutMs`: 9.54 ms):
 
 | Operation | Local p50 ms | Local p95 ms | Local max ms |
 | --- | ---: | ---: | ---: |
-| Vault write (AES-256-GCM) | 0.32 | 0.43 | 1.94 |
-| Generate transfer key | 0.19 | 0.26 | 0.30 |
-| Seal transfer | 0.31 | 0.41 | 0.49 |
-| Open transfer | 0.14 | 0.17 | 0.19 |
+| Vault write (AES-256-GCM) | 0.32 | 0.47 | 0.54 |
+| Generate transfer key | 0.18 | 0.24 | 0.32 |
+| Seal transfer | 0.30 | 0.40 | 0.46 |
+| Open transfer | 0.14 | 0.18 | 0.20 |
 
 The first launch of a newly installed binary can include OS executable verification (observed up to ~2.25 s on macOS arm64 before Rust `main`, while the first `put` itself remained 1–2 ms). For latency-sensitive uploads, [verify the configuration before admitting writes](../packages/ava-service/README.md#custody-startup). For backup capacity, see the [encrypted archive limit](versioning-and-stability.md#rust-custody-and-stored-formats).
 

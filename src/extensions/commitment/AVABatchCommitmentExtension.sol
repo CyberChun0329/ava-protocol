@@ -11,6 +11,7 @@ import {AVARecognitionDependencies} from "../../core/AVARecognitionDependencies.
 import {AVACoreRulePackageRegistry} from "../../core/AVACoreRulePackageRegistry.sol";
 import {AVADisclosurePolicyRegistry} from "../../core/AVADisclosurePolicyRegistry.sol";
 import {SignatureChecker} from "../../vendor/openzeppelin-v4.9.6/utils/cryptography/SignatureChecker.sol";
+import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
 import {AVACommitmentRuleLib} from "./AVACommitmentRuleLib.sol";
 import {AVADispatchTrackGuard} from "./AVADispatchTrackGuard.sol";
 import {AVANoticeObligationExtension} from "./AVANoticeObligationExtension.sol";
@@ -130,9 +131,6 @@ contract AVABatchCommitmentExtension {
 
     uint256 private constant ORIGIN_CACHE_ASSESS_CURRENT = 1 << 128;
     uint256 private constant ORIGIN_CACHE_COUNT_STEP = 1 << 129;
-
-    uint256 private immutable INITIAL_CHAIN_ID;
-    bytes32 private immutable INITIAL_DOMAIN_SEPARATOR;
 
     AVAGovernanceKernel public immutable KERNEL;
     AVARecognitionDependencies private immutable DEPENDENCIES;
@@ -321,9 +319,6 @@ contract AVABatchCommitmentExtension {
         RESOLVER_ROLE_KEY = resolverRoleKey_;
         STAY_ACTION_KEY = stayActionKey_;
         AUTHORISE_ACTION_KEY = authoriseActionKey_;
-
-        INITIAL_CHAIN_ID = block.chainid;
-        INITIAL_DOMAIN_SEPARATOR = _computeDomainSeparator();
     }
 
     function bindCoreConfig(uint256 packageId_, uint256 disclosurePolicyId_) external {
@@ -438,13 +433,7 @@ contract AVABatchCommitmentExtension {
     }
 
     function domainSeparator() public view returns (bytes32) {
-        return block.chainid == INITIAL_CHAIN_ID ? INITIAL_DOMAIN_SEPARATOR : _computeDomainSeparator();
-    }
-
-    function _computeDomainSeparator() private view returns (bytes32) {
-        return keccak256(
-            abi.encode(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH, block.chainid, address(this))
-        );
+        return AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     function leafKeyFor(uint256 batchId, uint256 leafIndex) public pure returns (bytes32) {
@@ -1160,7 +1149,7 @@ contract AVABatchCommitmentExtension {
                 auth.authoriserAuthorityId
             )
         );
-        return keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        return AVAExtensionHelpers.toTypedDataHash(domainSeparator(), structHash);
     }
 
     function _evaluateCommitAndFold(

@@ -176,8 +176,6 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
     address public immutable V1_DELEGATION_REGISTRY;
     address public immutable RULE_GOVERNANCE;
     bytes32 private immutable MODULE_CONFIG_HASH;
-    uint256 private immutable INITIAL_CHAIN_ID;
-    bytes32 private immutable INITIAL_DOMAIN_SEPARATOR;
 
     mapping(bytes32 => HierarchicalActionConfig) private hierarchicalActions;
     mapping(uint256 => StoredMandate) private mandates;
@@ -254,9 +252,6 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
         RULE_GOVERNANCE = ruleGovernance_;
         MODULE_CONFIG_HASH =
             keccak256(abi.encode(address(host), v1DelegationRegistry_, ruleGovernance_, MAX_DELEGATION_DEPTH));
-        INITIAL_CHAIN_ID = block.chainid;
-        INITIAL_DOMAIN_SEPARATOR =
-            AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     function _moduleConfigurationHash() internal view override returns (bytes32) {
@@ -264,9 +259,7 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
     }
 
     function domainSeparator() public view returns (bytes32) {
-        return block.chainid == INITIAL_CHAIN_ID
-            ? INITIAL_DOMAIN_SEPARATOR
-            : AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
+        return AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     /// @notice Returns this registry’s signing domain, distinct from single-hop delegation.
