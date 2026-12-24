@@ -31,8 +31,8 @@ Set one option at a time when invoking the same command.
 A successful run normally cleans up its temporary project. To keep the records, run this from the repository root after packing.
 
 ```sh
-mkdir -p .tmp/orders
-AVA_TEST_OUTPUT_ROOT="$PWD/.tmp/orders" npm run test:consumer:new-app
+mkdir -p ./orders
+AVA_TEST_OUTPUT_ROOT="$PWD/orders" npm run test:consumer:new-app
 ```
 
 Open the file printed in the `evidence` field. The default run writes `evidence.json`. The rule change run writes `lifecycle-evidence.json`. The runner stops the local services when it exits. You can inspect the saved records offline.

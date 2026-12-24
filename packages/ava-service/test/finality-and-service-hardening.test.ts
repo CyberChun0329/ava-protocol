@@ -5,7 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { decodeFunctionData, encodeFunctionResult, parseAbi, zeroHash, type Abi, type Address, type Hex, type PublicClient } from 'viem';
+import { decodeFunctionData, encodeFunctionResult, keccak256, parseAbi, TransactionReceiptNotFoundError, zeroHash, type Abi, type Address, type Hex, type PublicClient } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
 import { AvaSdk, avaAbis, correctionsAbi, executionAbi, type CoreAddresses } from '@ava-protocol/sdk';
 import { AvaQuery } from '../src/query.ts';
 import { resolveChainPolicy } from '../src/chain-policy.ts';
@@ -347,6 +348,202 @@ test('buildAvaService rejects an EIP-7702 delegated EOA as standalone offchainAn
     );
     assert.equal(anchorKernelReads, 0);
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('128-char transaction keys work across submit/get/recover/replace while >128-char params and malformed URLs enforce host checks and security headers', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-param-length-'));
+  const databasePath = join(dir, 'service.sqlite');
+  const token = 'finality-service-bearer-token-32-chars-min';
+  const signer = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+  const addresses = Object.fromEntries(Object.keys(avaAbis).map((name, i) =>
+    [name, `0x${(i + 1).toString(16).padStart(40, '0')}`])) as CoreAddresses;
+  const correctionAddr = '0x000000000000000000000000000000000000000a' as Address;
+  const executionAddr = '0x000000000000000000000000000000000000000b' as Address;
+  const links: Record<string, Address> = {
+    APPLICATION_REGISTRY: addresses.applications,
+    IDENTITY_REGISTRY: addresses.identities,
+    AUTHORITY_MATRIX: addresses.authority,
+    RULE_PACKAGE_REGISTRY: addresses.packages,
+    EVIDENCE_REGISTRY: addresses.evidence,
+    DISCLOSURE_REGISTRY: addresses.disclosure,
+    GOVERNANCE_KERNEL: addresses.kernel,
+    REQUEST_ALLOCATION: addresses.requests,
+    CORRECTIONS: correctionAddr,
+    EXECUTION: executionAddr,
+  };
+  const abiByAddr = new Map<string, Abi>(Object.entries(avaAbis).map(([n, a]) =>
+    [addresses[n as keyof CoreAddresses].toLowerCase(), a]));
+  abiByAddr.set(correctionAddr, correctionsAbi);
+  abiByAddr.set(executionAddr, executionAbi);
+
+  const raw1 = await signer.signTransaction({
+    type: 'eip1559',
+    chainId: 31337,
+    nonce: 0,
+    to: addresses.applications,
+    data: '0x12345678',
+    gas: 100_000n,
+    maxFeePerGas: 20_000_000_000n,
+    maxPriorityFeePerGas: 1_000_000_000n,
+  });
+  const raw2 = await signer.signTransaction({
+    type: 'eip1559',
+    chainId: 31337,
+    nonce: 0,
+    to: addresses.applications,
+    data: '0x12345678',
+    gas: 100_000n,
+    maxFeePerGas: 25_000_000_000n,
+    maxPriorityFeePerGas: 2_000_000_000n,
+  });
+  const hash1 = keccak256(raw1);
+  const hash2 = keccak256(raw2);
+  const mempool = new Set<string>();
+
+  const client = {
+    getChainId: async () => 31337,
+    getCode: async () => '0x6000',
+    getBlockNumber: async () => 1n,
+    getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) => {
+      const num = args.blockNumber ?? 1n;
+      return {
+        number: num,
+        hash: num === 0n ? (`0x${'01'.repeat(32)}` as Hex) : (`0x${'11'.repeat(32)}` as Hex),
+        parentHash: num === 0n ? zeroHash : (`0x${'01'.repeat(32)}` as Hex),
+        logsBloom: ZERO_BLOOM,
+        timestamp: 1_700_000_000n + num,
+      };
+    },
+    getLogs: async () => [],
+    readContract: async (args: { functionName: string }) => links[args.functionName],
+    sendRawTransaction: async ({ serializedTransaction }: { serializedTransaction: Hex }) => {
+      const txHash = keccak256(serializedTransaction);
+      mempool.add(txHash.toLowerCase());
+      return txHash;
+    },
+    getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
+      throw new TransactionReceiptNotFoundError({ hash });
+    },
+    getTransaction: async ({ hash }: { hash: Hex }) => {
+      assert.ok(mempool.has(hash.toLowerCase()), `unexpected getTransaction for ${hash}`);
+      return { hash, blockHash: null, blockNumber: null };
+    },
+    request: async (args: { method: string; params?: unknown[] }) => {
+      if (args.method === 'eth_call') {
+        const tx = (args.params?.[0] ?? {}) as { to?: string; data?: Hex };
+        const abi = abiByAddr.get((tx.to ?? '').toLowerCase());
+        if (abi && tx.data) {
+          const { functionName } = decodeFunctionData({ abi, data: tx.data });
+          const target = links[functionName];
+          if (target) return encodeFunctionResult({ abi, functionName, result: target });
+        }
+      }
+      throw new Error(`Unexpected request ${args.method}`);
+    },
+  } as unknown as PublicClient;
+
+  const service = await buildAvaService({
+    client,
+    sdk: new AvaSdk({ chainId: 31337, addresses }),
+    databasePath,
+    token,
+    readFreshness: 'cached',
+  });
+  const assertSecurityHeaders = (headers: Record<string, unknown>, label: string) => {
+    assert.equal(headers['cache-control'], 'no-store', `${label}: cache-control`);
+    assert.equal(headers['x-content-type-options'], 'nosniff', `${label}: x-content-type-options`);
+    assert.equal(headers['cross-origin-resource-policy'], 'same-origin', `${label}: cross-origin-resource-policy`);
+  };
+
+  try {
+    const key128 = `tx:${'a'.repeat(125)}`;
+    const key129 = `tx:${'a'.repeat(126)}`;
+    assert.equal(key128.length, 128);
+    assert.equal(key129.length, 129);
+    const authHeaders = { host: '127.0.0.1', authorization: `Bearer ${token}` };
+
+    const submitRes = await service.app.inject({
+      method: 'POST',
+      url: '/v1/transactions',
+      headers: authHeaders,
+      payload: { key: key128, serializedTransaction: raw1 },
+    });
+    assert.equal(submitRes.statusCode, 200, submitRes.body);
+    assert.equal((submitRes.json() as { key: string; hash: string }).key, key128);
+    assert.equal((submitRes.json() as { hash: string }).hash, hash1);
+
+    const getRes = await service.app.inject({
+      method: 'GET',
+      url: `/v1/transactions/${key128}`,
+      headers: { host: '127.0.0.1' },
+    });
+    assert.equal(getRes.statusCode, 200, getRes.body);
+    assert.equal((getRes.json() as { key: string; hash: string }).hash, hash1);
+
+    // Percent-encoded 128-char key (130 wire chars via encodeURIComponent, matching AvaServiceClient) also routes cleanly.
+    const encodedGetRes = await service.app.inject({
+      method: 'GET',
+      url: `/v1/transactions/${encodeURIComponent(key128)}`,
+      headers: { host: '127.0.0.1' },
+    });
+    assert.equal(encodedGetRes.statusCode, 200, encodedGetRes.body);
+    assert.equal((encodedGetRes.json() as { key: string; hash: string }).key, key128);
+    assert.equal((encodedGetRes.json() as { key: string; hash: string }).hash, hash1);
+
+    const recoverRes = await service.app.inject({
+      method: 'POST',
+      url: `/v1/transactions/${key128}/recover`,
+      headers: authHeaders,
+      payload: { serializedTransaction: raw1 },
+    });
+    assert.equal(recoverRes.statusCode, 200, recoverRes.body);
+    assert.equal((recoverRes.json() as { hash: string }).hash, hash1);
+
+    const replaceRes = await service.app.inject({
+      method: 'POST',
+      url: `/v1/transactions/${key128}/replace`,
+      headers: authHeaders,
+      payload: { serializedTransaction: raw2 },
+    });
+    assert.equal(replaceRes.statusCode, 200, replaceRes.body);
+    assert.equal((replaceRes.json() as { hash: string }).hash, hash2);
+
+    const getAfterReplace = await service.app.inject({
+      method: 'GET',
+      url: `/v1/transactions/${key128}`,
+      headers: { host: '127.0.0.1' },
+    });
+    assert.equal(getAfterReplace.statusCode, 200, getAfterReplace.body);
+    assert.equal((getAfterReplace.json() as { hash: string }).hash, hash2);
+
+    // 129-char param and malformed URL return 400 invalid_request with all 3 security headers on local host.
+    for (const req of [
+      { method: 'GET' as const, url: `/v1/transactions/${key129}`, headers: { host: '127.0.0.1' } },
+      { method: 'POST' as const, url: `/v1/transactions/${key129}/recover`, headers: authHeaders, payload: { serializedTransaction: raw1 } },
+      { method: 'POST' as const, url: `/v1/transactions/${key129}/replace`, headers: authHeaders, payload: { serializedTransaction: raw2 } },
+      { method: 'GET' as const, url: '/v1/transactions/%E0%A4%A', headers: { host: '127.0.0.1' } },
+    ]) {
+      const res = await service.app.inject(req);
+      assert.equal(res.statusCode, 400, `${req.method} ${req.url}: ${res.body}`);
+      assert.deepEqual(res.json(), { error: 'invalid_request' });
+      assertSecurityHeaders(res.headers, `400 ${req.method} ${req.url}`);
+    }
+
+    // Non-local Host is rejected with 403 local_host_required AND all 3 security headers even on frameworkErrors paths.
+    for (const badUrl of [`/v1/transactions/${key129}`, '/v1/transactions/%E0%A4%A']) {
+      const res = await service.app.inject({
+        method: 'GET',
+        url: badUrl,
+        headers: { host: 'evil.example' },
+      });
+      assert.equal(res.statusCode, 403, `${badUrl}: ${res.body}`);
+      assert.deepEqual(res.json(), { error: 'local_host_required' });
+      assertSecurityHeaders(res.headers, `403 evil host ${badUrl}`);
+    }
+  } finally {
+    await service.app.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

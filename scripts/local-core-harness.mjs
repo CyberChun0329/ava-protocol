@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { createPublicClient, createWalletClient, defineChain, http, keccak256, stringToHex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { kernelAbi, requestsAbi } from '@ava-protocol/sdk';
+import { sleepAbortable } from './script-helpers.mjs';
 
 const HARNESS_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(HARNESS_DIR, '..');
@@ -30,7 +31,7 @@ export const ANVIL_ACCOUNTS = {
   trigger: privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba'),
 };
 
-export const CORE_ARTIFACT_SPECS = [
+const CORE_ARTIFACT_SPECS = [
   'AVACorrectionDeployment',
   'AVAGovernedObjectValidation',
   ['AVARequestCompensation', 'AVARequestAllocation.sol', 'AVARequestCompensation'],
@@ -76,49 +77,73 @@ export async function getFreePort() {
   });
 }
 
-export async function waitForRpc(rpcUrl, expectedChainId, timeoutMs = 15_000) {
+async function waitForRpc(rpcUrl, expectedChainId, timeoutMs = 15_000, { signal } = {}) {
   const deadline = Date.now() + timeoutMs;
+  const throwIfAborted = () => {
+    if (!signal?.aborted) return;
+    throw signal.reason instanceof Error ? signal.reason : new Error(`Aborted waiting for Anvil RPC at ${rpcUrl}`);
+  };
   while (Date.now() < deadline) {
+    throwIfAborted();
     try {
       const res = await fetch(rpcUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }),
+        ...(signal ? { signal } : {}),
       });
       if (res.ok) {
         const body = await res.json();
         if (body.result && Number(BigInt(body.result)) === expectedChainId) return;
       }
     } catch {
+      throwIfAborted();
       // The node may still be starting.
     }
-    await new Promise(r => setTimeout(r, 25));
+    throwIfAborted();
+    await sleepAbortable(25, signal);
   }
+  throwIfAborted();
   throw new Error(`Timed out waiting for Anvil RPC at ${rpcUrl} (chainId ${expectedChainId})`);
 }
 
 export async function stopChild(child) {
-  if (!child || child.exitCode !== null) return;
+  if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
   await new Promise(resolveExit => {
+    const done = () => {
+      clearTimeout(timer);
+      resolveExit();
+    };
     const timer = setTimeout(() => {
+      child.off?.('exit', done);
       try { child.kill('SIGKILL'); } catch {}
       resolveExit();
     }, 3_000);
-    child.once('exit', () => {
-      clearTimeout(timer);
-      resolveExit();
-    });
-    try { child.kill('SIGTERM'); } catch {
-      clearTimeout(timer);
-      resolveExit();
+    timer.unref?.();
+    child.once('exit', done);
+    try {
+      if (!child.kill('SIGTERM')) {
+        child.off?.('exit', done);
+        done();
+      }
+    } catch {
+      child.off?.('exit', done);
+      done();
     }
   });
 }
 
-export async function startEphemeralAnvil(chainId, runDir, spawned, dirPrefix = 'anvil') {
+export async function startEphemeralAnvil(chainId, runDir, spawned, dirPrefix = 'anvil', { signal } = {}) {
+  const throwIfAborted = () => {
+    if (!signal?.aborted) return;
+    throw signal.reason instanceof Error ? signal.reason : new Error('Aborted before starting Anvil');
+  };
+  throwIfAborted();
   const port = await getFreePort();
+  throwIfAborted();
   const stateDir = resolve(runDir, `${dirPrefix}-${chainId}`);
   await mkdir(stateDir, { recursive: true });
+  throwIfAborted();
   const rpcUrl = `http://127.0.0.1:${port}`;
   const child = spawn(
     'anvil',
@@ -128,55 +153,144 @@ export async function startEphemeralAnvil(chainId, runDir, spawned, dirPrefix = 
   const instance = { chainId, rpcUrl, child };
   // Track the child before waiting for readiness so cleanup also covers startup failures.
   spawned.push(instance);
-  let stderr = '';
-  child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+  const MAX_STDERR_BYTES = 16_384;
+  const stderrChunks = [];
+  let stderrBytes = 0;
+  let stderrTruncated = false;
+  const onStderr = chunk => {
+    if (stderrBytes >= MAX_STDERR_BYTES) {
+      stderrTruncated = true;
+      return;
+    }
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    const remaining = MAX_STDERR_BYTES - stderrBytes;
+    if (buf.length <= remaining) {
+      stderrChunks.push(buf);
+      stderrBytes += buf.length;
+    } else {
+      stderrChunks.push(buf.subarray(0, remaining));
+      stderrBytes = MAX_STDERR_BYTES;
+      stderrTruncated = true;
+    }
+  };
+  child.stderr.on('data', onStderr);
+  const startupAbort = new AbortController();
+  const onExternalAbort = () => {
+    if (!startupAbort.signal.aborted) {
+      startupAbort.abort(signal.reason instanceof Error ? signal.reason : new Error('Aborted starting Anvil'));
+    }
+  };
+  signal?.addEventListener('abort', onExternalAbort, { once: true });
+  if (signal?.aborted) onExternalAbort();
+  const onSpawnError = err => {
+    if (!startupAbort.signal.aborted) {
+      startupAbort.abort(new Error(`Failed to start Anvil: ${err.message}`));
+    }
+  };
+  const onEarlyExit = (code, signal) => {
+    if (!startupAbort.signal.aborted) {
+      const detail = signal ? `signal ${signal}` : `exit ${code}`;
+      startupAbort.abort(new Error(`Anvil exited before RPC became ready (${detail})`));
+    }
+  };
+  child.on('error', onSpawnError);
+  child.once('exit', onEarlyExit);
   try {
-    await waitForRpc(rpcUrl, chainId);
+    await waitForRpc(rpcUrl, chainId, 15_000, { signal: startupAbort.signal });
   } catch (err) {
     await stopChild(child);
+    const stderr = stderrChunks.length > 0
+      ? `${Buffer.concat(stderrChunks).toString('utf8')}${stderrTruncated ? '\n...(truncated)' : ''}`
+      : '';
     throw new Error(`${err.message}${stderr ? `\nAnvil stderr: ${stderr}` : ''}`);
+  } finally {
+    signal?.removeEventListener('abort', onExternalAbort);
+    child.off('exit', onEarlyExit);
+    child.off('error', onSpawnError);
+    child.stderr?.off('data', onStderr);
+    child.stderr?.resume();
+    stderrChunks.length = 0;
   }
   return instance;
 }
 
-export async function withTempScope(prefix, fn) {
+export async function withTempScope(prefix, fn, { removeDir = rm } = {}) {
   await mkdir(dirname(prefix), { recursive: true });
   const runDir = await mkdtemp(`${prefix}-`);
   const spawned = [];
-  const cleanup = async () => {
-    await Promise.all(spawned.map(inst => stopChild(inst?.child ?? inst)));
-    await rm(runDir, { recursive: true, force: true });
+  const abortController = new AbortController();
+  let cleanupPromise = null;
+  const cleanup = (reason = new Error('Temporary harness scope closed')) => {
+    cleanupPromise ??= (async () => {
+      if (!abortController.signal.aborted) abortController.abort(reason);
+      const MAX_CLEANUP_PASSES = 16;
+      for (let pass = 0; pass < MAX_CLEANUP_PASSES; pass++) {
+        if (spawned.length > 0) {
+          const batch = spawned.splice(0);
+          await Promise.all(batch.map(inst => stopChild(inst?.child ?? inst)));
+          if (spawned.length > 0) continue;
+        }
+        let removeError = null;
+        try {
+          await removeDir(runDir, { recursive: true, force: true });
+        } catch (err) {
+          removeError = err;
+        }
+        if (spawned.length === 0) {
+          if (removeError) throw removeError;
+          return;
+        }
+      }
+      throw new Error(`Temporary harness scope cleanup did not settle after ${MAX_CLEANUP_PASSES} passes (${spawned.length} child(ren) still spawned)`);
+    })();
+    return cleanupPromise;
   };
-  const onSignal = () => { cleanup().finally(() => process.exit(130)); };
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  let exiting = false;
+  const onSignal = (sig, exitCode) => {
+    if (exiting) return;
+    exiting = true;
+    cleanup(new Error(`Temporary harness scope interrupted (${sig})`))
+      .then(() => process.exit(exitCode), () => process.exit(exitCode));
+  };
+  const onSigint = () => onSignal('SIGINT', 130);
+  const onSigterm = () => onSignal('SIGTERM', 143);
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
   try {
-    return await fn(spawned, runDir);
+    return await fn(spawned, runDir, abortController.signal);
   } finally {
-    process.off('SIGINT', onSignal);
-    process.off('SIGTERM', onSignal);
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
     await cleanup();
   }
 }
 
-export async function loadArtifact(solFile, contractName, { optional = false } = {}) {
+async function loadArtifact(solFile, contractName, { optional = false, buildHint } = {}) {
   const artifactPath = resolve(BUILD_OUT, solFile, `${contractName}.json`);
   if (!existsSync(artifactPath)) {
     if (optional) return null;
-    throw new Error(`Missing pre-compiled artifact ${artifactPath}. Run "forge build --skip test" once before running this script.`);
+    const hint = buildHint
+      ?? (solFile === 'PermissiveApplicationModule.sol'
+        ? 'forge build src script test/helpers/PermissiveApplicationModule.sol'
+        : 'forge build');
+    throw new Error(`Missing pre-compiled artifact ${artifactPath}. Run "${hint}" once before running this script.`);
   }
   const json = JSON.parse(await readFile(artifactPath, 'utf8'));
   return { abi: json.abi, bytecode: json.bytecode.object, linkReferences: json.bytecode.linkReferences ?? {} };
 }
 
 export async function loadCoreArtifacts(extraSpecs = []) {
-  const specs = [...CORE_ARTIFACT_SPECS, ...extraSpecs];
-  const entries = await Promise.all(
-    specs.map(async spec => {
-      const [name, solFile, contractName, opts] = typeof spec === 'string' ? [spec, `${spec}.sol`, spec] : spec;
+  const parseSpec = spec => (typeof spec === 'string' ? [spec, `${spec}.sol`, spec, undefined] : spec);
+  const entries = await Promise.all([
+    ...CORE_ARTIFACT_SPECS.map(async spec => {
+      const [name, solFile, contractName, opts] = parseSpec(spec);
+      return [name, await loadArtifact(solFile, contractName, { buildHint: 'forge build --skip test', ...opts })];
+    }),
+    ...extraSpecs.map(async spec => {
+      const [name, solFile, contractName, opts] = parseSpec(spec);
       return [name, await loadArtifact(solFile, contractName, opts)];
     }),
-  );
+  ]);
   return Object.fromEntries(entries);
 }
 
@@ -204,7 +318,7 @@ export async function deployContract(walletClient, publicClient, artifact, args 
   const bytecode = linkBytecode(artifact.bytecode, artifact.linkReferences, linkedAddresses);
   const t0 = performance.now();
   const hash = await walletClient.deployContract({ abi: artifact.abi, bytecode, args });
-  const receipt = await publicClient.waitForTransactionReceipt({ hash });
+  const receipt = await publicClient.waitForTransactionReceipt({ hash, pollingInterval: 10, checkReplacement: false });
   const ms = performance.now() - t0;
   assert.equal(receipt.status, 'success', 'Contract deployment reverted');
   assert.ok(receipt.contractAddress, 'Missing contractAddress on deploy receipt');

@@ -19,12 +19,16 @@ import {
     IAVAVerificationModule
 } from "../src/core/interfaces/IAVACoreRuleModules.sol";
 import {IAVARequestPolicy} from "../src/core/interfaces/IAVARequestPolicy.sol";
-import {DefaultAVACorePolicyBundle} from "../src/core/modules/DefaultAVACoreRuleModules.sol";
+import {
+    DefaultAVACorePolicyBundle,
+    DefaultCoreExactRequestPolicy
+} from "../src/core/modules/DefaultAVACoreRuleModules.sol";
 import {IAVAApplicationModule} from "../src/interfaces/IAVAApplicationModule.sol";
 import {IRuleModuleIdentity, RuleModuleIdentity} from "../src/interfaces/IRuleModuleIdentity.sol";
 import {AVAChallengeExtension} from "../src/extensions/challenge/AVAChallengeExtension.sol";
 import {AVACrossKernelAnchor} from "../src/extensions/crosskernel/AVACrossKernelAnchor.sol";
 import {AVACrossKernelEvidencePolicy} from "../src/extensions/crosskernel/AVACrossKernelEvidencePolicy.sol";
+import {AVABoundRequestPolicy} from "../src/extensions/requests/AVABoundRequestPolicy.sol";
 import {AVARequestAllocation} from "../src/extensions/requests/AVARequestAllocation.sol";
 import {DefaultAVAExtensionPolicyModule} from "../src/extensions/shared/DefaultAVAExtensionPolicyModule.sol";
 import {CorePackageFixture} from "./helpers/CorePackageFixture.sol";
@@ -51,6 +55,37 @@ struct Log {
     bytes32[] topics;
     bytes data;
     address emitter;
+}
+
+contract MockDecisionBackedPolicyStub is RuleModuleIdentity {
+    address public immutable DECISION_REGISTRY;
+
+    constructor(address registry_) {
+        DECISION_REGISTRY = registry_;
+    }
+
+    function _moduleConfigurationHash() internal view override returns (bytes32) {
+        return bytes32(uint256(uint160(DECISION_REGISTRY)));
+    }
+}
+
+contract UnboundRequestWrapperStub is RuleModuleIdentity {
+    address public immutable INNER_REQUEST_POLICY;
+
+    constructor(address inner_) {
+        INNER_REQUEST_POLICY = inner_;
+    }
+
+    function _moduleConfigurationHash() internal view override returns (bytes32) {
+        return bytes32(uint256(uint160(INNER_REQUEST_POLICY)));
+    }
+
+    function forwardSupport(
+        IAVARequestPolicy.RequestContext calldata request,
+        IAVARequestPolicy.Witness[] calldata witness
+    ) external view {
+        IAVARequestPolicy(INNER_REQUEST_POLICY).validateResponseSupport(request, witness);
+    }
 }
 
 contract CrossKernelAtomicExecutor {
@@ -4090,6 +4125,577 @@ contract CrossKernelRecognitionTest is CorePackageFixture {
 
         nextBlock = startBlock + 2;
         nextSeq = startSeq + 2;
+    }
+
+    function testUnregisteredForeignProofReturnsFalseInAvailabilityAndBatchQueriesWhileAdmissionReverts() public {
+        (, AVACrossKernelAnchor.ForeignRecognitionLeaf memory leaf) =
+            _createVestedSourceStateOnA(keccak256("source.unreg.avail"));
+
+        vm.chainId(CHAIN_B);
+        (bytes32 stateRoot, bytes32[] memory proof) = _buildFourLeafMerkleTree(leaf);
+        uint256 anchorId = _submitDefaultAnchor(1900, keccak256("block.1900"), stateRoot, BASE_TIME, 1);
+
+        bytes32 validCommitment = policyB.registerForeignEvidenceProof(APP_B, anchorId, leaf, proof, 300);
+        uint256 validEvidenceId = _registerForeignEvidenceOnB(validCommitment);
+
+        bytes32 unregCommitment = keccak256("unregistered.foreign.availability.commitment");
+        uint256 unregEvidenceId = _registerForeignEvidenceOnB(unregCommitment);
+
+        // Availability queries must return false instead of reverting the single or batched call.
+        require(
+            !stackB.evidenceRegistry.isEvidenceAvailableForPackage(unregEvidenceId, stackB.packageId),
+            "unregistered foreign proof must report unavailable"
+        );
+
+        uint256[] memory evIds = new uint256[](2);
+        evIds[0] = validEvidenceId;
+        evIds[1] = unregEvidenceId;
+        uint256[] memory pkgIds = new uint256[](2);
+        pkgIds[0] = stackB.packageId;
+        pkgIds[1] = stackB.packageId;
+
+        bool[] memory avail = stackB.evidenceRegistry.areEvidenceAvailableForPackages(evIds, pkgIds);
+        require(avail.length == 2 && avail[0] && !avail[1], "batch availability mismatch");
+
+        uint256[] memory bits = stackB.evidenceRegistry.areEvidenceAvailableForPackagesBitmask(evIds, pkgIds);
+        require(bits.length == 1 && bits[0] == 1, "batch availability bitmask mismatch");
+
+        // Strict policy and governed-object admission must still fail closed with ForeignProofNotRegistered.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                AVACrossKernelEvidencePolicy.ForeignProofNotRegistered.selector, APP_B, unregCommitment
+            )
+        );
+        policyB.requireForeignEvidenceLive(unregEvidenceId);
+
+        vm.prank(sourceActorB);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                AVACrossKernelEvidencePolicy.ForeignProofNotRegistered.selector, APP_B, unregCommitment
+            )
+        );
+        stackB.kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP_B,
+                workflowKey: WORKFLOW_B,
+                packageId: stackB.packageId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: OBJECT_TYPE_B,
+                objectCommitment: keccak256("unreg.avail.obj"),
+                parentObjectId: 0,
+                subjectId: _auth(APP_B, ROLE_SOURCE),
+                evidenceReceiptId: unregEvidenceId,
+                disclosurePolicyId: stackB.disclosurePolicyId,
+                metadataHash: keccak256("unreg.avail.obj"),
+                authorityId: _auth(APP_B, ROLE_SOURCE),
+                uri: "ck:unreg-avail"
+            })
+        );
+    }
+
+    function testEvaluateForeignProofRejectsOneSecondFreshnessWindow() public {
+        (, AVACrossKernelAnchor.ForeignRecognitionLeaf memory leaf) =
+            _createVestedSourceStateOnA(keccak256("source.one.second.window"));
+
+        vm.chainId(CHAIN_B);
+        (bytes32 stateRoot,) = _buildFourLeafMerkleTree(leaf);
+        uint256 anchorId = _submitDefaultAnchor(1901, keccak256("block.1901"), stateRoot, BASE_TIME, 1);
+
+        // A 1-second window leaves no interior integer second for strict-before comparison.
+        (bool liveOne, AVACrossKernelAnchor.ProofFailureReason reasonOne,,) = anchorB.evaluateForeignProof(
+            APP_B, anchorId, leaf.sourceRecognisedStateId, leaf.sourceTransitionId, BASE_TIME + 1
+        );
+        require(
+            !liveOne && reasonOne == AVACrossKernelAnchor.ProofFailureReason.FreshnessWindowExceeded,
+            "1-second freshness window must fail"
+        );
+
+        // A 2-second window leaves BASE_TIME + 1 strictly inside (BASE_TIME, BASE_TIME + 2).
+        (bool liveTwo, AVACrossKernelAnchor.ProofFailureReason reasonTwo,,) = anchorB.evaluateForeignProof(
+            APP_B, anchorId, leaf.sourceRecognisedStateId, leaf.sourceTransitionId, BASE_TIME + 2
+        );
+        require(
+            liveTwo && reasonTwo == AVACrossKernelAnchor.ProofFailureReason.None,
+            "2-second freshness window should remain live at BASE_TIME"
+        );
+    }
+
+    function testRegisterSignedForeignEvidenceRevertsOnOlderAnchorWhenStoredProofDead() public {
+        (, AVACrossKernelAnchor.ForeignRecognitionLeaf memory leaf) =
+            _createVestedSourceStateOnA(keccak256("source.signed.stale.anchor"));
+
+        vm.chainId(CHAIN_B);
+        (bytes32 stateRoot, bytes32[] memory proof) = _buildFourLeafMerkleTree(leaf);
+        uint256 anchor1 = _submitDefaultAnchor(1910, keccak256("block.1910"), stateRoot, BASE_TIME, 1);
+        vm.warp(BASE_TIME + 10);
+        uint256 anchor2 = _submitDefaultAnchor(1911, keccak256("block.1911"), stateRoot, BASE_TIME + 10, 2);
+
+        // Register proof on newer anchor2 with short freshness window, then deactivate anchor2 so stored proof dies.
+        bytes32 commitment = policyB.registerForeignEvidenceProof(APP_B, anchor2, leaf, proof, 100);
+        anchorB.deactivateAnchor(anchor2, keccak256("deactivate.anchor2"));
+
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory evInput = AVAEvidenceRegistry.EvidenceRegistrationInput({
+            appId: APP_B,
+            workflowKey: WORKFLOW_B,
+            packageId: stackB.packageId,
+            roleKey: ROLE_SOURCE,
+            subjectId: _auth(APP_B, ROLE_SOURCE),
+            commitment: commitment,
+            evidenceTypeHash: policyB.FOREIGN_EVIDENCE_TYPE(),
+            disclosurePolicyId: stackB.disclosurePolicyId,
+            authorityId: _auth(APP_B, ROLE_SOURCE),
+            uri: "ck:signed-stale"
+        });
+        uint64 deadline = BASE_TIME + 500;
+        bytes32 nonce = keccak256("signed.stale.nonce");
+        bytes memory sig = _signBytes(
+            SOURCE_SIGNER_B_PK, stackB.evidenceRegistry.signedEvidenceDigest(evInput, sourceActorB, deadline, nonce)
+        );
+
+        // Older anchor1 is still live, but stored proof on anchor2 is dead: must revert without minting or burning nonce.
+        vm.expectRevert(
+            abi.encodeWithSelector(AVACrossKernelEvidencePolicy.RefreshAnchorNotNewer.selector, anchor2, anchor1)
+        );
+        policyB.registerSignedForeignEvidence(
+            evInput, sourceActorB, deadline, nonce, sig, anchor1, leaf, proof, 500
+        );
+        require(!stackB.evidenceRegistry.usedSignedEvidenceNonces(sourceActorB, nonce), "nonce must not be burned");
+
+        // Supplying a newer live anchor3 refreshes the proof and succeeds with the unburned nonce.
+        vm.warp(BASE_TIME + 20);
+        uint256 anchor3 = _submitDefaultAnchor(1912, keccak256("block.1912"), stateRoot, BASE_TIME + 20, 3);
+        (uint256 evidenceId,) = policyB.registerSignedForeignEvidence(
+            evInput, sourceActorB, deadline, nonce, sig, anchor3, leaf, proof, 500
+        );
+        policyB.requireForeignEvidenceLive(evidenceId);
+    }
+
+    function testValidateAllocationAndTransitionEnforceForeignEvidenceOnStateAndRestorations() public {
+        (, AVACrossKernelAnchor.ForeignRecognitionLeaf memory leaf1) =
+            _createVestedSourceStateOnA(keccak256("source.alloc.state.ev"));
+        (, AVACrossKernelAnchor.ForeignRecognitionLeaf memory leaf2) =
+            _createVestedSourceStateOnA(keccak256("source.alloc.fresh.ev"));
+
+        vm.chainId(CHAIN_B);
+        bytes32 n0 = anchorB.computeMerkleLeafNode(leaf1);
+        bytes32 n1 = anchorB.computeMerkleLeafNode(leaf2);
+        bytes32 root = _hashSortedPair(n0, n1);
+        bytes32[] memory proof1 = new bytes32[](1);
+        proof1[0] = n1;
+        bytes32[] memory proof2 = new bytes32[](1);
+        proof2[0] = n0;
+        uint256 anchorId = _submitDefaultAnchor(1920, keccak256("block.1920"), root, BASE_TIME, 1);
+
+        bytes32 comm1 = policyB.registerForeignEvidenceProof(APP_B, anchorId, leaf1, proof1, 600);
+        bytes32 comm2 = policyB.registerForeignEvidenceProof(APP_B, anchorId, leaf2, proof2, 600);
+        uint256 evId1 = _registerForeignEvidenceOnB(comm1);
+        uint256 evId2 = _registerForeignEvidenceOnB(comm2);
+        uint256 targetStateId = _formAndVestTargetStateOnB(evId1, keccak256("alloc.state.commit"));
+        uint256 targetObjId = stackB.kernel.getRecognisedStateReference(targetStateId).governedObjectId;
+
+        // Revoke leaf1 (the state's evidence) while leaf2 remains live.
+        _submitRevocation(leaf1.sourceRecognisedStateId, leaf1.sourceTransitionId, 1925, keccak256("rev.alloc"), 1);
+
+        // validateAllocation must reject even when context.record.evidenceReceiptId points to fresh live evId2.
+        IAVAAllocationPolicyModule.AllocationPolicyContext memory allocCtx = IAVAAllocationPolicyModule
+            .AllocationPolicyContext({
+            record: IAVAApplicationModule.DownstreamRecordContext({
+                appId: APP_B,
+                workflowKey: WORKFLOW_B,
+                packageId: stackB.packageId,
+                actionKey: AVACoreTypes.ACTION_RECORD_ALLOCATION,
+                roleKey: ROLE_ALLOCATOR,
+                recognisedStateId: targetStateId,
+                governedObjectId: targetObjId,
+                objectTypeKey: OBJECT_TYPE_B,
+                subjectId: _auth(APP_B, ROLE_SOURCE),
+                evidenceReceiptId: evId2,
+                recordTypeKey: keccak256("alloc.kind"),
+                authorityId: _auth(APP_B, ROLE_ALLOCATOR),
+                actor: ALLOCATOR_ACTOR_B
+            }),
+            units: 1
+        });
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                AVACrossKernelEvidencePolicy.ForeignEvidenceNotLive.selector,
+                evId1,
+                AVACrossKernelAnchor.ProofFailureReason.UpstreamRevoked
+            )
+        );
+        policyB.validateAllocation(allocCtx);
+
+        // Cross-application record context must revert CrossApplicationReference.
+        allocCtx.record.appId = APP_A;
+        vm.expectRevert(abi.encodeWithSelector(AVACoreTypes.CrossApplicationReference.selector, APP_A, APP_B));
+        policyB.validateAllocation(allocCtx);
+
+        // ChallengeCorrection and AuthorisedRepair to Restored or Vested must be blocked when foreign evidence is revoked.
+        AVACoreTypes.TransitionKind[2] memory kinds =
+            [AVACoreTypes.TransitionKind.ChallengeCorrection, AVACoreTypes.TransitionKind.AuthorisedRepair];
+        AVACoreTypes.RecognisedStateStatus[2] memory blockedTargets =
+            [AVACoreTypes.RecognisedStateStatus.Restored, AVACoreTypes.RecognisedStateStatus.Vested];
+        for (uint256 i; i < 2; ++i) {
+            for (uint256 j; j < 2; ++j) {
+                vm.expectRevert(
+                    abi.encodeWithSelector(
+                        AVACrossKernelEvidencePolicy.ForeignEvidenceNotLive.selector,
+                        evId1,
+                        AVACrossKernelAnchor.ProofFailureReason.UpstreamRevoked
+                    )
+                );
+                policyB.validateTransition(
+                    stackB.packageId,
+                    targetStateId,
+                    AVACoreTypes.RecognisedStateStatus.Downgraded,
+                    blockedTargets[j],
+                    kinds[i]
+                );
+            }
+        }
+        // Downgrade and voiding remain allowed under ChallengeCorrection and AuthorisedRepair.
+        policyB.validateTransition(
+            stackB.packageId,
+            targetStateId,
+            AVACoreTypes.RecognisedStateStatus.Vested,
+            AVACoreTypes.RecognisedStateStatus.Downgraded,
+            AVACoreTypes.TransitionKind.ChallengeCorrection
+        );
+        policyB.validateTransition(
+            stackB.packageId,
+            targetStateId,
+            AVACoreTypes.RecognisedStateStatus.Vested,
+            AVACoreTypes.RecognisedStateStatus.Voided,
+            AVACoreTypes.TransitionKind.AuthorisedRepair
+        );
+        // Non-invalidation targets (such as Challengeable) under ChallengeCorrection also require live foreign evidence.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                AVACrossKernelEvidencePolicy.ForeignEvidenceNotLive.selector,
+                evId1,
+                AVACrossKernelAnchor.ProofFailureReason.UpstreamRevoked
+            )
+        );
+        policyB.validateTransition(
+            stackB.packageId,
+            targetStateId,
+            AVACoreTypes.RecognisedStateStatus.Frozen,
+            AVACoreTypes.RecognisedStateStatus.Challengeable,
+            AVACoreTypes.TransitionKind.ChallengeCorrection
+        );
+    }
+
+    function testWrappedBuiltInRequestPoliciesAndSpoofedCallerRejection() public {
+        (, AVACrossKernelAnchor.ForeignRecognitionLeaf memory leaf) =
+            _createVestedSourceStateOnA(keccak256("source.wrapped.builtin.request"));
+
+        vm.chainId(CHAIN_B);
+
+        // Constructor rejects decision-backed policies that expose DECISION_REGISTRY().
+        MockDecisionBackedPolicyStub decisionStub = new MockDecisionBackedPolicyStub(address(0xDEC1));
+        vm.expectRevert(abi.encodeWithSelector(AVACrossKernelEvidencePolicy.InvalidRequestPolicyContext.selector, 0));
+        new AVACrossKernelEvidencePolicy(anchorB, bytes32(0), true, address(0), address(0), address(decisionStub));
+
+        // 1) Wrap AVABoundRequestPolicy as INNER_REQUEST_POLICY and execute a full request lifecycle.
+        bytes32 boundWorkflow = keccak256("ava.crosskernel.wrapped-bound.workflow.v1");
+        AVABoundRequestPolicy boundInner = new AVABoundRequestPolicy(
+            address(stackB.requestAllocation), APP_B, boundWorkflow, address(executorB), RESPONSE_CLASS, BURDEN_HASH
+        );
+        AVACrossKernelEvidencePolicy boundWrapper = new AVACrossKernelEvidencePolicy(
+            anchorB, bytes32(0), true, address(0), address(0), address(boundInner)
+        );
+
+        AVACoreRulePackageRegistry.ModuleBinding[] memory boundBindings =
+            _coreBindings(new PermissiveApplicationModule(APP_B));
+        boundBindings[2] = _coreBinding(AVACapabilityKeys.VERIFICATION, address(boundWrapper));
+        boundBindings[4] = _coreBinding(AVACapabilityKeys.EVIDENCE_POLICY, address(boundWrapper));
+        boundBindings[9] = _coreBinding(AVACapabilityKeys.ALLOCATION, address(boundWrapper));
+        uint256 boundPkgId = stackB.packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP_B, boundWorkflow, ROLE_PACKAGE, _auth(APP_B, ROLE_PACKAGE), 1, keccak256("ck.wrapped.bound"), "ck:wb"
+            ),
+            boundBindings
+        );
+        stackB.kernel.bindTransitionGuard(boundPkgId, address(boundWrapper));
+
+        (bytes32 stateRoot, bytes32[] memory proof) = _buildFourLeafMerkleTree(leaf);
+        uint256 anchorId = _submitDefaultAnchor(720, keccak256("block.720"), stateRoot, BASE_TIME, 1);
+        bytes32 commitment = boundWrapper.registerForeignEvidenceProof(APP_B, anchorId, leaf, proof, 300);
+
+        uint64 validUntil = BASE_TIME + 250;
+        bytes32 paramsHash = keccak256("wrapped.bound.params");
+        bytes32 reqCommitment = stackB.requestAllocation.commitmentFor(
+            APP_B, address(executorB), RESPONSE_CLASS, paramsHash, BURDEN_HASH, validUntil
+        );
+
+        vm.startPrank(sourceActorB);
+        uint256 evId = stackB.evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP_B,
+                workflowKey: boundWorkflow,
+                packageId: boundPkgId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _auth(APP_B, ROLE_SOURCE),
+                commitment: commitment,
+                evidenceTypeHash: boundWrapper.FOREIGN_EVIDENCE_TYPE(),
+                disclosurePolicyId: stackB.disclosurePolicyId,
+                authorityId: _auth(APP_B, ROLE_SOURCE),
+                uri: "ck:wb-ev"
+            })
+        );
+        uint256 objId = stackB.kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP_B,
+                workflowKey: boundWorkflow,
+                packageId: boundPkgId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: OBJECT_TYPE_B,
+                objectCommitment: reqCommitment,
+                parentObjectId: 0,
+                subjectId: _auth(APP_B, ROLE_SOURCE),
+                evidenceReceiptId: evId,
+                disclosurePolicyId: stackB.disclosurePolicyId,
+                metadataHash: reqCommitment,
+                authorityId: _auth(APP_B, ROLE_SOURCE),
+                uri: "ck:wb-obj"
+            })
+        );
+        vm.stopPrank();
+
+        vm.startPrank(VERIFIER_ACTOR_B);
+        uint256 stateId = stackB.kernel.formRecognisedState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: objId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _auth(APP_B, ROLE_VERIFIER),
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Provisional,
+                reasonHash: keccak256("wb.form"),
+                reasonURI: "ck:wb-form"
+            })
+        );
+        stackB.kernel.vestRecognisedState(
+            AVAGovernanceKernel.RecognisedStateTransitionInput({
+                recognisedStateId: stateId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _auth(APP_B, ROLE_VERIFIER),
+                toStatus: AVACoreTypes.RecognisedStateStatus.Vested,
+                reasonHash: keccak256("wb.vest"),
+                reasonURI: "ck:wb-vest"
+            })
+        );
+        vm.stopPrank();
+
+        vm.prank(sourceActorB);
+        uint256 reqId = stackB.requestAllocation.createRequest(
+            AVARequestAllocation.RequestInput({
+                recognisedStateId: stateId,
+                executor: address(executorB),
+                responseClass: RESPONSE_CLASS,
+                parametersHash: paramsHash,
+                burdenHash: BURDEN_HASH,
+                validUntil: validUntil
+            }),
+            ROLE_SOURCE,
+            _auth(APP_B, ROLE_SOURCE)
+        );
+        vm.prank(ALLOCATOR_ACTOR_B);
+        stackB.requestAllocation.approve(reqId, ROLE_ALLOCATOR, _auth(APP_B, ROLE_ALLOCATOR));
+        executorB.execute(stackB.requestAllocation, reqId, RESPONSE_CLASS, paramsHash);
+        require(stackB.requestAllocation.getRequest(reqId).completed, "wrapped AVABoundRequestPolicy must complete");
+
+        // Direct spoofed calls to AVACrossKernelEvidencePolicy (with INNER_REQUEST_POLICY != 0) must revert
+        // BEFORE forwarding to INNER_REQUEST_POLICY.
+        AVAGovernanceKernel.RecognisedStateReference memory stRef = stackB.kernel.getRecognisedStateReference(stateId);
+        IAVARequestPolicy.RequestContext memory spoofReq = IAVARequestPolicy.RequestContext({
+            requestAllocation: address(stackB.requestAllocation),
+            requestId: reqId,
+            appId: APP_B,
+            workflowKey: boundWorkflow,
+            packageId: boundPkgId,
+            primaryRecognisedStateId: stateId,
+            executor: address(executorB),
+            responseClass: RESPONSE_CLASS,
+            parametersHash: paramsHash,
+            burdenHash: BURDEN_HASH,
+            commitment: reqCommitment,
+            validUntil: validUntil,
+            exactCommitment: true
+        });
+        IAVARequestPolicy.Witness[] memory spoofWitness = new IAVARequestPolicy.Witness[](1);
+        spoofWitness[0] = IAVARequestPolicy.Witness({
+            recognisedStateId: stateId,
+            transitionId: stRef.lastTransitionId,
+            governedObjectId: objId,
+            packageId: boundPkgId,
+            objectTypeKey: OBJECT_TYPE_B,
+            subjectId: _auth(APP_B, ROLE_SOURCE),
+            evidenceReceiptId: evId,
+            scope: IAVARequestPolicy.RecognitionScope({
+                claimHash: reqCommitment,
+                useHash: RESPONSE_CLASS,
+                burdenHash: BURDEN_HASH
+            })
+        });
+        IAVARequestPolicy.DecisionContext memory spoofDecision = IAVARequestPolicy.DecisionContext({
+            roleKey: ROLE_ALLOCATOR,
+            authorityId: _auth(APP_B, ROLE_ALLOCATOR),
+            actor: ALLOCATOR_ACTOR_B,
+            evaluatedAt: uint64(block.timestamp)
+        });
+
+        vm.expectRevert(
+            abi.encodeWithSelector(AVACrossKernelEvidencePolicy.InvalidRequestPolicyContext.selector, reqId)
+        );
+        boundWrapper.validateResponseSupport(spoofReq, spoofWitness);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(AVACrossKernelEvidencePolicy.InvalidRequestPolicyContext.selector, reqId)
+        );
+        boundWrapper.validateRequestAllocation(spoofReq, spoofWitness, spoofDecision);
+
+        // An unbound wrapper claiming INNER_REQUEST_POLICY == boundInner must also be rejected by boundInner.
+        UnboundRequestWrapperStub fakeWrapper = new UnboundRequestWrapperStub(address(boundInner));
+        vm.expectRevert(
+            abi.encodeWithSelector(DefaultCoreExactRequestPolicy.InvalidRequestPolicyContext.selector, reqId)
+        );
+        fakeWrapper.forwardSupport(spoofReq, spoofWitness);
+
+        // Even when a wrapper IS bound as ALLOCATION on a DIFFERENT workflow's packageId, claiming another
+        // (appId, workflowKey) with that foreign packageId must still be rejected by DefaultCoreExactRequestPolicy.
+        bytes32 siblingWorkflow = keccak256("ava.crosskernel.sibling-wrapper.workflow.v1");
+        AVACoreRulePackageRegistry.ModuleBinding[] memory siblingBindings =
+            _coreBindings(new PermissiveApplicationModule(APP_B));
+        siblingBindings[9] = _coreBinding(AVACapabilityKeys.ALLOCATION, address(fakeWrapper));
+        uint256 siblingPkgId = stackB.packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP_B,
+                siblingWorkflow,
+                ROLE_PACKAGE,
+                _auth(APP_B, ROLE_PACKAGE),
+                1,
+                keccak256("ck.sibling.wrapper"),
+                "ck:sw"
+            ),
+            siblingBindings
+        );
+        IAVARequestPolicy.RequestContext memory crossScopeReq = spoofReq;
+        crossScopeReq.packageId = siblingPkgId;
+        IAVARequestPolicy.Witness[] memory crossScopeWitness = new IAVARequestPolicy.Witness[](1);
+        crossScopeWitness[0] = spoofWitness[0];
+        crossScopeWitness[0].packageId = siblingPkgId;
+        vm.expectRevert(
+            abi.encodeWithSelector(DefaultCoreExactRequestPolicy.InvalidRequestPolicyContext.selector, reqId)
+        );
+        fakeWrapper.forwardSupport(crossScopeReq, crossScopeWitness);
+
+        // 2) Wrap DefaultAVACorePolicyBundle as INNER_REQUEST_POLICY and execute end-to-end.
+        bytes32 defaultWorkflow = keccak256("ava.crosskernel.wrapped-default.workflow.v1");
+        DefaultAVACorePolicyBundle defaultInner = new DefaultAVACorePolicyBundle();
+        AVACrossKernelEvidencePolicy defaultWrapper = new AVACrossKernelEvidencePolicy(
+            anchorB, bytes32(0), true, address(0), address(0), address(defaultInner)
+        );
+
+        AVACoreRulePackageRegistry.ModuleBinding[] memory defaultBindings =
+            _coreBindings(new PermissiveApplicationModule(APP_B));
+        defaultBindings[2] = _coreBinding(AVACapabilityKeys.VERIFICATION, address(defaultWrapper));
+        defaultBindings[4] = _coreBinding(AVACapabilityKeys.EVIDENCE_POLICY, address(defaultWrapper));
+        defaultBindings[9] = _coreBinding(AVACapabilityKeys.ALLOCATION, address(defaultWrapper));
+        uint256 defaultPkgId = stackB.packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP_B,
+                defaultWorkflow,
+                ROLE_PACKAGE,
+                _auth(APP_B, ROLE_PACKAGE),
+                1,
+                keccak256("ck.wrapped.default"),
+                "ck:wd"
+            ),
+            defaultBindings
+        );
+        stackB.kernel.bindTransitionGuard(defaultPkgId, address(defaultWrapper));
+
+        bytes32 commitment2 = defaultWrapper.registerForeignEvidenceProof(APP_B, anchorId, leaf, proof, 300);
+        bytes32 paramsHash2 = keccak256("wrapped.default.params");
+        bytes32 reqCommitment2 = stackB.requestAllocation.commitmentFor(
+            APP_B, address(executorB), RESPONSE_CLASS, paramsHash2, BURDEN_HASH, validUntil
+        );
+
+        vm.startPrank(sourceActorB);
+        uint256 evId2 = stackB.evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP_B,
+                workflowKey: defaultWorkflow,
+                packageId: defaultPkgId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _auth(APP_B, ROLE_SOURCE),
+                commitment: commitment2,
+                evidenceTypeHash: defaultWrapper.FOREIGN_EVIDENCE_TYPE(),
+                disclosurePolicyId: stackB.disclosurePolicyId,
+                authorityId: _auth(APP_B, ROLE_SOURCE),
+                uri: "ck:wd-ev"
+            })
+        );
+        uint256 objId2 = stackB.kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP_B,
+                workflowKey: defaultWorkflow,
+                packageId: defaultPkgId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: OBJECT_TYPE_B,
+                objectCommitment: reqCommitment2,
+                parentObjectId: 0,
+                subjectId: _auth(APP_B, ROLE_SOURCE),
+                evidenceReceiptId: evId2,
+                disclosurePolicyId: stackB.disclosurePolicyId,
+                metadataHash: reqCommitment2,
+                authorityId: _auth(APP_B, ROLE_SOURCE),
+                uri: "ck:wd-obj"
+            })
+        );
+        vm.stopPrank();
+
+        vm.startPrank(VERIFIER_ACTOR_B);
+        uint256 stateId2 = stackB.kernel.formRecognisedState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: objId2,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _auth(APP_B, ROLE_VERIFIER),
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Provisional,
+                reasonHash: keccak256("wd.form"),
+                reasonURI: "ck:wd-form"
+            })
+        );
+        stackB.kernel.vestRecognisedState(
+            AVAGovernanceKernel.RecognisedStateTransitionInput({
+                recognisedStateId: stateId2,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _auth(APP_B, ROLE_VERIFIER),
+                toStatus: AVACoreTypes.RecognisedStateStatus.Vested,
+                reasonHash: keccak256("wd.vest"),
+                reasonURI: "ck:wd-vest"
+            })
+        );
+        vm.stopPrank();
+
+        vm.prank(sourceActorB);
+        uint256 reqId2 = stackB.requestAllocation.createRequest(
+            AVARequestAllocation.RequestInput({
+                recognisedStateId: stateId2,
+                executor: address(executorB),
+                responseClass: RESPONSE_CLASS,
+                parametersHash: paramsHash2,
+                burdenHash: BURDEN_HASH,
+                validUntil: validUntil
+            }),
+            ROLE_SOURCE,
+            _auth(APP_B, ROLE_SOURCE)
+        );
+        vm.prank(ALLOCATOR_ACTOR_B);
+        stackB.requestAllocation.approve(reqId2, ROLE_ALLOCATOR, _auth(APP_B, ROLE_ALLOCATOR));
+        executorB.execute(stackB.requestAllocation, reqId2, RESPONSE_CLASS, paramsHash2);
+        require(stackB.requestAllocation.getRequest(reqId2).completed, "wrapped DefaultAVACorePolicyBundle must complete");
     }
 
     function _assertFullForeignProof(

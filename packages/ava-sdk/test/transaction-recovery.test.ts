@@ -6,10 +6,11 @@ import { AvaReceiptError, AvaServiceError, submissionFailure, verifyNonceReplace
 
 test('only explicit local relay rejections have known safe codes', () => {
   for (const [status, code] of [[400, 'invalid_request'], [400, 'invalid_transaction'], [409, 'transaction_conflict'],
-    [401, 'bearer_token_required'], [403, 'local_host_required'], [429, 'work_queue_full']] as const) {
+    [401, 'bearer_token_required'], [403, 'local_host_required'], [403, 'relay_disabled_read_only'], [429, 'work_queue_full']] as const) {
     assert.deepEqual(submissionFailure(new AvaServiceError('http', code, status)), { status: 'relay-rejected', code });
   }
   for (const error of [new AvaServiceError('http', 'SECRET', 400), new AvaServiceError('http', 'invalid_request', 500),
+    new AvaServiceError('http', 'relay_disabled_read_only', 500),
     new AvaServiceError('transport', 'SECRET'), new AvaServiceError('malformed_response', 'SECRET')]) {
     assert.deepEqual(submissionFailure(error), { status: 'submission-uncertain', code: 'relay_unavailable' });
   }
@@ -233,12 +234,20 @@ test('nonce replacement checks share the block lookup when the receipt block is 
   assert.equal(sameBlockReads, 1);
 });
 
-test('verifyNonceReplacement verifies older-block head sequentially AFTER readReceiptPlacement completes', async () => {
+test('verifyNonceReplacement parallelizes older-block placement and head verification while preserving error precedence', async () => {
   const reorgedHeadHash = hash('9');
-  let placementStarted = false;
-  let placementFinished = false;
-  let headVerifyStarted = false;
-  let currentHeadHash: Hex = headHash;
+  let wave2InFlight = 0;
+  let peakWave2InFlight = 0;
+  let releaseWave2!: () => void;
+  let wave2Gate = new Promise<void>(resolve => { releaseWave2 = resolve; });
+  let block42Hash: Hex = blockHash;
+  let block43Hash: Hex = reorgedHeadHash;
+
+  const resetWave2 = () => {
+    wave2InFlight = 0;
+    peakWave2InFlight = 0;
+    wave2Gate = new Promise<void>(resolve => { releaseWave2 = resolve; });
+  };
 
   const client = createPublicClient({ cacheTime: 0, transport: custom({ request: async ({ method, params }) => {
     if (method === 'eth_chainId') return '0x7a69';
@@ -247,20 +256,16 @@ test('verifyNonceReplacement verifies older-block head sequentially AFTER readRe
       if (number === 'latest') {
         return { number: '0x2b', hash: headHash, timestamp: '0x1' };
       }
-      if (number === '0x2a') {
-        placementStarted = true;
-        assert.equal(headVerifyStarted, false, 'head block 43 verification must not start before placement check');
-        // Block 43 is replaced after the receipt block read starts. Block 42 stays canonical.
-        await delay(10);
-        currentHeadHash = reorgedHeadHash;
-        assert.equal(headVerifyStarted, false, 'head block 43 verification must wait until placement check completes');
-        placementFinished = true;
-        return { number: '0x2a', hash: blockHash, timestamp: '0x1', transactions: [originalHash, replacementHash] };
-      }
-      if (number === '0x2b') {
-        headVerifyStarted = true;
-        assert.equal(placementFinished, true, 'head block 43 verification must run strictly after block 42 placement resolves');
-        return { number: '0x2b', hash: currentHeadHash, timestamp: '0x1' };
+      if (number === '0x2a' || number === '0x2b') {
+        wave2InFlight += 1;
+        peakWave2InFlight = Math.max(peakWave2InFlight, wave2InFlight);
+        if (wave2InFlight === 2) releaseWave2();
+        await wave2Gate;
+        wave2InFlight -= 1;
+        if (number === '0x2a') {
+          return { number: '0x2a', hash: block42Hash, timestamp: '0x1', transactions: [originalHash, replacementHash] };
+        }
+        return { number: '0x2b', hash: block43Hash, timestamp: '0x1' };
       }
     }
     if (method === 'eth_getTransactionReceipt') {
@@ -281,11 +286,151 @@ test('verifyNonceReplacement verifies older-block head sequentially AFTER readRe
     throw new Error(`Unexpected method ${method}`);
   } }, { retryCount: 0 }) });
 
+  // Head reorg is caught while block 42 placement and block 43 head checks overlap concurrently (-1 RTT).
   await assert.rejects(
     verifyNonceReplacement(client, input),
     error => error instanceof AvaReceiptError && error.code === 'orphaned' && error.cause === undefined,
   );
-  assert.equal(placementStarted, true);
-  assert.equal(placementFinished, true);
-  assert.equal(headVerifyStarted, true);
+  assert.equal(peakWave2InFlight, 2, 'block 42 placement and block 43 head confirmation must run concurrently');
+
+  // Placement error takes precedence over head mismatch when both fail in parallel.
+  resetWave2();
+  block42Hash = null as unknown as Hex;
+  block43Hash = reorgedHeadHash;
+  await assert.rejects(
+    verifyNonceReplacement(client, input),
+    error => error instanceof AvaReceiptError && error.code === 'invalid_receipt',
+  );
+  assert.equal(peakWave2InFlight, 2);
+});
+
+test('verifyNonceReplacement refreshes head when a block mines between parallel latest and receipt reads', async () => {
+  let latestCalls = 0;
+  const newerBlockHash = hash('9');
+  const client = createPublicClient({ cacheTime: 0, transport: custom({ request: async ({ method, params }) => {
+    if (method === 'eth_chainId') return '0x7a69';
+    if (method === 'eth_getBlockByNumber') {
+      const [num] = params as [string, boolean];
+      if (num === 'latest') {
+        latestCalls += 1;
+        return latestCalls === 1
+          ? { number: '0x2a', hash: blockHash, timestamp: '0x1' }
+          : { number: '0x2b', hash: newerBlockHash, timestamp: '0x2' };
+      }
+      if (num === '0x2b') {
+        return { number: '0x2b', hash: newerBlockHash, timestamp: '0x2', transactions: [originalHash, replacementHash] };
+      }
+      throw new Error(`Unexpected block ${num}`);
+    }
+    if (method === 'eth_getTransactionReceipt') {
+      return {
+        transactionHash: replacementHash, from: account, to: other, blockHash: newerBlockHash,
+        blockNumber: '0x2b', transactionIndex: '0x1', status: '0x1',
+        logs: [], cumulativeGasUsed: '0x5208', gasUsed: '0x5208', effectiveGasPrice: '0x1',
+        logsBloom: `0x${'00'.repeat(256)}`, contractAddress: null, type: '0x2',
+      };
+    }
+    if (method === 'eth_getTransactionByHash') {
+      return {
+        hash: replacementHash, from: account, to: other, nonce: '0x7', blockHash: newerBlockHash,
+        blockNumber: '0x2b', transactionIndex: '0x1', type: '0x2', chainId: '0x7a69',
+        gas: '0x5208', value: '0x0', input: '0x', maxFeePerGas: '0x2', maxPriorityFeePerGas: '0x1',
+      };
+    }
+    throw new Error(`Unexpected method ${method}`);
+  } }, { retryCount: 0 }) });
+
+  const verified = await verifyNonceReplacement(client, input);
+  assert.equal(latestCalls, 2);
+  assert.equal(verified.blockNumber, 43n);
+  assert.equal(verified.blockHash, newerBlockHash);
+});
+
+test('verifyNonceReplacement classifies malformed RPC transaction and receipt fields as terminal errors instead of rpc_unavailable', async () => {
+  const baseReceipt = {
+    transactionHash: replacementHash,
+    from: account,
+    to: other,
+    blockHash,
+    blockNumber: 42n,
+    transactionIndex: 1,
+    status: 'success',
+    logs: [],
+  };
+  const baseTx = {
+    hash: replacementHash,
+    from: account,
+    to: other,
+    nonce: 7,
+    blockHash,
+    blockNumber: 42n,
+    transactionIndex: 1,
+    chainId: 31337,
+  };
+  const makeClient = (tx: unknown, receipt: unknown) => ({
+    getChainId: async () => 31337,
+    getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint } = {}) => {
+      if (blockTag === 'latest' || blockNumber === 43n) return { number: 43n, hash: headHash, timestamp: 1n };
+      return { number: 42n, hash: blockHash, timestamp: 1n, transactions: [originalHash, replacementHash] };
+    },
+    getTransaction: async () => tx,
+    getTransactionReceipt: async () => receipt,
+  }) as unknown as Parameters<typeof verifyNonceReplacement>[0];
+
+  for (const [label, tx, receipt, expectedCode] of [
+    ['missing tx.hash', { ...baseTx, hash: undefined }, baseReceipt, 'receipt_mismatch'],
+    ['non-string tx.from', { ...baseTx, from: 123 }, baseReceipt, 'receipt_mismatch'],
+    ['missing receipt.transactionHash', baseTx, { ...baseReceipt, transactionHash: undefined }, 'receipt_mismatch'],
+    ['non-string receipt.from', baseTx, { ...baseReceipt, from: null }, 'receipt_mismatch'],
+    ['non-string receipt.to', baseTx, { ...baseReceipt, to: 123 }, 'receipt_mismatch'],
+    ['non-string receipt.blockHash', baseTx, { ...baseReceipt, blockHash: 123 }, 'invalid_receipt'],
+  ] as const) {
+    await assert.rejects(
+      verifyNonceReplacement(makeClient(tx, receipt), input),
+      error => error instanceof AvaReceiptError && error.code === expectedCode,
+      label,
+    );
+  }
+});
+
+test('verifyNonceReplacement rejects malformed head block fields without querying undefined block heights', async () => {
+  const baseReceipt = {
+    transactionHash: replacementHash, from: account, to: other, blockHash,
+    blockNumber: 42n, transactionIndex: 1, status: 'success', logs: [],
+  };
+  const baseTx = {
+    hash: replacementHash, from: account, to: other, nonce: 7, blockHash,
+    blockNumber: 42n, transactionIndex: 1, chainId: 31337,
+  };
+  for (const [label, initialHead, refreshedHead, recheckNumber, recheckHash] of [
+    ['missing initial head number', { number: undefined, hash: headHash, timestamp: 1n }, undefined, 43n, headHash],
+    ['negative initial head number', { number: -1n, hash: headHash, timestamp: 1n }, undefined, 43n, headHash],
+    ['malformed initial head hash', { number: 43n, hash: '0x1234', timestamp: 1n }, undefined, 43n, headHash],
+    ['missing refreshed head number', { number: 41n, hash: headHash, timestamp: 1n }, { number: undefined, hash: headHash, timestamp: 2n }, 43n, headHash],
+    ['malformed recheck head hash', { number: 43n, hash: headHash, timestamp: 1n }, undefined, 43n, '0x1234'],
+    ['mismatched recheck head number', { number: 43n, hash: headHash, timestamp: 1n }, undefined, 42n, headHash],
+  ] as const) {
+    let latestCalls = 0;
+    const requestedHeights: unknown[] = [];
+    const client = {
+      getChainId: async () => 31337,
+      getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint } = {}) => {
+        if (blockTag === 'latest') {
+          latestCalls += 1;
+          return latestCalls === 1 ? initialHead : refreshedHead;
+        }
+        requestedHeights.push(blockNumber);
+        if (blockNumber === 42n) return { number: 42n, hash: blockHash, timestamp: 1n, transactions: [originalHash, replacementHash] };
+        return { number: recheckNumber, hash: recheckHash, timestamp: 1n };
+      },
+      getTransaction: async () => baseTx,
+      getTransactionReceipt: async () => baseReceipt,
+    } as unknown as Parameters<typeof verifyNonceReplacement>[0];
+    await assert.rejects(
+      verifyNonceReplacement(client, input),
+      error => error instanceof AvaReceiptError && error.code === 'rpc_unavailable',
+      label,
+    );
+    assert.equal(requestedHeights.includes(undefined), false, `${label}: must not request undefined blockNumber`);
+  }
 });

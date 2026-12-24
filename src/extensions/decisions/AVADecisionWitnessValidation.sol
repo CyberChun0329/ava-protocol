@@ -10,18 +10,17 @@ import {AVAIdentityRegistry} from "../../core/AVAIdentityRegistry.sol";
 import {AVAGovernanceKernel} from "../../core/AVAGovernanceKernel.sol";
 import {AVARecognitionDependencies} from "../../core/AVARecognitionDependencies.sol";
 import {IAVADecisionPolicy} from "../../core/interfaces/IAVADecisionPolicy.sol";
-import {IAVAEvidencePolicyModule} from "../../core/interfaces/IAVACoreRuleModules.sol";
 import {IAVARequestPolicy} from "../../core/interfaces/IAVARequestPolicy.sol";
 import {AVARequestAllocation} from "../requests/AVARequestAllocation.sol";
 import {AVARequestSupport} from "../requests/AVARequestSupport.sol";
 import {AVAExecutionApproval, IAVAExecutionApprovalPolicy} from "../requests/IAVAExecutionApprovalPolicy.sol";
+import {AVAEvidenceUseHelper} from "../shared/AVAEvidenceUseHelper.sol";
+import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
 
 /// @notice Check which cited occurrences can support a decision now.
 library AVADecisionWitnessValidation {
-    bytes32 private constant RECOGNITION_SCOPE_DOMAIN = keccak256("ava.recognition-scope.v1");
-    bytes32 private constant ACTION_REQUIRE_USABLE_EVIDENCE = keccak256("ava.core.require-usable-evidence.v1");
-
     struct PackedPoolEntry {
+        // Packed writes in admitAndStorePool depend on this slot/bit layout.
         uint64 recognisedStateId;
         uint64 transitionId;
         bool customScope;
@@ -32,82 +31,82 @@ library AVADecisionWitnessValidation {
         mapping(uint256 => IAVARequestPolicy.RecognitionScope) customScopes;
     }
 
+    struct PoolResolveCache {
+        uint256[] cachedPkgIds;
+        address[] cachedEvPolicies;
+        uint256 contextCount;
+        bytes32 cachedSubjectId;
+        AVAIdentityRegistry.SubjectContext cachedSubject;
+    }
+
     function admitAndStorePool(
         RegistryRefs memory refs,
         IAVADecisionPolicy.Request memory request,
         PackedPool storage packed,
         IAVARequestPolicy.WitnessInput[] calldata input
     ) external {
-        AVAGovernanceKernel kernel = refs.kernel;
-        AVACoreRulePackageRegistry rulePackages = refs.rulePackages;
-        AVAIdentityRegistry identityRegistry = refs.identityRegistry;
-        AVAEvidenceRegistry evidenceRegistry = refs.evidenceRegistry;
-        AVARecognitionDependencies dependencies = refs.dependencies;
-        address requestEvPolicy = refs.requestEvPolicy;
         uint256 len = input.length;
-        uint256[] memory cachedPkgIds = new uint256[](len + 1);
-        address[] memory evPolicies = new address[](len + 1);
-        uint256 contextCount;
-        if (requestEvPolicy != address(0)) {
-            cachedPkgIds[0] = request.packageId;
-            evPolicies[0] = requestEvPolicy;
-            contextCount = 1;
-        }
+        if (len == 0) return;
+        PoolResolveCache memory cache = _initPoolCache(len, request.packageId, refs.requestEvPolicy);
         uint256 previousId;
-        bytes32 cachedSubjectId;
-        AVAIdentityRegistry.SubjectContext memory cachedSubject;
-        bytes memory evCallBuf = _initEvidenceUseCallBuf();
+        bytes memory evCallBuf = AVAEvidenceUseHelper.initEvidenceUseCallBuf();
         bytes32 defaultClaim = request.requestHash;
         bytes32 defaultUse = request.responseClass;
         bytes32 defaultBurden = request.burdenHash;
+        PackedPoolEntry[] storage entries = packed.entries;
+        uint256 baseLen = entries.length;
+        uint256 entriesDataSlot;
+        assembly ("memory-safe") {
+            mstore(0x00, entries.slot)
+            entriesDataSlot := keccak256(0x00, 0x20)
+        }
         uint256[] memory objectIds;
         if (len > 1) objectIds = new uint256[](len);
         for (uint256 i; i < len;) {
-            IAVARequestPolicy.WitnessInput calldata item = input[i];
+            IAVARequestPolicy.WitnessInput memory item = input[i];
             uint256 stateId = item.recognisedStateId;
             if (stateId <= previousId) revert AVACoreTypes.InvalidState(stateId);
             previousId = stateId;
-            AVAGovernanceKernel.RecognisedStateReference memory state = kernel.getRecognisedStateReference(stateId);
-            address evPolicy;
-            (evPolicy, contextCount) =
-                _lookupCachedEvidencePolicy(rulePackages, state, request, cachedPkgIds, evPolicies, contextCount);
-            if (state.subjectId != cachedSubjectId) {
-                cachedSubject = identityRegistry.getSubjectContext(state.subjectId);
-                cachedSubjectId = state.subjectId;
-            }
-            (, bool eligible, AVAEvidenceRegistry.EvidenceReference memory evidence) = _resolveBase(
-                kernel, identityRegistry, evidenceRegistry, request, item, state, cachedSubject
-            );
+            (
+                IAVARequestPolicy.Witness memory witness,
+                bool eligible,
+                bytes32 evTypeHash,
+                uint256 evDisclosureId,
+                address evPolicy
+            ) = _resolvePoolMember(refs, request, item, cache);
             if (
                 !eligible
-                    || (len == 1 && !dependencies.dependenciesCurrentForVerifiedObject(state.governedObjectId, request.appId))
-                    || !_isEvidencePolicyAvailable(evPolicy, evCallBuf, evidence)
+                    || (len == 1
+                        && !refs.dependencies.dependenciesCurrentForVerifiedObject(
+                            witness.governedObjectId, request.appId
+                        )) || !_isWitnessEvidenceAvailable(evPolicy, evCallBuf, request, witness, evTypeHash, evDisclosureId)
             ) {
                 revert AVACoreTypes.InvalidState(stateId);
             }
-            if (len > 1) objectIds[i] = state.governedObjectId;
+            if (len > 1) objectIds[i] = witness.governedObjectId;
             uint256 transitionId = item.transitionId;
             if ((stateId | transitionId) > type(uint64).max) {
                 revert AVACoreTypes.InvalidState(stateId);
             }
             bool isCustom = item.scope.claimHash != defaultClaim || item.scope.useHash != defaultUse
                 || item.scope.burdenHash != defaultBurden;
-            packed.entries.push(
-                PackedPoolEntry({
-                    recognisedStateId: uint64(stateId),
-                    transitionId: uint64(transitionId),
-                    customScope: isCustom
-                })
-            );
+            uint256 entryWord = stateId | (transitionId << 64) | (isCustom ? (uint256(1) << 128) : 0);
+            uint256 entryIndex = baseLen + i;
+            assembly ("memory-safe") {
+                sstore(add(entriesDataSlot, entryIndex), entryWord)
+            }
             if (isCustom) {
-                packed.customScopes[i] = item.scope;
+                packed.customScopes[entryIndex] = item.scope;
             }
             unchecked {
                 ++i;
             }
         }
+        assembly ("memory-safe") {
+            sstore(entries.slot, add(baseLen, len))
+        }
         if (len > 1) {
-            bool[] memory depsCurrent = dependencies.dependenciesCurrentBatchForVerifiedApp(objectIds, request.appId);
+            bool[] memory depsCurrent = refs.dependencies.dependenciesCurrentBatchForVerifiedApp(objectIds, request.appId);
             for (uint256 i; i < len;) {
                 if (!depsCurrent[i]) revert AVACoreTypes.InvalidState(input[i].recognisedStateId);
                 unchecked {
@@ -148,7 +147,7 @@ library AVADecisionWitnessValidation {
         AVACoreRulePackageRegistry rulePackages,
         address requestAllocation,
         address requestSupport,
-        IAVARequestPolicy.RequestContext memory context
+        IAVARequestPolicy.RequestContext calldata context
     )
         external
         view
@@ -200,7 +199,7 @@ library AVADecisionWitnessValidation {
         allocator = execReq.allocator;
     }
 
-    function resolveExecutionWitness(address requestSupport, IAVARequestPolicy.RequestContext memory context)
+    function resolveExecutionWitness(address requestSupport, IAVARequestPolicy.RequestContext calldata context)
         external
         view
         returns (IAVARequestPolicy.Witness[] memory witness)
@@ -212,12 +211,12 @@ library AVADecisionWitnessValidation {
 
     function _requireMatchingContext(
         IAVARequestPolicy.RequestContext memory canonical,
-        IAVARequestPolicy.RequestContext memory provided
+        IAVARequestPolicy.RequestContext calldata provided
     ) private pure {
         bool mismatch;
         assembly ("memory-safe") {
             for { let off := 0 } lt(off, 0x1a0) { off := add(off, 0x20) } {
-                if xor(mload(add(provided, off)), mload(add(canonical, off))) {
+                if xor(calldataload(add(provided, off)), mload(add(canonical, off))) {
                     mismatch := 1
                     break
                 }
@@ -304,17 +303,21 @@ library AVADecisionWitnessValidation {
     function requireExecutionRequest(
         address requestAllocation,
         address requestSupport,
+        uint256 requestId,
         IAVADecisionPolicy.Request memory request,
         address creator,
         bytes32 parametersHash,
         uint256 executionId,
-        IAVARequestPolicy.Witness[] memory selected
+        IAVARequestPolicy.Witness[] calldata selected
     ) external view {
         AVARequestAllocation execution = AVARequestAllocation(requestAllocation);
+        if (selected.length == 0 || execution.decisionRequestIdByExecution(executionId) != requestId) {
+            revert AVACoreTypes.InvalidState(executionId);
+        }
         AVARequestAllocation.RequestRecord memory actual = execution.getRequest(executionId);
         if (
-            selected.length == 0 || actual.creator != creator || actual.allocator != address(0) || actual.cancelled
-                || actual.consumed || !execution.scopedSupportByRequest(executionId) || actual.appId != request.appId
+            actual.creator != creator || actual.allocator != address(0) || actual.cancelled || actual.consumed
+                || !execution.scopedSupportByRequest(executionId) || actual.appId != request.appId
                 || actual.workflowKey != request.workflowKey || actual.packageId != request.packageId
                 || actual.input.executor != request.executor || actual.input.responseClass != request.responseClass
                 || actual.input.parametersHash != parametersHash || actual.input.burdenHash != request.burdenHash
@@ -327,7 +330,7 @@ library AVADecisionWitnessValidation {
         bool primaryFound;
         for (uint256 i; i < len;) {
             IAVARequestPolicy.WitnessInput memory a = actualWitness[i];
-            IAVARequestPolicy.Witness memory s = selected[i];
+            IAVARequestPolicy.Witness calldata s = selected[i];
             if (
                 a.recognisedStateId != s.recognisedStateId || a.transitionId != s.transitionId
                     || a.scope.claimHash != s.scope.claimHash || a.scope.useHash != s.scope.useHash
@@ -367,11 +370,12 @@ library AVADecisionWitnessValidation {
         IAVADecisionPolicy.Option[] memory catalogue =
             _validatedCatalogue(params.policy, params.request, params.maxOptions);
         (IAVARequestPolicy.Witness[] memory eligible, uint256 poolMap) =
-            _resolveEligible(params.refs, params.request, pool, new IAVARequestPolicy.Witness[](0));
+            _resolveEligible(params.refs, params.request, pool, _emptyWitnesses());
         bool valid = params.policy.ruleValid(params.request, uint64(block.timestamp));
         uint256 len = catalogue.length;
-        (uint256 hasWitnessMask, uint256 capturedIdxLen, uint256[] memory capturedIndices) =
-            _scanSubstantiveWitnesses(params.policy, params.request, catalogue, eligible, params.selectedKey);
+        (uint256 hasWitnessMask, uint256 capturedIdxLen, uint256[] memory capturedIndices,) = _scanSubstantiveWitnesses(
+            ScanArgs(params.policy, params.request, catalogue, eligible, params.selectedKey, bytes32(0), 0, 0)
+        );
         if (capturedIdxLen != 0) {
             (selectedWitness, selectedPoolMask) = _materializeWitnessWithMask(capturedIndices, eligible, poolMap);
         }
@@ -382,13 +386,13 @@ library AVADecisionWitnessValidation {
             substantiveBaseOpen =
                 execution.withdrawalResolutionIdByRequest(execId) != 0 && !execution.getRequest(execId).consumed;
         }
-        admissible = new IAVADecisionPolicy.Option[](len);
+        bytes32 targetKey = params.selectedKey;
+        admissible = new IAVADecisionPolicy.Option[](targetKey != bytes32(0) ? 1 : len);
         uint256 count;
         // 0 = unchecked, 1 = denied, 2 = granted
         uint256 allocationAuthority;
         IAVARequestPolicy.Witness[] memory chosenWitness;
         uint16 chosenPoolMask;
-        bytes32 targetKey = params.selectedKey;
         for (uint256 i; i < len;) {
             IAVADecisionPolicy.Option memory option = catalogue[i];
             if (targetKey != bytes32(0) && option.key != targetKey) {
@@ -459,21 +463,9 @@ library AVADecisionWitnessValidation {
             return option.kind != IAVADecisionPolicy.Kind.Resume || paused;
         }
         if (!substantiveBaseOpen) return false;
-        bytes32 meaning;
-        bytes32 appId = req.appId;
-        address executor = req.executor;
-        bytes32 responseClass = req.responseClass;
-        bytes32 parametersHash = option.parametersHash;
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, chainid())
-            mstore(add(ptr, 0x20), requestAllocation)
-            mstore(add(ptr, 0x40), appId)
-            mstore(add(ptr, 0x60), executor)
-            mstore(add(ptr, 0x80), responseClass)
-            mstore(add(ptr, 0xa0), parametersHash)
-            meaning := keccak256(ptr, 0xc0)
-        }
+        bytes32 meaning = AVAExtensionHelpers.meaningKey(
+            requestAllocation, req.appId, req.executor, req.responseClass, option.parametersHash
+        );
         return AVARequestAllocation(requestAllocation).consumedRequestIdByMeaning(meaning) == 0;
     }
 
@@ -542,31 +534,10 @@ library AVADecisionWitnessValidation {
         IAVADecisionPolicy.Option[] memory catalogue = _validatedCatalogue(policy, request, maxOptions);
         if (!policy.ruleValid(request, uint64(block.timestamp))) revert AVACoreTypes.InvalidState(requestId);
         (IAVARequestPolicy.Witness[] memory eligible,) =
-            _resolveEligible(refs, request, pool, new IAVARequestPolicy.Witness[](0));
-        uint256 len = catalogue.length;
-        uint256 first = _firstSubstantive(catalogue);
-        if (first == len) revert AVACoreTypes.InvalidState(requestId);
-        bytes memory callData = _encodeWitnessForCall(request, catalogue[first], eligible);
-        uint256 eligibleLen = eligible.length;
-        bool found;
-        for (uint256 i = first; i < len;) {
-            IAVADecisionPolicy.Option memory option = catalogue[i];
-            if (option.kind == IAVADecisionPolicy.Kind.Substantive) {
-                if (i != first) _patchWitnessForOption(callData, option);
-                bool candidate = !found && option.parametersHash == parametersHash;
-                (uint256 idxLen, uint256[] memory indices) =
-                    _callWitnessFor(address(policy), callData, request.packageId, eligibleLen, candidate);
-                if (
-                    candidate && idxLen != 0 && idxLen == witnessLen
-                        && _hashIndexedWitness(indices, eligible) == expectedWitnessHash
-                ) {
-                    found = true;
-                }
-            }
-            unchecked {
-                ++i;
-            }
-        }
+            _resolveEligible(refs, request, pool, _emptyWitnesses());
+        (,,, bool found) = _scanSubstantiveWitnesses(
+            ScanArgs(policy, request, catalogue, eligible, parametersHash, expectedWitnessHash, witnessLen, 2)
+        );
         if (!found) revert AVACoreTypes.InvalidState(requestId);
     }
 
@@ -586,37 +557,18 @@ library AVADecisionWitnessValidation {
 
     function validateSelectedDecision(
         ValidateSelectedParams memory params,
-        IAVARequestPolicy.RequestContext memory executionContext,
+        IAVARequestPolicy.RequestContext calldata executionContext,
         PackedPool storage pool,
-        IAVARequestPolicy.Witness[] memory preverifiedWitnesses
+        IAVARequestPolicy.Witness[] calldata preverifiedWitnesses
     ) external view {
         uint256 executionRequestId = executionContext.requestId;
         IAVADecisionPolicy.Option[] memory catalogue =
             _validatedCatalogue(params.policy, params.request, params.maxOptions);
-        bool optionFound;
         IAVADecisionPolicy.Option memory selectedOption = params.selectedOption;
-        uint256 len = catalogue.length;
-        for (uint256 i; i < len;) {
-            IAVADecisionPolicy.Option memory c = catalogue[i];
-            bool same;
-            assembly ("memory-safe") {
-                same := 1
-                for { let off := 0 } lt(off, 0xc0) { off := add(off, 0x20) } {
-                    if xor(mload(add(c, off)), mload(add(selectedOption, off))) {
-                        same := 0
-                        break
-                    }
-                }
-            }
-            if (same) {
-                optionFound = true;
-                break;
-            }
-            unchecked {
-                ++i;
-            }
-        }
-        if (!optionFound || !params.policy.ruleValid(params.request, uint64(block.timestamp))) {
+        if (
+            !_catalogueContainsOption(catalogue, selectedOption)
+                || !params.policy.ruleValid(params.request, uint64(block.timestamp))
+        ) {
             revert AVACoreTypes.InvalidState(executionRequestId);
         }
         if (!params.supportPreverified) {
@@ -648,11 +600,39 @@ library AVADecisionWitnessValidation {
         }
         (IAVARequestPolicy.Witness[] memory eligible,) =
             _resolveEligible(params.refs, params.request, pool, preverifiedWitnesses);
-        (, uint256 selectedIdxLen, uint256[] memory selectedIndices) =
-            _scanSubstantiveWitnesses(params.policy, params.request, catalogue, eligible, selectedOption.key);
-        if (selectedIdxLen == 0 || _hashIndexedWitness(selectedIndices, eligible) != params.expectedWitnessHash) {
+        (,,, bool matched) = _scanSubstantiveWitnesses(
+            ScanArgs(
+                params.policy, params.request, catalogue, eligible, selectedOption.key, params.expectedWitnessHash, 0, 1
+            )
+        );
+        if (!matched) {
             revert AVACoreTypes.InvalidState(executionRequestId);
         }
+    }
+
+    function _catalogueContainsOption(
+        IAVADecisionPolicy.Option[] memory catalogue,
+        IAVADecisionPolicy.Option memory selectedOption
+    ) private pure returns (bool) {
+        uint256 len = catalogue.length;
+        for (uint256 i; i < len;) {
+            IAVADecisionPolicy.Option memory c = catalogue[i];
+            bool same;
+            assembly ("memory-safe") {
+                same := 1
+                for { let off := 0 } lt(off, 0xc0) { off := add(off, 0x20) } {
+                    if xor(mload(add(c, off)), mload(add(selectedOption, off))) {
+                        same := 0
+                        break
+                    }
+                }
+            }
+            if (same) return true;
+            unchecked {
+                ++i;
+            }
+        }
+        return false;
     }
 
     function _firstSubstantive(IAVADecisionPolicy.Option[] memory catalogue) private pure returns (uint256 i) {
@@ -673,31 +653,52 @@ library AVADecisionWitnessValidation {
         return abi.encodeCall(IAVADecisionPolicy.witnessFor, (request, option, eligible));
     }
 
-    function _scanSubstantiveWitnesses(
-        IAVADecisionPolicy policy,
-        IAVADecisionPolicy.Request memory request,
-        IAVADecisionPolicy.Option[] memory catalogue,
-        IAVARequestPolicy.Witness[] memory eligible,
-        bytes32 captureKey
-    ) private view returns (uint256 hasWitnessMask, uint256 capturedIdxLen, uint256[] memory capturedIndices) {
+    struct ScanArgs {
+        IAVADecisionPolicy policy;
+        IAVADecisionPolicy.Request request;
+        IAVADecisionPolicy.Option[] catalogue;
+        IAVARequestPolicy.Witness[] eligible;
+        bytes32 targetValue;
+        bytes32 expectedWitnessHash;
+        uint256 expectedWitnessLen;
+        // 0 = evaluate (mask + optional key capture), 1 = match key + witnessHash, 2 = match paramsHash + witnessLen + witnessHash
+        uint8 mode;
+    }
+
+    function _scanSubstantiveWitnesses(ScanArgs memory args)
+        private
+        view
+        returns (uint256 hasWitnessMask, uint256 capturedIdxLen, uint256[] memory capturedIndices, bool matchedSupport)
+    {
+        IAVADecisionPolicy.Option[] memory catalogue = args.catalogue;
         uint256 len = catalogue.length;
-        if (len > 256) revert AVACoreTypes.InvalidState(request.packageId);
+        uint8 mode = args.mode;
+        if (mode != 2 && len > 256) revert AVACoreTypes.InvalidState(args.request.packageId);
         uint256 first = _firstSubstantive(catalogue);
-        if (first == len) return (0, 0, capturedIndices);
-        bytes memory callData = _encodeWitnessForCall(request, catalogue[first], eligible);
-        uint256 eligibleLen = eligible.length;
+        if (first == len) return (0, 0, capturedIndices, false);
+        bytes memory callData = _encodeWitnessForCall(args.request, catalogue[first], args.eligible);
+        uint256 eligibleLen = args.eligible.length;
         for (uint256 i = first; i < len;) {
             IAVADecisionPolicy.Option memory option = catalogue[i];
             if (option.kind == IAVADecisionPolicy.Kind.Substantive) {
                 if (i != first) _patchWitnessForOption(callData, option);
-                bool capture = option.key == captureKey;
+                bool capture = mode == 2
+                    ? (!matchedSupport && option.parametersHash == args.targetValue)
+                    : (option.key == args.targetValue);
                 (uint256 idxLen, uint256[] memory indices) =
-                    _callWitnessFor(address(policy), callData, request.packageId, eligibleLen, capture);
+                    _callWitnessFor(address(args.policy), callData, args.request.packageId, eligibleLen, capture);
                 if (idxLen != 0) {
-                    hasWitnessMask |= uint256(1) << i;
-                    if (capture) {
-                        capturedIdxLen = idxLen;
-                        capturedIndices = indices;
+                    if (mode == 0) {
+                        hasWitnessMask |= uint256(1) << i;
+                        if (capture) {
+                            capturedIdxLen = idxLen;
+                            capturedIndices = indices;
+                        }
+                    } else if (
+                        capture && (mode == 1 || idxLen == args.expectedWitnessLen)
+                            && _hashIndexedWitness(indices, args.eligible) == args.expectedWitnessHash
+                    ) {
+                        matchedSupport = true;
                     }
                 }
             }
@@ -769,7 +770,6 @@ library AVADecisionWitnessValidation {
             uint256 idx = indices[i];
             selected[i] = eligible[idx];
             uint256 poolIdx = (poolMap >> (idx << 3)) & 0xff;
-            if (poolIdx >= 16) revert AVACoreTypes.InvalidState(poolIdx);
             mask |= uint16(1 << poolIdx);
             unchecked {
                 ++i;
@@ -807,10 +807,19 @@ library AVADecisionWitnessValidation {
         IAVADecisionPolicy.Request memory request,
         PackedPool storage input
     ) external view returns (IAVARequestPolicy.Witness[] memory result) {
-        (result,) = _resolveEligible(refs, request, input, new IAVARequestPolicy.Witness[](0));
+        (result,) = _resolveEligible(refs, request, input, _emptyWitnesses());
     }
 
-    function _matchesPreverified(IAVARequestPolicy.Witness memory pw, IAVARequestPolicy.WitnessInput memory item)
+    function _emptyWitnesses() private pure returns (IAVARequestPolicy.Witness[] calldata empty) {
+        assembly ("memory-safe") {
+            // Dispatched library calls always have >= 4 bytes of calldata, so length is always 0
+            // while remaining runtime-opaque to avoid Yul duplicating _resolveEligible.
+            empty.offset := calldatasize()
+            empty.length := iszero(calldatasize())
+        }
+    }
+
+    function _matchesPreverified(IAVARequestPolicy.Witness calldata pw, IAVARequestPolicy.WitnessInput memory item)
         private
         pure
         returns (bool)
@@ -824,7 +833,7 @@ library AVADecisionWitnessValidation {
         RegistryRefs memory refs,
         IAVADecisionPolicy.Request memory request,
         PackedPool storage input,
-        IAVARequestPolicy.Witness[] memory preverified
+        IAVARequestPolicy.Witness[] calldata preverified
     ) private view returns (IAVARequestPolicy.Witness[] memory result, uint256 poolMap) {
         uint256 len = input.entries.length;
         if (len == 0) return (new IAVARequestPolicy.Witness[](0), 0);
@@ -832,18 +841,15 @@ library AVADecisionWitnessValidation {
         IAVARequestPolicy.Witness[] memory candidates = new IAVARequestPolicy.Witness[](len);
         bool[] memory isPreverified;
         if (preLen != 0) isPreverified = new bool[](len);
-        uint256[] memory cachedPkgIds;
-        address[] memory cachedEvPolicies;
+        PoolResolveCache memory cache;
         address[] memory memberEvPolicies;
-        AVAEvidenceRegistry.EvidenceReference[] memory memberEvidences;
+        bytes32[] memory memberEvTypeHashes;
+        uint256[] memory memberEvDisclosureIds;
         uint256[] memory unverifiedObjectIds;
         bool[] memory baseEligible;
-        uint256 contextCount;
         uint256 preCursor;
         uint256 unverifiedCount;
         uint256 depCheckCount;
-        bytes32 cachedSubjectId;
-        AVAIdentityRegistry.SubjectContext memory cachedSubject;
         bytes32 defaultClaim = request.requestHash;
         bytes32 defaultUse = request.responseClass;
         bytes32 defaultBurden = request.burdenHash;
@@ -867,34 +873,17 @@ library AVADecisionWitnessValidation {
                 }
             }
             if (unverifiedCount == 0) {
-                cachedPkgIds = new uint256[](len + 1);
-                cachedEvPolicies = new address[](len + 1);
+                cache = _initPoolCache(len, request.packageId, refs.requestEvPolicy);
                 memberEvPolicies = new address[](len);
-                memberEvidences = new AVAEvidenceRegistry.EvidenceReference[](len);
+                memberEvTypeHashes = new bytes32[](len);
+                memberEvDisclosureIds = new uint256[](len);
                 unverifiedObjectIds = new uint256[](len);
                 baseEligible = new bool[](len);
-                if (refs.requestEvPolicy != address(0)) {
-                    cachedPkgIds[0] = request.packageId;
-                    cachedEvPolicies[0] = refs.requestEvPolicy;
-                    contextCount = 1;
-                }
             }
-            AVAGovernanceKernel.RecognisedStateReference memory state =
-                refs.kernel.getRecognisedStateReference(item.recognisedStateId);
-            address evPolicy;
-            (evPolicy, contextCount) = _lookupCachedEvidencePolicy(
-                refs.rulePackages, state, request, cachedPkgIds, cachedEvPolicies, contextCount
-            );
-            if (state.subjectId != cachedSubjectId) {
-                cachedSubject = refs.identityRegistry.getSubjectContext(state.subjectId);
-                cachedSubjectId = state.subjectId;
-            }
-            memberEvPolicies[i] = evPolicy;
-            (candidates[i], baseEligible[i], memberEvidences[i]) = _resolveBase(
-                refs.kernel, refs.identityRegistry, refs.evidenceRegistry, request, item, state, cachedSubject
-            );
+            (candidates[i], baseEligible[i], memberEvTypeHashes[i], memberEvDisclosureIds[i], memberEvPolicies[i]) =
+                _resolvePoolMember(refs, request, item, cache);
             if (baseEligible[i]) {
-                unverifiedObjectIds[depCheckCount] = state.governedObjectId;
+                unverifiedObjectIds[depCheckCount] = candidates[i].governedObjectId;
                 unchecked {
                     ++depCheckCount;
                 }
@@ -917,15 +906,14 @@ library AVADecisionWitnessValidation {
             }
             depsCurrent = refs.dependencies.dependenciesCurrentBatchForVerifiedApp(unverifiedObjectIds, request.appId);
         }
-        result = new IAVARequestPolicy.Witness[](len);
+        result = candidates;
         bytes memory evCallBuf;
         uint256 count;
         uint256 uIdx;
         for (uint256 i; i < len;) {
             if (preLen != 0 && isPreverified[i]) {
-                if (i >= 16) revert AVACoreTypes.InvalidState(i);
                 poolMap |= i << (count << 3);
-                result[count] = candidates[i];
+                if (count != i) result[count] = candidates[i];
                 unchecked {
                     ++count;
                     ++i;
@@ -938,11 +926,20 @@ library AVADecisionWitnessValidation {
                     ++uIdx;
                 }
                 if (depOk) {
-                    if (evCallBuf.length == 0) evCallBuf = _initEvidenceUseCallBuf();
-                    if (_isEvidencePolicyAvailable(memberEvPolicies[i], evCallBuf, memberEvidences[i])) {
-                        if (i >= 16) revert AVACoreTypes.InvalidState(i);
+                    if (evCallBuf.length == 0) evCallBuf = AVAEvidenceUseHelper.initEvidenceUseCallBuf();
+                    IAVARequestPolicy.Witness memory cand = candidates[i];
+                    if (
+                        _isWitnessEvidenceAvailable(
+                            memberEvPolicies[i],
+                            evCallBuf,
+                            request,
+                            cand,
+                            memberEvTypeHashes[i],
+                            memberEvDisclosureIds[i]
+                        )
+                    ) {
                         poolMap |= i << (count << 3);
-                        result[count] = candidates[i];
+                        if (count != i) result[count] = cand;
                         unchecked {
                             ++count;
                         }
@@ -956,6 +953,70 @@ library AVADecisionWitnessValidation {
         assembly ("memory-safe") {
             mstore(result, count)
         }
+    }
+
+    function _isWitnessEvidenceAvailable(
+        address evPolicy,
+        bytes memory evCallBuf,
+        IAVADecisionPolicy.Request memory request,
+        IAVARequestPolicy.Witness memory witness,
+        bytes32 evTypeHash,
+        uint256 evDisclosureId
+    ) private view returns (bool) {
+        return AVAEvidenceUseHelper.isEvidencePolicyAvailable(
+            evPolicy,
+            evCallBuf,
+            request.appId,
+            request.workflowKey,
+            witness.packageId,
+            witness.subjectId,
+            witness.evidenceReceiptId,
+            evTypeHash,
+            evDisclosureId
+        );
+    }
+
+    function _initPoolCache(uint256 len, uint256 requestPackageId, address requestEvPolicy)
+        private
+        pure
+        returns (PoolResolveCache memory cache)
+    {
+        cache.cachedPkgIds = new uint256[](len + 1);
+        cache.cachedEvPolicies = new address[](len + 1);
+        if (requestEvPolicy != address(0)) {
+            cache.cachedPkgIds[0] = requestPackageId;
+            cache.cachedEvPolicies[0] = requestEvPolicy;
+            cache.contextCount = 1;
+        }
+    }
+
+    function _resolvePoolMember(
+        RegistryRefs memory refs,
+        IAVADecisionPolicy.Request memory request,
+        IAVARequestPolicy.WitnessInput memory item,
+        PoolResolveCache memory cache
+    )
+        private
+        view
+        returns (
+            IAVARequestPolicy.Witness memory witness,
+            bool eligible,
+            bytes32 evTypeHash,
+            uint256 evDisclosureId,
+            address evPolicy
+        )
+    {
+        AVAGovernanceKernel.RecognisedStateReference memory state =
+            refs.kernel.getRecognisedStateReference(item.recognisedStateId);
+        (evPolicy, cache.contextCount) = _lookupCachedEvidencePolicy(
+            refs.rulePackages, state, request, cache.cachedPkgIds, cache.cachedEvPolicies, cache.contextCount
+        );
+        if (state.subjectId != cache.cachedSubjectId) {
+            cache.cachedSubject = refs.identityRegistry.getSubjectContext(state.subjectId);
+            cache.cachedSubjectId = state.subjectId;
+        }
+        (witness, eligible, evTypeHash, evDisclosureId) =
+            _resolveBase(refs.kernel, refs.evidenceRegistry, request, item, state, cache.cachedSubject);
     }
 
     function _lookupCachedEvidencePolicy(
@@ -999,85 +1060,8 @@ library AVADecisionWitnessValidation {
         }
     }
 
-    function _initEvidenceUseCallBuf() private pure returns (bytes memory callBuf) {
-        callBuf = new bytes(0x1e4);
-        bytes4 sel = IAVAEvidencePolicyModule.validateEvidenceUse.selector;
-        bytes32 actionKey = ACTION_REQUIRE_USABLE_EVIDENCE;
-        uint256 activeStatus = uint256(AVACoreTypes.EvidenceStatus.Active);
-        assembly ("memory-safe") {
-            let data := add(callBuf, 0x20)
-            mstore(data, sel)
-            mstore(add(data, 0x64), actionKey)
-            mstore(add(data, 0x184), activeStatus)
-        }
-    }
-
-    function _isEvidencePolicyAvailable(
-        address policy,
-        bytes memory callBuf,
-        AVAEvidenceRegistry.EvidenceReference memory evidence
-    ) private view returns (bool available) {
-        bytes4 unavailSel = AVACoreTypes.EvidenceUnavailable.selector;
-        bytes32 appId = evidence.appId;
-        bytes32 workflowKey = evidence.workflowKey;
-        uint256 packageId = evidence.packageId;
-        bytes32 subjectId = evidence.subjectId;
-        uint256 evidenceId = evidence.id;
-        bytes32 evidenceTypeHash = evidence.evidenceTypeHash;
-        uint256 disclosurePolicyId = evidence.disclosurePolicyId;
-        assembly ("memory-safe") {
-            if iszero(extcodesize(policy)) { revert(0, 0) }
-            let data := add(callBuf, 0x20)
-            mstore(add(data, 0x04), appId)
-            mstore(add(data, 0x24), workflowKey)
-            mstore(add(data, 0x44), packageId)
-            mstore(add(data, 0x104), subjectId)
-            mstore(add(data, 0x124), evidenceId)
-            mstore(add(data, 0x144), evidenceTypeHash)
-            mstore(add(data, 0x164), disclosurePolicyId)
-            let ok := staticcall(gas(), policy, data, 0x1e4, 0, 0)
-            if ok {
-                available := 1
-            }
-            if iszero(ok) {
-                let rsize := returndatasize()
-                let matched := 0
-                if eq(rsize, 0x24) {
-                    returndatacopy(0x00, 0, 0x24)
-                    if and(
-                        eq(and(mload(0x00), shl(224, 0xffffffff)), unavailSel),
-                        eq(mload(0x04), evidenceId)
-                    ) {
-                        matched := 1
-                    }
-                }
-                if iszero(matched) {
-                    let ptr := mload(0x40)
-                    returndatacopy(ptr, 0, rsize)
-                    revert(ptr, rsize)
-                }
-            }
-        }
-    }
-
-    function _scopeHash(IAVARequestPolicy.RecognitionScope memory scope) private pure returns (bytes32 h) {
-        bytes32 domain = RECOGNITION_SCOPE_DOMAIN;
-        bytes32 claimHash = scope.claimHash;
-        bytes32 useHash = scope.useHash;
-        bytes32 burdenHash = scope.burdenHash;
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, domain)
-            mstore(add(ptr, 0x20), claimHash)
-            mstore(add(ptr, 0x40), useHash)
-            mstore(add(ptr, 0x60), burdenHash)
-            h := keccak256(ptr, 0x80)
-        }
-    }
-
     function _resolveBase(
         AVAGovernanceKernel kernel,
-        AVAIdentityRegistry identityRegistry,
         AVAEvidenceRegistry evidenceRegistry,
         IAVADecisionPolicy.Request memory request,
         IAVARequestPolicy.WitnessInput memory input,
@@ -1086,11 +1070,7 @@ library AVADecisionWitnessValidation {
     )
         private
         view
-        returns (
-            IAVARequestPolicy.Witness memory witness,
-            bool eligible,
-            AVAEvidenceRegistry.EvidenceReference memory evidence
-        )
+        returns (IAVARequestPolicy.Witness memory witness, bool eligible, bytes32 evTypeHash, uint256 evDisclosureId)
     {
         if (
             state.appId != request.appId || state.workflowKey != request.workflowKey || subject.appId != state.appId
@@ -1099,13 +1079,9 @@ library AVADecisionWitnessValidation {
         ) revert AVACoreTypes.InvalidState(state.id);
         (AVAGovernanceKernel.GovernedObjectReference memory objectRecord,, bytes32 metadataHash) =
             kernel.getGovernedObjectCommitmentReference(state.governedObjectId);
-        evidence = evidenceRegistry.getEvidenceReference(state.evidenceReceiptId);
-        if (
-            objectRecord.appId != state.appId || objectRecord.workflowKey != state.workflowKey
-                || objectRecord.packageId != state.packageId || objectRecord.subjectId != state.subjectId
-                || evidence.appId != state.appId || evidence.workflowKey != state.workflowKey
-                || evidence.packageId != state.packageId || metadataHash != _scopeHash(input.scope)
-        ) revert AVACoreTypes.InvalidState(state.id);
+        if (metadataHash != AVAExtensionHelpers.recognitionScopeHash(input.scope)) {
+            revert AVACoreTypes.InvalidState(state.id);
+        }
         witness = IAVARequestPolicy.Witness(
             state.id,
             input.transitionId,
@@ -1116,12 +1092,19 @@ library AVADecisionWitnessValidation {
             state.evidenceReceiptId,
             input.scope
         );
-        eligible = state.stage == AVACoreTypes.Stage.Verification
+        bool preEligible = state.stage == AVACoreTypes.Stage.Verification
             && (state.status == AVACoreTypes.RecognisedStateStatus.Vested
                 || state.status == AVACoreTypes.RecognisedStateStatus.Restored)
-            && state.lastTransitionId == input.transitionId && subject.active
-            && evidence.status == AVACoreTypes.EvidenceStatus.Active
-            && (evidence.subjectId == state.subjectId
-                || identityRegistry.getSubjectContext(evidence.subjectId).active);
+            && state.lastTransitionId == input.transitionId && subject.active;
+        if (preEligible) {
+            (eligible, evTypeHash, evDisclosureId) = AVAEvidenceUseHelper.fetchActiveEvidenceTypeAndDisclosure(
+                evidenceRegistry,
+                state.evidenceReceiptId,
+                state.appId,
+                state.workflowKey,
+                state.packageId,
+                state.subjectId
+            );
+        }
     }
 }

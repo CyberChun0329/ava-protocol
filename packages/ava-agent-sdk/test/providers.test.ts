@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { jevChoices, openAIChoices, openAIDecisions } from '../src/providers.js';
+import { jevChoices, openAIChoices, openAIDecisions, openAIResponsesChoices } from '../src/providers.js';
 import type { ChoiceQuestion } from '../src/types.js';
 import { AvaAgentError, type AgentErrorCode } from '../src/errors.js';
 
@@ -99,7 +99,7 @@ test('Jev sends literal criteria for all choices and preserves valid optional me
   assert.equal(provider.id, 'jev');
   assert.equal(provider.model, 'explicit-jev-model');
   assert.deepEqual(await provider.choose(question, controller.signal), {
-    kind: 'choice', choice: '0x01', confidence: 1,
+    kind: 'choice', choice: '0x01', confidence: 1, probabilities: { '0x01': 1 },
     responseId: 'jev-synthetic', servedModel: 'served-jev-model',
   });
 });
@@ -348,4 +348,103 @@ test('Decisions preset interoperates with the official OpenAI client without a r
   assert.equal(answer.kind, 'choice');
   if (answer.kind === 'choice') assert.equal(answer.choice, '0x01');
   assert.equal(calls, 1);
+});
+
+test('choiceAnswer preserves valid array and record probabilities and rejects malformed shapes', async () => {
+  const openAIValid = openAIChoices({
+    model: 'explicit-model',
+    create: async () => ({
+      answers: [{
+        type: 'choice',
+        name: 'ava_option',
+        choice: '0x01',
+        confidence: 0.85,
+        probabilities: [{ value: '0x01', probability: 0.85 }, { value: '0x02', probability: 0.15 }],
+      }],
+    }),
+  });
+  assert.deepEqual(await openAIValid.choose(question), {
+    kind: 'choice',
+    choice: '0x01',
+    confidence: 0.85,
+    probabilities: { '0x01': 0.85, '0x02': 0.15 },
+  });
+
+  const sparse: unknown[] = [{ value: '0x01', probability: 0.8 }];
+  sparse.length = 2;
+  for (const badProbs of [
+    null,
+    [],
+    {},
+    sparse,
+    [{ value: '0x03', probability: 1 }],
+    [{ value: '0x01', probability: 0.5 }, { value: '0x01', probability: 0.5 }],
+    [{ value: '0x01', probability: 1.5 }],
+    { '0x03': 1 },
+    { '0x01': -0.1 },
+  ]) {
+    const provider = openAIChoices({
+      model: 'explicit-model',
+      create: async () => ({
+        answers: [{ type: 'choice', name: 'ava_option', choice: '0x01', confidence: 0.8, probabilities: badProbs }],
+      }),
+    });
+    await assert.rejects(provider.choose(question), { code: 'invalid_response' });
+  }
+});
+
+test('openAIDecisions omits options object when signal is undefined', async () => {
+  const seenOptions: unknown[] = [];
+  const provider = openAIDecisions({
+    client: {
+      decisions: {
+        async create(_request, options) {
+          seenOptions.push(options);
+          return { answers: [{ type: 'choice', name: 'ava_option', choice: '0x01', confidence: 0.9 }] };
+        },
+      },
+    },
+  });
+  await provider.choose(question);
+  const controller = new AbortController();
+  await provider.choose(question, controller.signal);
+  assert.equal(seenOptions[0], undefined);
+  assert.deepEqual(seenOptions[1], { signal: controller.signal });
+});
+
+test('openAIResponsesChoices joins multiple output_text parts and still checks later refusal parts', async () => {
+  const joined = openAIResponsesChoices({
+    model: 'explicit-responses-model',
+    create: async () => ({
+      status: 'completed',
+      output: [{
+        content: [
+          { type: 'output_text', text: '{"choice":"0x01",' },
+          { type: 'output_text', text: '"confidence":0.75}' },
+        ],
+      }],
+    }),
+  });
+  assert.deepEqual(await joined.choose(question), {
+    kind: 'choice',
+    choice: '0x01',
+    confidence: 0.75,
+  });
+
+  const refusedAfterText = openAIResponsesChoices({
+    model: 'explicit-responses-model',
+    create: async () => ({
+      status: 'completed',
+      output: [{
+        content: [
+          { type: 'output_text', text: '{"choice":"0x01","confidence":0.75}' },
+          { type: 'refusal' },
+        ],
+      }],
+    }),
+  });
+  assert.deepEqual(await refusedAfterText.choose(question), {
+    kind: 'abstain',
+    reason: 'provider_refusal',
+  });
 });

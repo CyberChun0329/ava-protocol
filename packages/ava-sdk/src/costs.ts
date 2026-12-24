@@ -1,6 +1,7 @@
 import { decodeFunctionResult, encodeFunctionData, keccak256, parseAbi, parseTransaction,
   type Hex, type PublicClient } from 'viem';
 import { readPair } from './helper-scope.js';
+import { isBytes32Hex } from './validation.js';
 
 // Base's documented EIP-7825 per-transaction limit, not its block gas limit.
 export const BASE_TRANSACTION_GAS_CAP = 16_777_216n;
@@ -17,7 +18,10 @@ export async function transactionSample(client: Pick<PublicClient, 'getRawTransa
   const [rawTransaction, receipt, chainId] = await Promise.all([
     client.getRawTransaction({ hash }), client.getTransactionReceipt({ hash }), client.getChainId(),
   ]);
-  if (keccak256(rawTransaction) !== hash || receipt.transactionHash !== hash) throw new Error('Transaction identity mismatch');
+  const expectedHash = hash.toLowerCase();
+  if (keccak256(rawTransaction).toLowerCase() !== expectedHash || receipt.transactionHash.toLowerCase() !== expectedHash) {
+    throw new Error('Transaction identity mismatch');
+  }
   const tx = parseTransaction(rawTransaction);
   if (tx.chainId !== chainId || tx.gas === undefined || receipt.gasUsed > tx.gas) throw new Error('Transaction envelope/receipt mismatch');
   return { step, hash, status: receipt.status, chainId, blockHash: receipt.blockHash, blockNumber: receipt.blockNumber,
@@ -44,7 +48,10 @@ export async function baseCostQuote<T extends FeeInput>(client: Pick<PublicClien
   if (chainIdRes.value !== 8453) throw new Error('Base mainnet read-only quote requires chain 8453');
   if (blockRes.status === 'rejected') throw blockRes.reason;
   const block = blockRes.value;
-  if (!block.hash || block.number === null || block.baseFeePerGas === null) throw new Error('Incomplete Base fee snapshot');
+  if (!isBytes32Hex(block?.hash) || typeof block.number !== 'bigint' || block.number < 0n
+    || typeof block.baseFeePerGas !== 'bigint' || block.baseFeePerGas < 0n) {
+    throw new Error('Incomplete Base fee snapshot');
+  }
   const baseFee = block.baseFeePerGas;
   const read = async (functionName: 'getL1Fee' | 'getOperatorFee', value: Hex | bigint): Promise<bigint> => {
     const data = functionName === 'getL1Fee'

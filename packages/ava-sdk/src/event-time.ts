@@ -2,7 +2,7 @@ import { zeroHash, type Hex, type PublicClient } from 'viem';
 import { AvaReadError } from './read-errors.js';
 import { CanonicalSnapshotChanged, withCanonicalSnapshot } from './read-point.js';
 import type { CanonicalEventReceipt } from './receipts.js';
-import { isBytes32Hex as hash } from './validation.js';
+import { isBytes32Hex as hash, MAX_UINT256 } from './validation.js';
 
 const UNKNOWN = 0 as const;
 const BEFORE = 1 as const;
@@ -32,7 +32,6 @@ export interface RecordedCut {
   readonly stream: Hex;
 }
 
-const MAX_UINT256 = (1n << 256n) - 1n;
 const uint = (value: unknown): value is bigint => typeof value === 'bigint' && value >= 0n && value <= MAX_UINT256;
 
 function sameDomain(first: Hex | undefined, second: Hex | undefined): boolean {

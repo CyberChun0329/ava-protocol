@@ -290,7 +290,7 @@ contract HierarchicalDelegationHandler is RequestInvariantHandler {
             requestVm.prank(m.delegate);
             (bool ok,) = address(principalAccount).call(
                 abi.encodeCall(
-                    AVAHierarchicalDelegatedAccount.executeDelegated, (targetId, address(evidenceRegistry), callData)
+                    principalAccount.executeDelegated, (targetId, address(evidenceRegistry), callData)
                 )
             );
             if (ok) invalidSuccess = true;
@@ -369,7 +369,7 @@ contract HierarchicalDelegationHandler is RequestInvariantHandler {
         requestVm.prank(RELAYER);
         (bool ok,) = address(principalAccount).call(
             abi.encodeCall(
-                AVAHierarchicalDelegatedAccount.executeDelegatedWithSignature,
+                principalAccount.executeDelegatedWithSignature,
                 (u.mandateId, address(evidenceRegistry), u.callData, dl, u.nonce, sig)
             )
         );

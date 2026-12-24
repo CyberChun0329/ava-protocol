@@ -3,10 +3,12 @@ import {
   BYTES32_HEX,
   NON_NEGATIVE_INT_RE,
   VALID_ABSTENTION_REASONS,
+  VALID_PROVIDER_ABSTENTION_REASONS,
   assertValidMemberTraces,
   assertValidOptionalMeta,
   assertValidTierTraces,
   assertValidUsage,
+  computeTopMargin,
   defineOwn,
   hasOnlyKeys,
   invalidAdvice,
@@ -17,6 +19,7 @@ import {
   isValidConfidence,
   keySet,
   normalizeCommittedDecisionInput,
+  validateChoiceProbabilities,
   validateProbabilityMap,
   validateSystemInstructions,
 } from './decisions-common.js';
@@ -30,6 +33,8 @@ import type {
   DecisionInput,
   DecisionInputTextPart,
   DecisionSnapshot,
+  DecisionUsage,
+  ProviderAbstentionReason,
 } from './types.js';
 
 const ADVICE_TOP_KEYS = /*#__PURE__*/ keySet('status snapshot receipt reasonHash usage');
@@ -43,64 +48,124 @@ const RECEIPT_KEYS = /*#__PURE__*/ keySet(
   'version provider model configurationId snapshotHash contextHash blockHash blockNumber salt inputCommitment minimumConfidence minimumMargin status choice confidence probabilities responseId servedModel abstentionReason tiers members parentReceiptHash',
 );
 const UTF8 = /*#__PURE__*/ new TextEncoder();
-const bigintReplacer = (_: string, item: unknown) => (typeof item === 'bigint' ? item.toString() : item);
+const bigintReplacer = (_: string, item: unknown) => {
+  if (typeof item === 'bigint') return item.toString();
+  if (typeof item === 'number' && !Number.isFinite(item)) {
+    invalidAdvice('Non-finite number is not allowed in advice JSON');
+  }
+  return item;
+};
+
+function isOmittedJsonValue(value: unknown): boolean {
+  return value === undefined || typeof value === 'function' || typeof value === 'symbol';
+}
+
+function unwrapToJson(value: unknown, key: string): unknown {
+  let current = value;
+  if (current !== null && typeof current === 'object' && typeof (current as { toJSON?: unknown }).toJSON === 'function') {
+    current = (current as { toJSON: (k: string) => unknown }).toJSON(key);
+  }
+  if (current instanceof Number || current instanceof String || current instanceof Boolean) {
+    return current.valueOf();
+  }
+  return current;
+}
+
+function canonicalizeUnwrapped(value: unknown, seen: Set<object>): unknown {
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) invalidAdvice('Non-finite number is not allowed in canonical JSON');
+    return value === 0 ? 0 : value;
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) invalidAdvice('Circular reference is not allowed in canonical JSON');
+    seen.add(value);
+    const len = value.length;
+    const out = new Array<unknown>(len);
+    for (let i = 0; i < len; i++) {
+      const unwrapped = unwrapToJson(value[i], String(i));
+      out[i] = isOmittedJsonValue(unwrapped) ? null : canonicalizeUnwrapped(unwrapped, seen);
+    }
+    seen.delete(value);
+    return out;
+  }
+  if (value !== null && typeof value === 'object') {
+    if (seen.has(value)) invalidAdvice('Circular reference is not allowed in canonical JSON');
+    seen.add(value);
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = unwrapToJson((value as Record<string, unknown>)[key], key);
+      if (!isOmittedJsonValue(entry)) {
+        const normalized = canonicalizeUnwrapped(entry, seen);
+        if (key === '__proto__') defineOwn(out, key, normalized);
+        else out[key] = normalized;
+      }
+    }
+    seen.delete(value);
+    return out;
+  }
+  return value;
+}
+
+function stringifyUnwrapped(value: unknown, seen: Set<object>): string {
+  if (typeof value === 'bigint') return `"${value}"`;
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    invalidAdvice('Non-finite number is not allowed in canonical JSON');
+  }
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (seen.has(value)) invalidAdvice('Circular reference is not allowed in canonical JSON');
+  seen.add(value);
+  if (Array.isArray(value)) {
+    const len = value.length;
+    if (len === 0) {
+      seen.delete(value);
+      return '[]';
+    }
+    let out = '[';
+    for (let i = 0; i < len; i++) {
+      if (i > 0) out += ',';
+      const item = unwrapToJson(value[i], String(i));
+      out += isOmittedJsonValue(item) ? 'null' : stringifyUnwrapped(item, seen);
+    }
+    seen.delete(value);
+    return `${out}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  const len = keys.length;
+  if (len === 0) {
+    seen.delete(value);
+    return '{}';
+  }
+  if (len > 1) keys.sort();
+  let out = '{';
+  let first = true;
+  for (let i = 0; i < len; i++) {
+    const key = keys[i]!;
+    const entry = unwrapToJson(obj[key], key);
+    if (!isOmittedJsonValue(entry)) {
+      if (!first) out += ',';
+      first = false;
+      out += `${JSON.stringify(key)}:${stringifyUnwrapped(entry, seen)}`;
+    }
+  }
+  seen.delete(value);
+  return `${out}}`;
+}
 
 /**
  * Sort keys recursively and represent bigints as decimal strings.
  * Use `canonicalJsonStringify` for exact v2 commitments because JavaScript objects enumerate integer-index keys numerically.
  */
 export function canonicalJsonValue(value: unknown): unknown {
-  if (typeof value === 'bigint') return value.toString();
-  if (Array.isArray(value)) return value.map(item => (item === undefined ? null : canonicalJsonValue(item)));
-  if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      const entry = (value as Record<string, unknown>)[key];
-      if (entry !== undefined) {
-        const normalized = canonicalJsonValue(entry);
-        if (key === '__proto__') defineOwn(out, key, normalized);
-        else out[key] = normalized;
-      }
-    }
-    return out;
-  }
-  return value;
+  const unwrapped = unwrapToJson(value, '');
+  return isOmittedJsonValue(unwrapped) ? null : canonicalizeUnwrapped(unwrapped, new Set());
 }
 
 /** Single-pass canonical JSON serializer (sorted object keys, bigints as decimal strings). */
 export function canonicalJsonStringify(value: unknown): string {
-  if (typeof value === 'bigint') return `"${value}"`;
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) {
-    const len = value.length;
-    if (len === 0) return '[]';
-    let out = '[';
-    for (let i = 0; i < len; i++) {
-      if (i > 0) out += ',';
-      const item = value[i];
-      out += item === undefined || typeof item === 'function' || typeof item === 'symbol'
-        ? 'null'
-        : canonicalJsonStringify(item);
-    }
-    return `${out}]`;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj);
-  const len = keys.length;
-  if (len === 0) return '{}';
-  if (len > 1) keys.sort();
-  let out = '{';
-  let first = true;
-  for (let i = 0; i < len; i++) {
-    const key = keys[i]!;
-    const entry = obj[key];
-    if (entry !== undefined && typeof entry !== 'function' && typeof entry !== 'symbol') {
-      if (!first) out += ',';
-      first = false;
-      out += `${JSON.stringify(key)}:${canonicalJsonStringify(entry)}`;
-    }
-  }
-  return `${out}}`;
+  const unwrapped = unwrapToJson(value, '');
+  return isOmittedJsonValue(unwrapped) ? 'null' : stringifyUnwrapped(unwrapped, new Set());
 }
 
 export function jsonDigest(value: unknown): Hex {
@@ -136,37 +201,20 @@ function validateAdviceEnvelope(
   advice: DecisionAdvice,
   requireSnapshotHash: boolean,
 ): { snapshot: DecisionSnapshot; receipt: AdviceReceipt; receiptHash: Hex } | null {
-  if (!isPlainObject(advice)
-    || (advice.status !== 'recommended' && advice.status !== 'abstained')
-    || !isPlainObject(advice.receipt) || !isPlainObject(advice.snapshot)) {
+  try {
+    const validated = validateAndNormalizeAdvice(advice, {
+      coerceStrings: false,
+      allowUnavailable: false,
+      requireSnapshotHash,
+    });
+    if (validated.status === 'unavailable') return null;
+    const receiptHash = validated.status === 'recommended'
+      ? validated.reasonHash
+      : adviceReceiptHash(validated.receipt);
+    return { snapshot: validated.snapshot, receipt: validated.receipt, receiptHash };
+  } catch {
     return null;
   }
-  const { snapshot, receipt } = advice;
-  if ((receipt.version !== 'ava.agent-advice.v1' && receipt.version !== 'ava.agent-advice.v2')
-    || receipt.status !== advice.status
-    || !isNonEmptyString(receipt.provider) || !isNonEmptyString(receipt.model) || !isNonEmptyString(receipt.configurationId)
-    || !isBytes32(receipt.salt) || !isBytes32(receipt.inputCommitment)
-    || !isBytes32(receipt.contextHash) || !isBytes32(receipt.blockHash)
-    || typeof receipt.blockNumber !== 'bigint' || receipt.blockNumber < 0n
-    || !isSafeIntInRange(snapshot.chainId, 1)
-    || typeof snapshot.registry !== 'string' || !isAddress(snapshot.registry)
-    || typeof snapshot.requestId !== 'bigint' || snapshot.requestId < 0n
-    || !isBytes32(snapshot.appId) || !isBytes32(snapshot.workflowKey)
-    || snapshot.contextHash !== receipt.contextHash
-    || snapshot.blockHash !== receipt.blockHash
-    || snapshot.blockNumber !== receipt.blockNumber) {
-    return null;
-  }
-  if (requireSnapshotHash || receipt.snapshotHash !== undefined) {
-    if (!isBytes32(receipt.snapshotHash) || receipt.snapshotHash !== adviceSnapshotHash(snapshot, receipt.version)) {
-      return null;
-    }
-  }
-  const receiptHash = adviceReceiptHash(receipt);
-  if (advice.status === 'recommended' && (!isBytes32(advice.reasonHash) || advice.reasonHash !== receiptHash)) {
-    return null;
-  }
-  return { snapshot, receipt, receiptHash };
 }
 
 /** Verify offline that a DecisionAdvice envelope is intact and its receipt's inputCommitment binds the supplied salt and question payload. */
@@ -206,10 +254,18 @@ export function verifyAdviceInputCommitment(
   }
 }
 
-function parseBigIntField(value: unknown): bigint {
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'string' && NON_NEGATIVE_INT_RE.test(value)) return BigInt(value);
-  invalidAdvice('Invalid serialized bigint field in advice');
+const MAX_UINT256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffn;
+
+function validateBigIntField(value: unknown, coerceStrings: boolean): bigint {
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > MAX_UINT256) invalidAdvice('Invalid bigint field in advice');
+    return value;
+  }
+  if (coerceStrings && typeof value === 'string' && value.length <= 78 && NON_NEGATIVE_INT_RE.test(value)) {
+    const parsed = BigInt(value);
+    if (parsed <= MAX_UINT256) return parsed;
+  }
+  invalidAdvice('Invalid bigint field in advice');
 }
 
 function requireExactKeys(raw: unknown, allowed: ReadonlySet<string>, message: string): Record<string, unknown> {
@@ -224,95 +280,192 @@ function requireExactKeys(raw: unknown, allowed: ReadonlySet<string>, message: s
   return raw;
 }
 
-function parseValidatedSnapshot(rawSnap: unknown): DecisionSnapshot {
-  const snapObj = requireExactKeys(rawSnap, SNAPSHOT_KEYS, 'Missing or invalid serialized advice snapshot');
-  if (!Array.isArray(snapObj.options)) invalidAdvice('Missing or invalid serialized advice snapshot');
-  const rawActor = requireExactKeys(snapObj.actor, ACTOR_KEYS, 'Invalid serialized advice actor');
+function validateSnapshot(rawSnap: unknown, coerceStrings: boolean): DecisionSnapshot {
+  const snapObj = requireExactKeys(rawSnap, SNAPSHOT_KEYS, 'Missing or invalid advice snapshot');
+  if (!Array.isArray(snapObj.options)) invalidAdvice('Missing or invalid advice snapshot');
+  const rawActor = requireExactKeys(snapObj.actor, ACTOR_KEYS, 'Invalid advice actor');
   if (typeof rawActor.account !== 'string' || !isAddress(rawActor.account)
     || !isBytes32(rawActor.roleKey) || !isBytes32(rawActor.authorityId)) {
-    invalidAdvice('Invalid serialized advice actor');
+    invalidAdvice('Invalid advice actor');
   }
   if (!isSafeIntInRange(snapObj.chainId, 1)
     || typeof snapObj.registry !== 'string' || !isAddress(snapObj.registry)
     || !isBytes32(snapObj.appId) || !isBytes32(snapObj.workflowKey)
     || !isBytes32(snapObj.blockHash) || !isBytes32(snapObj.contextHash)) {
-    invalidAdvice('Invalid serialized advice snapshot fields');
+    invalidAdvice('Invalid advice snapshot fields');
   }
 
-  // Coerce validated bigint strings in place on the unaliased JSON.parse tree so v1 own-key insertion order is preserved.
+  // Coerce validated bigint strings in place only on the unaliased JSON.parse tree so v1 own-key insertion order is preserved.
   for (let i = 0; i < snapObj.options.length; i++) {
-    const opt = requireExactKeys(snapObj.options[i], OPTION_KEYS, 'Invalid serialized decision option');
+    if (!Object.hasOwn(snapObj.options, i)) invalidAdvice('Invalid decision option');
+    const opt = requireExactKeys(snapObj.options[i], OPTION_KEYS, 'Invalid decision option');
     if (!isBytes32(opt.key)
-      || typeof opt.kind !== 'number' || !Number.isInteger(opt.kind) || opt.kind < 0
+      || !isSafeIntInRange(opt.kind, 0)
       || !isBytes32(opt.actionKey) || !isBytes32(opt.parametersHash) || !isBytes32(opt.conditionsHash)) {
-      invalidAdvice('Invalid serialized decision option');
+      invalidAdvice('Invalid decision option');
     }
-    opt.notBefore = parseBigIntField(opt.notBefore);
+    const notBefore = validateBigIntField(opt.notBefore, coerceStrings);
+    if (coerceStrings) opt.notBefore = notBefore;
   }
-  snapObj.requestId = parseBigIntField(snapObj.requestId);
-  snapObj.packageId = parseBigIntField(snapObj.packageId);
-  snapObj.blockNumber = parseBigIntField(snapObj.blockNumber);
-  snapObj.supportRevision = parseBigIntField(snapObj.supportRevision);
-  snapObj.lastDecisionId = parseBigIntField(snapObj.lastDecisionId);
+  const requestId = validateBigIntField(snapObj.requestId, coerceStrings);
+  const packageId = validateBigIntField(snapObj.packageId, coerceStrings);
+  const blockNumber = validateBigIntField(snapObj.blockNumber, coerceStrings);
+  const supportRevision = validateBigIntField(snapObj.supportRevision, coerceStrings);
+  const lastDecisionId = validateBigIntField(snapObj.lastDecisionId, coerceStrings);
+  if (coerceStrings) {
+    snapObj.requestId = requestId;
+    snapObj.packageId = packageId;
+    snapObj.blockNumber = blockNumber;
+    snapObj.supportRevision = supportRevision;
+    snapObj.lastDecisionId = lastDecisionId;
+  }
   return snapObj as unknown as DecisionSnapshot;
 }
 
-function parseValidatedAdviceReceipt(rawRec: unknown, snapshot: DecisionSnapshot, expectedStatus: 'recommended' | 'abstained'): AdviceReceipt {
+function validateAdviceReceipt(
+  rawRec: unknown,
+  snapshot: DecisionSnapshot,
+  expectedStatus: 'recommended' | 'abstained',
+  coerceStrings: boolean,
+  requireSnapshotHash: boolean,
+): AdviceReceipt {
   if (!isPlainObject(rawRec) || !hasOnlyKeys(rawRec, RECEIPT_KEYS)
     || (rawRec.version !== 'ava.agent-advice.v1' && rawRec.version !== 'ava.agent-advice.v2')
     || rawRec.status !== expectedStatus) {
-    invalidAdvice('Missing or invalid serialized advice receipt');
+    invalidAdvice('Missing or invalid advice receipt');
   }
   if (!isNonEmptyString(rawRec.provider) || !isNonEmptyString(rawRec.model) || !isNonEmptyString(rawRec.configurationId)
     || !isBytes32(rawRec.contextHash) || !isBytes32(rawRec.blockHash)
     || !isBytes32(rawRec.salt) || !isBytes32(rawRec.inputCommitment)) {
-    invalidAdvice('Invalid serialized advice receipt fields');
+    invalidAdvice('Invalid advice receipt fields');
   }
-  const blockNumber = parseBigIntField(rawRec.blockNumber);
+  const blockNumber = validateBigIntField(rawRec.blockNumber, coerceStrings);
+  if (requireSnapshotHash && rawRec.snapshotHash === undefined) {
+    invalidAdvice('Missing advice snapshotHash');
+  }
   if (rawRec.snapshotHash !== undefined && !isBytes32(rawRec.snapshotHash)) {
-    invalidAdvice('Invalid serialized advice snapshotHash');
+    invalidAdvice('Invalid advice snapshotHash');
   }
-  assertValidOptionalMeta(rawRec, 'invalid_advice', 'Invalid serialized advice receipt metadata');
+  assertValidOptionalMeta(rawRec, 'invalid_advice', 'Invalid advice receipt metadata');
   if ((rawRec.minimumConfidence !== undefined && !isValidConfidence(rawRec.minimumConfidence))
     || (rawRec.minimumMargin !== undefined && !isValidConfidence(rawRec.minimumMargin))
     || (rawRec.confidence !== undefined && !isValidConfidence(rawRec.confidence))
     || (rawRec.parentReceiptHash !== undefined && !isNonZeroBytes32(rawRec.parentReceiptHash))) {
-    invalidAdvice('Invalid serialized advice receipt metadata');
+    invalidAdvice('Invalid advice receipt metadata');
   }
-  if (rawRec.choice !== undefined && !isBytes32(rawRec.choice)) {
-    invalidAdvice('Invalid serialized advice choice');
+  const allowedKeys = new Set(snapshot.options.map(opt => opt.key));
+  const hasChoice = rawRec.choice !== undefined;
+  if (hasChoice) {
+    if (!isBytes32(rawRec.choice)) {
+      invalidAdvice('Invalid advice choice');
+    }
+    if (!allowedKeys.has(rawRec.choice)) {
+      invalidAdvice(expectedStatus === 'recommended'
+        ? 'Recommended advice choice is not present in snapshot options'
+        : 'Advice choice is not present in snapshot options');
+    }
   }
+  let probabilities: Readonly<Record<string, number>> | undefined;
   if (rawRec.probabilities !== undefined) {
-    validateProbabilityMap(rawRec.probabilities, 'invalid_advice', 'Invalid serialized advice probabilities', undefined, false);
+    if (typeof rawRec.choice === 'string') {
+      probabilities = validateChoiceProbabilities(
+        rawRec.probabilities,
+        rawRec.choice,
+        'invalid_advice',
+        'Invalid advice probabilities',
+        {
+          allowedKeys,
+          totalOptions: snapshot.options.length,
+          clone: false,
+          contradictoryMessage: 'Contradictory choice and probabilities in advice receipt',
+        },
+      );
+    } else {
+      probabilities = validateProbabilityMap(rawRec.probabilities, 'invalid_advice', 'Invalid advice probabilities', allowedKeys, false);
+    }
   }
+  const minConfidence = rawRec.minimumConfidence as number | undefined;
+  const minMargin = rawRec.minimumMargin as number | undefined;
+  const confidence = rawRec.confidence as number | undefined;
+  const margin = hasChoice ? computeTopMargin(probabilities, snapshot.options.length) : undefined;
+  const expectedThresholdReason: AbstentionReason | undefined = !hasChoice ? undefined
+    : minConfidence !== undefined && confidence === undefined ? 'missing_confidence'
+      : minConfidence !== undefined && confidence! < minConfidence ? 'low_confidence'
+        : minMargin !== undefined && margin === undefined ? 'missing_probabilities'
+          : minMargin !== undefined && margin! < minMargin ? 'low_margin' : undefined;
   if (expectedStatus === 'recommended') {
     if (typeof rawRec.choice !== 'string' || rawRec.abstentionReason !== undefined) {
       invalidAdvice('Recommended advice requires choice and no abstentionReason');
     }
-    if (!snapshot.options.some(opt => opt.key === rawRec.choice)) {
-      invalidAdvice('Recommended advice choice is not present in snapshot options');
+    if (expectedThresholdReason !== undefined) {
+      invalidAdvice('Recommended advice receipt violates declared policy thresholds');
     }
-  } else if (typeof rawRec.abstentionReason !== 'string'
-    || !VALID_ABSTENTION_REASONS.has(rawRec.abstentionReason as AbstentionReason)) {
-    invalidAdvice('Abstained advice requires valid abstentionReason');
+  } else {
+    if (typeof rawRec.abstentionReason !== 'string'
+      || !VALID_ABSTENTION_REASONS.has(rawRec.abstentionReason as AbstentionReason)
+      || rawRec.abstentionReason === 'uncertain_predicate') {
+      invalidAdvice('Abstained advice requires valid abstentionReason');
+    }
+    if (!hasChoice) {
+      if (!VALID_PROVIDER_ABSTENTION_REASONS.has(rawRec.abstentionReason as ProviderAbstentionReason)) {
+        invalidAdvice('Abstained advice without choice requires a provider abstentionReason');
+      }
+      if (rawRec.confidence !== undefined || rawRec.probabilities !== undefined) {
+        invalidAdvice('Abstained advice without choice cannot carry confidence or probabilities');
+      }
+    } else if (expectedThresholdReason === undefined || rawRec.abstentionReason !== expectedThresholdReason) {
+      invalidAdvice('Abstained advice choice does not match declared policy thresholds');
+    }
   }
 
   if (rawRec.tiers !== undefined) assertValidTierTraces(rawRec.tiers, 'invalid_advice', 0, false);
   if (rawRec.members !== undefined) assertValidMemberTraces(rawRec.members, 'invalid_advice', 0, false);
 
-  // Coerce validated blockNumber in place on the unaliased JSON.parse object so v1 own-key insertion order is preserved.
-  rawRec.blockNumber = blockNumber;
+  if (snapshot.contextHash !== rawRec.contextHash
+    || snapshot.blockHash !== rawRec.blockHash
+    || snapshot.blockNumber !== blockNumber) {
+    invalidAdvice('Advice receipt does not match snapshot');
+  }
+  // Coerce validated blockNumber in place only on the unaliased JSON.parse object so v1 own-key insertion order is preserved.
+  if (coerceStrings) rawRec.blockNumber = blockNumber;
   const receipt = rawRec as unknown as AdviceReceipt;
 
-  if (snapshot.contextHash !== receipt.contextHash
-    || snapshot.blockHash !== receipt.blockHash
-    || snapshot.blockNumber !== receipt.blockNumber) {
-    invalidAdvice('Serialized advice receipt does not match snapshot');
-  }
   if (receipt.snapshotHash !== undefined && receipt.snapshotHash !== adviceSnapshotHash(snapshot, receipt.version)) {
-    invalidAdvice('Serialized advice snapshotHash mismatch');
+    invalidAdvice('Advice snapshotHash mismatch');
   }
   return receipt;
+}
+
+export function validateAndNormalizeAdvice(
+  raw: unknown,
+  options: { coerceStrings: boolean; allowUnavailable: boolean; requireSnapshotHash: boolean },
+): DecisionAdvice {
+  if (!isPlainObject(raw) || !hasOnlyKeys(raw, ADVICE_TOP_KEYS)) {
+    invalidAdvice('Invalid advice object');
+  }
+  const snapshot = validateSnapshot(raw.snapshot, options.coerceStrings);
+  if (raw.status === 'unavailable') {
+    if (!options.allowUnavailable) invalidAdvice('Unavailable advice is not valid for this operation');
+    if (raw.receipt !== undefined || raw.reasonHash !== undefined || raw.usage !== undefined) {
+      invalidAdvice('Unavailable advice cannot carry receipt, reasonHash, or usage');
+    }
+    return { status: 'unavailable', snapshot };
+  }
+  if (raw.status !== 'abstained' && raw.status !== 'recommended') {
+    invalidAdvice('Invalid advice status');
+  }
+  const usage: DecisionUsage | undefined = raw.usage !== undefined ? assertValidUsage(raw.usage, 'invalid_advice') : undefined;
+  if (raw.status === 'abstained') {
+    if (raw.reasonHash !== undefined) invalidAdvice('Abstained advice cannot carry reasonHash');
+    const receipt = validateAdviceReceipt(raw.receipt, snapshot, 'abstained', options.coerceStrings, options.requireSnapshotHash);
+    return { status: 'abstained', snapshot, receipt, ...(usage !== undefined ? { usage } : {}) };
+  }
+  if (!isBytes32(raw.reasonHash)) {
+    invalidAdvice('Recommended advice requires a bytes32 reasonHash');
+  }
+  const receipt = validateAdviceReceipt(raw.receipt, snapshot, 'recommended', options.coerceStrings, options.requireSnapshotHash);
+  if (adviceReceiptHash(receipt) !== raw.reasonHash) invalidAdvice('Advice reasonHash mismatch');
+  return { status: 'recommended', snapshot, receipt, reasonHash: raw.reasonHash, ...(usage !== undefined ? { usage } : {}) };
 }
 
 /** Serialize DecisionAdvice (including bigint fields) into a portable JSON string. */
@@ -329,28 +482,11 @@ export function parseAdvice(serialized: string): DecisionAdvice {
   try { raw = JSON.parse(serialized); } catch {
     invalidAdvice('Malformed serialized advice JSON');
   }
-  if (!isPlainObject(raw) || !hasOnlyKeys(raw, ADVICE_TOP_KEYS)) {
-    invalidAdvice('Invalid serialized advice object');
-  }
-  const snapshot = parseValidatedSnapshot(raw.snapshot);
-  if (raw.status === 'unavailable') {
-    if (raw.receipt !== undefined || raw.reasonHash !== undefined || raw.usage !== undefined) {
-      invalidAdvice('Unavailable advice cannot carry receipt, reasonHash, or usage');
-    }
-    return { status: 'unavailable', snapshot };
-  }
-  const usage = raw.usage !== undefined ? assertValidUsage(raw.usage, 'invalid_advice') : undefined;
-  if (raw.status === 'abstained') {
-    if (raw.reasonHash !== undefined) invalidAdvice('Abstained advice cannot carry reasonHash');
-    const receipt = parseValidatedAdviceReceipt(raw.receipt, snapshot, 'abstained');
-    return { status: 'abstained', snapshot, receipt, ...(usage !== undefined ? { usage } : {}) };
-  }
-  if (raw.status === 'recommended' && isBytes32(raw.reasonHash)) {
-    const receipt = parseValidatedAdviceReceipt(raw.receipt, snapshot, 'recommended');
-    if (adviceReceiptHash(receipt) !== raw.reasonHash) invalidAdvice('Serialized advice reasonHash mismatch');
-    return { status: 'recommended', snapshot, receipt, reasonHash: raw.reasonHash, ...(usage !== undefined ? { usage } : {}) };
-  }
-  invalidAdvice('Invalid serialized advice status');
+  return validateAndNormalizeAdvice(raw, {
+    coerceStrings: true,
+    allowUnavailable: true,
+    requireSnapshotHash: false,
+  });
 }
 
 /** Validate off-chain provenance between a prior advice and its follow-up. */

@@ -15,8 +15,16 @@ import {RequestAllocationFixture} from "./helpers/RequestAllocationFixture.sol";
 import {PermissiveApplicationModule} from "./helpers/PermissiveApplicationModule.sol";
 
 interface AdministrationVm {
+    struct Log {
+        bytes32[] topics;
+        bytes data;
+        address emitter;
+    }
+
     function prank(address sender) external;
     function expectRevert(bytes calldata reason) external;
+    function recordLogs() external;
+    function getRecordedLogs() external returns (Log[] memory entries);
 }
 
 contract AdministrationBindingModule is RuleModuleIdentity {}
@@ -260,6 +268,16 @@ contract ProductionAdministrationTest is RequestAllocationFixture {
         applicationRegistry.proposeApplicationAdmin(APP_B, NOMINEE);
     }
 
+    function testZeroSenderCannotAcceptUnproposedRootAdmin() public {
+        require(applicationRegistry.pendingAdmin() == address(0), "unexpected pending root");
+        _expectNotAdmin(address(0));
+        applicationRegistry.acceptAdmin();
+        require(
+            applicationRegistry.ADMIN() == address(this) && applicationRegistry.adminVersion() == 1,
+            "zero sender mutated root"
+        );
+    }
+
     function testPendingRootHasNoManagementPowerAndOnlyNomineeCanAccept() public {
         applicationRegistry.proposeAdmin(ROOT_NEXT);
         _assertManagementDenied(ROOT_NEXT);
@@ -486,6 +504,52 @@ contract ProductionAdministrationTest is RequestAllocationFixture {
         );
         require(address(kernel.transitionGuardByPackage(requestPackageId)) == address(0), "late guard installed");
         require(address(kernel.postTransitionHookByPackage(requestPackageId)) == address(0), "late hook installed");
+    }
+
+    function testNoZeroAddressCancelEventsWhenNoTransferIsPending() public {
+        bytes32 rootCancelTopic = keccak256("AdminTransferCancelled(address,address)");
+        bytes32 appCancelTopic = keccak256("ApplicationAdminTransferCancelled(bytes32,address,address)");
+        bytes32 appChangedTopic = keccak256("ApplicationAdminChanged(bytes32,address,address,address)");
+
+        // No pending root transfer: cancelAdminTransfer emits no AdminTransferCancelled log.
+        adminVm.recordLogs();
+        applicationRegistry.cancelAdminTransfer();
+        AdministrationVm.Log[] memory logs = adminVm.getRecordedLogs();
+        require(logs.length == 0, "spurious zero-address root cancel event");
+
+        // With pending root transfer: cancelAdminTransfer emits AdminTransferCancelled once.
+        applicationRegistry.proposeAdmin(NOMINEE);
+        adminVm.recordLogs();
+        applicationRegistry.cancelAdminTransfer();
+        logs = adminVm.getRecordedLogs();
+        require(
+            logs.length == 1 && logs[0].topics[0] == rootCancelTopic
+                && address(uint160(uint256(logs[0].topics[2]))) == NOMINEE,
+            "pending root cancel event missing"
+        );
+
+        // No pending app transfer: cancelApplicationAdminTransfer emits no log.
+        adminVm.recordLogs();
+        applicationRegistry.cancelApplicationAdminTransfer(APP_A);
+        logs = adminVm.getRecordedLogs();
+        require(logs.length == 0, "spurious zero-address app cancel event");
+
+        // No pending app transfer: revokeApplicationAdmin emits only ApplicationAdminChanged.
+        adminVm.recordLogs();
+        applicationRegistry.revokeApplicationAdmin(APP_A);
+        logs = adminVm.getRecordedLogs();
+        require(logs.length == 1 && logs[0].topics[0] == appChangedTopic, "spurious cancel event on revoke");
+
+        // With pending app transfer: revokeApplicationAdmin emits both cancel and changed events.
+        applicationRegistry.proposeApplicationAdmin(APP_B, NOMINEE);
+        adminVm.recordLogs();
+        applicationRegistry.revokeApplicationAdmin(APP_B);
+        logs = adminVm.getRecordedLogs();
+        require(
+            logs.length == 2 && logs[0].topics[0] == appCancelTopic
+                && address(uint160(uint256(logs[0].topics[2]))) == NOMINEE && logs[1].topics[0] == appChangedTopic,
+            "revoke with pending transfer must emit cancel and changed"
+        );
     }
 
     function _rotateRoot(address next) private {

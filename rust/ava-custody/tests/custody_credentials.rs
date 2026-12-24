@@ -1279,3 +1279,221 @@ fn test_create_backup_releases_lock_during_authorizer_and_rejects_mid_auth_rotat
     assert!(err.is_vault_error());
     assert!(!archive2.exists());
 }
+
+#[test]
+fn test_activate_rotation_rejects_dropped_truncated_mutated_or_extra_key_history() {
+    use aes_gcm::aead::{AeadInPlace, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use ava_custody::private_files::{b64_encode, sha256_hex};
+    use ava_custody::vault::CustodyError;
+
+    let stage_forged_generation = |vault_dir: &std::path::Path,
+                                   gen_id: &str,
+                                   rel_active_key: &str,
+                                   active_key: &[u8],
+                                   history_keys: &[&[u8]],
+                                   manifest_bytes: &[u8]| {
+        let gen_dir = vault_dir.join(".ava-credentials").join(gen_id);
+        fs::create_dir_all(&gen_dir).unwrap();
+        fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut all_keys: Vec<&[u8]> = Vec::with_capacity(1 + history_keys.len());
+        all_keys.push(active_key);
+        all_keys.extend_from_slice(history_keys);
+        let key_ids: Vec<JsonValue> = all_keys
+            .iter()
+            .map(|k| JsonValue::String(sha256_hex(k)))
+            .collect();
+        let manifest_hash = sha256_hex(manifest_bytes);
+        let nonce = random_bytes::<12>().unwrap();
+
+        let aad_obj = json_obj(vec![
+            ("generationId", JsonValue::String(gen_id.to_string())),
+            ("keyIds", JsonValue::Array(key_ids.clone())),
+            ("manifestHash", JsonValue::String(manifest_hash.clone())),
+            ("version", JsonValue::int_u64(1)),
+        ]);
+        let mut aad = b"ava-custody-history:v1\0".to_vec();
+        aad.extend_from_slice(&canonical_json(&aad_obj).unwrap());
+
+        let mut sealed = Vec::with_capacity(history_keys.len() * 32 + 16);
+        for k in history_keys {
+            sealed.extend_from_slice(k);
+        }
+        let cipher = Aes256Gcm::new(active_key.into());
+        cipher
+            .encrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut sealed)
+            .unwrap();
+
+        let gen_val = json_obj(vec![
+            ("activeKeyFile", JsonValue::String(rel_active_key.to_string())),
+            ("generationId", JsonValue::String(gen_id.to_string())),
+            ("keyIds", JsonValue::Array(key_ids)),
+            ("manifestHash", JsonValue::String(manifest_hash)),
+            ("nonce", JsonValue::String(b64_encode(&nonce))),
+            ("sealedHistory", JsonValue::String(b64_encode(&sealed))),
+            ("version", JsonValue::int_u64(1)),
+        ]);
+        let gen_bytes = canonical_json(&gen_val).unwrap();
+        let manifest_path = gen_dir.join("manifest.json");
+        let gen_path = gen_dir.join("generation.json");
+        fs::write(&manifest_path, manifest_bytes).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&gen_path, &gen_bytes).unwrap();
+        fs::set_permissions(&gen_path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+
+    // 1. Legacy -> managed activation rejects a staged generation with > 2 keys.
+    let f_legacy = CredFixture::new("forged-legacy-extra-key");
+    let legacy = open_vault(
+        &f_legacy.tmp.root,
+        &f_legacy.vault_dir,
+        f_legacy.auth(),
+        Some(CredentialSource::MasterKeyFile(&f_legacy.old)),
+    )
+    .unwrap();
+    let r_legacy = f_legacy.put(&legacy, b"legacy payload");
+    let legit_p1 = prepare_rotation(
+        &f_legacy.tmp.root,
+        &f_legacy.vault_dir,
+        &f_legacy.new,
+        &JsonValue::Array(vec![r_legacy]),
+        Some(CredentialSource::MasterKeyFile(&f_legacy.old)),
+    )
+    .unwrap();
+    let legit_p1_id = legit_p1.as_object().unwrap()["generationId"]
+        .as_str()
+        .unwrap();
+    let legacy_manifest = fs::read(
+        f_legacy
+            .vault_dir
+            .join(".ava-credentials")
+            .join(legit_p1_id)
+            .join("manifest.json"),
+    )
+    .unwrap();
+    let k_old_bytes = fs::read(&f_legacy.old).unwrap();
+    let k_new_bytes = fs::read(&f_legacy.new).unwrap();
+    let k_extra_bytes = random_bytes::<32>().unwrap();
+    let forged_legacy_id = "11".repeat(16);
+    stage_forged_generation(
+        &f_legacy.vault_dir,
+        &forged_legacy_id,
+        "new",
+        &k_new_bytes,
+        &[&k_old_bytes, &k_extra_bytes],
+        &legacy_manifest,
+    );
+    let err = activate_rotation(&f_legacy.tmp.root, &f_legacy.vault_dir, &forged_legacy_id)
+        .unwrap_err();
+    assert_eq!(err, CustodyError::vault("Invalid credential generation"));
+    assert!(!f_legacy.vault_dir.join(SELECTOR).exists());
+    assert!(!f_legacy.vault_dir.join(".ava-custody-managed").exists());
+    assert_eq!(
+        inspect_credentials(&f_legacy.tmp.root, &f_legacy.vault_dir)
+            .unwrap()
+            .as_object()
+            .unwrap()["mode"]
+            .as_str(),
+        Some("legacy")
+    );
+
+    // 2. Managed -> managed activation enforces strict monotonic key-ring extension.
+    // Even with zero records encrypted under k1, dropping/mutating k1 must be rejected.
+    let f = CredFixture::new("forged-managed-history");
+    let _legacy = open_vault(
+        &f.tmp.root,
+        &f.vault_dir,
+        f.auth(),
+        Some(CredentialSource::MasterKeyFile(&f.old)),
+    )
+    .unwrap();
+    let p1 = prepare_rotation(
+        &f.tmp.root,
+        &f.vault_dir,
+        &f.new,
+        &JsonValue::Array(Vec::new()),
+        Some(CredentialSource::MasterKeyFile(&f.old)),
+    )
+    .unwrap();
+    let p1_id = p1.as_object().unwrap()["generationId"].as_str().unwrap();
+    activate_rotation(&f.tmp.root, &f.vault_dir, p1_id).unwrap();
+
+    let sel = f.vault_dir.join(SELECTOR);
+    let managed = open_vault(
+        &f.tmp.root,
+        &f.vault_dir,
+        f.auth(),
+        Some(CredentialSource::CredentialProfileFile(&sel)),
+    )
+    .unwrap();
+    let r_k2 = f.put(&managed, b"written under k2 only");
+
+    let third = f.tmp.write_key("third");
+    let p2 = prepare_rotation(
+        &f.tmp.root,
+        &f.vault_dir,
+        &third,
+        &JsonValue::Array(vec![r_k2]),
+        Some(CredentialSource::CredentialProfileFile(&sel)),
+    )
+    .unwrap();
+    let p2_id = p2.as_object().unwrap()["generationId"].as_str().unwrap();
+    let p2_manifest = fs::read(
+        f.vault_dir
+            .join(".ava-credentials")
+            .join(p2_id)
+            .join("manifest.json"),
+    )
+    .unwrap();
+    let selector_before = fs::read(&sel).unwrap();
+
+    let k1 = fs::read(&f.old).unwrap();
+    let k2 = fs::read(&f.new).unwrap();
+    let k3 = fs::read(&third).unwrap();
+    let k_mutated = random_bytes::<32>().unwrap();
+    let k_extra = random_bytes::<32>().unwrap();
+
+    let cases: [(&str, Vec<&[u8]>); 5] = [
+        // Truncated: drops k1 (retains only k2)
+        ("22", vec![k2.as_slice()]),
+        // Empty history: drops both k2 and k1
+        ("33", vec![]),
+        // Mutated historical key (same length, k1 replaced with bogus key)
+        ("44", vec![k2.as_slice(), k_mutated.as_slice()]),
+        // Reordered historical keys ([k1, k2] instead of [k2, k1])
+        ("55", vec![k1.as_slice(), k2.as_slice()]),
+        // Extra historical key (keys.len() == cur_keys.len() + 2)
+        ("66", vec![k2.as_slice(), k1.as_slice(), k_extra.as_slice()]),
+    ];
+
+    for (hex_byte, history) in cases {
+        let forged_id = hex_byte.repeat(16);
+        stage_forged_generation(
+            &f.vault_dir,
+            &forged_id,
+            "third",
+            &k3,
+            &history,
+            &p2_manifest,
+        );
+        let err = activate_rotation(&f.tmp.root, &f.vault_dir, &forged_id).unwrap_err();
+        assert_eq!(
+            err,
+            CustodyError::vault("Invalid credential generation"),
+            "forged generation {forged_id} must be rejected"
+        );
+        assert_eq!(
+            fs::read(&sel).unwrap(),
+            selector_before,
+            "selector must remain untouched after rejecting {forged_id}"
+        );
+    }
+
+    // The legitimate p2 generation still activates cleanly.
+    let activated = activate_rotation(&f.tmp.root, &f.vault_dir, p2_id).unwrap();
+    assert_eq!(
+        activated.as_object().unwrap()["keyCount"],
+        JsonValue::int_u64(3)
+    );
+}

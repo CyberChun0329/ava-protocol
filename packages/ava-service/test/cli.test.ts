@@ -394,3 +394,41 @@ test('CLI forwards minReplacementBumpPercent from JSON config to buildAvaService
   const [exitCode] = await once(child, 'exit') as [number | null];
   assert.equal(exitCode, 0);
 });
+
+test('CLI emits redacted startup error JSON for malformed or non-object config files', async t => {
+  const dir = await mkdtemp(resolve(tmpdir(), 'ava-cli-bad-cfg-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const invoke = (name: string) => spawnSync(
+    process.execPath,
+    ['--import', import.meta.resolve('tsx'), cli, name],
+    { cwd: dir, encoding: 'utf8' },
+  );
+
+  const lastJsonLine = (stderr: string) => JSON.parse(stderr.trim().split('\n').at(-1)!);
+
+  await writeFile(resolve(dir, 'malformed.json'), '{"secret":"sk-SECRET-SNIPPET"');
+  const malformed = invoke('malformed.json');
+  assert.equal(malformed.status, 1);
+  assert.doesNotMatch(malformed.stderr, /sk-SECRET-SNIPPET/);
+  const parsedMalformed = lastJsonLine(malformed.stderr) as { event: string; name: string };
+  assert.equal(parsedMalformed.event, 'ava_service_startup_error');
+  assert.equal(parsedMalformed.name, 'SyntaxError');
+
+  await writeFile(resolve(dir, 'array.json'), '[]');
+  const nonObj = invoke('array.json');
+  assert.equal(nonObj.status, 1);
+  assert.deepEqual(lastJsonLine(nonObj.stderr), {
+    event: 'ava_service_startup_error',
+    name: 'Error',
+    message: 'Configuration must be a JSON object',
+  });
+
+  await writeFile(resolve(dir, 'bad-policy.json'), JSON.stringify({ chainPolicy: 'invalid' }));
+  const badPolicy = invoke('bad-policy.json');
+  assert.equal(badPolicy.status, 1);
+  assert.deepEqual(lastJsonLine(badPolicy.stderr), {
+    event: 'ava_service_startup_error',
+    name: 'Error',
+    message: 'chainPolicy must be a JSON object',
+  });
+});

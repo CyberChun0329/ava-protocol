@@ -13,9 +13,11 @@ contract AVARecognitionDependencies {
         uint256 pkg0;
         bytes32 app0;
         bytes32 wf0;
+        bytes32 compat0;
         uint256 pkg1;
         bytes32 app1;
         bytes32 wf1;
+        bytes32 compat1;
     }
 
     struct DagTraversal {
@@ -133,9 +135,12 @@ contract AVARecognitionDependencies {
         PackedSourceOccurrence[] storage stored = multiDeps[objectId];
         uint256 len = stored.length;
         deps = new AVACoreTypes.SourceOccurrence[](len);
-        for (uint256 i; i < len; ++i) {
+        for (uint256 i; i < len;) {
             PackedSourceOccurrence storage item = stored[i];
             deps[i] = AVACoreTypes.SourceOccurrence(item.recognisedStateId, item.transitionId);
+            unchecked {
+                ++i;
+            }
         }
     }
 
@@ -161,31 +166,33 @@ contract AVARecognitionDependencies {
     /// @notice Verify multiple objects in one view call, sharing only call-local verified chain suffixes.
     /// @dev Enforces each object's own MAX_TRAVERSAL bound and reverts on the first non-current object.
     function requireAllCurrent(uint256[] calldata objectIds) external view {
-        uint256 len = objectIds.length;
-        if (len == 0) return;
-        if (len == 1) {
-            requireCurrent(objectIds[0]);
-            return;
-        }
-        bool[] memory results = _dependenciesCurrentBatch(objectIds, bytes32(0), false);
-        for (uint256 i; i < len; ++i) {
-            if (!results[i]) revert AVACoreTypes.InvalidState(objectIds[i]);
-        }
+        _requireAllCurrent(objectIds, bytes32(0), false);
     }
 
     /// @notice Batch-verify objects whose existence and common appId have already been verified by the caller.
     /// @dev Callers MUST have verified that every objectId exists in GOVERNANCE_KERNEL and belongs to appId.
     function requireAllCurrentForVerifiedApp(uint256[] calldata objectIds, bytes32 appId) external view {
         if (appId == bytes32(0)) revert AVACoreTypes.InvalidState(0);
+        _requireAllCurrent(objectIds, appId, true);
+    }
+
+    function _requireAllCurrent(uint256[] calldata objectIds, bytes32 verifiedAppId, bool appVerified) private view {
         uint256 len = objectIds.length;
         if (len == 0) return;
         if (len == 1) {
-            if (!_dependenciesCurrent(objectIds[0], appId)) revert AVACoreTypes.InvalidState(objectIds[0]);
+            if (appVerified) {
+                if (!_dependenciesCurrent(objectIds[0], verifiedAppId)) revert AVACoreTypes.InvalidState(objectIds[0]);
+            } else {
+                requireCurrent(objectIds[0]);
+            }
             return;
         }
-        bool[] memory results = _dependenciesCurrentBatch(objectIds, appId, true);
-        for (uint256 i; i < len; ++i) {
+        bool[] memory results = _dependenciesCurrentBatch(objectIds, verifiedAppId, appVerified);
+        for (uint256 i; i < len;) {
             if (!results[i]) revert AVACoreTypes.InvalidState(objectIds[i]);
+            unchecked {
+                ++i;
+            }
         }
     }
 
@@ -381,9 +388,9 @@ contract AVARecognitionDependencies {
                 let hitMemo := 0
                 if memoBuf {
                     if iszero(memoDisabled) {
-                        let h := and(xor(mul(stateId, 2654435761), and(packed, 0xffffffffffffffff)), 255)
+                        let h := and(xor(mul(stateId, 2654435761), and(packed, 0xffffffffffffffff)), MEMO_MASK)
                         for { let p := 0 } lt(p, 4) { p := add(p, 1) } {
-                            let mPtr := add(memoBuf, mul(and(add(h, p), 255), 0x60))
+                            let mPtr := add(memoBuf, mul(and(add(h, p), MEMO_MASK), 0x60))
                             let existing := mload(mPtr)
                             if iszero(existing) { break }
                             if and(eq(existing, packed), eq(mload(add(mPtr, 0x20)), appId)) {
@@ -418,7 +425,7 @@ contract AVARecognitionDependencies {
                         }
                         if iszero(hitMemo) {
                             memoMisses := add(memoMisses, 1)
-                            if and(iszero(memoHits), iszero(lt(memoMisses, 64))) {
+                            if and(iszero(memoHits), iszero(lt(memoMisses, MEMO_MISS_CUTOFF))) {
                                 memoDisabled := 1
                             }
                         }
@@ -505,7 +512,7 @@ contract AVARecognitionDependencies {
         uint256 activeCount,
         SourcePackageCache memory sourcePackage
     ) private view {
-        // Lazily allocate or grow evBuf before entering the zero-spill inner loop.
+        // Lazily allocate or grow evBuf before entering the inner loop.
         uint256 needed = wctx.evCount + uniqueCount;
         if (wctx.evBuf == 0) {
             uint256 cap = needed > 64 ? 528 : 64;
@@ -533,9 +540,10 @@ contract AVARecognitionDependencies {
         if (wctx.memoBuf == 0 && !wctx.memoDisabled && uniqueCount > 1) {
             uint256 mBuf;
             assembly ("memory-safe") {
+                let memoBytes := mul(MEMO_SLOTS, 0x60)
                 mBuf := mload(0x40)
-                mstore(0x40, add(mBuf, 0x6000))
-                calldatacopy(mBuf, calldatasize(), 0x6000)
+                mstore(0x40, add(mBuf, memoBytes))
+                calldatacopy(mBuf, calldatasize(), memoBytes)
             }
             wctx.memoBuf = mBuf;
         }
@@ -549,6 +557,7 @@ contract AVARecognitionDependencies {
         uint256 pkg0 = sourcePackage.pkg0;
         bytes32 app0 = sourcePackage.app0;
         bytes32 wf0 = sourcePackage.wf0;
+        bytes4 invalidStateSel = AVACoreTypes.InvalidState.selector;
         uint256 u;
 
         while (u < uniqueCount) {
@@ -574,7 +583,7 @@ contract AVARecognitionDependencies {
                         ),
                         or(iszero(eq(app0, mload(add(rPtr, 0x20)))), iszero(eq(wf0, mload(add(rPtr, 0x40)))))
                     ) {
-                        mstore(0x00, 0x815506a800000000000000000000000000000000000000000000000000000000)
+                        mstore(0x00, invalidStateSel)
                         mstore(0x04, and(shr(64, packed), 0xffffffffffffffff))
                         revert(0x00, 0x24)
                     }
@@ -624,11 +633,11 @@ contract AVARecognitionDependencies {
                 }
                 uint256 srcPkg = (stateWord >> 120) & 0xffffffffff;
                 uint256 decPkg = packed >> 128;
-                (bytes32 rApp, bytes32 rWf) = _cachedPackage(srcPkg, sourcePackage);
+                (bytes32 rApp, bytes32 rWf, bytes32 rCompat) = _cachedPackage(srcPkg, sourcePackage);
                 bytes32 dApp = rApp;
-                bytes32 dWf = rWf;
+                bytes32 dCompat = rCompat;
                 if (decPkg != srcPkg) {
-                    (dApp, dWf) = _cachedPackage(decPkg, sourcePackage);
+                    (dApp,, dCompat) = _cachedPackage(decPkg, sourcePackage);
                 }
                 pkg0 = sourcePackage.pkg0;
                 app0 = sourcePackage.app0;
@@ -637,7 +646,7 @@ contract AVARecognitionDependencies {
                 uint256 stId = uint64(packed >> 64);
                 if (
                     srcApp != rootApp || anc >= parentObj || rApp != srcApp || rWf != srcWf || dApp != srcApp
-                        || dWf != srcWf
+                        || dCompat != rCompat
                 ) revert AVACoreTypes.InvalidState(stId);
                 bool baseOk = ((stateWord >> 240) & 0xff) == STAGE_VERIFICATION
                     && ((stateWord >> 80) & 0xffffffffff) == uint64(packed)
@@ -673,9 +682,9 @@ contract AVARecognitionDependencies {
                     let rootApp := mload(add(stateBuf, add(0x200, cOff)))
                     let anc := mload(add(stateBuf, add(0x1400, uOff)))
                     let stId := and(shr(64, packed), 0xffffffffffffffff)
-                    let h := and(xor(mul(stId, 2654435761), and(packed, 0xffffffffffffffff)), 255)
+                    let h := and(xor(mul(stId, 2654435761), and(packed, 0xffffffffffffffff)), MEMO_MASK)
                     for { let p := 0 } lt(p, 4) { p := add(p, 1) } {
-                        let mPtr := add(memoBuf, mul(and(add(h, p), 255), 0x60))
+                        let mPtr := add(memoBuf, mul(and(add(h, p), MEMO_MASK), 0x60))
                         let existing := mload(mPtr)
                         if iszero(existing) {
                             mstore(mPtr, packed)
@@ -801,11 +810,11 @@ contract AVARecognitionDependencies {
             }
             return;
         }
-        address registry = address(EVIDENCE_REGISTRY);
         bytes4 sel = AVAEvidenceRegistry.areEvidenceAvailableForPackagesBitmask.selector;
+        uint256 ptr;
         assembly ("memory-safe") {
-            if iszero(extcodesize(registry)) { revert(0, 0) }
-            let ptr := mload(0x40)
+            ptr := mload(0x40)
+            mstore(0x40, add(ptr, add(0xa0, shl(6, evCount))))
             let bytesLen := shl(5, evCount)
             mstore(ptr, sel)
             mstore(add(ptr, 0x04), 0x40)
@@ -821,42 +830,10 @@ contract AVARecognitionDependencies {
                 mstore(add(evDst, off), and(w, 0xffffffffff))
                 mstore(add(pkgDst, off), and(shr(40, w), 0xffffffffff))
             }
-            let ok := staticcall(gas(), registry, ptr, add(0x84, shl(6, evCount)), 0, 0)
-            let rsize := returndatasize()
-            if iszero(ok) {
-                returndatacopy(ptr, 0, rsize)
-                revert(ptr, rsize)
-            }
-            let wordCount := shr(8, add(evCount, 255))
-            let expected := add(0x40, shl(5, wordCount))
-            if lt(rsize, expected) { revert(0, 0) }
-            returndatacopy(ptr, 0, rsize)
-            let arrOff := mload(ptr)
-            if or(gt(arrOff, sub(rsize, 0x20)), gt(arrOff, 0xffffffff)) { revert(0, 0) }
-            let arrPtr := add(ptr, arrOff)
-            if iszero(eq(mload(arrPtr), wordCount)) { revert(0, 0) }
-            if gt(add(add(arrOff, 0x20), shl(5, wordCount)), rsize) { revert(0, 0) }
-            let maskData := add(arrPtr, 0x20)
-
-            // Fast check: if all evCount bits are 1, skip per-item failure scan completely.
-            let fullWords := shr(8, evCount)
-            let rem := and(evCount, 255)
-            let allSet := 1
-            for { let wi := 0 } lt(wi, fullWords) { wi := add(wi, 1) } {
-                if iszero(eq(mload(add(maskData, shl(5, wi))), not(0))) {
-                    allSet := 0
-                    break
-                }
-            }
-            if allSet {
-                if rem {
-                    let expectedLast := sub(shl(rem, 1), 1)
-                    if iszero(eq(mload(add(maskData, shl(5, fullWords))), expectedLast)) {
-                        allSet := 0
-                    }
-                }
-            }
-            if iszero(allSet) {
+        }
+        (uint256 maskData, bool allSet) = _callAndCheckEvidenceBitmask(ptr, evCount);
+        if (!allSet) {
+            assembly ("memory-safe") {
                 for { let j := 0 } lt(j, evCount) { j := add(j, 1) } {
                     let word := mload(add(maskData, shl(5, shr(8, j))))
                     if iszero(and(shr(and(j, 255), word), 1)) {
@@ -941,8 +918,28 @@ contract AVARecognitionDependencies {
             if (evCount == 1) {
                 if (!EVIDENCE_REGISTRY.isEvidenceAvailableForPackage(ev0, pkg0)) current = false;
             } else if (evCount == 2) {
-                if (!EVIDENCE_REGISTRY.isEvidenceAvailableForPackage(ev0, pkg0)) current = false;
-                if (!EVIDENCE_REGISTRY.isEvidenceAvailableForPackage(ev1, pkg1)) current = false;
+                if (pkg0 == pkg1) {
+                    bytes4 sel = AVAEvidenceRegistry.areEvidenceAvailableForPackagesBitmask.selector;
+                    uint256 ptr;
+                    assembly ("memory-safe") {
+                        ptr := mload(0x40)
+                        mstore(0x40, add(ptr, 0x120))
+                        mstore(ptr, sel)
+                        mstore(add(ptr, 0x04), 0x40)
+                        mstore(add(ptr, 0x24), 0xa0)
+                        mstore(add(ptr, 0x44), 2)
+                        mstore(add(ptr, 0x64), ev0)
+                        mstore(add(ptr, 0x84), ev1)
+                        mstore(add(ptr, 0xa4), 2)
+                        mstore(add(ptr, 0xc4), pkg0)
+                        mstore(add(ptr, 0xe4), pkg1)
+                    }
+                    (, bool allOk) = _callAndCheckEvidenceBitmask(ptr, 2);
+                    if (!allOk) current = false;
+                } else {
+                    if (!EVIDENCE_REGISTRY.isEvidenceAvailableForPackage(ev0, pkg0)) current = false;
+                    if (!EVIDENCE_REGISTRY.isEvidenceAvailableForPackage(ev1, pkg1)) current = false;
+                }
             } else if (evCount > 2) {
                 if (!_areEvidenceAllAvailable(evIds, pkgIds, evCount)) current = false;
             }
@@ -1097,12 +1094,11 @@ contract AVARecognitionDependencies {
         view
         returns (bool allAvailable)
     {
-        address registry = address(EVIDENCE_REGISTRY);
         bytes4 sel = AVAEvidenceRegistry.areEvidenceAvailableForPackagesBitmask.selector;
-        allAvailable = true;
+        uint256 ptr;
         assembly ("memory-safe") {
-            if iszero(extcodesize(registry)) { revert(0, 0) }
-            let ptr := mload(0x40)
+            ptr := mload(0x40)
+            mstore(0x40, add(ptr, add(0xa0, shl(6, count))))
             let bytesLen := shl(5, count)
             mstore(ptr, sel)
             mstore(add(ptr, 0x04), 0x40)
@@ -1113,6 +1109,18 @@ contract AVARecognitionDependencies {
             let pkgHead := add(dst, bytesLen)
             mstore(pkgHead, count)
             mcopy(add(pkgHead, 0x20), add(pkgIds, 0x20), bytesLen)
+        }
+        (, allAvailable) = _callAndCheckEvidenceBitmask(ptr, count);
+    }
+
+    function _callAndCheckEvidenceBitmask(uint256 ptr, uint256 count)
+        private
+        view
+        returns (uint256 maskData, bool allSet)
+    {
+        address registry = address(EVIDENCE_REGISTRY);
+        allSet = true;
+        assembly ("memory-safe") {
             let ok := staticcall(gas(), registry, ptr, add(0x84, shl(6, count)), 0, 0)
             let rsize := returndatasize()
             if iszero(ok) {
@@ -1122,24 +1130,26 @@ contract AVARecognitionDependencies {
             let wordCount := shr(8, add(count, 255))
             if lt(rsize, add(0x40, shl(5, wordCount))) { revert(0, 0) }
             returndatacopy(ptr, 0, rsize)
+            let retEnd := add(ptr, and(add(rsize, 31), not(31)))
+            if gt(retEnd, mload(0x40)) { mstore(0x40, retEnd) }
             let arrOff := mload(ptr)
             if or(gt(arrOff, sub(rsize, 0x20)), gt(arrOff, 0xffffffff)) { revert(0, 0) }
             let arrPtr := add(ptr, arrOff)
             if iszero(eq(mload(arrPtr), wordCount)) { revert(0, 0) }
             if gt(add(add(arrOff, 0x20), shl(5, wordCount)), rsize) { revert(0, 0) }
-            let maskData := add(arrPtr, 0x20)
+            maskData := add(arrPtr, 0x20)
             let fullWords := shr(8, count)
             let rem := and(count, 255)
             for { let wi := 0 } lt(wi, fullWords) { wi := add(wi, 1) } {
                 if iszero(eq(mload(add(maskData, shl(5, wi))), not(0))) {
-                    allAvailable := 0
+                    allSet := 0
                     break
                 }
             }
-            if allAvailable {
+            if allSet {
                 if rem {
                     if iszero(eq(mload(add(maskData, shl(5, fullWords))), sub(shl(rem, 1), 1))) {
-                        allAvailable := 0
+                        allSet := 0
                     }
                 }
             }
@@ -1225,20 +1235,22 @@ contract AVARecognitionDependencies {
         evidenceId = (stateWord >> 160) & 0xffffffffff;
         bytes32 rulesAppId;
         bytes32 rulesWorkflowKey;
+        bytes32 rulesCompat;
         if (packageId != 0 && sourcePackage.pkg0 == packageId) {
             rulesAppId = sourcePackage.app0;
             rulesWorkflowKey = sourcePackage.wf0;
+            rulesCompat = sourcePackage.compat0;
         } else {
-            (rulesAppId, rulesWorkflowKey) = _cachedPackage(packageId, sourcePackage);
+            (rulesAppId, rulesWorkflowKey, rulesCompat) = _cachedPackage(packageId, sourcePackage);
         }
         bytes32 decisionAppId = rulesAppId;
-        bytes32 decisionWorkflowKey = rulesWorkflowKey;
+        bytes32 decisionCompat = rulesCompat;
         if (decisionPackageId != packageId) {
             if (decisionPackageId != 0 && sourcePackage.pkg0 == decisionPackageId) {
                 decisionAppId = sourcePackage.app0;
-                decisionWorkflowKey = sourcePackage.wf0;
+                decisionCompat = sourcePackage.compat0;
             } else {
-                (decisionAppId, decisionWorkflowKey) = _cachedPackage(decisionPackageId, sourcePackage);
+                (decisionAppId,, decisionCompat) = _cachedPackage(decisionPackageId, sourcePackage);
             }
         }
         // Immutable subject/evidence scope bindings were verified by GOVERNANCE_KERNEL on object registration;
@@ -1246,7 +1258,7 @@ contract AVARecognitionDependencies {
         if (
             sourceAppId != appId || objectId >= childObjectId || rulesAppId != sourceAppId
                 || rulesWorkflowKey != sourceWorkflowKey || decisionAppId != sourceAppId
-                || decisionWorkflowKey != sourceWorkflowKey
+                || decisionCompat != rulesCompat
         ) revert AVACoreTypes.InvalidState(pinnedStateId);
         uint256 sourceStage = (stateWord >> 240) & 0xff;
         uint256 sourceStatus = (stateWord >> 248) & 0xff;
@@ -1258,11 +1270,11 @@ contract AVARecognitionDependencies {
     function _cachedPackage(uint256 packageId, SourcePackageCache memory cache)
         private
         view
-        returns (bytes32 pkgAppId, bytes32 pkgWorkflowKey)
+        returns (bytes32 pkgAppId, bytes32 pkgWorkflowKey, bytes32 pkgCompat)
     {
         if (packageId != 0) {
-            if (cache.pkg0 == packageId) return (cache.app0, cache.wf0);
-            if (cache.pkg1 == packageId) return (cache.app1, cache.wf1);
+            if (cache.pkg0 == packageId) return (cache.app0, cache.wf0, cache.compat0);
+            if (cache.pkg1 == packageId) return (cache.app1, cache.wf1, cache.compat1);
         }
         address registry = address(RULE_PACKAGE_REGISTRY);
         bytes4 sel = AVACoreRulePackageRegistry.getVerifiedPackageContext.selector;
@@ -1278,14 +1290,17 @@ contract AVARecognitionDependencies {
             if iszero(eq(returndatasize(), 0xc0)) { revert(0, 0) }
             pkgAppId := mload(add(ptr, 0x20))
             pkgWorkflowKey := mload(add(ptr, 0x40))
+            pkgCompat := mload(add(ptr, 0x80))
         }
         if (cache.pkg0 != 0) {
             cache.pkg1 = cache.pkg0;
             cache.app1 = cache.app0;
             cache.wf1 = cache.wf0;
+            cache.compat1 = cache.compat0;
         }
         cache.pkg0 = packageId;
         cache.app0 = pkgAppId;
         cache.wf0 = pkgWorkflowKey;
+        cache.compat0 = pkgCompat;
     }
 }

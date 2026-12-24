@@ -8,7 +8,6 @@
 //! Canonical output sorts keys by Unicode scalar value, omits whitespace around separators,
 //! and emits non-ASCII characters directly as UTF-8.
 
-use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
@@ -31,7 +30,13 @@ impl fmt::Display for JsonError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             JsonError::InvalidJson(msg) => f.write_str(msg),
-            JsonError::DuplicateKey(k) => write!(f, "Duplicate JSON field: {k}"),
+            JsonError::DuplicateKey(k) => {
+                if k.is_empty() {
+                    f.write_str("Duplicate JSON field")
+                } else {
+                    write!(f, "Duplicate JSON field: {k}")
+                }
+            }
             JsonError::InvalidConstant => f.write_str("Invalid JSON constant"),
             JsonError::DepthExceeded => f.write_str("JSON nesting depth exceeded"),
         }
@@ -40,7 +45,7 @@ impl fmt::Display for JsonError {
 
 impl std::error::Error for JsonError {}
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum JsonValue {
     Null,
     Bool(bool),
@@ -52,6 +57,32 @@ pub enum JsonValue {
     Array(Vec<JsonValue>),
     Object(BTreeMap<String, JsonValue>),
 }
+
+impl PartialEq for JsonValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (JsonValue::Null, JsonValue::Null) => true,
+            (JsonValue::Bool(a), JsonValue::Bool(b)) => a == b,
+            (JsonValue::Int(a), JsonValue::Int(b)) => a == b,
+            (JsonValue::Float(a), JsonValue::Float(b)) => {
+                !a.is_nan() && !b.is_nan() && a.to_bits() == b.to_bits()
+            }
+            (JsonValue::String(a), JsonValue::String(b)) => a == b,
+            (JsonValue::Array(a), JsonValue::Array(b)) => a == b,
+            (JsonValue::Object(a), JsonValue::Object(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+macro_rules! json_obj {
+    ($($k:expr => $v:expr),* $(,)?) => {{
+        let mut map = ::std::collections::BTreeMap::new();
+        $(map.insert(::std::string::String::from($k), $v);)*
+        $crate::json::JsonValue::Object(map)
+    }};
+}
+pub(crate) use json_obj;
 
 impl JsonValue {
     pub fn int_u64(v: u64) -> Self {
@@ -156,23 +187,20 @@ impl JsonValue {
     /// Serialize with standard spaced separators (`", "` and `": "`), sorted keys, ASCII-escaped.
     pub fn to_standard_string(&self) -> Result<String, JsonError> {
         let mut out = Vec::new();
-        write_inline::<true>(self, &mut out, 0)?;
+        write_inline::<true>(self, &mut out, 0, usize::MAX)?;
         Ok(String::from_utf8(out).expect("standard JSON is valid UTF-8"))
     }
 }
 
 /// Check that a decimal `policyId` is in `1..=2^256 - 1`, with no sign or leading zeros.
 pub(crate) fn is_valid_policy_id_str(s: &str) -> bool {
-    if s.is_empty() || s.starts_with('-') || s == "0" {
+    if s.is_empty() || s.len() > MAX_U256_DECIMAL.len() || !matches!(s.as_bytes()[0], b'1'..=b'9') {
         return false;
     }
     if !s.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    if s.starts_with('0') {
-        return false;
-    }
-    s.len() < MAX_U256_DECIMAL.len() || (s.len() == MAX_U256_DECIMAL.len() && s <= MAX_U256_DECIMAL)
+    s.len() < MAX_U256_DECIMAL.len() || s <= MAX_U256_DECIMAL
 }
 
 pub(crate) fn has_exact_keys(obj: &BTreeMap<String, JsonValue>, expected: &[&str]) -> bool {
@@ -194,27 +222,44 @@ pub fn parse_unique_json(data: &[u8]) -> Result<JsonValue, JsonError> {
     let text = std::str::from_utf8(data).map_err(|_| JsonError::InvalidJson("Invalid UTF-8"))?;
     let mut parser = Parser::new(text);
     parser.skip_ws();
-    let value = parser.parse_value(0)?;
+    let mut value = ZeroizingJsonGuard(parser.parse_value(0)?);
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
         return Err(JsonError::InvalidJson("Trailing data"));
     }
-    Ok(value)
+    Ok(std::mem::replace(&mut value.0, JsonValue::Null))
+}
+
+pub(crate) fn canonical_size_bounds(value: &JsonValue) -> Result<(usize, usize), JsonError> {
+    canonical_size_bounds_inner(value, 0)
 }
 
 pub(crate) fn canonical_size_upper_bound(value: &JsonValue) -> Result<usize, JsonError> {
-    canonical_size_bound(value, 0)
+    canonical_size_bounds_inner(value, 0).map(|(_, upper)| upper)
 }
 
 /// Write compact canonical JSON UTF-8 bytes into an already-sized byte buffer.
 pub(crate) fn write_canonical_json(value: &JsonValue, out: &mut Vec<u8>) -> Result<(), JsonError> {
-    write_inline::<false>(value, out, 0)
+    write_inline::<false>(value, out, 0, usize::MAX)
+}
+
+/// Write compact canonical JSON UTF-8 bytes into `out`, returning an error before growing
+/// `out` past `max_len`.
+pub(crate) fn write_canonical_json_bounded(
+    value: &JsonValue,
+    out: &mut Vec<u8>,
+    max_len: usize,
+) -> Result<(), JsonError> {
+    if out.len() > max_len {
+        return Err(JsonError::InvalidJson("JSON output exceeds size limit"));
+    }
+    write_inline::<false>(value, out, 0, max_len)
 }
 
 /// Append compact canonical JSON UTF-8 bytes directly onto an existing byte buffer.
 pub(crate) fn append_canonical_json(value: &JsonValue, out: &mut Vec<u8>) -> Result<(), JsonError> {
-    out.reserve(canonical_size_bound(value, 0)?);
-    write_inline::<false>(value, out, 0)
+    out.reserve(canonical_size_upper_bound(value)?);
+    write_inline::<false>(value, out, 0, usize::MAX)
 }
 
 pub fn canonical_json(value: &JsonValue) -> Result<Vec<u8>, JsonError> {
@@ -297,14 +342,16 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1; // '['
         self.skip_ws();
-        let mut items = Vec::new();
+        let mut guard = ZeroizingJsonGuard(JsonValue::Array(Vec::new()));
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(JsonValue::Array(items));
+            return Ok(std::mem::replace(&mut guard.0, JsonValue::Null));
         }
         loop {
             let val = self.parse_value(depth)?;
-            items.push(val);
+            if let JsonValue::Array(ref mut items) = guard.0 {
+                items.push(val);
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -312,7 +359,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
-                    return Ok(JsonValue::Array(items));
+                    return Ok(std::mem::replace(&mut guard.0, JsonValue::Null));
                 }
                 _ => return Err(JsonError::InvalidJson("Expected ',' or ']'")),
             }
@@ -325,28 +372,31 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1; // '{'
         self.skip_ws();
-        let mut map = BTreeMap::new();
+        let mut guard = ZeroizingJsonGuard(JsonValue::Object(BTreeMap::new()));
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(JsonValue::Object(map));
+            return Ok(std::mem::replace(&mut guard.0, JsonValue::Null));
         }
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
                 return Err(JsonError::InvalidJson("Expected object key"));
             }
-            let key = self.parse_string()?;
+            let mut key = Zeroizing::new(self.parse_string()?);
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(JsonError::InvalidJson("Expected ':'"));
             }
             self.pos += 1;
-            let val = self.parse_value(depth)?;
-            match map.entry(key) {
-                Entry::Occupied(e) => return Err(JsonError::DuplicateKey(e.remove_entry().0)),
-                Entry::Vacant(e) => {
-                    e.insert(val);
+            let mut val = ZeroizingJsonGuard(self.parse_value(depth)?);
+            if let JsonValue::Object(ref mut map) = guard.0 {
+                if map.contains_key(key.as_str()) {
+                    return Err(JsonError::DuplicateKey(String::new()));
                 }
+                map.insert(
+                    std::mem::take(&mut *key),
+                    std::mem::replace(&mut val.0, JsonValue::Null),
+                );
             }
             self.skip_ws();
             match self.peek() {
@@ -355,7 +405,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b'}') => {
                     self.pos += 1;
-                    return Ok(JsonValue::Object(map));
+                    return Ok(std::mem::replace(&mut guard.0, JsonValue::Null));
                 }
                 _ => return Err(JsonError::InvalidJson("Expected ',' or '}'")),
             }
@@ -384,7 +434,33 @@ impl<'a> Parser<'a> {
             _ => {} // b'\\'
         }
 
-        let mut out = String::with_capacity((self.pos - start) + 32);
+        // Pre-scan to the closing quote so `out` allocates once at an exact upper bound
+        // (every JSON escape decodes to at most its encoded byte length), avoiding
+        // unzeroized reallocations of secret strings and scrubbing on mid-string errors.
+        let mut scan = self.pos;
+        let raw_end = loop {
+            scan += scan_unescaped_prefix(&self.bytes[scan..], false);
+            if scan >= self.bytes.len() {
+                return Err(JsonError::InvalidJson("Unterminated string"));
+            }
+            match self.bytes[scan] {
+                b'"' => break scan,
+                b if b < 0x20 => {
+                    return Err(JsonError::InvalidJson(
+                        "Unescaped control character in string",
+                    ));
+                }
+                _ => {
+                    scan += 1;
+                    if scan >= self.bytes.len() {
+                        return Err(JsonError::InvalidJson("Unterminated escape"));
+                    }
+                    scan += 1;
+                }
+            }
+        };
+
+        let mut out = Zeroizing::new(String::with_capacity(raw_end - start));
         let mut chunk_start = start;
         while self.pos < self.bytes.len() {
             self.pos += scan_unescaped_prefix(&self.bytes[self.pos..], false);
@@ -395,7 +471,8 @@ impl<'a> Parser<'a> {
             if b == b'"' {
                 out.push_str(&self.text[chunk_start..self.pos]);
                 self.pos += 1;
-                return Ok(out);
+                debug_assert!(out.len() <= raw_end - start);
+                return Ok(std::mem::take(&mut *out));
             }
             if b < 0x20 {
                 return Err(JsonError::InvalidJson(
@@ -536,16 +613,39 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn push_u_escape(out: &mut Vec<u8>, code: u16) {
+#[inline]
+fn check_write_bound(out: &[u8], additional: usize, max_len: usize) -> Result<(), JsonError> {
+    match max_len.checked_sub(out.len()) {
+        Some(remaining) if additional <= remaining => Ok(()),
+        _ => Err(JsonError::InvalidJson("JSON output exceeds size limit")),
+    }
+}
+
+#[inline]
+fn push_byte(out: &mut Vec<u8>, b: u8, max_len: usize) -> Result<(), JsonError> {
+    check_write_bound(out, 1, max_len)?;
+    out.push(b);
+    Ok(())
+}
+
+#[inline]
+fn extend_bytes(out: &mut Vec<u8>, slice: &[u8], max_len: usize) -> Result<(), JsonError> {
+    check_write_bound(out, slice.len(), max_len)?;
+    out.extend_from_slice(slice);
+    Ok(())
+}
+
+fn push_u_escape(out: &mut Vec<u8>, code: u16, max_len: usize) -> Result<(), JsonError> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.extend_from_slice(&[
+    let esc = [
         b'\\',
         b'u',
         HEX[((code >> 12) & 0xf) as usize],
         HEX[((code >> 8) & 0xf) as usize],
         HEX[((code >> 4) & 0xf) as usize],
         HEX[(code & 0xf) as usize],
-    ]);
+    ];
+    extend_bytes(out, &esc, max_len)
 }
 
 /// Scan eight bytes at a time with SWAR and return the length before the first byte
@@ -586,14 +686,19 @@ fn scan_unescaped_prefix(bytes: &[u8], stop_non_ascii: bool) -> usize {
     i
 }
 
-fn write_escaped_string(s: &str, out: &mut Vec<u8>, escape_non_ascii: bool) {
-    out.push(b'"');
+fn write_escaped_string(
+    s: &str,
+    out: &mut Vec<u8>,
+    escape_non_ascii: bool,
+    max_len: usize,
+) -> Result<(), JsonError> {
+    push_byte(out, b'"', max_len)?;
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let run = scan_unescaped_prefix(&bytes[i..], escape_non_ascii);
         if run > 0 {
-            out.extend_from_slice(&bytes[i..i + run]);
+            extend_bytes(out, &bytes[i..i + run], max_len)?;
             i += run;
             if i >= bytes.len() {
                 break;
@@ -602,47 +707,85 @@ fn write_escaped_string(s: &str, out: &mut Vec<u8>, escape_non_ascii: bool) {
         let b = bytes[i];
         if b < 0x80 {
             match b {
-                b'"' => out.extend_from_slice(b"\\\""),
-                b'\\' => out.extend_from_slice(b"\\\\"),
-                0x08 => out.extend_from_slice(b"\\b"),
-                0x0C => out.extend_from_slice(b"\\f"),
-                b'\n' => out.extend_from_slice(b"\\n"),
-                b'\r' => out.extend_from_slice(b"\\r"),
-                b'\t' => out.extend_from_slice(b"\\t"),
-                _ => push_u_escape(out, b as u16),
+                b'"' => extend_bytes(out, b"\\\"", max_len)?,
+                b'\\' => extend_bytes(out, b"\\\\", max_len)?,
+                0x08 => extend_bytes(out, b"\\b", max_len)?,
+                0x0C => extend_bytes(out, b"\\f", max_len)?,
+                b'\n' => extend_bytes(out, b"\\n", max_len)?,
+                b'\r' => extend_bytes(out, b"\\r", max_len)?,
+                b'\t' => extend_bytes(out, b"\\t", max_len)?,
+                _ => push_u_escape(out, b as u16, max_len)?,
             }
             i += 1;
         } else {
             let ch = s[i..].chars().next().unwrap();
             let cp = ch as u32;
             if cp <= 0xFFFF {
-                push_u_escape(out, cp as u16);
+                push_u_escape(out, cp as u16, max_len)?;
             } else {
                 let adj = cp - 0x10000;
                 let hi = (0xD800 + (adj >> 10)) as u16;
                 let lo = (0xDC00 + (adj & 0x3FF)) as u16;
-                push_u_escape(out, hi);
-                push_u_escape(out, lo);
+                push_u_escape(out, hi, max_len)?;
+                push_u_escape(out, lo, max_len)?;
             }
             i += ch.len_utf8();
         }
     }
-    out.push(b'"');
+    push_byte(out, b'"', max_len)
+}
+
+struct StackFloatBuf {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl StackFloatBuf {
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 32],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, b: u8) {
+        self.buf[self.len] = b;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, slice: &[u8]) {
+        self.buf[self.len..self.len + slice.len()].copy_from_slice(slice);
+        self.len += slice.len();
+    }
+
+    #[inline]
+    fn push_zeros(&mut self, count: usize) {
+        self.buf[self.len..self.len + count].fill(b'0');
+        self.len += count;
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
 }
 
 /// Format a finite `f64` using shortest round-trip decimal representation
 /// (fixed decimal for exponents in `-4..16`, scientific `e+dd`/`e-dd` outside).
-fn write_canonical_float(f: f64, out: &mut Vec<u8>) -> Result<(), JsonError> {
+fn format_canonical_float(f: f64) -> Result<StackFloatBuf, JsonError> {
     if !f.is_finite() {
         return Err(JsonError::InvalidConstant);
     }
+    let mut out = StackFloatBuf::new();
     if f == 0.0 {
         if f.is_sign_negative() {
             out.extend_from_slice(b"-0.0");
         } else {
             out.extend_from_slice(b"0.0");
         }
-        return Ok(());
+        return Ok(out);
     }
     let mut buf = ryu::Buffer::new();
     let raw = buf.format_finite(f);
@@ -713,7 +856,7 @@ fn write_canonical_float(f: f64, out: &mut Vec<u8>) -> Result<(), JsonError> {
         let int_len = (exp + 1) as usize;
         if sig.len() <= int_len {
             out.extend_from_slice(sig);
-            out.resize(out.len() + (int_len - sig.len()), b'0');
+            out.push_zeros(int_len - sig.len());
             out.extend_from_slice(b".0");
         } else {
             out.extend_from_slice(&sig[..int_len]);
@@ -722,10 +865,15 @@ fn write_canonical_float(f: f64, out: &mut Vec<u8>) -> Result<(), JsonError> {
         }
     } else {
         out.extend_from_slice(b"0.");
-        out.resize(out.len() + ((-exp - 1) as usize), b'0');
+        out.push_zeros((-exp - 1) as usize);
         out.extend_from_slice(sig);
     }
-    Ok(())
+    Ok(out)
+}
+
+fn write_canonical_float(f: f64, out: &mut Vec<u8>, max_len: usize) -> Result<(), JsonError> {
+    let formatted = format_canonical_float(f)?;
+    extend_bytes(out, formatted.as_slice(), max_len)
 }
 
 #[inline]
@@ -753,59 +901,71 @@ fn canonical_str_len(s: &str) -> Result<usize, JsonError> {
     Ok(len)
 }
 
-/// Bound the UTF-8 length of compact canonical JSON, enforcing `MAX_JSON_DEPTH` first.
-/// The bound uses exact lengths except for finite `f64` values, which can take up to 24 bytes.
-fn canonical_size_bound(value: &JsonValue, depth: usize) -> Result<usize, JsonError> {
+/// Compute `(lower_bound, upper_bound)` for compact canonical JSON UTF-8 length,
+/// enforcing `MAX_JSON_DEPTH` first. Exact for all variants except `Float` (`3..=24` bytes).
+fn canonical_size_bounds_inner(
+    value: &JsonValue,
+    depth: usize,
+) -> Result<(usize, usize), JsonError> {
     if depth > MAX_JSON_DEPTH {
         return Err(JsonError::DepthExceeded);
     }
-    let size = match value {
-        JsonValue::Null => 4,
-        JsonValue::Bool(true) => 4,
-        JsonValue::Bool(false) => 5,
-        JsonValue::Int(s) => s.len(),
-        JsonValue::Float(_) => 24,
-        JsonValue::String(s) => canonical_str_len(s)?,
+    let bounds = match value {
+        JsonValue::Null => (4, 4),
+        JsonValue::Bool(true) => (4, 4),
+        JsonValue::Bool(false) => (5, 5),
+        JsonValue::Int(s) => (s.len(), s.len()),
+        JsonValue::Float(_) => (3, 24),
+        JsonValue::String(s) => {
+            let n = canonical_str_len(s)?;
+            (n, n)
+        }
         JsonValue::Array(arr) => {
-            let mut total = 2usize;
+            let mut min_total = 2usize;
+            let mut max_total = 2usize;
             for (i, v) in arr.iter().enumerate() {
                 if i > 0 {
-                    total = add_size(total, 1)?;
+                    min_total = add_size(min_total, 1)?;
+                    max_total = add_size(max_total, 1)?;
                 }
-                total = add_size(total, canonical_size_bound(v, depth + 1)?)?;
+                let (v_min, v_max) = canonical_size_bounds_inner(v, depth + 1)?;
+                min_total = add_size(min_total, v_min)?;
+                max_total = add_size(max_total, v_max)?;
             }
-            total
+            (min_total, max_total)
         }
         JsonValue::Object(map) => {
-            let mut total = 2usize;
+            let mut min_total = 2usize;
+            let mut max_total = 2usize;
             for (i, (k, v)) in map.iter().enumerate() {
                 if i > 0 {
-                    total = add_size(total, 1)?;
+                    min_total = add_size(min_total, 1)?;
+                    max_total = add_size(max_total, 1)?;
                 }
-                let entry = add_size(
-                    add_size(canonical_str_len(k)?, 1)?,
-                    canonical_size_bound(v, depth + 1)?,
-                )?;
-                total = add_size(total, entry)?;
+                let k_len = add_size(canonical_str_len(k)?, 1)?;
+                let (v_min, v_max) = canonical_size_bounds_inner(v, depth + 1)?;
+                min_total = add_size(min_total, add_size(k_len, v_min)?)?;
+                max_total = add_size(max_total, add_size(k_len, v_max)?)?;
             }
-            total
+            (min_total, max_total)
         }
     };
-    Ok(size)
+    Ok(bounds)
 }
 
 fn write_scalar(
     value: &JsonValue,
     out: &mut Vec<u8>,
     escape_non_ascii: bool,
+    max_len: usize,
 ) -> Result<(), JsonError> {
     match value {
-        JsonValue::Null => out.extend_from_slice(b"null"),
-        JsonValue::Bool(true) => out.extend_from_slice(b"true"),
-        JsonValue::Bool(false) => out.extend_from_slice(b"false"),
-        JsonValue::Int(s) => out.extend_from_slice(s.as_bytes()),
-        JsonValue::Float(f) => write_canonical_float(*f, out)?,
-        JsonValue::String(s) => write_escaped_string(s, out, escape_non_ascii),
+        JsonValue::Null => extend_bytes(out, b"null", max_len)?,
+        JsonValue::Bool(true) => extend_bytes(out, b"true", max_len)?,
+        JsonValue::Bool(false) => extend_bytes(out, b"false", max_len)?,
+        JsonValue::Int(s) => extend_bytes(out, s.as_bytes(), max_len)?,
+        JsonValue::Float(f) => write_canonical_float(*f, out, max_len)?,
+        JsonValue::String(s) => write_escaped_string(s, out, escape_non_ascii, max_len)?,
         JsonValue::Array(_) | JsonValue::Object(_) => unreachable!(),
     }
     Ok(())
@@ -815,34 +975,35 @@ fn write_inline<const SPACED: bool>(
     value: &JsonValue,
     out: &mut Vec<u8>,
     depth: usize,
+    max_len: usize,
 ) -> Result<(), JsonError> {
     if depth > MAX_JSON_DEPTH {
         return Err(JsonError::DepthExceeded);
     }
     match value {
         JsonValue::Array(arr) => {
-            out.push(b'[');
+            push_byte(out, b'[', max_len)?;
             for (i, item) in arr.iter().enumerate() {
                 if i > 0 {
-                    out.extend_from_slice(if SPACED { b", " } else { b"," });
+                    extend_bytes(out, if SPACED { b", " } else { b"," }, max_len)?;
                 }
-                write_inline::<SPACED>(item, out, depth + 1)?;
+                write_inline::<SPACED>(item, out, depth + 1, max_len)?;
             }
-            out.push(b']');
+            push_byte(out, b']', max_len)?;
         }
         JsonValue::Object(map) => {
-            out.push(b'{');
+            push_byte(out, b'{', max_len)?;
             for (i, (k, v)) in map.iter().enumerate() {
                 if i > 0 {
-                    out.extend_from_slice(if SPACED { b", " } else { b"," });
+                    extend_bytes(out, if SPACED { b", " } else { b"," }, max_len)?;
                 }
-                write_escaped_string(k, out, SPACED);
-                out.extend_from_slice(if SPACED { b": " } else { b":" });
-                write_inline::<SPACED>(v, out, depth + 1)?;
+                write_escaped_string(k, out, SPACED, max_len)?;
+                extend_bytes(out, if SPACED { b": " } else { b":" }, max_len)?;
+                write_inline::<SPACED>(v, out, depth + 1, max_len)?;
             }
-            out.push(b'}');
+            push_byte(out, b'}', max_len)?;
         }
-        _ => write_scalar(value, out, SPACED)?,
+        _ => write_scalar(value, out, SPACED, max_len)?,
     }
     Ok(())
 }
@@ -880,7 +1041,7 @@ fn write_pretty(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<()
                     out.extend_from_slice(b",\n");
                 }
                 out.resize(out.len() + ((depth + 1) * 2), b' ');
-                write_escaped_string(k, out, true);
+                write_escaped_string(k, out, true, usize::MAX)?;
                 out.extend_from_slice(b": ");
                 write_pretty(v, out, depth + 1)?;
             }
@@ -888,27 +1049,38 @@ fn write_pretty(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<()
             out.resize(out.len() + (depth * 2), b' ');
             out.push(b'}');
         }
-        _ => write_scalar(value, out, true)?,
+        _ => write_scalar(value, out, true, usize::MAX)?,
     }
     Ok(())
 }
 
-/// Recursively scrub strings, integer strings, and object keys in a `JsonValue` in place.
+/// Recursively scrub strings, integer strings, scalar slots, and object keys in a `JsonValue` in place.
 pub(crate) fn zeroize_json_value(value: &mut JsonValue) {
     match value {
         JsonValue::String(s) | JsonValue::Int(s) => s.zeroize(),
+        JsonValue::Bool(b) => {
+            b.zeroize();
+            *value = JsonValue::Null;
+        }
+        JsonValue::Float(f) => {
+            f.zeroize();
+            *value = JsonValue::Null;
+        }
         JsonValue::Array(items) => {
-            for mut item in std::mem::take(items) {
-                zeroize_json_value(&mut item);
+            for item in items.iter_mut() {
+                zeroize_json_value(item);
             }
+            items.clear();
         }
         JsonValue::Object(map) => {
-            for (mut k, mut v) in std::mem::take(map) {
+            for v in map.values_mut() {
+                zeroize_json_value(v);
+            }
+            for (mut k, _) in std::mem::take(map) {
                 k.zeroize();
-                zeroize_json_value(&mut v);
             }
         }
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Float(_) => {}
+        JsonValue::Null => {}
     }
 }
 
@@ -1157,5 +1329,92 @@ mod tests {
             canonical_json(&v).unwrap().as_slice()
         );
         assert_eq!(via_helper.capacity(), bound + 1);
+    }
+
+    #[test]
+    fn float_partial_eq_matches_canonical_bytes_for_signed_zero() {
+        assert_ne!(JsonValue::Float(-0.0), JsonValue::Float(0.0));
+        assert_eq!(JsonValue::Float(0.0), JsonValue::Float(0.0));
+        assert_eq!(JsonValue::Float(-0.0), JsonValue::Float(-0.0));
+        assert_ne!(
+            canonical_json(&JsonValue::Float(-0.0)).unwrap(),
+            canonical_json(&JsonValue::Float(0.0)).unwrap()
+        );
+    }
+
+    #[test]
+    fn zeroize_json_value_scrubs_scalar_bool_and_float_slots() {
+        let mut f = JsonValue::Float(42.5);
+        zeroize_json_value(&mut f);
+        assert_eq!(f, JsonValue::Null);
+
+        let mut b = JsonValue::Bool(true);
+        zeroize_json_value(&mut b);
+        assert_eq!(b, JsonValue::Null);
+    }
+
+    #[test]
+    fn escaped_string_and_mid_parse_errors_stay_valid_and_bounded() {
+        // Large escaped string decodes accurately with single pre-sized allocation.
+        let raw = format!(
+            "{{\"secret\":\"{}\"}}",
+            "abc\\\"\\\\\\n\\t\\u0041\\uD83D\\uDE00".repeat(256)
+        );
+        let parsed = parse_unique_json(raw.as_bytes()).unwrap();
+        let expected_unit = "abc\"\\\n\tA😀";
+        assert_eq!(
+            parsed.as_object().unwrap()["secret"].as_str(),
+            Some(expected_unit.repeat(256).as_str())
+        );
+
+        // Mid-parse errors (duplicate key, invalid escape, trailing bytes) return Err cleanly.
+        let dup_err = parse_unique_json(br#"{"secret-dup-key":"secret","secret-dup-key":"dup"}"#)
+            .unwrap_err();
+        assert_eq!(dup_err, JsonError::DuplicateKey(String::new()));
+        assert!(!dup_err.to_string().contains("secret-dup-key"));
+        assert!(parse_unique_json(br#"{"a":"secret\u123"}"#).is_err());
+        assert!(parse_unique_json(br#"{"a":"secret"} trailing"#).is_err());
+
+        // canonical_size_bounds lower/upper bracket actual canonical byte length.
+        let v = parse_unique_json(br#"{"f":[0.0,-1.7976931348623157e308],"s":"\u0000\n"}"#).unwrap();
+        let actual = canonical_json(&v).unwrap().len();
+        let (lo, hi) = canonical_size_bounds(&v).unwrap();
+        assert!(lo <= actual && actual <= hi, "lo={lo} actual={actual} hi={hi}");
+    }
+
+    #[test]
+    fn write_canonical_json_bounded_never_grows_past_max_len() {
+        let floats = JsonValue::Array(vec![JsonValue::Float(-1.7976931348623157e308); 32]);
+        let expected = canonical_json(&floats).unwrap();
+        let (lo, hi) = canonical_size_bounds(&floats).unwrap();
+        assert!(lo < expected.len() && expected.len() <= hi);
+
+        // Exact limit succeeds without reallocating.
+        let mut exact_buf = Zeroizing::new(Vec::with_capacity(expected.len()));
+        let ptr_before = exact_buf.as_ptr();
+        write_canonical_json_bounded(&floats, &mut exact_buf, expected.len()).unwrap();
+        assert_eq!(exact_buf.as_ptr(), ptr_before);
+        assert_eq!(&*exact_buf, &expected);
+
+        // One byte short fails cleanly before growing past max_len (no reallocation).
+        let limit = expected.len() - 1;
+        let mut short_buf = Zeroizing::new(Vec::with_capacity(limit));
+        let ptr_before = short_buf.as_ptr();
+        let cap_before = short_buf.capacity();
+        assert!(write_canonical_json_bounded(&floats, &mut short_buf, limit).is_err());
+        assert_eq!(short_buf.as_ptr(), ptr_before);
+        assert_eq!(short_buf.capacity(), cap_before);
+        assert!(short_buf.len() <= limit);
+
+        // Pre-populated buffer exceeding max_len fails immediately without mutating buffer.
+        let mut pre = vec![b'x'; 10];
+        assert!(write_canonical_json_bounded(&JsonValue::Null, &mut pre, 5).is_err());
+        assert_eq!(pre.len(), 10);
+
+        // Oversized policyId rejected cleanly.
+        assert!(!is_valid_policy_id_str(&"9".repeat(10_000)));
+        assert!(!is_valid_policy_id_str("01"));
+        assert!(!is_valid_policy_id_str("0"));
+        assert!(!is_valid_policy_id_str("-1"));
     }
 }

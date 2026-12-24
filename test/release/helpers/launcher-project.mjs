@@ -7,7 +7,7 @@ export async function launcherProject(directory,source){
  for(const path of ['scripts','packages/ava-sdk/test','packages/ava-agent-sdk/test','packages/ava-service/test','test/release']){
   await mkdir(resolve(directory,path),{recursive:true});
  }
- for(const name of ['run_tests.mjs','test-artifacts.mjs']){
+ for(const name of ['run_tests.mjs','script-helpers.mjs','test-artifacts.mjs']){
   const original=resolve(source,'scripts',name),copy=resolve(directory,'scripts',name);
   await copyFile(original,copy);
   assert.deepEqual(await readFile(copy),await readFile(original),'Launcher fixture must execute the exact current source');

@@ -1,4 +1,4 @@
-import { isAddress, zeroAddress, type Address, type Hex } from 'viem';
+import { isAddress, keccak256, stringToHex, zeroAddress, zeroHash, type Address, type Hex } from 'viem';
 import type { TransactionRecord } from './service-types.js';
 
 const BYTES32_HEX_RE = /^0x[\da-fA-F]{64}$/;
@@ -7,11 +7,15 @@ const NON_NEGATIVE_DECIMAL_RE = /^(0|[1-9]\d{0,77})$/;
 const HEX_STRING_RE = /^0x(?:[\da-fA-F]{2})*$/;
 const NON_EMPTY_HEX_BYTES_RE = /^0x(?:[\da-fA-F]{2})+$/;
 const SAFE_BATCH_ID_RE = /^[\w.:-]{1,128}$/;
-const ZERO_HASH = '0x0000000000000000000000000000000000000000000000000000000000000000' as Hex;
 export const MAX_UINT64 = 0xffffffffffffffffn;
 export const MAX_UINT256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffn;
 export const SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
 export const LOOPBACK_HOSTS: ReadonlySet<string> = /*#__PURE__*/ new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+const testStr = (re: RegExp, value: unknown): boolean => typeof value === 'string' && re.test(value);
+
+export const isIntInRange = (value: unknown, min: number, max?: number): value is number =>
+  Number.isSafeInteger(value) && (value as number) >= min && (max === undefined || (value as number) <= max);
 
 export type FieldSpec = { readonly name: string; readonly type: string };
 export const BYTES32_PARAM = /*#__PURE__*/ Object.freeze({ type: 'bytes32' as const });
@@ -29,27 +33,27 @@ export function parseFields(spec: string): readonly FieldSpec[] {
 }
 
 export function isBytes32Hex(value: unknown): value is Hex {
-  return typeof value === 'string' && BYTES32_HEX_RE.test(value);
+  return testStr(BYTES32_HEX_RE, value);
 }
 
 export function isNonZeroBytes32(value: unknown): value is Hex {
-  return isBytes32Hex(value) && value !== ZERO_HASH;
+  return isBytes32Hex(value) && value !== zeroHash;
 }
 
 export function isAddressHex(value: unknown): value is Address {
-  return typeof value === 'string' && ADDRESS_HEX_RE.test(value);
+  return testStr(ADDRESS_HEX_RE, value);
 }
 
 export function isNonNegativeDecimal(value: unknown): value is string {
-  return typeof value === 'string' && NON_NEGATIVE_DECIMAL_RE.test(value);
+  return testStr(NON_NEGATIVE_DECIMAL_RE, value);
 }
 
 export function isHexString(value: unknown): value is Hex {
-  return typeof value === 'string' && HEX_STRING_RE.test(value);
+  return testStr(HEX_STRING_RE, value);
 }
 
 export function isNonEmptyHexBytes(value: unknown): value is Hex {
-  return typeof value === 'string' && NON_EMPTY_HEX_BYTES_RE.test(value);
+  return testStr(NON_EMPTY_HEX_BYTES_RE, value);
 }
 
 export function hasDeployedContractCode(code: Hex | undefined): code is Hex {
@@ -76,6 +80,19 @@ export function snapshotAcceptedHashes(hashes?: readonly Hex[]): readonly Hex[] 
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 
+export function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) {
+    return value;
+  }
+  Object.freeze(value);
+  for (const prop of Object.values(value as Record<string, unknown>)) {
+    deepFreeze(prop);
+  }
+  return value;
+}
+
+export const hashStr = (value: string): Hex => keccak256(stringToHex(value));
+
 export function matchesTransaction(value: unknown, key: string, hash: Hex, accepted?: readonly Hex[]): boolean {
   if (!isRecord(value)) return false;
   const tx = value as Partial<TransactionRecord>;
@@ -88,7 +105,7 @@ export function matchesTransaction(value: unknown, key: string, hash: Hex, accep
 export function validObservation(tx: TransactionRecord): boolean {
   const { blockNumber, blockHash, confirmations, status } = tx;
   if (!isAddressHex(tx.from) || !isAddressHex(tx.to) || !isNonNegativeDecimal(tx.nonce)
-    || !Number.isSafeInteger(confirmations) || confirmations < 0
+    || !isIntInRange(confirmations, 0)
     || typeof tx.updatedAt !== 'string' || !tx.updatedAt || (tx.error !== undefined && typeof tx.error !== 'string')) return false;
   const placed = isNonNegativeDecimal(blockNumber) && isBytes32Hex(blockHash);
   if (status === 'confirmed' || status === 'reverted') return placed && confirmations > 0;
@@ -96,7 +113,7 @@ export function validObservation(tx: TransactionRecord): boolean {
 }
 
 export function isSafeBatchId(value: unknown): value is string {
-  return typeof value === 'string' && SAFE_BATCH_ID_RE.test(value) && value !== '.' && value !== '..';
+  return testStr(SAFE_BATCH_ID_RE, value) && value !== '.' && value !== '..';
 }
 
 export function isSafeTxKey(value: unknown): value is string {
@@ -115,10 +132,23 @@ export function isAllowedHttpUrl(url: URL, allowRemoteHttp = false): boolean {
   return url.protocol === 'https:' || (url.protocol === 'http:' && (allowRemoteHttp || isLoopbackUrl(url)));
 }
 
+/** Reject invalid block numbers and hash-based read points before making an RPC request. */
+export function assertValidReadPoint(point: bigint | { blockHash: Hex; requireCanonical: true }): void {
+  if (typeof point === 'bigint') {
+    if (point < 0n) throw new TypeError('Invalid read block number');
+    return;
+  }
+  if (!isRecord(point) || !isBytes32Hex(point.blockHash) || point.requireCanonical !== true) {
+    throw new TypeError('Invalid read point');
+  }
+}
+
 export function readBlockParams(point: bigint | { blockHash: Hex; requireCanonical: true }): { blockNumber: bigint } | { blockHash: Hex; requireCanonical: true };
 export function readBlockParams(point?: bigint | { blockHash: Hex; requireCanonical: true }): { blockNumber: bigint | undefined } | { blockHash: Hex; requireCanonical: true };
 export function readBlockParams(point?: bigint | { blockHash: Hex; requireCanonical: true }) {
-  return typeof point === 'bigint' || point === undefined
+  if (point === undefined) return { blockNumber: undefined };
+  assertValidReadPoint(point);
+  return typeof point === 'bigint'
     ? { blockNumber: point }
     : { blockHash: point.blockHash, requireCanonical: true as const };
 }
@@ -159,7 +189,7 @@ export function normalizeEip712Domain<const TName extends string, const TVersion
   if (!domain) throw new Error(`Invalid ${label} domain`);
   if (domain.name !== undefined && domain.name !== name) throw new Error(`Invalid ${label} domain name`);
   if (domain.version !== undefined && domain.version !== version) throw new Error(`Invalid ${label} domain version`);
-  if (!Number.isSafeInteger(domain.chainId) || domain.chainId < 1) throw new Error(`Invalid ${label} chainId`);
+  if (!isIntInRange(domain.chainId, 1)) throw new Error(`Invalid ${label} chainId`);
   assertNonZeroAddress(domain.verifyingContract, 'verifyingContract');
   return { name, version, chainId: domain.chainId, verifyingContract: domain.verifyingContract };
 }
@@ -173,6 +203,7 @@ export function randomBytes32(): Hex {
 }
 
 export function sleepUntilAborted(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
   return new Promise<void>(resolve => {
     const done = () => {
       clearTimeout(timer);
@@ -181,6 +212,5 @@ export function sleepUntilAborted(ms: number, signal?: AbortSignal): Promise<voi
     };
     const timer = setTimeout(done, ms);
     signal?.addEventListener('abort', done, { once: true });
-    if (signal?.aborted) done();
   });
 }

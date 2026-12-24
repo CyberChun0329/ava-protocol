@@ -12,11 +12,16 @@ export function openWalDatabase(databasePath: string, options?: WalDatabaseOptio
     throw new RangeError(`Invalid SQLite synchronous mode: ${String(synchronous)}`);
   }
   const db = new DatabaseSync(databasePath);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA busy_timeout = 5000;
-    PRAGMA synchronous = ${synchronous};
-  `);
+  try {
+    db.exec(`
+      PRAGMA busy_timeout = 5000;
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = ${synchronous};
+    `);
+  } catch (error) {
+    try { db.close(); } catch { /* ignore close error during failed open */ }
+    throw error;
+  }
   return db;
 }
 

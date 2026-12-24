@@ -160,7 +160,14 @@ test('the service keeps applications separate across off-chain receipt intake, b
       }
       if (args.functionName === 'requireActiveSubjectReference') return undefined;
       if (args.functionName === 'getVerifiedPackageContext') {
-        return { appId: pkgAppId, workflowKey: WORKFLOW_KEY };
+        return {
+          packageId: 1n,
+          appId: pkgAppId,
+          workflowKey: WORKFLOW_KEY,
+          version: 1n,
+          compatibilityKey: zeroHash,
+          authorityId: zeroHash,
+        };
       }
       const target = links[args.functionName];
       if (!target) throw new Error(`Unexpected readContract ${args.functionName}`);
@@ -169,13 +176,21 @@ test('the service keeps applications separate across off-chain receipt intake, b
     call: async (args: { to: Address; data: Hex }) => {
       const abiList: Abi[] = [...Object.values(avaAbis), correctionsAbi, executionAbi, offchainAnchorAbi];
       for (const abi of abiList) {
+        let decoded: { functionName: string; args?: readonly unknown[] };
         try {
-          const decoded = decodeFunctionData({ abi, data: args.data });
-          const target = links[decoded.functionName];
-          if (target) {
-            return { data: encodeFunctionResult({ abi, functionName: decoded.functionName, result: target }) };
-          }
-        } catch { /* try next abi */ }
+          decoded = decodeFunctionData({ abi, data: args.data });
+        } catch { continue; }
+        const result = await client.readContract({
+          address: args.to,
+          abi,
+          functionName: decoded.functionName,
+          args: decoded.args,
+        } as Parameters<PublicClient['readContract']>[0]);
+        return {
+          data: result === undefined
+            ? ('0x' as Hex)
+            : encodeFunctionResult({ abi, functionName: decoded.functionName, result }),
+        };
       }
       throw new Error(`Unexpected call to ${args.to}`);
     },
@@ -1008,7 +1023,16 @@ test('receipt and batch checks reject high-s signatures and invalid roots, refre
       if (functionName === 'isReceiptRevoked') return false;
       if (functionName === 'materializedIdByDigest') return 0n;
       if (functionName === 'requireActiveSubjectReference') return undefined;
-      if (functionName === 'getVerifiedPackageContext') return { appId: APP_ID, workflowKey: WORKFLOW_KEY };
+      if (functionName === 'getVerifiedPackageContext') {
+        return {
+          packageId: 1n,
+          appId: APP_ID,
+          workflowKey: WORKFLOW_KEY,
+          version: 1n,
+          compatibilityKey: zeroHash,
+          authorityId: zeroHash,
+        };
+      }
       const target = links[functionName];
       if (target) return target;
       throw new Error(`Unexpected readContract ${functionName}`);
@@ -1016,13 +1040,21 @@ test('receipt and batch checks reject high-s signatures and invalid roots, refre
     call: async (args: { to: Address; data: Hex }) => {
       const abiList: Abi[] = [...Object.values(avaAbis), correctionsAbi, executionAbi, offchainAnchorAbi];
       for (const abi of abiList) {
+        let decoded: { functionName: string; args?: readonly unknown[] };
         try {
-          const decoded = decodeFunctionData({ abi, data: args.data });
-          const target = links[decoded.functionName];
-          if (target) {
-            return { data: encodeFunctionResult({ abi, functionName: decoded.functionName, result: target }) };
-          }
-        } catch { /* try next abi */ }
+          decoded = decodeFunctionData({ abi, data: args.data });
+        } catch { continue; }
+        const result = await client.readContract({
+          address: args.to,
+          abi,
+          functionName: decoded.functionName,
+          args: decoded.args,
+        } as Parameters<PublicClient['readContract']>[0]);
+        return {
+          data: result === undefined
+            ? ('0x' as Hex)
+            : encodeFunctionResult({ abi, functionName: decoded.functionName, result }),
+        };
       }
       throw new Error(`Unexpected call to ${args.to}`);
     },
@@ -1269,6 +1301,22 @@ test('batch release clears links on revoked receipts so a reorg can return them 
       if (functionName === 'materializedIdByDigest') return 0n;
       throw new Error(`Unexpected readContract ${functionName}`);
     },
+    call: async (args: { to: Address; data: Hex }) => {
+      for (const abi of [avaAbis.authority, offchainAnchorAbi] as Abi[]) {
+        let decoded: { functionName: string; args?: readonly unknown[] };
+        try {
+          decoded = decodeFunctionData({ abi, data: args.data });
+        } catch { continue; }
+        const result = await mockClient.readContract({
+          address: args.to,
+          abi,
+          functionName: decoded.functionName,
+          args: decoded.args,
+        } as Parameters<PublicClient['readContract']>[0]);
+        return { data: encodeFunctionResult({ abi, functionName: decoded.functionName, result }) };
+      }
+      throw new Error(`Unexpected call to ${args.to}`);
+    },
   } as unknown as PublicClient;
 
   const store = new AvaOffchainStore({
@@ -1334,6 +1382,234 @@ test('batch release clears links on revoked receipts so a reorg can return them 
     assert.equal(finalReceipt.substrate, 'batched-receipt');
     assert.equal(finalReceipt.batchId, rebatched.batchId);
     assert.equal(verifyReceiptMerkleProof(finalReceipt.digest, finalReceipt.merkleProof!, finalReceipt.merkleRoot!), true);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('AvaOffchainStore reads authoritative chainBatchId across instances sharing one WAL database', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-wal-cache-'));
+  const dbPath = join(dir, 'offchain.sqlite');
+  const authorityAddr = '0x00000000000000000000000000000000000000a1' as Address;
+  const anchorAddr = '0x00000000000000000000000000000000000000a2' as Address;
+  const blockHash = `0x${'22'.repeat(32)}` as Hex;
+  const mockClient = {
+    getChainId: async () => 31337,
+    getBlock: async () => ({ number: 1n, hash: blockHash, timestamp: 1_700_000_000n }),
+    call: async (args: { to: Address; data: Hex }) => {
+      if (args.to.toLowerCase() === authorityAddr.toLowerCase()) {
+        const abi = avaAbis.authority;
+        const decoded = decodeFunctionData({ abi, data: args.data });
+        const result = decoded.functionName === 'isAuthorisedSubject' ? true : undefined;
+        return { data: encodeFunctionResult({ abi, functionName: decoded.functionName, result }) };
+      }
+      if (args.to.toLowerCase() === anchorAddr.toLowerCase()) {
+        const abi = offchainAnchorAbi;
+        const decoded = decodeFunctionData({ abi, data: args.data });
+        const result = decoded.functionName === 'isReceiptRevoked' ? false : 0n;
+        return { data: encodeFunctionResult({ abi, functionName: decoded.functionName, result }) };
+      }
+      throw new Error(`Unexpected call to ${args.to}`);
+    },
+  } as unknown as PublicClient;
+
+  const opts = {
+    client: mockClient,
+    databasePath: dbPath,
+    chainId: 31337,
+    authorityMatrixAddress: authorityAddr,
+    anchorAddress: anchorAddr,
+  };
+  const storeA = new AvaOffchainStore(opts);
+  const storeB = new AvaOffchainStore(opts);
+  try {
+    const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: anchorAddr };
+    const receipt = await signOffchainReceipt(
+      { signTypedData: a => SIGNER.signTypedData(a as Parameters<typeof SIGNER.signTypedData>[0]) },
+      domain,
+      makeReceipt('cross-instance-chain-batch-id'),
+    );
+    await storeA.submit(receipt);
+    const prepared = storeA.prepareBatch({
+      appId: APP_ID,
+      workflowKey: WORKFLOW_KEY,
+      packageId: 1n,
+      roleKey: ROLE_ANCHOR,
+      authorityId: keccak256(toHex('auth.anchor')),
+    });
+    // Warm storeA's Merkle cache before storeB anchors the batch.
+    assert.equal(storeA.get(receipt.digest)?.substrate, 'batched-receipt');
+    assert.equal(storeA.get(receipt.digest)?.chainBatchId, undefined);
+
+    storeB.markBatchAnchored({
+      merkleRoot: prepared.merkleRoot,
+      chainBatchId: 99n,
+      appId: APP_ID,
+      workflowKey: WORKFLOW_KEY,
+      packageId: 1n,
+      leafCount: prepared.leafCount,
+    });
+    assert.equal(storeA.get(receipt.digest)?.substrate, 'anchored-receipt');
+    assert.equal(storeA.get(receipt.digest)?.chainBatchId, '99');
+    assert.equal(storeA.listPage({ appId: APP_ID }).items[0]?.chainBatchId, '99');
+
+    storeB.reconcileEvents([], { fullReset: true });
+    assert.equal(storeA.get(receipt.digest)?.substrate, 'batched-receipt');
+    assert.equal(storeA.get(receipt.digest)?.chainBatchId, undefined);
+    assert.equal(storeA.listPage({ appId: APP_ID }).items[0]?.chainBatchId, undefined);
+  } finally {
+    storeA.close();
+    storeB.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('AvaOffchainStore.submit skips redundant checkpoint RPCs for ERC-1271, ERC-6492, and invalid EOA receipts while still catching reorgs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-rpc-budget-'));
+  const dbPath = join(dir, 'offchain.sqlite');
+  const authorityAddr = '0x00000000000000000000000000000000000000a1' as Address;
+  const anchorAddr = '0x00000000000000000000000000000000000000a2' as Address;
+  const smartWallet = '0x000000000000000000000000000000000000b101' as Address;
+  const erc6492Sig = `0x${'cd'.repeat(40)}${'6492'.repeat(16)}` as Hex;
+  const b2 = fakeBlock(2n);
+  const b2Fork = fakeBlock(2n, 1_700_000_000n, 'reorg');
+  let activeBlock = b2;
+  let getBlockCalls = 0;
+  let getCodeCalls = 0;
+  let walletCallCalls = 0;
+  let triggerReorgOnVerify = false;
+
+  const mockClient = {
+    getChainId: async () => 31337,
+    getBlock: async ({ blockTag }: { blockTag?: string }) => {
+      getBlockCalls += 1;
+      return blockTag === 'latest' ? b2 : activeBlock;
+    },
+    getCode: async ({ address }: { address: Address }) => {
+      getCodeCalls += 1;
+      return address.toLowerCase() === smartWallet.toLowerCase() ? '0x6001' : '0x';
+    },
+    call: async (args: { to: Address; data: Hex }) => {
+      if (args.to.toLowerCase() === authorityAddr.toLowerCase()) {
+        const decoded = decodeFunctionData({ abi: avaAbis.authority, data: args.data });
+        return { data: encodeFunctionResult({ abi: avaAbis.authority, functionName: decoded.functionName, result: true }) };
+      }
+      if (args.to.toLowerCase() === anchorAddr.toLowerCase()) {
+        const decoded = decodeFunctionData({ abi: offchainAnchorAbi, data: args.data });
+        const result = decoded.functionName === 'isReceiptRevoked' ? false : 0n;
+        return { data: encodeFunctionResult({ abi: offchainAnchorAbi, functionName: decoded.functionName, result }) };
+      }
+      throw new Error(`Unexpected call to ${args.to}`);
+    },
+    request: async ({ method, params }: { method: string; params?: readonly unknown[] }) => {
+      if (method === 'eth_call' && Array.isArray(params) && params[0] && typeof params[0] === 'object') {
+        const req = params[0] as { to?: Address; data: Hex };
+        walletCallCalls += 1;
+        if (triggerReorgOnVerify) activeBlock = b2Fork;
+        if (req.to?.toLowerCase() === smartWallet.toLowerCase()) {
+          return `0x1626ba7e${'0'.repeat(56)}`;
+        }
+        if (!req.to) return '0x01';
+      }
+      throw new Error(`Unexpected request ${method}`);
+    },
+  } as unknown as PublicClient;
+
+  const store = new AvaOffchainStore({
+    client: mockClient,
+    databasePath: dbPath,
+    chainId: 31337,
+    authorityMatrixAddress: authorityAddr,
+    anchorAddress: anchorAddr,
+  });
+  try {
+    const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: anchorAddr };
+
+    // 0. Valid 65-byte EOA receipt uses 2 getBlock calls and 0 getCode / wallet eth_call RPCs.
+    const validEoa = await signOffchainReceipt(
+      { signTypedData: a => SIGNER.signTypedData(a as Parameters<typeof SIGNER.signTypedData>[0]) },
+      domain,
+      makeReceipt('valid-eoa-budget', { signer: SIGNER.address }),
+    );
+    getBlockCalls = 0;
+    getCodeCalls = 0;
+    walletCallCalls = 0;
+    await store.submit(validEoa);
+    assert.equal(getBlockCalls, 2, 'valid EOA submit must use only 2 getBlock calls');
+    assert.equal(getCodeCalls, 0, 'valid EOA submit must not call getCode');
+    assert.equal(walletCallCalls, 0, 'valid EOA submit must not call wallet eth_call');
+
+    // High-s malleable equivalent of a valid 65-byte EOA signature is rejected with 2 getBlock calls.
+    const secp256k1N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+    const highEoa = await signOffchainReceipt(
+      { signTypedData: a => SIGNER.signTypedData(a as Parameters<typeof SIGNER.signTypedData>[0]) },
+      domain,
+      makeReceipt('high-s-eoa-budget', { signer: SIGNER.address }),
+    );
+    const rPart = highEoa.signature.slice(2, 66);
+    const sVal = BigInt(`0x${highEoa.signature.slice(66, 130)}`);
+    const vVal = Number.parseInt(highEoa.signature.slice(130, 132), 16);
+    const highSSig = `0x${rPart}${(secp256k1N - sVal).toString(16).padStart(64, '0')}${(vVal === 27 ? 28 : 27).toString(16).padStart(2, '0')}` as Hex;
+    getBlockCalls = 0;
+    await assert.rejects(() => store.submit({ ...highEoa, signature: highSSig }), /signature is invalid/i);
+    assert.equal(getBlockCalls, 2, 'high-s EOA submit must not make redundant assertCanonicalCheckpoint RPCs');
+
+    // 1. ERC-1271 receipt uses exactly 2 getBlock calls (latest + trailing confirmCanonicalSnapshot).
+    const r1271 = makeReceipt('erc1271-budget', { signer: smartWallet });
+    const d1271 = offchainReceiptHash(domain, r1271);
+    getBlockCalls = 0;
+    await store.submit({ domain, receipt: r1271, digest: d1271, signature: '0x1234' });
+    assert.equal(getBlockCalls, 2, 'ERC-1271 submit must not make redundant assertCanonicalCheckpoint RPCs');
+
+    // 2. ERC-6492 counterfactual receipt also uses exactly 2 getBlock calls.
+    const r6492 = makeReceipt('erc6492-budget', { signer: smartWallet });
+    const d6492 = offchainReceiptHash(domain, r6492);
+    getBlockCalls = 0;
+    await store.submit({ domain, receipt: r6492, digest: d6492, signature: erc6492Sig }, { allowCounterfactualErc6492: true });
+    assert.equal(getBlockCalls, 2, 'ERC-6492 submit must not make redundant assertCanonicalCheckpoint RPCs');
+
+    // 3. Invalid 65-byte EOA signature also uses only 2 getBlock calls.
+    const wrongSigned = await signOffchainReceipt(
+      { signTypedData: a => OTHER_SIGNER.signTypedData(a as Parameters<typeof OTHER_SIGNER.signTypedData>[0]) },
+      domain,
+      makeReceipt('bad-eoa-budget', { signer: SIGNER.address }),
+    );
+    getBlockCalls = 0;
+    await assert.rejects(() => store.submit(wrongSigned), /signature is invalid/i);
+    assert.equal(getBlockCalls, 2, 'invalid EOA submit must not make redundant assertCanonicalCheckpoint RPCs');
+
+    // Conflicting timestamp between latest and trailing height read rejects with AvaReadError without storing, then succeeds once consistent.
+    const rTimeDrift = makeReceipt('erc1271-time-drift', {
+      signer: smartWallet, expiresAt: b2.timestamp + 1n,
+    });
+    const dTimeDrift = offchainReceiptHash(domain, rTimeDrift);
+    const timeDriftInput = { domain, receipt: rTimeDrift, digest: dTimeDrift, signature: '0x1234' as Hex };
+    activeBlock = { ...b2, timestamp: b2.timestamp + 2n };
+    getBlockCalls = 0;
+    await assert.rejects(
+      () => store.submit(timeDriftInput),
+      (e: unknown) => e instanceof Error && e.name === 'AvaReadError',
+    );
+    assert.equal(getBlockCalls, 2);
+    assert.equal(store.get(dTimeDrift), undefined);
+
+    activeBlock = b2;
+    getBlockCalls = 0;
+    await store.submit(timeDriftInput);
+    assert.equal(getBlockCalls, 2);
+    assert.ok(store.get(dTimeDrift));
+
+    // 4. Reorg during ERC-1271 verification fails closed with CanonicalSnapshotChanged and inserts no row.
+    const rReorg = makeReceipt('erc1271-reorg', { signer: smartWallet });
+    const dReorg = offchainReceiptHash(domain, rReorg);
+    triggerReorgOnVerify = true;
+    activeBlock = b2;
+    await assert.rejects(
+      () => store.submit({ domain, receipt: rReorg, digest: dReorg, signature: '0x1234' }),
+      (error: unknown) => error instanceof Error && error.name === 'CanonicalSnapshotChanged',
+    );
+    assert.equal(store.get(dReorg), undefined);
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });

@@ -14,17 +14,26 @@ function rpc() {
   const log = { address: emitter, data: encodeAbiParameters([{ type: 'address' }], [actor]),
     topics: encodeEventTopics({ abi, eventName: 'Created', args: { id: 7n } }),
     blockHash: blockHash as string | null, blockNumber: '0x2a', transactionHash: hash as Hex, transactionIndex: '0x0', logIndex: '0x3', removed: false };
-  const state = { chainId: '0x7a69', head: '0x2b', canonical: blockHash as string | null,
+  const headHash = `0x${'44'.repeat(32)}` as Hex;
+  const state = { chainId: '0x7a69', head: '0x2b', headHash: headHash as string | null, headCanonical: headHash as string | null,
+    canonical: blockHash as string | null,
     canonicalNumber: '0x2a' as string | null, transactions: [hash] as string[], missing: false, unavailable: false,
     chainIdGate: undefined as Promise<void> | undefined,
     receipt: { transactionHash: hash as Hex, blockHash: blockHash as string | null, blockNumber: '0x2a', from: actor, to: emitter,
       transactionIndex: '0x0' as string | null, contractAddress: null, cumulativeGasUsed: '0x5208', gasUsed: '0x5208',
       effectiveGasPrice: '0x1', logsBloom: `0x${'00'.repeat(256)}`, status: '0x1', type: '0x2', logs: [log] } };
-  const client = createPublicClient({ cacheTime: 0, transport: custom({ request: async ({ method }) => {
+  const client = createPublicClient({ cacheTime: 0, transport: custom({ request: async ({ method, params }) => {
     if (state.unavailable) throw new Error('SECRET-provider-context');
     if (method === 'eth_chainId') { await state.chainIdGate; return state.chainId; }
     if (method === 'eth_blockNumber') return state.head;
     if (method === 'eth_getBlockByNumber') {
+      const [tag] = params as [string, boolean];
+      if (tag === 'latest') {
+        return { number: state.head, hash: state.head === '0x2a' ? state.canonical : state.headHash, transactions: [] };
+      }
+      if (tag === state.head && tag !== '0x2a') {
+        return { number: state.head, hash: state.headCanonical, transactions: [] };
+      }
       return { number: state.canonicalNumber, hash: state.canonical, transactions: state.transactions };
     }
     assert.equal(method, 'eth_getTransactionReceipt');
@@ -238,20 +247,23 @@ test('opaque receipt inputs are snapshotted before RPC and a later valid request
   assert.equal((await readCreatedId(client, hash, nextInput)).id, id);
 });
 
-test('unknown ID modes and uncloneable inputs fail as invalid requests before RPC details escape', async () => {
+test('unknown ID modes and uncloneable ABI inputs fail as invalid requests while extraneous non-cloneable outer fields are ignored', async () => {
   const { client, state } = rpc();
   state.unavailable = true;
   const invalidMode = { ...input, idType: 'string' } as unknown as CreatedIdInput;
   await assert.rejects(readCreatedId(client, hash, invalidMode), error =>
     error instanceof AvaReceiptError && error.code === 'invalid_request');
-  const uncloneable = { ...input, privateContext: () => 'SECRET' } as unknown as CreatedIdInput;
-  await assert.rejects(readCreatedId(client, hash, uncloneable), error => {
+  const uncloneableAbi = { ...input, abi: [{ ...abi[0], privateContext: () => 'SECRET' }] } as unknown as CreatedIdInput;
+  await assert.rejects(readCreatedId(client, hash, uncloneableAbi), error => {
     assert(error instanceof AvaReceiptError);
     assert.equal(error.code, 'invalid_request');
     assert.equal(String(error).includes('SECRET'), false);
     return true;
   });
-  assert.equal(state.unavailable, true);
+  // Extraneous non-cloneable properties outside the request schema are ignored instead of tripping structuredClone.
+  state.unavailable = false;
+  const withOuterCallback = { ...input, signal: new AbortController().signal, onMeta: () => 'ignored' } as unknown as CreatedIdInput;
+  assert.equal((await readCreatedId(client, hash, withOuterCallback)).id, 7n);
 });
 
 function assertReceiptOverloads(client: PublicClient, numericInput: CreatedIdInput,
@@ -355,8 +367,10 @@ test('readEvents checks receipt inclusion and block hashes while accepting mixed
         status: 'success',
         logs: [{ ...log, blockNumber: 42n, transactionIndex: 0, logIndex: 3 }],
       }),
-      getBlockNumber: async () => 43n,
-      getBlock: async () => ({ number: 42n, hash: blockHash, transactions: [hash] }),
+      getBlock: async ({ blockTag }: { blockTag?: string } = {}) =>
+        blockTag === 'latest'
+          ? { number: 43n, hash: `0x${'44'.repeat(32)}`, transactions: [] }
+          : { number: 42n, hash: blockHash, transactions: [hash] },
     } as unknown as PublicClient;
     await assert.rejects(readCanonicalEvent(unsafeIndexClient, hash, eventInput), { code: 'invalid_receipt' });
     await assert.rejects(readCreatedId(unsafeIndexClient, hash, input), { code: 'invalid_receipt' });
@@ -460,5 +474,316 @@ test('unconfirmed or orphaned reverted receipts reject with not_confirmed / orph
     await assert.rejects(readCanonicalEvent(client, hash, eventInput), { code: 'orphaned' });
     await assert.rejects(readCreatedId(client, hash, input), error =>
       error instanceof AvaReceiptError && error.code === 'orphaned');
+  }
+});
+
+test('malformed receipt blockNumber/logs classify as invalid_receipt and AvaSdk.createdId validates inputs before RPCs', async () => {
+  // 1. Non-bigint / negative blockNumber and non-array logs classify as invalid_receipt (not rpc_unavailable).
+  for (const badReceipt of [
+    { transactionHash: hash, blockHash, blockNumber: null, transactionIndex: 0, status: 'success', logs: [] },
+    { transactionHash: hash, blockHash, blockNumber: -1n, transactionIndex: 0, status: 'success', logs: [] },
+    { transactionHash: hash, blockHash, blockNumber: 42n, transactionIndex: 0, status: 'success', logs: null },
+  ]) {
+    const malformedClient = {
+      getChainId: async () => input.chainId,
+      getTransactionReceipt: async () => badReceipt,
+      getBlock: async ({ blockTag }: { blockTag?: string } = {}) =>
+        blockTag === 'latest'
+          ? { number: 43n, hash: `0x${'44'.repeat(32)}`, transactions: [] }
+          : { number: 42n, hash: blockHash, transactions: [hash] },
+    } as unknown as PublicClient;
+    await assert.rejects(readCreatedId(malformedClient, hash, input), error =>
+      error instanceof AvaReceiptError && error.code === 'invalid_receipt');
+  }
+
+  // 2. AvaSdk.createdId for corrections/execution validates hash, eventName, idField, confirmations BEFORE any RPC.
+  const { AvaSdk, avaAbis } = await import('../src/index.ts');
+  const addresses = Object.fromEntries(
+    Object.keys(avaAbis).map((name, idx) => [name, `0x${(idx + 1).toString(16).padStart(40, '0')}`]),
+  ) as never;
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  let rpcCalls = 0;
+  const noRpcClient = {
+    getChainId: async () => { rpcCalls++; return 31337; },
+    getBlock: async () => { rpcCalls++; return null; },
+    getTransactionReceipt: async () => { rpcCalls++; return null; },
+  } as unknown as PublicClient;
+  for (const source of ['corrections', 'execution'] as const) {
+    const validEvent = source === 'corrections' ? 'CaseAccepted' : 'AttemptStarted';
+    const validField = source === 'corrections' ? 'caseId' : 'attemptId';
+    await assert.rejects(
+      sdk.createdId(noRpcClient, '0x1234' as Hex, { source, eventName: validEvent, idField: validField }),
+      error => error instanceof AvaReceiptError && error.code === 'invalid_request',
+    );
+    await assert.rejects(
+      sdk.createdId(noRpcClient, hash, { source, eventName: 'NoSuchEvent', idField: validField }),
+      error => error instanceof AvaReceiptError && error.code === 'invalid_request',
+    );
+    await assert.rejects(
+      sdk.createdId(noRpcClient, hash, { source, eventName: validEvent, idField: 'wrongField' }),
+      error => error instanceof AvaReceiptError && error.code === 'invalid_request',
+    );
+    await assert.rejects(
+      sdk.createdId(noRpcClient, hash, { source, eventName: validEvent, idField: validField }, 0),
+      error => error instanceof AvaReceiptError && error.code === 'invalid_request',
+    );
+  }
+  assert.equal(rpcCalls, 0);
+
+  // 3. A reverted receipt whose blockNumber exceeds the Wave-1 latest head must fetch fresh latest and report reverted.
+  const helperAddr = `0x${'ee'.repeat(20)}` as Address;
+  let latestCalls = 0;
+  const revertedLaggingClient = {
+    getChainId: async () => 31337,
+    getTransactionReceipt: async () => ({
+      transactionHash: hash, blockHash, blockNumber: 43n, transactionIndex: 0, status: 'reverted', logs: [],
+    }),
+    getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint } = {}) => {
+      if (blockTag === 'latest') {
+        latestCalls += 1;
+        return latestCalls === 1
+          ? { number: 42n, hash: `0x${'42'.repeat(32)}`, transactions: [] }
+          : { number: 43n, hash: blockHash, transactions: [hash] };
+      }
+      if (blockNumber === 42n) return { number: 42n, hash: `0x${'42'.repeat(32)}`, transactions: [] };
+      if (blockNumber === 43n) return { number: 43n, hash: blockHash, transactions: [hash] };
+      return null;
+    },
+    getCode: async () => '0x6000',
+    readContract: async ({ functionName }: { functionName: string }) => {
+      if (functionName === 'CORRECTIONS') return helperAddr;
+      if (functionName === 'GOVERNANCE_KERNEL') return sdk.deployment.addresses.kernel;
+      throw new Error(`unexpected ${functionName}`);
+    },
+  } as unknown as PublicClient;
+  await assert.rejects(
+    sdk.createdId(revertedLaggingClient, hash, { source: 'corrections', eventName: 'CaseAccepted', idField: 'caseId' }, 1),
+    error => error instanceof AvaReceiptError && error.code === 'reverted',
+  );
+  assert.equal(latestCalls, 2);
+});
+
+test('readEvents re-confirms canonical head hash to reject split-brain confirmation-depth reorgs', async () => {
+  const eventInput = { chainId: input.chainId, emitter, abi, eventName: 'Created', confirmations: 2 };
+  // 1. Head reorgs between latest read and canonical head re-confirmation -> orphaned.
+  {
+    const { client, state } = rpc();
+    state.headCanonical = `0x${'99'.repeat(32)}`;
+    await assert.rejects(readCanonicalEvent(client, hash, eventInput), { code: 'orphaned' });
+    await assert.rejects(readCreatedId(client, hash, input), { code: 'orphaned' });
+  }
+  // 2. Missing head hash on re-confirmation -> rpc_unavailable.
+  {
+    const { client, state } = rpc();
+    state.headCanonical = null;
+    await assert.rejects(readCanonicalEvent(client, hash, eventInput), { code: 'rpc_unavailable' });
+  }
+  // 3. Same-block head reorg (confirmations: 1) detects orphaned without an extra block fetch.
+  {
+    const { client, state } = rpc();
+    let blockCalls = 0;
+    const wrapped = createPublicClient({
+      cacheTime: 0,
+      transport: custom({
+        request: async req => {
+          if (req.method === 'eth_getBlockByNumber') {
+            blockCalls += 1;
+            const [tag] = req.params as [string, boolean];
+            if (tag === 'latest') return { number: '0x2a', hash: `0x${'99'.repeat(32)}`, transactions: [] };
+          }
+          return client.request(req as never);
+        },
+      }, { retryCount: 0 }),
+    });
+    state.head = '0x2a';
+    await assert.rejects(readCanonicalEvent(wrapped, hash, { ...eventInput, confirmations: 1 }), { code: 'orphaned' });
+    assert.equal(blockCalls, 2);
+  }
+});
+
+test('AvaSdk.createdId detects reorgs during helper verification across equal, lagging, and ahead heads', async () => {
+  const { AvaSdk, avaAbis, correctionsAbi } = await import('../src/index.ts');
+  const addresses = Object.fromEntries(
+    Object.keys(avaAbis).map((name, idx) => [name, `0x${(idx + 1).toString(16).padStart(40, '0')}`]),
+  ) as never;
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const helperAddr = `0x${'ee'.repeat(20)}` as Address;
+  const hashA = `0x${'aa'.repeat(32)}` as Hex;
+  const hashB = `0x${'bb'.repeat(32)}` as Hex;
+  const hashC = `0x${'cc'.repeat(32)}` as Hex;
+  const makeLog = (bHash: Hex, bNum: bigint) => ({
+    address: helperAddr,
+    topics: encodeEventTopics({
+      abi: correctionsAbi,
+      eventName: 'CaseAccepted',
+      args: { caseId: 7n, origin: sdk.deployment.addresses.requests, originCaseId: 11n },
+    }),
+    data: encodeAbiParameters([{ type: 'uint8' }], [1]),
+    blockHash: bHash,
+    blockNumber: bNum,
+    transactionHash: hash,
+    transactionIndex: 0,
+    logIndex: 0,
+    removed: false,
+  });
+
+  // 1. head.number === receipt.blockNumber: reorg happens during helper getCode/GOVERNANCE_KERNEL reads.
+  {
+    let reorged = false;
+    let block42Reads = 0;
+    const client = {
+      getChainId: async () => 31337,
+      getTransactionReceipt: async () => ({
+        transactionHash: hash, blockHash: hashA, blockNumber: 42n, transactionIndex: 0,
+        status: 'success', logs: [makeLog(hashA, 42n)],
+      }),
+      getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint } = {}) => {
+        if (blockTag === 'latest') return { number: 42n, hash: reorged ? hashB : hashA, transactions: [hash] };
+        if (blockNumber === 42n) {
+          block42Reads += 1;
+          return { number: 42n, hash: reorged ? hashB : hashA, transactions: reorged ? [] : [hash] };
+        }
+        return null;
+      },
+      getCode: async () => {
+        reorged = true;
+        return '0x6000';
+      },
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (functionName === 'CORRECTIONS') return helperAddr;
+        if (functionName === 'GOVERNANCE_KERNEL') return sdk.deployment.addresses.kernel;
+        throw new Error(`unexpected ${functionName}`);
+      },
+    } as unknown as PublicClient;
+
+    await assert.rejects(
+      sdk.createdId(client, hash, { source: 'corrections', eventName: 'CaseAccepted', idField: 'caseId' }, 1),
+      error => error instanceof AvaReceiptError && error.code === 'orphaned',
+    );
+    assert.equal(block42Reads, 1, 'head.number === receipt.blockNumber must not prefetch block 42 before helper verification');
+  }
+
+  // 2. head.number < receipt.blockNumber: Wave-1 helper block (42) reorgs during helper verification even while receipt block (43) is canonical.
+  {
+    let reorged = false;
+    let latestCalls = 0;
+    const client = {
+      getChainId: async () => 31337,
+      getTransactionReceipt: async () => ({
+        transactionHash: hash, blockHash: hashC, blockNumber: 43n, transactionIndex: 0,
+        status: 'success', logs: [makeLog(hashC, 43n)],
+      }),
+      getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint } = {}) => {
+        if (blockTag === 'latest') {
+          latestCalls += 1;
+          return latestCalls === 1
+            ? { number: 42n, hash: hashA, transactions: [] }
+            : { number: 43n, hash: hashC, transactions: [hash] };
+        }
+        if (blockNumber === 42n) return { number: 42n, hash: reorged ? hashB : hashA, transactions: [] };
+        if (blockNumber === 43n) return { number: 43n, hash: hashC, transactions: [hash] };
+        return null;
+      },
+      getCode: async () => '0x6000',
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (functionName === 'CORRECTIONS') return helperAddr;
+        if (functionName === 'GOVERNANCE_KERNEL') {
+          reorged = true;
+          return sdk.deployment.addresses.kernel;
+        }
+        throw new Error(`unexpected ${functionName}`);
+      },
+    } as unknown as PublicClient;
+
+    await assert.rejects(
+      sdk.createdId(client, hash, { source: 'corrections', eventName: 'CaseAccepted', idField: 'caseId' }, 1),
+      error => error instanceof AvaReceiptError && error.code === 'orphaned',
+    );
+  }
+
+  // 3. head.number > receipt.blockNumber: reorg of head (43) during helper reads is detected by post-helper canonicality check.
+  {
+    let reorged = false;
+    const client = {
+      getChainId: async () => 31337,
+      getTransactionReceipt: async () => ({
+        transactionHash: hash, blockHash: hashA, blockNumber: 42n, transactionIndex: 0,
+        status: 'success', logs: [makeLog(hashA, 42n)],
+      }),
+      getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint } = {}) => {
+        if (blockTag === 'latest') return { number: 43n, hash: reorged ? hashB : hashC, transactions: [] };
+        if (blockNumber === 42n) return { number: 42n, hash: hashA, transactions: [hash] };
+        if (blockNumber === 43n) return { number: 43n, hash: reorged ? hashB : hashC, transactions: [] };
+        return null;
+      },
+      getCode: async () => {
+        reorged = true;
+        return '0x6000';
+      },
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (functionName === 'CORRECTIONS') return helperAddr;
+        if (functionName === 'GOVERNANCE_KERNEL') return sdk.deployment.addresses.kernel;
+        throw new Error(`unexpected ${functionName}`);
+      },
+    } as unknown as PublicClient;
+
+    await assert.rejects(
+      sdk.createdId(client, hash, { source: 'corrections', eventName: 'CaseAccepted', idField: 'caseId' }, 1),
+      error => error instanceof AvaReceiptError && error.code === 'orphaned',
+    );
+  }
+});
+
+test('malformed receipt transactionHash and log entries classify as invalid_receipt or receipt_mismatch instead of rpc_unavailable', async () => {
+  const validLog = {
+    address: emitter,
+    data: encodeAbiParameters([{ type: 'address' }], [actor]),
+    topics: encodeEventTopics({ abi, eventName: 'Created', args: { id: 7n } }),
+    blockHash,
+    blockNumber: 42n,
+    transactionHash: hash,
+    transactionIndex: 0,
+    logIndex: 3,
+    removed: false,
+  };
+  const makeClient = (receipt: unknown) => ({
+    getChainId: async () => input.chainId,
+    getTransactionReceipt: async () => receipt,
+    getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint } = {}) =>
+      blockTag === 'latest' || blockNumber === 43n
+        ? { number: 43n, hash: `0x${'44'.repeat(32)}`, transactions: [] }
+        : { number: 42n, hash: blockHash, transactions: [hash] },
+  }) as unknown as PublicClient;
+
+  const baseReceipt = {
+    transactionHash: hash,
+    blockHash,
+    blockNumber: 42n,
+    transactionIndex: 0,
+    status: 'success',
+    logs: [validLog],
+  };
+
+  for (const [label, receipt, expectedCode] of [
+    ['non-string transactionHash', { ...baseReceipt, transactionHash: null }, 'invalid_receipt'],
+    ['missing transactionHash', { ...baseReceipt, transactionHash: undefined }, 'invalid_receipt'],
+    ['null log entry', { ...baseReceipt, logs: [null] }, 'invalid_receipt'],
+    ['non-string log.address', { ...baseReceipt, logs: [{ ...validLog, address: 123 }] }, 'invalid_receipt'],
+    ['non-array log.topics', { ...baseReceipt, logs: [{ ...validLog, topics: null }] }, 'invalid_receipt'],
+    ['non-string log.topics[0]', { ...baseReceipt, logs: [{ ...validLog, topics: [123] }] }, 'invalid_receipt'],
+    ['non-string log.blockHash', { ...baseReceipt, logs: [{ ...validLog, blockHash: 42 }] }, 'receipt_mismatch'],
+    ['non-string log.transactionHash', { ...baseReceipt, logs: [{ ...validLog, transactionHash: 42 }] }, 'receipt_mismatch'],
+  ] as const) {
+    const client = makeClient(receipt);
+    await assert.rejects(
+      readCanonicalEvent(client, hash, { chainId: input.chainId, emitter, abi, eventName: 'Created', confirmations: 2 }),
+      error => error instanceof AvaReceiptError && error.code === expectedCode,
+      `readCanonicalEvent: ${label}`,
+    );
+    await assert.rejects(
+      readCreatedId(client, hash, input),
+      error => error instanceof AvaReceiptError && error.code === expectedCode,
+      `readCreatedId: ${label}`,
+    );
   }
 });

@@ -1,6 +1,6 @@
 # Security policy
 
-AVA Protocol 0.1.0 is a developer preview for local evaluation. Independent security review and production-network validation are pending. Use synthetic material and disposable accounts. Keep production funds, confidential records and real signing keys out of the examples.
+AVA Protocol 0.2.0 is a developer preview for local evaluation. Independent security review and production-network validation are pending. Use synthetic material and disposable accounts. Keep production funds, confidential records and real signing keys out of the examples.
 
 ## Report a concern privately
 

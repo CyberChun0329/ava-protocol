@@ -29,3 +29,32 @@ test('support distinguishes RPC uncertainty from an EVM refusal and recovers wit
   mode = 'valid';
   assert.deepEqual(await sdk.support(client, 7n), { usable: true });
 });
+
+test('readRejection classifies truncated standard reverts and legacy -32000 execution reverted errors', async () => {
+  const { BaseError, ContractFunctionRevertedError } = await import('viem');
+  const { readRejection } = await import('../src/index.ts');
+
+  // Truncated Error(string) (0x08c379a0) and Panic(uint256) (0x4e487b71) without RPC code 3
+  for (const raw of ['0x08c379a0', '0x4e487b71'] as const) {
+    const decodeErr = new Error('truncated');
+    decodeErr.name = 'AbiDecodingDataSizeTooSmallError';
+    const reverted = new ContractFunctionRevertedError({ abi: avaAbis.requests, functionName: 'validateCurrentSupport' });
+    Object.defineProperty(reverted, 'raw', { value: raw });
+    Object.defineProperty(reverted, 'cause', { value: decodeErr });
+    const outer = new BaseError('execution failed', { cause: reverted });
+    assert.deepEqual(readRejection(outer), { reason: 'contract_reverted' });
+  }
+
+  // Legacy -32000 "execution reverted"
+  const legacyRpc = Object.assign(new Error('execution reverted: denied'), { code: -32000 });
+  const legacyReverted = new ContractFunctionRevertedError({ abi: avaAbis.requests, functionName: 'validateCurrentSupport' });
+  Object.defineProperty(legacyReverted, 'cause', { value: legacyRpc });
+  const legacyOuter = new BaseError('call failed', { cause: legacyReverted });
+  assert.deepEqual(readRejection(legacyOuter), { reason: 'contract_reverted' });
+
+  // Non-revert -32000 stays unclassified (read_unavailable)
+  const nonRevertRpc = Object.assign(new Error('header not found'), { code: -32000 });
+  const nonRevertWrap = new ContractFunctionRevertedError({ abi: avaAbis.requests, functionName: 'validateCurrentSupport' });
+  Object.defineProperty(nonRevertWrap, 'cause', { value: nonRevertRpc });
+  assert.equal(readRejection(new BaseError('call failed', { cause: nonRevertWrap })), undefined);
+});

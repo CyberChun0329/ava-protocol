@@ -1,13 +1,13 @@
 # AVA Protocol Contracts
 
-Use `@ava-protocol/contracts` for Solidity interfaces, registries, the governance kernel and optional extensions. This source archive matches the 0.1.0 SDK developer preview. The application supplies its own rules, permissions, executor and effect records.
+Use `@ava-protocol/contracts` for Solidity interfaces, registries, the governance kernel and optional extensions. This source archive matches the 0.2.0 SDK developer preview. The application supplies its own rules, permissions, executor and effect records.
 
 ## Install and configure
 
 Copy the contracts archive from `.local/sdk-artifacts/` to the consumer project and install it there.
 
 ```sh
-npm install ./ava-protocol-contracts-0.1.0.tgz
+npm install ./ava-protocol-contracts-0.2.0.tgz
 ```
 
 Merge the following settings into `foundry.toml`, retaining any existing library paths and remappings.
@@ -28,6 +28,10 @@ remappings = ["@ava-protocol/contracts/=node_modules/@ava-protocol/contracts/"]
 import {IAVAApplicationModule} from "@ava-protocol/contracts/src/interfaces/IAVAApplicationModule.sol";
 import {RuleModuleIdentity} from "@ava-protocol/contracts/src/interfaces/IRuleModuleIdentity.sol";
 ```
+
+## Optional commitment contracts
+
+For a batch of approved obligations, use `src/extensions/commitment/AVABatchCommitmentExtension.sol` with `AVADispatchTrackGuard.sol`. Wire every execution route to the same guard. If recipients need notice after an assessment changes, configure `AVANoticeObligationExtension.sol` and verify the notice record separately from the batch receipt.
 
 ## Choose imports
 

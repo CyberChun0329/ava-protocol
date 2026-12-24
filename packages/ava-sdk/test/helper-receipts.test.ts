@@ -23,12 +23,17 @@ function fixture(source: 'corrections' | 'execution' = 'corrections') {
       : encodeAbiParameters([{ type: 'uint256' }], [0n]),
     blockHash, blockNumber: '0x2a', transactionHash: hash, transactionIndex: '0x0', logIndex: '0x0', removed: false };
   const state = { chainId: '0x7a69', host: source === 'corrections' ? addresses.kernel : addresses.requests,
-    code: '0x6000', unavailableMethod: undefined as string | undefined, canonical: blockHash as Hex };
+    code: '0x6000', unavailableMethod: undefined as string | undefined, canonical: blockHash as Hex, latestCalls: 0 };
   const points: unknown[] = [];
   const client = createPublicClient({ cacheTime: 0, transport: custom({ request: async ({ method, params }) => {
     if (state.unavailableMethod === method) throw new Error('SECRET-HELPER-PROVIDER');
     if (method === 'eth_chainId') return state.chainId;
-    if (method === 'eth_getBlockByNumber') return { number: '0x2a', hash: state.canonical, transactions: [hash] };
+    if (method === 'eth_getBlockByNumber') {
+      const [tag] = params as [string, boolean];
+      if (tag === 'latest') state.latestCalls += 1;
+      if (tag === 'latest' || tag === '0x2b') return { number: '0x2b', hash: blockHash, transactions: [] };
+      return { number: '0x2a', hash: state.canonical, transactions: [hash] };
+    }
     if (method === 'eth_blockNumber') return '0x2b';
     if (method === 'eth_getCode') { points.push((params as unknown[])[1]); return state.code; }
     if (method === 'eth_call') {
@@ -65,6 +70,7 @@ test('Core fixed correction helper yields its actual mined case ID and pinned pr
   assert.equal(receipt.confirmations, 2);
   assert(f.points.length >= 3);
   assert(f.points.every(point => JSON.stringify(point) === JSON.stringify({ blockHash, requireCanonical: true })));
+  assert.equal(f.state.latestCalls, 1, 'createdId must deduplicate eth_getBlockByNumber(latest) across waves');
 });
 
 test('the execution helper is discovered from Requests and retains its own event schema', async () => {
@@ -73,6 +79,7 @@ test('the execution helper is discovered from Requests and retains its own event
   assert.equal(receipt.id, 7n);
   assert.equal(receipt.emitter, execution);
   assert.equal(receipt.eventName, 'AttemptStarted');
+  assert.equal(f.state.latestCalls, 1, 'execution createdId must deduplicate eth_getBlockByNumber(latest)');
 });
 
 test('missing code or a foreign helper host is refused and repair permits the same receipt', async () => {
@@ -134,4 +141,18 @@ test('helper discovery read failures stay safe and do not poison a later success
     f.state.unavailableMethod = undefined;
     assert.equal((await f.sdk.createdId(f.client, hash, f.event)).id, 7n);
   }
+});
+
+test('helper verification rejects confirmed head blocks with mismatched block numbers', async () => {
+  const f = fixture();
+  const wrappedClient = Object.assign(Object.create(f.client), {
+    getBlock: async (params?: Parameters<typeof f.client.getBlock>[0]) => {
+      if (params && 'blockNumber' in params && params.blockNumber === 0x2bn) {
+        return { number: 0x2an, hash: blockHash, transactions: [] };
+      }
+      return f.client.getBlock(params);
+    },
+  }) as typeof f.client;
+  await assert.rejects(f.sdk.createdId(wrappedClient, hash, f.event), error =>
+    error instanceof AvaReceiptError && error.code === 'rpc_unavailable');
 });

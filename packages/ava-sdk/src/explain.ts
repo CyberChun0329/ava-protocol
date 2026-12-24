@@ -1,6 +1,4 @@
 import {
-  BaseError,
-  ContractFunctionRevertedError,
   parseAbi,
   zeroAddress,
   zeroHash,
@@ -16,11 +14,12 @@ import {
   type CanonicalReadCall,
   type CanonicalSettledReadResult,
 } from './canonical-batch.js';
+import { recognitionDependenciesAbi } from './dependencies-abi.js';
 import type { AvaExtensions } from './extensions.js';
-import { createPinnedHelperPoint } from './helper-scope.js';
+import { createPinnedHelperPoint, hasPinnedHelperScope, peekScopedHelper, storeScopedHelper } from './helper-scope.js';
 import type { AvaSdk, ReadPoint } from './index.js';
 import { AvaReadError, readRejection } from './read-errors.js';
-import { assertValidReadPoint, CanonicalSnapshotChanged, confirmCanonicalSnapshot, withCanonicalSnapshot } from './read-point.js';
+import { assertValidReadPoint, runCanonicalSnapshotRead, withVerifiedCanonicalSnapshot } from './read-point.js';
 import type {
   AuthorityDelegationMandateWire,
   AuthoritySubjectSummaryWire,
@@ -36,7 +35,7 @@ import type {
   RulePackageSummaryWire,
   UpstreamDependencyNodeWire,
 } from './service-types.js';
-import { assertPositiveBigInt } from './validation.js';
+import { assertPositiveBigInt, isNonZeroAddress } from './validation.js';
 
 /** The request or recognised state lookup reverted at the canonical block. */
 export class ExplainTargetNotFoundError extends Error {
@@ -50,19 +49,7 @@ export class ExplainTargetNotFoundError extends Error {
   }
 }
 
-const isContractRevert = (error: unknown): boolean => {
-  if (readRejection(error)) return true;
-  if (!(error instanceof BaseError)) return false;
-  const reverted = error.walk(c => c instanceof ContractFunctionRevertedError);
-  if (!(reverted instanceof ContractFunctionRevertedError)) return false;
-  // Viem can omit RPC code 3 when a standard revert payload is truncated.
-  const causeName = reverted.cause instanceof Error ? reverted.cause.name : undefined;
-  return (causeName === 'AbiDecodingZeroDataError'
-    || causeName === 'AbiDecodingDataSizeTooSmallError'
-    || causeName === 'SliceOffsetOutOfBoundsError')
-    && typeof reverted.raw === 'string'
-    && /^0x(?:08c379a0|4e487b71)/i.test(reverted.raw);
-};
+const isContractRevert = (error: unknown): boolean => Boolean(readRejection(error));
 
 const bind = (address: Address, abi: Abi) =>
   (functionName: string, ...args: unknown[]): CanonicalReadCall =>
@@ -89,11 +76,7 @@ const DEFAULT_MAX_DEPENDENCY_NODES = 256;
 const STAGE_VERIFICATION = 2;
 const ELIGIBLE_STATUSES = /*#__PURE__*/ new Set([5, 9]);
 
-export const explainDependenciesAbi = /*#__PURE__*/ parseAbi([
-  'struct SourceOccurrence { uint256 recognisedStateId; uint256 transitionId; }',
-  'function getDependencies(uint256 objectId) view returns (SourceOccurrence[])',
-  'function dependenciesCurrentBatch(uint256[] objectIds) view returns (bool[])',
-]);
+export const explainDependenciesAbi = recognitionDependenciesAbi;
 
 const explainAbi = /*#__PURE__*/ parseAbi([
   'function EXECUTION() view returns (address)',
@@ -226,8 +209,11 @@ export interface UpstreamDependencyTraceResult {
 }
 
 export interface ExplainRequestSupplemental {
-  /** Optional synchronous lookup of indexed state transition IDs and core challenge IDs for supporting states. */
-  readonly resolveStateHistory?: (stateIds: readonly bigint[]) => {
+  /** Optional synchronous lookup of indexed state transition IDs and core challenge IDs for supporting or upstream states. */
+  readonly resolveStateHistory?: (
+    stateIds: readonly bigint[],
+    options?: { readonly includeTransitions?: boolean },
+  ) => {
     readonly transitionIdsByStateId?: ReadonlyMap<bigint, readonly bigint[]>;
     readonly coreChallengeIds?: readonly bigint[];
     readonly truncated?: boolean;
@@ -417,10 +403,32 @@ const buildAuthorityEntry = (
   ...(delegation ? { delegation } : {}),
 });
 
+interface ChallengeCaseDedupe {
+  readonly claimedCaseIds: Set<bigint>;
+  readonly waitForClaimed?: Promise<void>;
+  readonly onWave1Done?: () => void;
+}
+
+async function peekCachedHelper(
+  point: ReadPoint | undefined,
+  client: PublicClient,
+  helper: 'corrections' | 'execution' | 'dependencies',
+  hostAddress: Address,
+): Promise<Address | undefined> {
+  const cached = peekScopedHelper(point, client, helper, hostAddress);
+  if (!cached) return undefined;
+  try {
+    const addr = await cached;
+    return isNonZeroAddress(addr) ? addr : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Read request challenges, core challenges, and linked correction cases/findings/dispositions at one pinned read point.
  */
-export async function readChallengesAndCorrectionsAtPoint(
+export function readChallengesAndCorrectionsAtPoint(
   client: PublicClient,
   sdk: AvaSdk,
   correctionsAddress: Address,
@@ -431,78 +439,118 @@ export async function readChallengesAndCorrectionsAtPoint(
   },
   point: ReadPoint,
 ): Promise<ChallengesAndCorrectionsWire> {
-  const reqChallengeIds = uniqueSortedBigInts(input.requestChallengeIds ?? []);
-  const coreChallengeIds = uniqueSortedBigInts(input.coreChallengeIds ?? []);
-  const initialCaseIds = uniqueSortedBigInts(input.correctionCaseIds ?? []);
-  const knownCaseIds = new Set<bigint>(initialCaseIds);
-  const discoveredCaseIds = new Set<bigint>(initialCaseIds);
+  return readChallengesAndCorrectionsInternal(client, sdk, correctionsAddress, input, point);
+}
+
+async function readChallengesAndCorrectionsInternal(
+  client: PublicClient,
+  sdk: AvaSdk,
+  correctionsAddress: Address,
+  input: {
+    readonly requestChallengeIds?: readonly bigint[];
+    readonly coreChallengeIds?: readonly bigint[];
+    readonly correctionCaseIds?: readonly bigint[];
+  },
+  point: ReadPoint,
+  dedupe?: ChallengeCaseDedupe,
+): Promise<ChallengesAndCorrectionsWire> {
   const a = sdk.deployment.addresses;
   const req = bind(a.requests, explainAbi);
   const ch = bind(a.challenges, explainAbi);
   const corr = bind(correctionsAddress, explainAbi);
   const read = (calls: readonly CanonicalReadCall[]) => readMany(client, sdk, point, calls);
 
-  const wave1Calls: CanonicalReadCall[] = [];
-  for (const id of reqChallengeIds) {
-    wave1Calls.push(req('getRequestChallenge', id), req('correctionReviewCaseIdByChallenge', id));
-  }
-  const coreStart = wave1Calls.length;
-  for (const id of coreChallengeIds) {
-    wave1Calls.push(ch('getChallenge', id), ch('correctionReviewCaseIdByChallenge', id));
-  }
-  const initialCaseStart = wave1Calls.length;
-  for (const caseId of initialCaseIds) {
-    wave1Calls.push(corr('getCase', caseId), corr('findingIdByCase', caseId));
-  }
-  const wave1 = await read(wave1Calls);
+  let initialCaseIds: readonly bigint[];
+  let knownCaseIds: Set<bigint>;
+  let discoveredCaseIds: Set<bigint>;
+  let initialCaseStart: number;
+  let wave1: unknown[];
+  let requestChallenges: RequestChallengeSummaryWire[];
+  let coreChallenges: CoreChallengeSummaryWire[];
 
-  const requestChallenges: RequestChallengeSummaryWire[] = reqChallengeIds.map((_, i) => {
-    const [
-      id, requestId, target, challengerSubjectId, evidenceId, decisionEvidenceId, outcome,
-      , , , , filedBy, resolvedBy, , filedAt, resolvedAt,
-    ] = wave1[i * 2] as OnChainRequestChallenge;
-    const caseId = wave1[i * 2 + 1] as bigint;
-    if (caseId > 0n) discoveredCaseIds.add(caseId);
-    return {
-      challengeId: str(id),
-      requestId: str(requestId),
-      target,
-      outcome,
-      challengerSubjectId,
-      evidenceId: str(evidenceId),
-      decisionEvidenceId: str(decisionEvidenceId),
-      filedBy,
-      resolvedBy,
-      filedAt: str(filedAt),
-      resolvedAt: str(resolvedAt),
-      correctionCaseId: str(caseId),
-    };
-  });
+  // Always signal wave-1 completion on exit so concurrent extra-challenge readers never deadlock.
+  try {
+    const reqChallengeIds = uniqueSortedBigInts(input.requestChallengeIds ?? []);
+    const coreChallengeIds = uniqueSortedBigInts(input.coreChallengeIds ?? []);
+    initialCaseIds = uniqueSortedBigInts(input.correctionCaseIds ?? []);
+    knownCaseIds = new Set<bigint>(initialCaseIds);
+    discoveredCaseIds = new Set<bigint>(initialCaseIds);
 
-  const coreChallenges: CoreChallengeSummaryWire[] = coreChallengeIds.map((_, i) => {
-    const [
-      id, , , packageId, targetPackageId, , challengeRecognisedStateId, challengedRecognisedStateId,
-      challengerSubjectId, evidenceReceiptId, , , , , , , status, outcome, ,
-      filedBy, filedAt, decisionEvidenceReceiptId,
-    ] = wave1[coreStart + i * 2] as OnChainCoreChallenge;
-    const caseId = wave1[coreStart + i * 2 + 1] as bigint;
-    if (caseId > 0n) discoveredCaseIds.add(caseId);
-    return {
-      challengeId: str(id),
-      challengedRecognisedStateId: str(challengedRecognisedStateId),
-      challengeRecognisedStateId: str(challengeRecognisedStateId),
-      status,
-      outcome,
-      packageId: str(packageId),
-      targetPackageId: str(targetPackageId),
-      challengerSubjectId,
-      evidenceReceiptId: str(evidenceReceiptId),
-      decisionEvidenceReceiptId: str(decisionEvidenceReceiptId),
-      filedBy,
-      filedAt: str(filedAt),
-      correctionCaseId: str(caseId),
-    };
-  });
+    const wave1Calls: CanonicalReadCall[] = [];
+    for (const id of reqChallengeIds) {
+      wave1Calls.push(req('getRequestChallenge', id), req('correctionReviewCaseIdByChallenge', id));
+    }
+    const coreStart = wave1Calls.length;
+    for (const id of coreChallengeIds) {
+      wave1Calls.push(ch('getChallenge', id), ch('correctionReviewCaseIdByChallenge', id));
+    }
+    initialCaseStart = wave1Calls.length;
+    for (const caseId of initialCaseIds) {
+      wave1Calls.push(corr('getCase', caseId), corr('findingIdByCase', caseId));
+    }
+    wave1 = await read(wave1Calls);
+
+    requestChallenges = reqChallengeIds.map((_, i) => {
+      const [
+        id, requestId, target, challengerSubjectId, evidenceId, decisionEvidenceId, outcome,
+        , , , , filedBy, resolvedBy, , filedAt, resolvedAt,
+      ] = wave1[i * 2] as OnChainRequestChallenge;
+      const caseId = wave1[i * 2 + 1] as bigint;
+      if (caseId > 0n) discoveredCaseIds.add(caseId);
+      return {
+        challengeId: str(id),
+        requestId: str(requestId),
+        target,
+        outcome,
+        challengerSubjectId,
+        evidenceId: str(evidenceId),
+        decisionEvidenceId: str(decisionEvidenceId),
+        filedBy,
+        resolvedBy,
+        filedAt: str(filedAt),
+        resolvedAt: str(resolvedAt),
+        correctionCaseId: str(caseId),
+      };
+    });
+
+    coreChallenges = coreChallengeIds.map((_, i) => {
+      const [
+        id, , , packageId, targetPackageId, , challengeRecognisedStateId, challengedRecognisedStateId,
+        challengerSubjectId, evidenceReceiptId, , , , , , , status, outcome, ,
+        filedBy, filedAt, decisionEvidenceReceiptId,
+      ] = wave1[coreStart + i * 2] as OnChainCoreChallenge;
+      const caseId = wave1[coreStart + i * 2 + 1] as bigint;
+      if (caseId > 0n) discoveredCaseIds.add(caseId);
+      return {
+        challengeId: str(id),
+        challengedRecognisedStateId: str(challengedRecognisedStateId),
+        challengeRecognisedStateId: str(challengeRecognisedStateId),
+        status,
+        outcome,
+        packageId: str(packageId),
+        targetPackageId: str(targetPackageId),
+        challengerSubjectId,
+        evidenceReceiptId: str(evidenceReceiptId),
+        decisionEvidenceReceiptId: str(decisionEvidenceReceiptId),
+        filedBy,
+        filedAt: str(filedAt),
+        correctionCaseId: str(caseId),
+      };
+    });
+
+    if (dedupe) {
+      if (dedupe.waitForClaimed) {
+        if (discoveredCaseIds.size > 0) {
+          await dedupe.waitForClaimed;
+          for (const id of dedupe.claimedCaseIds) discoveredCaseIds.delete(id);
+        }
+      } else {
+        for (const id of discoveredCaseIds) dedupe.claimedCaseIds.add(id);
+      }
+    }
+  } finally {
+    if (dedupe && !dedupe.waitForClaimed) dedupe.onWave1Done?.();
+  }
 
   const allCaseIds = sortBig([...discoveredCaseIds]);
   if (allCaseIds.length === 0) {
@@ -601,6 +649,7 @@ async function traceUpstreamAtPoint(
     readonly states: readonly OnChainState[];
     readonly details: ReturnType<typeof stateDetails>;
   },
+  verifyKernelAddress?: Address,
 ): Promise<UpstreamDependencyTraceResult> {
   const initialObjects = uniqueSortedBigInts(rootObjectIds);
   if (!initialObjects.length || (supporting && initialObjects.every(id => supporting.dependencies.get(id)?.length === 0))) {
@@ -634,10 +683,21 @@ async function traceUpstreamAtPoint(
     readonly plan: PackedDepEvidencePlan;
     readonly settled: CanonicalSettledReadResult[];
   }[] = [];
+  let pendingKernelCheck = verifyKernelAddress;
   const readDepsWithPendingHydration = async (
     targetObjects: readonly bigint[],
   ): Promise<(readonly DependencyEdge[])[]> => {
     const depCalls = targetObjects.map(objectId => deps('getDependencies', objectId));
+    if (pendingKernelCheck !== undefined) {
+      const expectedKernel = pendingKernelCheck;
+      pendingKernelCheck = undefined;
+      const results = await read([deps('GOVERNANCE_KERNEL'), ...depCalls]);
+      const depsKernel = results[0];
+      if (!isNonZeroAddress(depsKernel) || low(depsKernel) !== low(expectedKernel)) {
+        throw new AvaReadError();
+      }
+      return results.slice(1) as (readonly DependencyEdge[])[];
+    }
     if (pendingHydrationStates.length === 0) {
       return (await read(depCalls)) as (readonly DependencyEdge[])[];
     }
@@ -720,7 +780,14 @@ async function traceUpstreamAtPoint(
     if (depth === maxDepth && nextFrontier.length > 0) {
       // Check whether objects at the depth limit have more ancestors before marking the trace truncated.
       const boundaryDeps = await readDepsWithPendingHydration(nextFrontier);
-      if (boundaryDeps.some(list => list.length > 0)) truncated = true;
+      if (boundaryDeps.some((list, idx) => {
+        const childObjectId = nextFrontier[idx]!;
+        return list.some(dep =>
+          dep.recognisedStateId > 0n
+          && dep.transitionId > 0n
+          && !visitedEdges.has(`${childObjectId}:${dep.recognisedStateId}:${dep.transitionId}`),
+        );
+      })) truncated = true;
       break;
     }
     frontier = nextFrontier;
@@ -800,13 +867,43 @@ export async function buildUpstreamDependencyTrace(
 ): Promise<UpstreamDependencyTraceResult> {
   for (const id of rootObjectIds) assertPositiveBigInt(id, 'objectId');
   const { maxDepth, maxNodes } = validateDepthAndNodes(options.maxDepth, options.maxNodes);
-  return withCanonicalSnapshot(client, async snapshot => {
-    const dependenciesAddress = options.dependenciesAddress
-      ?? (await readMany(client, sdk, snapshot.point, [
-        bind(sdk.deployment.addresses.kernel, explainAbi)('DEPENDENCIES'),
+  const explicitDependenciesAddress = options.dependenciesAddress;
+  if (explicitDependenciesAddress !== undefined && !isNonZeroAddress(explicitDependenciesAddress)) {
+    throw new Error('Invalid dependenciesAddress');
+  }
+  let verifiedDependenciesToCache: Address | undefined;
+  const result = await withVerifiedCanonicalSnapshot(client, sdk.deployment.chainId, async snapshot => {
+    if (rootObjectIds.length === 0) {
+      return { nodes: [], truncated: false, cycleDetected: false, referencedPackageIds: [] };
+    }
+    const kernelAddress = sdk.deployment.addresses.kernel;
+    let dependenciesAddress = explicitDependenciesAddress
+      ?? await peekCachedHelper(options.point, client, 'dependencies', kernelAddress);
+    let verifyForCache = false;
+    if (!dependenciesAddress) {
+      dependenciesAddress = (await readMany(client, sdk, snapshot.point, [
+        bind(kernelAddress, explainAbi)('DEPENDENCIES'),
       ]))[0] as Address;
-    return traceUpstreamAtPoint(client, sdk, rootObjectIds, dependenciesAddress, snapshot.point, maxDepth, maxNodes);
+      verifyForCache = isNonZeroAddress(dependenciesAddress) && hasPinnedHelperScope(options.point);
+    }
+    const trace = await traceUpstreamAtPoint(
+      client,
+      sdk,
+      rootObjectIds,
+      dependenciesAddress,
+      snapshot.point,
+      maxDepth,
+      maxNodes,
+      undefined,
+      verifyForCache ? kernelAddress : undefined,
+    );
+    if (verifyForCache) verifiedDependenciesToCache = dependenciesAddress;
+    return trace;
   }, options.point);
+  if (verifiedDependenciesToCache) {
+    storeScopedHelper(options.point, client, 'dependencies', sdk.deployment.addresses.kernel, verifiedDependenciesToCache);
+  }
+  return result;
 }
 
 /**
@@ -822,6 +919,16 @@ export async function explainRequestOnChain(
   assertPositiveBigInt(requestId, 'requestId');
   const { maxDepth, maxNodes } = validateDepthAndNodes(options.maxDepth, options.maxNodes);
   const ext = options.extensions;
+  if (ext) {
+    const extDep = ext.sdk.deployment;
+    const sameCore = extDep.chainId === sdk.deployment.chainId
+      && (Object.keys(sdk.deployment.addresses) as (keyof typeof sdk.deployment.addresses)[]).every(
+        k => extDep.addresses[k].toLowerCase() === sdk.deployment.addresses[k].toLowerCase(),
+      );
+    if (!sameCore) {
+      throw new Error('Explain extensions deployment does not match sdk deployment');
+    }
+  }
   const supplemental = options.supplemental;
   const pinnedBlockNumber = options.pinnedBlockNumber;
   if (pinnedBlockNumber !== undefined) {
@@ -834,11 +941,15 @@ export async function explainRequestOnChain(
     assertValidReadPoint(options.point);
   }
 
+  const pendingHelperStores: Array<['execution' | 'dependencies' | 'corrections', Address, Address]> = [];
+  const hasHelperScope = hasPinnedHelperScope(options.point);
+
   const runAtSnapshot = async (snapshot: {
     readonly blockNumber: bigint;
     readonly blockHash: Hex;
     readonly point: Readonly<{ blockHash: Hex; requireCanonical: true }>;
   }): Promise<RequestExplanation | ExplainTargetNotFoundError> => {
+    pendingHelperStores.length = 0;
     const point = snapshot.point;
     const a = sdk.deployment.addresses;
     const read = (calls: readonly CanonicalReadCall[]) => readMany(client, sdk, point, calls);
@@ -848,15 +959,21 @@ export async function explainRequestOnChain(
     const pkgs = bind(a.packages, explainAbi);
 
     // Read the request and links needed to plan the remaining calls.
-    const wave1Settled = await readContractsCanonicalSettled(client, [
+    const [cachedExecution, cachedDependencies, cachedCorrections] = await Promise.all([
+      peekCachedHelper(options.point, client, 'execution', a.requests),
+      peekCachedHelper(options.point, client, 'dependencies', a.kernel),
+      peekCachedHelper(options.point, client, 'corrections', a.kernel),
+    ]);
+    const wave1Calls: CanonicalReadCall[] = [
       req('getRequest', requestId),
       req('getSupportWitness', requestId),
       req('decisionRequestIdByExecution', requestId),
       req('lastResolutionIdByRequest', requestId),
-      req('EXECUTION'),
-      kern('DEPENDENCIES'),
-      kern('CORRECTIONS'),
-    ], point, sdk.batchOptions);
+    ];
+    const execIdx = cachedExecution ? -1 : wave1Calls.push(req('EXECUTION')) - 1;
+    const depsIdx = cachedDependencies ? -1 : wave1Calls.push(kern('DEPENDENCIES')) - 1;
+    const corrIdx = cachedCorrections ? -1 : wave1Calls.push(kern('CORRECTIONS')) - 1;
+    const wave1Settled = await readContractsCanonicalSettled(client, wave1Calls, point, sdk.batchOptions);
 
     // Confirm the block before reporting a root lookup revert as missing data.
     const requestEntry = wave1Settled[0]!;
@@ -874,9 +991,18 @@ export async function explainRequestOnChain(
     const scopedWitnesses = unwrapCanonicalResult<readonly OnChainWitness[]>(wave1Settled[1]!);
     const decisionRequestId = unwrapCanonicalResult<bigint>(wave1Settled[2]!);
     const lastResolutionId = unwrapCanonicalResult<bigint>(wave1Settled[3]!);
-    const executionAddress = unwrapCanonicalResult<Address>(wave1Settled[4]!);
-    const dependenciesAddress = unwrapCanonicalResult<Address>(wave1Settled[5]!);
-    const correctionsAddress = unwrapCanonicalResult<Address>(wave1Settled[6]!);
+    const executionAddress = cachedExecution ?? unwrapCanonicalResult<Address>(wave1Settled[execIdx]!);
+    const dependenciesAddress = cachedDependencies ?? unwrapCanonicalResult<Address>(wave1Settled[depsIdx]!);
+    const correctionsAddress = cachedCorrections ?? unwrapCanonicalResult<Address>(wave1Settled[corrIdx]!);
+    const verifyDepsForCache = !cachedDependencies && hasHelperScope && isNonZeroAddress(dependenciesAddress);
+    if (hasHelperScope) {
+      if (!cachedExecution && isNonZeroAddress(executionAddress)) {
+        pendingHelperStores.push(['execution', a.requests, executionAddress]);
+      }
+      if (!cachedCorrections && isNonZeroAddress(correctionsAddress)) {
+        pendingHelperStores.push(['corrections', a.kernel, correctionsAddress]);
+      }
+    }
 
     // Collect ordered unique supporting states: primary first, then scoped witnesses.
     const supportingSpecs: { readonly role: 'primary' | 'witness'; readonly stateId: bigint; readonly pinnedTransitionId: bigint }[] = [
@@ -896,7 +1022,10 @@ export async function explainRequestOnChain(
     // Known challenges and corrections can load while resolving delegation and supporting states.
     const knownCoreChallengeIds = uniqueSortedBigInts(indexedStateHistory?.coreChallengeIds ?? []);
     const knownCoreChallengeIdSet = new Set<bigint>(knownCoreChallengeIds);
-    const knownChallengesPromise = readChallengesAndCorrectionsAtPoint(
+    const claimedCaseIds = new Set<bigint>();
+    let markKnownCasesReady!: () => void;
+    const knownCasesReady = new Promise<void>(resolve => { markKnownCasesReady = resolve; });
+    const knownChallengesPromise = readChallengesAndCorrectionsInternal(
       client,
       sdk,
       correctionsAddress,
@@ -906,6 +1035,7 @@ export async function explainRequestOnChain(
         correctionCaseIds: supplemental?.correctionCaseIds,
       },
       point,
+      { claimedCaseIds, onWave1Done: markKnownCasesReady },
     );
     knownChallengesPromise.catch(() => {});
 
@@ -944,9 +1074,11 @@ export async function explainRequestOnChain(
           : -1;
       const creatorMandateIdx = pushMandate(delegationMatches?.creatorMandateId);
       // Look up mandates separately for each action, even when the subject matches.
-      const allocatorMandateIdx = delegationMatches?.allocatorMandateId === delegationMatches?.creatorMandateId
-        ? creatorMandateIdx
-        : pushMandate(delegationMatches?.allocatorMandateId);
+      const allocatorMandateIdx = !hasAllocator
+        ? -1
+        : delegationMatches?.allocatorMandateId === delegationMatches?.creatorMandateId
+          ? creatorMandateIdx
+          : pushMandate(delegationMatches?.allocatorMandateId);
 
       const wave2Settled = await readContractsCanonicalSettled(client, wave2Calls, point, sdk.batchOptions);
       const splitMode = unwrapCanonicalResult<boolean>(wave2Settled[0]!);
@@ -959,13 +1091,32 @@ export async function explainRequestOnChain(
         ? null
         : unwrapCanonicalResult<OnChainDecisionRequest>(wave2Settled[decisionReqIdx]!);
 
-      const decodeMandate = (idx: number): AuthorityDelegationMandateWire | undefined => {
+      const delegationLimitations: string[] = [];
+      const decodeMandate = (
+        role: 'creator' | 'allocator',
+        idx: number,
+        expectedAccount: Address,
+        expectedRoleKey: Hex,
+        expectedSubjectId: Hex,
+      ): AuthorityDelegationMandateWire | undefined => {
         if (idx === -1) return undefined;
         const m = unwrapOrRevert<OnChainMandate, undefined>(wave2Settled[idx]!, undefined);
         if (!m) return undefined;
         const active = unwrapOrRevert<boolean, undefined>(wave2Settled[idx + 1]!, undefined);
         if (active === undefined) return undefined;
-        const [id, , , , , principalSubjectId, , , , principalAccount, , maxUses, delegate, validAfter, usedCount, , , validUntil, , , , revoked, frozen] = m;
+        const [id, appId, workflowKey, roleKey, , principalSubjectId, , , , principalAccount, , maxUses, delegate, validAfter, usedCount, , , validUntil, , , , revoked, frozen] = m;
+        if (
+          low(appId) !== low(reqAppId)
+          || low(workflowKey) !== low(reqWorkflowKey)
+          || low(roleKey) !== low(expectedRoleKey)
+          || low(principalSubjectId) !== low(expectedSubjectId)
+          || low(principalAccount) !== low(expectedAccount)
+        ) {
+          delegationLimitations.push(
+            `Delegation mandate #${id} supplied for ${role} does not match request #${requestId} app/workflow/role/principal scope; no attributable delegation reported.`,
+          );
+          return undefined;
+        }
         return {
           mandateId: str(id),
           principalAccount,
@@ -980,8 +1131,8 @@ export async function explainRequestOnChain(
           maxUses,
         };
       };
-      const creatorDelegation = decodeMandate(creatorMandateIdx);
-      const allocatorDelegation = decodeMandate(allocatorMandateIdx);
+      const creatorDelegation = decodeMandate('creator', creatorMandateIdx, creator, creatorRoleKey, creatorAuthorityId);
+      const allocatorDelegation = decodeMandate('allocator', allocatorMandateIdx, allocator, allocatorRoleKey, allocatorAuthorityId);
 
       // Batch the first dependency edges with evidence, transitions and known packages.
       const transitionIdsByState = new Map<bigint, bigint[]>();
@@ -1048,10 +1199,18 @@ export async function explainRequestOnChain(
       for (const id of knownPackageIds) wave3Calls.push(pkgs('getRulePackageById', id));
       const knownActivePkgStart = wave3Calls.length;
       for (const p of knownWfPairs) wave3Calls.push(pkgs('getActivePackageId', p.appId, p.workflowKey));
+      const depsKernelIdx = verifyDepsForCache ? wave3Calls.push(deps('GOVERNANCE_KERNEL')) - 1 : -1;
 
       const wave3Settled = wave3Calls.length > 0
         ? await readContractsCanonicalSettled(client, wave3Calls, point, sdk.batchOptions)
         : [];
+      if (depsKernelIdx !== -1) {
+        const depsKernel = unwrapCanonicalResult<Address>(wave3Settled[depsKernelIdx]!);
+        if (!isNonZeroAddress(depsKernel) || low(depsKernel) !== low(a.kernel)) {
+          throw new AvaReadError();
+        }
+        pendingHelperStores.push(['dependencies', a.kernel, dependenciesAddress]);
+      }
 
       const details = decodeDepAndEvidence(supportingPlan, idx => unwrapCanonicalResult(wave3Settled[idx]!));
 
@@ -1121,7 +1280,7 @@ export async function explainRequestOnChain(
       const upstreamStateIds = uniqueSortedBigInts(upstreamTrace.nodes.map(n => BigInt(n.recognisedStateId)))
         .filter(id => !seenSupportingIds.has(id));
       const upstreamHistory = upstreamStateIds.length > 0
-        ? supplemental?.resolveStateHistory?.(upstreamStateIds)
+        ? supplemental?.resolveStateHistory?.(upstreamStateIds, { includeTransitions: false })
         : undefined;
 
       // The trace or a transition may refer to a package from a different workflow.
@@ -1217,12 +1376,13 @@ export async function explainRequestOnChain(
       const [knownChallengesRes, extraChallengesRes, rulePackagesRes] = await Promise.allSettled([
         knownChallengesPromise,
         extraCoreChallengeIds.length > 0
-          ? readChallengesAndCorrectionsAtPoint(
+          ? readChallengesAndCorrectionsInternal(
             client,
             sdk,
             correctionsAddress,
             { coreChallengeIds: extraCoreChallengeIds },
             point,
+            { claimedCaseIds, waitForClaimed: knownCasesReady },
           )
           : Promise.resolve<ChallengesAndCorrectionsWire | null>(null),
         loadRulePackages(),
@@ -1336,6 +1496,7 @@ export async function explainRequestOnChain(
         pushLimitation('Decision registry is not configured; decision choice and witness details are unavailable.');
       }
       if (decisionLimitation) pushLimitation(decisionLimitation);
+      for (const note of delegationLimitations) pushLimitation(note);
       if (!supplemental) {
         pushLimitation('Standalone RPC explanation without indexed event history includes only pinned/latest state transitions and latest request resolution; full historical transition logs, prior challenges, and delegated execution attribution require ava-service indexing.');
       }
@@ -1390,21 +1551,22 @@ export async function explainRequestOnChain(
       blockHash,
       point: createPinnedHelperPoint({ blockHash, requireCanonical: true as const }),
     });
-    try {
-      result = await runAtSnapshot(snapshot);
-    } catch (error) {
-      try {
-        await confirmCanonicalSnapshot(client, snapshot);
-      } catch (confirmationError) {
-        if (confirmationError instanceof CanonicalSnapshotChanged) throw confirmationError;
-      }
-      throw error;
+    const [chainIdRes, workRes] = await Promise.allSettled([
+      Promise.resolve().then(() => client.getChainId()),
+      runCanonicalSnapshotRead(client, snapshot, runAtSnapshot),
+    ]);
+    if (chainIdRes.status === 'rejected' || chainIdRes.value !== sdk.deployment.chainId) {
+      throw new AvaReadError();
     }
-    await confirmCanonicalSnapshot(client, snapshot);
+    if (workRes.status === 'rejected') throw workRes.reason;
+    result = workRes.value;
   } else {
-    result = await withCanonicalSnapshot(client, runAtSnapshot, options.point);
+    result = await withVerifiedCanonicalSnapshot(client, sdk.deployment.chainId, runAtSnapshot, options.point);
   }
   if (result instanceof ExplainTargetNotFoundError) throw result;
+  for (const [helper, host, addr] of pendingHelperStores) {
+    storeScopedHelper(options.point, client, helper, host, addr);
+  }
   return result;
 }
 

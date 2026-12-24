@@ -5,11 +5,25 @@ export const isBlockHash = isBytes32Hex;
 
 /** Check that the transaction and receipt agree on identity, sender, recipient and block position. */
 export function receiptMatchesTransaction(transaction: Transaction, receipt: TransactionReceipt, hash: Hex): boolean {
+  if (
+    typeof receipt?.transactionHash !== 'string'
+    || typeof receipt.from !== 'string'
+    || typeof receipt.blockHash !== 'string'
+    || typeof transaction?.from !== 'string'
+  ) {
+    return false;
+  }
+  const receiptTo = receipt.to ?? null;
+  const txTo = transaction.to ?? null;
+  if ((receiptTo !== null && typeof receiptTo !== 'string') || (txTo !== null && typeof txTo !== 'string')) {
+    return false;
+  }
   return receipt.transactionHash.toLowerCase() === hash.toLowerCase()
     && receipt.from.toLowerCase() === transaction.from.toLowerCase()
-    && receipt.to?.toLowerCase() === transaction.to?.toLowerCase()
+    && (receiptTo === null ? txTo === null : txTo !== null && receiptTo.toLowerCase() === txTo.toLowerCase())
     && receipt.blockNumber === transaction.blockNumber
-    && receipt.blockHash.toLowerCase() === transaction.blockHash?.toLowerCase()
+    && typeof transaction.blockHash === 'string'
+    && receipt.blockHash.toLowerCase() === transaction.blockHash.toLowerCase()
     && receipt.transactionIndex === transaction.transactionIndex;
 }
 

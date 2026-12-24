@@ -129,12 +129,13 @@ contract AVAPrivacyRegistry {
         returns (uint256 policyId)
     {
         _authorise(appId, roleKey, MANAGE_POLICY, authorityId);
-        if (rules.length == 0 || rules.length > MAX_RULES) revert AVACoreTypes.InvalidState(rules.length);
+        uint256 len = rules.length;
+        if (len == 0 || len > MAX_RULES) revert AVACoreTypes.InvalidState(len);
         policyId = nextPolicyId++;
         StoredPolicy storage policy = policies[policyId];
         policy.appId = appId;
         address lastExecutor;
-        for (uint256 i; i < rules.length; ++i) {
+        for (uint256 i; i < len;) {
             Rule calldata rule = rules[i];
             _readerValues(rule.materialClass, rule.readerRole, rule.purpose);
             if (rule.phaseMask == 0 || rule.maxLeaseSeconds == 0) revert AVACoreTypes.InvalidState(i);
@@ -150,6 +151,9 @@ contract AVAPrivacyRegistry {
             if (policyRules[policyId][key].phaseMask != 0) revert AVACoreTypes.InvalidState(i);
             policyRules[policyId][key] = StoredRuleConfig(rule.phaseMask, rule.maxLeaseSeconds, exec);
             policy.ruleKeys.push(RuleKey(rule.materialClass, rule.readerRole, rule.purpose));
+            unchecked {
+                ++i;
+            }
         }
         emit PolicyPublished(policyId, appId, authorityId);
     }
@@ -230,9 +234,12 @@ contract AVAPrivacyRegistry {
         bytes32 authorityId
     ) external {
         bool activePolicy = _registrationPolicy(caseId, roleKey, authorityId);
-        for (uint256 i; i < 2; ++i) {
+        for (uint256 i; i < 2;) {
             ResourceRegistration calldata item = registrations[i];
             _registerResource(item.resourceId, caseId, item.materialClass, item.ciphertextHash, authorityId, activePolicy);
+            unchecked {
+                ++i;
+            }
         }
     }
 
@@ -273,11 +280,12 @@ contract AVAPrivacyRegistry {
         _grantAccess(resourceId, persona, readerRole, purpose, expiresAt, roleKey, authorityId, bytes32(0));
     }
 
-    /// @notice Sets both ordinary leases atomically. Each resource requires authority in its own application.
+    /// @notice Sets up to MAX_GRANTS ordinary access leases atomically. Each resource requires authority in its own application.
     function grantAccessMany(GrantInput[] calldata input, bytes32 roleKey, bytes32 authorityId) external {
-        if (input.length == 0 || input.length > MAX_GRANTS) revert AVACoreTypes.InvalidState(input.length);
+        uint256 len = input.length;
+        if (len == 0 || len > MAX_GRANTS) revert AVACoreTypes.InvalidState(len);
         bytes32 authorisedAppId;
-        for (uint256 i; i < input.length; ++i) {
+        for (uint256 i; i < len;) {
             GrantInput calldata item = input[i];
             authorisedAppId = _grantAccess(
                 item.resourceId,
@@ -289,6 +297,9 @@ contract AVAPrivacyRegistry {
                 authorityId,
                 authorisedAppId
             );
+            unchecked {
+                ++i;
+            }
         }
     }
 

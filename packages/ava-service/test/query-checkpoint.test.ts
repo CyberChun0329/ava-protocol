@@ -203,7 +203,7 @@ for (const withPriorSuccess of [false, true]) {
   test(`successful retry persists the completed checkpoint after ${withPriorSuccess ? 'advancing an existing index' : 'a failed first sync'} and restart`, async () => {
     const directory = await mkdtemp(resolve('.tmp/ava-query-partial-'));
     let head = withPriorSuccess ? 1n : 3n;
-    let failFinalCheck = false, targetReads = 0;
+    let failPostCommit = false, headBlockReads = 0;
     const client = createPublicClient({ cacheTime: 0, transport: custom({ request: async ({ method, params }) => {
       if (method === 'eth_chainId') return '0x7a69';
       if (method === 'eth_blockNumber') return toHex(head);
@@ -216,20 +216,31 @@ for (const withPriorSuccess of [false, true]) {
       }
       if (method === 'eth_getBlockByNumber') {
         const number = BigInt((params as [string])[0]);
-        if (failFinalCheck && number === head && ++targetReads === 3) throw new Error('final canonical check outage');
+        if (number === 3n) headBlockReads++;
         return { number: toHex(number), hash: hash(number), parentHash: number ? hash(number - 1n) : zeroHash,
           timestamp: '0x1', transactions: [] };
       }
       throw new Error(`unexpected RPC method ${method}`);
     } }, { retryCount: 0 }) });
-    const options = { client, sources, databasePath: join(directory, 'query.sqlite'), syncBatchSize: 2 };
+    const options = {
+      client,
+      sources,
+      databasePath: join(directory, 'query.sqlite'),
+      syncBatchSize: 2,
+      onCommitted: (health: { indexedBlock?: string }) => {
+        if (failPostCommit && health.indexedBlock === '3') throw new Error('post-commit checkpoint outage');
+      },
+    };
     let query = new AvaQuery(options);
     try {
       const prior = withPriorSuccess ? await query.sync() : query.health();
       await delay(5);
       head = 3n;
-      failFinalCheck = true;
-      await assert.rejects(query.sync(), /final canonical check outage/);
+      headBlockReads = 0;
+      failPostCommit = true;
+      await assert.rejects(query.sync(), /post-commit checkpoint outage/);
+      // Block 3 was read once during fetchWindow and once for window tail verification (no redundant post-commit read).
+      assert.equal(headBlockReads, 2);
       assert.equal(query.health().status, 'unavailable');
       assert.equal(query.health().indexedBlock, '3');
       assert.equal(query.health().lastSyncAt, prior.lastSyncAt);
@@ -238,7 +249,7 @@ for (const withPriorSuccess of [false, true]) {
       query = new AvaQuery(options);
       assert.equal(query.health().lastSyncAt, prior.lastSyncAt);
       assert.equal(query.health().indexedBlock, '3');
-      failFinalCheck = false;
+      failPostCommit = false;
       const recovered = await query.sync();
       assert.equal(recovered.status, 'synced');
       assert.ok(recovered.lastSyncAt);

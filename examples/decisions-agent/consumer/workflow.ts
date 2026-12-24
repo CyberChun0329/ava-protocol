@@ -326,7 +326,11 @@ export async function runL2DecisionAdviceWorkflow(provider?: DecisionProvider): 
   assert.equal(commitmentVerified, true);
   assert.deepEqual(parseAdvice(serializeAdvice(advice)), advice);
 
-  const command = await agent.buildCommand(canonicalClient, advice, executionRequestId);
+  const command = await agent.buildCommand(
+    canonicalClient,
+    advice,
+    advice.receipt.choice === optApprove ? executionRequestId : 0n,
+  );
   const decoded = decodeFunctionData({ abi: decisionsAbi, data: command.data });
   assert.equal(decoded.functionName, 'choose');
 

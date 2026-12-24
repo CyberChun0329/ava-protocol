@@ -31,6 +31,10 @@ flowchart TB
     EVM --> Core["Core<br/>Authority and states"]
     EVM --> Ext["Extensions<br/>Requests and review"]
     Ext -->|Check support| Core
+    EVM --> Batch["Optional batch settlement"]
+    Batch -->|Read permissions and assessments| Core
+    Batch --> Guard["Dispatch guard"]
+    Batch -->|When configured| Notices["Notice ledger"]
 ```
 
 The [Agent SDK](../packages/ava-agent-sdk/README.md) can advise the application before signing. A policy that must hold for **every** caller belongs at the contract entry point, including calls that bypass the service.
@@ -40,6 +44,19 @@ The [Agent SDK](../packages/ava-agent-sdk/README.md) can advise the application 
 - **Application** defines the domain rules, controls disclosure and chooses who signs. For an external action it must [control every route to the effect](spec/external-effects.md).
 - **SDK and service** prepare calls, verify receipts and help applications read related records. The service can also store encrypted material. A transaction can attest only to what its contract checked and recorded.
 - **Operators** choose the [chain, observers and finality rules](trust-tiers.md), associate accounts with responsible parties and maintain the access needed for correction.
+
+### When an approval outlives a role
+
+An application can use the [standard request path](governance.md#authority-after-approval) for individual actions. For a batch of commitments, it can install the [fulfilment extensions](commitment-fulfillment.md). A **permission epoch** counts revocations of one permission for one role in one application. The same current permission can have two different histories. A rule can use that difference to decide whether an earlier approval still holds.
+
+| Where | What it establishes | What remains with the application |
+| --- | --- | --- |
+| SDK rule evaluator | The result for the facts supplied by the caller | Obtain those facts from a consistent source and identify missing information. |
+| Batch settlement | The authorised batch passed the configured checks at settlement. | Keep the original decision, signed inputs and data needed to prove an item. |
+| Dispatch guard | Participating routes agree on which attempt owns the obligation. | Require every producer to use the guard and reconcile external receipts. |
+| Notice ledger | A notice was recorded, with separate times for delivery and closure when known. | Identify the recipient, send the notice and retain delivery evidence. |
+
+The evaluator also runs offline. Recording a batch with these contracts requires an EVM deployment. A chain receipt alone cannot tell you whether a repair shop delivered a part.
 
 ## Seven engineering principles
 

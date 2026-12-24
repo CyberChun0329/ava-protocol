@@ -47,13 +47,9 @@ async function tryMulticall(
   options: CanonicalBatchOptions,
   allowFailure: boolean,
 ): Promise<unknown[] | undefined> {
-  if (calls.length < 2) return undefined;
   const configuredAddress = options.multicallAddress ?? client.chain?.contracts?.multicall3?.address;
-  if (configuredAddress === undefined && options.deployless !== true) return undefined;
-  const multicallBatch = client.batch?.multicall;
-  const hasExplicitBatchSize = typeof multicallBatch === 'object'
-    && multicallBatch !== null
-    && typeof multicallBatch.batchSize === 'number';
+  if (calls.length < 2 || (!configuredAddress && !options.deployless)) return undefined;
+  const hasExplicitBatchSize = typeof (client.batch?.multicall as { batchSize?: unknown } | undefined)?.batchSize === 'number';
   try {
     return await multicall(client, {
       contracts: calls as readonly { address: Address; abi: Abi; functionName: string; args?: readonly unknown[] }[],
@@ -128,8 +124,6 @@ export async function readContractsCanonicalSettled(
     if (entry.status === 'success') continue;
     if (counts.get(entry.error)! > 1 || isAggregate3Error(entry.error)) {
       retry.push(i);
-    } else {
-      batch[i] = { status: 'failure', error: entry.error };
     }
   }
   if (retry.length) {

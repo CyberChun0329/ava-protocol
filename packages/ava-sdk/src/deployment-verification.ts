@@ -4,7 +4,7 @@ import type { FoundryBroadcast } from './deployment.js';
 import { CanonicalSnapshotChanged, withCanonicalSnapshot } from './read-point.js';
 import { unwrapSettled } from './helper-scope.js';
 import { AvaReceiptError, type ReceiptErrorCode } from './receipts.js';
-import { hasDeployedContractCode, isBytes32Hex as bytes32, isHexString as bytes } from './validation.js';
+import { hasDeployedContractCode, isBytes32Hex as bytes32, isHexString as bytes, MAX_UINT256 } from './validation.js';
 
 // Runtime returned by the creation code in Arachnid's published deployment transaction:
 // https://github.com/Arachnid/deterministic-deployment-proxy#deployment-transaction
@@ -15,10 +15,17 @@ const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 function fail(code: ReceiptErrorCode): never {
   throw new AvaReceiptError(code);
 }
-function quantity(value: unknown): bigint | undefined {
-  if (typeof value === 'number' && (!Number.isSafeInteger(value) || value < 0)) return undefined;
-  if (typeof value !== 'number' && (typeof value !== 'string' || !/^(?:[0-9]+|0x[0-9a-fA-F]+)$/.test(value))) return undefined;
-  try { return BigInt(value); } catch { return undefined; }
+export function quantity(value: unknown): bigint | undefined {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : undefined;
+  }
+  if (typeof value !== 'string' || value.length > 78 || !/^(?:[0-9]{1,78}|0x[0-9a-fA-F]{1,64})$/.test(value)) {
+    return undefined;
+  }
+  try {
+    const parsed = BigInt(value);
+    return parsed <= MAX_UINT256 ? parsed : undefined;
+  } catch { return undefined; }
 }
 
 /** Verify each broadcast against a common chain head. For child contracts, check only for code at the declared address. */
@@ -34,7 +41,7 @@ export async function verifyFoundryBroadcasts(runs: readonly FoundryBroadcast[],
     if (!Array.isArray(run?.transactions) || !Array.isArray(run.receipts) || run.pending?.length) {
       fail('invalid_request');
     }
-    if (Number(run.chain) !== chainId) fail('chain_mismatch');
+    if (quantity(run.chain) !== BigInt(chainId)) fail('chain_mismatch');
   }
   try {
     const chainIdRead = Promise.allSettled([(async () => client.getChainId())()]);
@@ -184,7 +191,7 @@ export async function verifyFoundryBroadcasts(runs: readonly FoundryBroadcast[],
               || (receipt.status !== 'success' && receipt.status !== 'reverted')) fail('invalid_receipt');
           if (receipt.status === 'reverted') fail('reverted');
           if (!same(tx.hash, hash) || !same(receipt.transactionHash, hash) || !same(tx.from, declaredFrom)
-              || !same(receipt.from, tx.from) || BigInt(tx.nonce) !== declaredNonce
+              || !same(receipt.from, tx.from) || !Number.isSafeInteger(tx.nonce) || tx.nonce < 0 || BigInt(tx.nonce) !== declaredNonce
               || !same(tx.input, declaredInput) || tx.value !== declaredValue
               || !same(tx.blockHash, receipt.blockHash) || tx.blockNumber !== receipt.blockNumber
               || tx.transactionIndex !== receipt.transactionIndex

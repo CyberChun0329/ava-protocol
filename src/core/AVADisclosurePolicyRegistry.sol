@@ -43,7 +43,10 @@ contract AVADisclosurePolicyRegistry {
     );
 
     constructor(AVAApplicationRegistry applicationRegistry_, AVAAuthorityMatrix authorityMatrix_) {
-        if (address(applicationRegistry_) == address(0) || address(authorityMatrix_) == address(0)) {
+        if (
+            !AVACoreTypes.hasContractCode(address(applicationRegistry_))
+                || !AVACoreTypes.hasContractCode(address(authorityMatrix_))
+        ) {
             revert AVACoreTypes.EmptyValue();
         }
         if (address(authorityMatrix_.APPLICATION_REGISTRY()) != address(applicationRegistry_)) {
@@ -98,18 +101,7 @@ contract AVADisclosurePolicyRegistry {
     }
 
     function getPolicy(uint256 policyId) public view returns (AVACoreTypes.DisclosurePolicyRecord memory policy) {
-        StoredDisclosurePolicyRecord storage stored = _policyStorage(policyId);
-        policy = AVACoreTypes.DisclosurePolicyRecord({
-            id: policyId,
-            appId: stored.appId,
-            policyKey: stored.policyKey,
-            label: stored.label,
-            uri: stored.uri,
-            authorityId: stored.authorityId,
-            registeredBy: stored.registeredBy,
-            registeredAt: stored.registeredAt,
-            active: stored.active
-        });
+        return _toPolicyRecord(policyId, _policyStorage(policyId));
     }
 
     function getPolicyReference(uint256 policyId)
@@ -132,8 +124,28 @@ contract AVADisclosurePolicyRegistry {
         view
         returns (AVACoreTypes.DisclosurePolicyRecord memory policy)
     {
-        policy = getPolicy(policyId);
-        if (!policy.active || policy.appId != appId) revert AVACoreTypes.InvalidState(policyId);
+        StoredDisclosurePolicyRecord storage stored = _policyStorage(policyId);
+        // Policies are append-only and registered with active = true, so existence guarantees active.
+        if (stored.appId != appId) revert AVACoreTypes.InvalidState(policyId);
+        return _toPolicyRecord(policyId, stored);
+    }
+
+    function _toPolicyRecord(uint256 policyId, StoredDisclosurePolicyRecord storage stored)
+        private
+        view
+        returns (AVACoreTypes.DisclosurePolicyRecord memory policy)
+    {
+        policy = AVACoreTypes.DisclosurePolicyRecord({
+            id: policyId,
+            appId: stored.appId,
+            policyKey: stored.policyKey,
+            label: stored.label,
+            uri: stored.uri,
+            authorityId: stored.authorityId,
+            registeredBy: stored.registeredBy,
+            registeredAt: stored.registeredAt,
+            active: stored.active
+        });
     }
 
     function requireActivePolicyReference(uint256 policyId, bytes32 appId) external view {

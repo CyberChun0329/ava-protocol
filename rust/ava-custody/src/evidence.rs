@@ -4,12 +4,13 @@
 //! directory file descriptors and `O_NOFOLLOW`, and publishes `0o600` files atomically
 //! without replacing existing entries.
 
-use crate::json::{parse_unique_json, JsonValue};
+use crate::json::{json_obj, parse_unique_json, JsonValue};
 use crate::private_files::{
-    entry_exists_at, fchmod, fstat, fsync, hex_encode, is_lower_hex_len, mkdirat,
-    open_dir_fd_parts, openat_dir, openat_file_excl, openat_file_ro, project_parts_no_symlinks,
-    read_all_bounded_hint, renameat_excl, sha256_hex, unlinkat, write_all_fd, OwnedFd,
-    PrivateFileError, ProjectRoot, TempName,
+    ensure_dir_0700_at, entry_exists_at, fchmod, fstat, fsync, hex_encode, is_lower_hex_len,
+    mkdirat, open_dir_fd_parts, openat_dir, openat_file_excl, openat_file_ro,
+    project_parts_no_symlinks, read_all_bounded_hint, read_fd_once, renameat_excl, sha256_hex,
+    unlink_if_same_reg_at, unlinkat, write_all_fd, OwnedFd, PrivateFileError, ProjectRoot,
+    TempName,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -80,22 +81,13 @@ fn parse_uri(uri: &str) -> Result<&str, EvidenceError> {
 }
 
 fn receipt_from_digest(digest: &str, byte_length: u64) -> JsonValue {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "algorithm".to_string(),
-        JsonValue::String("sha256".to_string()),
-    );
-    map.insert("byteLength".to_string(), JsonValue::int_u64(byte_length));
-    map.insert(
-        "commitment".to_string(),
-        JsonValue::String(format!("0x{digest}")),
-    );
-    map.insert(
-        "uri".to_string(),
-        JsonValue::String(format!("ava-evidence:sha256:{digest}")),
-    );
-    map.insert("version".to_string(), JsonValue::int_u64(1));
-    JsonValue::Object(map)
+    json_obj! {
+        "algorithm" => JsonValue::String("sha256".to_string()),
+        "byteLength" => JsonValue::int_u64(byte_length),
+        "commitment" => JsonValue::String(format!("0x{digest}")),
+        "uri" => JsonValue::String(format!("ava-evidence:sha256:{digest}")),
+        "version" => JsonValue::int_u64(1),
+    }
 }
 
 pub fn receipt(data: &[u8]) -> JsonValue {
@@ -132,10 +124,20 @@ fn open_confined_regular_file(
             "path must reference a file inside this project".to_string(),
         ));
     };
-    let dir_fd = open_dir_fd_parts(root, parent_parts).map_err(|_| {
-        EvidenceError::Value("path must reference a file inside this project".to_string())
+    let dir_fd = open_dir_fd_parts(root, parent_parts).map_err(|e| {
+        if is_symlink_errno(&e) {
+            EvidenceError::Value("symlinks are not allowed".to_string())
+        } else {
+            EvidenceError::Value("path must reference a file inside this project".to_string())
+        }
     })?;
-    let fd = openat_file_ro(dir_fd.as_raw_fd(), name)?;
+    let fd = openat_file_ro(dir_fd.as_raw_fd(), name).map_err(|e| {
+        if is_symlink_errno(&e) {
+            EvidenceError::Value("symlinks are not allowed".to_string())
+        } else {
+            EvidenceError::Io(e)
+        }
+    })?;
     let info = fstat(fd.as_raw_fd())?;
     if (info.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(EvidenceError::Value("expected regular file".to_string()));
@@ -153,100 +155,60 @@ fn cleanup_stage_dir(store_fd: RawFd, stage_os: &OsStr) {
     let _ = fsync(store_fd);
 }
 
-struct HashedEntry {
+struct HashedStream {
     digest: String,
     total: u64,
-    collected: Option<Vec<u8>>,
 }
 
-fn hash_fd(
+fn read_and_hash_exact_fd(
     fd: RawFd,
-    expected_length: Option<u64>,
-    collect: bool,
-    out_fd: Option<RawFd>,
-) -> io::Result<Option<HashedEntry>> {
-    if let (true, None, Some(exp)) = (collect, out_fd, expected_length) {
-        let Ok(exp_usize) = usize::try_from(exp) else {
-            return Err(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "payload exceeds addressable memory",
-            ));
-        };
-        let target = exp_usize.saturating_add(1);
-        let mut collected = Vec::new();
-        collected
-            .try_reserve_exact(target)
-            .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "out of memory"))?;
-        collected.resize(target, 0);
-        let mut pos = 0usize;
-        while pos < target {
-            let to_read = (target - pos).min(0x7fff_f000);
-            let n = unsafe {
-                libc::read(
-                    fd,
-                    collected.as_mut_ptr().add(pos) as *mut libc::c_void,
-                    to_read,
-                )
-            };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                break;
-            }
-            pos += n as usize;
-        }
-        if pos != exp_usize {
-            return Ok(None);
-        }
-        collected.truncate(pos);
-        let digest = sha256_hex(&collected);
-        return Ok(Some(HashedEntry {
-            digest,
-            total: exp,
-            collected: Some(collected),
-        }));
-    }
-
-    let mut hasher = Sha256::new();
-    let mut total: u64 = 0;
-    let mut collected = if collect {
-        let mut vec = Vec::new();
-        if let Some(exp) = expected_length {
-            let Ok(exp_usize) = usize::try_from(exp) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "payload exceeds addressable memory",
-                ));
-            };
-            vec.try_reserve_exact(exp_usize)
-                .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "out of memory"))?;
-        }
-        Some(vec)
-    } else {
-        None
+    expected_length: u64,
+) -> io::Result<Option<(String, Vec<u8>)>> {
+    let Ok(exp_usize) = usize::try_from(expected_length) else {
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "payload exceeds addressable memory",
+        ));
     };
-    let buf_len = expected_length
-        .map(|n| (n as usize).clamp(4096, STREAM_CHUNK_BYTES))
-        .unwrap_or(STREAM_CHUNK_BYTES);
-    let mut buf = vec![0u8; buf_len];
-    loop {
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
+    let target = exp_usize.saturating_add(1);
+    let mut collected = Vec::new();
+    collected
+        .try_reserve_exact(target)
+        .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "out of memory"))?;
+    collected.resize(target, 0);
+    let mut pos = 0usize;
+    while pos < target {
+        let n = read_fd_once(fd, &mut collected[pos..target])?;
         if n == 0 {
             break;
         }
-        let chunk = &buf[..n as usize];
+        pos += n;
+    }
+    if pos != exp_usize {
+        return Ok(None);
+    }
+    collected.truncate(pos);
+    let digest = sha256_hex(&collected);
+    Ok(Some((digest, collected)))
+}
+
+fn stream_and_hash_fd(
+    fd: RawFd,
+    expected_length: Option<u64>,
+    out_fd: Option<RawFd>,
+) -> io::Result<Option<HashedStream>> {
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let buf_len = expected_length
+        .map(|n| n.clamp(4096, STREAM_CHUNK_BYTES as u64) as usize)
+        .unwrap_or(STREAM_CHUNK_BYTES);
+    let mut buf = vec![0u8; buf_len];
+    loop {
+        let n = read_fd_once(fd, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
         total += chunk.len() as u64;
         if let Some(exp) = expected_length {
             if total > exp {
@@ -257,9 +219,6 @@ fn hash_fd(
         if let Some(ofd) = out_fd {
             write_all_fd(ofd, chunk)?;
         }
-        if let Some(ref mut vec) = collected {
-            vec.extend_from_slice(chunk);
-        }
     }
     if let Some(exp) = expected_length {
         if total != exp {
@@ -267,11 +226,7 @@ fn hash_fd(
         }
     }
     let digest = hex_encode(&hasher.finalize());
-    Ok(Some(HashedEntry {
-        digest,
-        total,
-        collected,
-    }))
+    Ok(Some(HashedStream { digest, total }))
 }
 
 fn read_verified_receipt(
@@ -287,7 +242,7 @@ fn read_verified_receipt(
             "invalid evidence receipt file".to_string(),
         ));
     }
-    if info.st_size < 0 || (info.st_size as usize) > MAX_RECEIPT_BYTES {
+    if info.st_size < 0 || (info.st_size as u64) > (MAX_RECEIPT_BYTES as u64) {
         return Err(EvidenceError::Value(
             "file exceeds maximum allowed size".to_string(),
         ));
@@ -325,10 +280,10 @@ fn read_verified_receipt(
 }
 
 fn status_obj(status: &str, uri: &str) -> JsonValue {
-    let mut map = BTreeMap::new();
-    map.insert("status".to_string(), JsonValue::String(status.to_string()));
-    map.insert("uri".to_string(), JsonValue::String(uri.to_string()));
-    JsonValue::Object(map)
+    json_obj! {
+        "status" => JsonValue::String(status.to_string()),
+        "uri" => JsonValue::String(uri.to_string()),
+    }
 }
 
 fn available_obj(expected: JsonValue) -> JsonValue {
@@ -343,111 +298,167 @@ fn available_obj(expected: JsonValue) -> JsonValue {
     JsonValue::Object(map)
 }
 
+fn is_symlink_errno(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ELOOP)
+}
+
 fn is_mismatch_errno(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::ELOOP) | Some(libc::ENOTDIR) | Some(libc::EISDIR)
-    )
+    matches!(err.raw_os_error(), Some(libc::ENOTDIR) | Some(libc::EISDIR))
+}
+
+enum OpenedEntry {
+    Ready {
+        payload_fd: OwnedFd,
+        recorded: JsonValue,
+        byte_length: u64,
+    },
+    Status(JsonValue),
 }
 
 enum VerifiedEntry {
     Available {
-        payload_fd: OwnedFd,
-        digest: String,
         recorded: JsonValue,
-        byte_length: u64,
         data: Option<Vec<u8>>,
     },
     Status(JsonValue),
 }
 
-fn open_and_verify_entry(
-    root: &ProjectRoot,
-    store: impl AsRef<Path>,
-    uri: &str,
-    load_payload: bool,
-) -> Result<VerifiedEntry, EvidenceError> {
-    let digest = parse_uri(uri)?;
-    let (store_path, mut parts) = local_parts(root, store)?;
-    let directory = store_path.join(digest);
-    let payload = directory.join("payload");
-    let record = directory.join("receipt.json");
-    for candidate in [&directory, &payload, &record] {
-        if let Ok(meta) = std::fs::symlink_metadata(candidate) {
-            if meta.file_type().is_symlink() {
-                return Err(EvidenceError::Value("symlinks are not allowed".to_string()));
-            }
-        }
+fn map_dir_open_err(err: io::Error, uri: &str) -> Result<JsonValue, EvidenceError> {
+    if is_symlink_errno(&err) {
+        Err(EvidenceError::Value("symlinks are not allowed".to_string()))
+    } else if err.kind() == io::ErrorKind::NotFound {
+        Ok(status_obj("unavailable", uri))
+    } else if is_mismatch_errno(&err) {
+        Ok(status_obj("integrity_mismatch", uri))
+    } else {
+        Err(EvidenceError::Io(err))
     }
-    parts.push(std::ffi::OsString::from(digest));
+}
 
-    let entry_fd = match open_dir_fd_parts(root, &parts) {
+fn open_entry_with_receipt_at(
+    store_fd: RawFd,
+    digest: &str,
+    uri: &str,
+) -> Result<OpenedEntry, EvidenceError> {
+    let entry_fd = match openat_dir(store_fd, OsStr::new(digest), true) {
         Ok(fd) => fd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(VerifiedEntry::Status(status_obj("unavailable", uri)));
-        }
-        Err(e) if is_mismatch_errno(&e) => {
-            return Ok(VerifiedEntry::Status(status_obj("integrity_mismatch", uri)));
-        }
-        Err(e) => return Err(EvidenceError::Io(e)),
+        Err(e) => return Ok(OpenedEntry::Status(map_dir_open_err(e, uri)?)),
     };
 
     let payload_fd = match openat_file_ro(entry_fd.as_raw_fd(), OsStr::new("payload")) {
         Ok(fd) => fd,
+        Err(e) if is_symlink_errno(&e) => {
+            return Err(EvidenceError::Value("symlinks are not allowed".to_string()));
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(VerifiedEntry::Status(status_obj("unavailable", uri)));
+            if let Err(re) = openat_file_ro(entry_fd.as_raw_fd(), OsStr::new("receipt.json")) {
+                if is_symlink_errno(&re) {
+                    return Err(EvidenceError::Value("symlinks are not allowed".to_string()));
+                }
+            }
+            return Ok(OpenedEntry::Status(status_obj("unavailable", uri)));
         }
         Err(e) if is_mismatch_errno(&e) => {
-            return Ok(VerifiedEntry::Status(status_obj("integrity_mismatch", uri)));
+            return Ok(OpenedEntry::Status(status_obj("integrity_mismatch", uri)));
         }
         Err(e) => return Err(EvidenceError::Io(e)),
     };
 
     let payload_info = fstat(payload_fd.as_raw_fd())?;
-    if (payload_info.st_mode & libc::S_IFMT) != libc::S_IFREG || payload_info.st_nlink != 1 {
-        return Ok(VerifiedEntry::Status(status_obj("integrity_mismatch", uri)));
+    if (payload_info.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || payload_info.st_nlink != 1
+        || payload_info.st_size < 0
+    {
+        return Ok(OpenedEntry::Status(status_obj("integrity_mismatch", uri)));
     }
     let payload_size = payload_info.st_size as u64;
 
     let (recorded, byte_length) =
         match read_verified_receipt(entry_fd.as_raw_fd(), digest, uri, payload_size) {
             Ok(Some(v)) => v,
-            Ok(None) => return Ok(VerifiedEntry::Status(status_obj("integrity_mismatch", uri))),
+            Ok(None) => return Ok(OpenedEntry::Status(status_obj("integrity_mismatch", uri))),
+            Err(EvidenceError::Io(e)) if is_symlink_errno(&e) => {
+                return Err(EvidenceError::Value("symlinks are not allowed".to_string()));
+            }
             Err(EvidenceError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(VerifiedEntry::Status(status_obj("unavailable", uri)));
+                return Ok(OpenedEntry::Status(status_obj("unavailable", uri)));
             }
             Err(EvidenceError::Io(e)) if is_mismatch_errno(&e) => {
-                return Ok(VerifiedEntry::Status(status_obj("integrity_mismatch", uri)));
+                return Ok(OpenedEntry::Status(status_obj("integrity_mismatch", uri)));
             }
             Err(EvidenceError::Value(_)) => {
-                return Ok(VerifiedEntry::Status(status_obj("integrity_mismatch", uri)));
+                return Ok(OpenedEntry::Status(status_obj("integrity_mismatch", uri)));
             }
             Err(e) => return Err(e),
         };
 
-    let Some(HashedEntry {
-        digest: computed_digest,
-        collected: data,
-        ..
-    }) = hash_fd(
-        payload_fd.as_raw_fd(),
-        Some(byte_length),
-        load_payload,
-        None,
-    )?
-    else {
-        return Ok(VerifiedEntry::Status(status_obj("integrity_mismatch", uri)));
+    Ok(OpenedEntry::Ready {
+        payload_fd,
+        recorded,
+        byte_length,
+    })
+}
+
+fn verify_opened_entry(
+    payload_fd: OwnedFd,
+    digest: &str,
+    uri: &str,
+    recorded: JsonValue,
+    byte_length: u64,
+    load_payload: bool,
+) -> Result<VerifiedEntry, EvidenceError> {
+    let (computed_digest, data) = if load_payload {
+        let Some((computed_digest, data)) =
+            read_and_hash_exact_fd(payload_fd.as_raw_fd(), byte_length)?
+        else {
+            return Ok(VerifiedEntry::Status(status_obj("integrity_mismatch", uri)));
+        };
+        (computed_digest, Some(data))
+    } else {
+        let Some(HashedStream {
+            digest: computed_digest,
+            ..
+        }) = stream_and_hash_fd(payload_fd.as_raw_fd(), Some(byte_length), None)?
+        else {
+            return Ok(VerifiedEntry::Status(status_obj("integrity_mismatch", uri)));
+        };
+        (computed_digest, None)
     };
     if computed_digest != digest {
         return Ok(VerifiedEntry::Status(status_obj("integrity_mismatch", uri)));
     }
-    Ok(VerifiedEntry::Available {
-        payload_fd,
-        digest: computed_digest,
-        recorded,
-        byte_length,
-        data,
-    })
+    Ok(VerifiedEntry::Available { recorded, data })
+}
+
+fn open_and_verify_entry_at(
+    store_fd: RawFd,
+    digest: &str,
+    uri: &str,
+    load_payload: bool,
+) -> Result<VerifiedEntry, EvidenceError> {
+    match open_entry_with_receipt_at(store_fd, digest, uri)? {
+        OpenedEntry::Status(status) => Ok(VerifiedEntry::Status(status)),
+        OpenedEntry::Ready {
+            payload_fd,
+            recorded,
+            byte_length,
+        } => verify_opened_entry(payload_fd, digest, uri, recorded, byte_length, load_payload),
+    }
+}
+
+fn open_entry_with_receipt<'a>(
+    root: &ProjectRoot,
+    store: impl AsRef<Path>,
+    uri: &'a str,
+) -> Result<(&'a str, OpenedEntry), EvidenceError> {
+    let digest = parse_uri(uri)?;
+    let (_, parts) = local_parts(root, store)?;
+    let store_fd = match open_dir_fd_parts(root, &parts) {
+        Ok(fd) => fd,
+        Err(e) => return Ok((digest, OpenedEntry::Status(map_dir_open_err(e, uri)?))),
+    };
+    let opened = open_entry_with_receipt_at(store_fd.as_raw_fd(), digest, uri)?;
+    Ok((digest, opened))
 }
 
 pub fn inspect(
@@ -456,9 +467,18 @@ pub fn inspect(
     uri: &str,
     load_payload: bool,
 ) -> Result<(JsonValue, Option<Vec<u8>>), EvidenceError> {
-    match open_and_verify_entry(root, store, uri, load_payload)? {
+    let (digest, opened) = open_entry_with_receipt(root, store, uri)?;
+    let verified = match opened {
+        OpenedEntry::Status(status) => VerifiedEntry::Status(status),
+        OpenedEntry::Ready {
+            payload_fd,
+            recorded,
+            byte_length,
+        } => verify_opened_entry(payload_fd, digest, uri, recorded, byte_length, load_payload)?,
+    };
+    match verified {
         VerifiedEntry::Status(status) => Ok((status, None)),
-        VerifiedEntry::Available { recorded, data, .. } => Ok((available_obj(recorded), data)),
+        VerifiedEntry::Available { recorded, data } => Ok((available_obj(recorded), data)),
     }
 }
 
@@ -468,56 +488,91 @@ pub fn read_to_output(
     uri: &str,
     output_path: impl AsRef<Path>,
 ) -> Result<JsonValue, EvidenceError> {
-    let (payload_fd, digest, recorded, byte_length) =
-        match open_and_verify_entry(root, store, uri, false)? {
-            VerifiedEntry::Status(status) => return Ok(status),
-            VerifiedEntry::Available {
+    let (digest, opened) = open_entry_with_receipt(root, store, uri)?;
+    let (payload_fd, recorded, byte_length) = match opened {
+        OpenedEntry::Status(status) => return Ok(status),
+        OpenedEntry::Ready {
+            payload_fd,
+            recorded,
+            byte_length,
+        } => (payload_fd, recorded, byte_length),
+    };
+
+    let out_prep: Result<(OwnedFd, std::ffi::OsString), EvidenceError> = (|| {
+        let (_, out_parts) = local_parts(root, output_path)?;
+        let Some((out_name, out_parent_parts)) = out_parts.split_last() else {
+            return Err(EvidenceError::Value(
+                "path must reference a file inside this project".to_string(),
+            ));
+        };
+        let out_dir_fd = open_dir_fd_parts(root, out_parent_parts).map_err(|e| {
+            if is_symlink_errno(&e) {
+                EvidenceError::Value("symlinks are not allowed".to_string())
+            } else {
+                EvidenceError::Value("path must reference a file inside this project".to_string())
+            }
+        })?;
+        if entry_exists_at(out_dir_fd.as_raw_fd(), out_name)? {
+            return Err(EvidenceError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "output file already exists",
+            )));
+        }
+        Ok((out_dir_fd, out_name.clone()))
+    })();
+
+    let (out_dir_fd, out_name) = match out_prep {
+        Ok(v) => v,
+        Err(out_err) => {
+            // Preserve error precedence: report payload corruption before output path errors.
+            return match verify_opened_entry(
                 payload_fd,
                 digest,
+                uri,
                 recorded,
                 byte_length,
-                ..
-            } => (payload_fd, digest, recorded, byte_length),
-        };
-    let seek_rc = unsafe { libc::lseek(payload_fd.as_raw_fd(), 0, libc::SEEK_SET) };
-    if seek_rc < 0 {
-        return Err(EvidenceError::Io(io::Error::last_os_error()));
-    }
-
-    let (_, out_parts) = local_parts(root, output_path)?;
-    let Some((out_name, out_parent_parts)) = out_parts.split_last() else {
-        return Err(EvidenceError::Value(
-            "path must reference a file inside this project".to_string(),
-        ));
+                false,
+            )? {
+                VerifiedEntry::Status(status) => Ok(status),
+                VerifiedEntry::Available { .. } => Err(out_err),
+            };
+        }
     };
-    let out_dir_fd = open_dir_fd_parts(root, out_parent_parts).map_err(|_| {
-        EvidenceError::Value("path must reference a file inside this project".to_string())
-    })?;
-    if entry_exists_at(out_dir_fd.as_raw_fd(), out_name)? {
-        return Err(EvidenceError::Io(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "output file already exists",
-        )));
-    }
+
     let temp_name =
         TempName::new::<16>(".tmp-").map_err(|e| EvidenceError::Value(e.to_string()))?;
     let temp_os = temp_name.as_os_str();
 
-    let temp_fd = evidence_open_excl(out_dir_fd.as_raw_fd(), temp_os, 0o600)?;
+    let temp_fd = match evidence_open_excl(out_dir_fd.as_raw_fd(), temp_os, 0o600) {
+        Ok(fd) => fd,
+        Err(open_err) => {
+            return match verify_opened_entry(
+                payload_fd,
+                digest,
+                uri,
+                recorded,
+                byte_length,
+                false,
+            )? {
+                VerifiedEntry::Status(status) => Ok(status),
+                VerifiedEntry::Available { .. } => Err(EvidenceError::Io(open_err)),
+            };
+        }
+    };
     let mut temp_exists = true;
     let mut published = false;
+    let mut temp_identity: Option<(libc::dev_t, libc::ino_t)> = None;
 
     let res: Result<JsonValue, EvidenceError> = (|| {
+        let temp_stat = fstat(temp_fd.as_raw_fd())?;
+        temp_identity = Some((temp_stat.st_dev, temp_stat.st_ino));
         fchmod(temp_fd.as_raw_fd(), 0o600)?;
-        let hashed = hash_fd(
+        let hashed = stream_and_hash_fd(
             payload_fd.as_raw_fd(),
             Some(byte_length),
-            false,
             Some(temp_fd.as_raw_fd()),
         )?;
-        fsync(temp_fd.as_raw_fd())?;
-        drop(temp_fd);
-        let Some(HashedEntry {
+        let Some(HashedStream {
             digest: computed_digest,
             ..
         }) = hashed
@@ -527,11 +582,13 @@ pub fn read_to_output(
         if computed_digest != digest {
             return Ok(status_obj("integrity_mismatch", uri));
         }
+        fsync(temp_fd.as_raw_fd())?;
+        drop(temp_fd);
         renameat_excl(
             out_dir_fd.as_raw_fd(),
             temp_os,
             out_dir_fd.as_raw_fd(),
-            out_name,
+            &out_name,
         )?;
         temp_exists = false;
         published = true;
@@ -540,12 +597,17 @@ pub fn read_to_output(
     })();
 
     if res.is_err() && published {
-        let _ = unlinkat(out_dir_fd.as_raw_fd(), out_name, false);
-        let _ = fsync(out_dir_fd.as_raw_fd());
+        if let Some((dev, ino)) = temp_identity {
+            unlink_if_same_reg_at(out_dir_fd.as_raw_fd(), &out_name, dev, ino, true);
+        }
     }
     if temp_exists {
-        let _ = unlinkat(out_dir_fd.as_raw_fd(), temp_os, false);
-        let _ = fsync(out_dir_fd.as_raw_fd());
+        if let Some((dev, ino)) = temp_identity {
+            unlink_if_same_reg_at(out_dir_fd.as_raw_fd(), temp_os, dev, ino, true);
+        } else {
+            let _ = unlinkat(out_dir_fd.as_raw_fd(), temp_os, false);
+            let _ = fsync(out_dir_fd.as_raw_fd());
+        }
     }
     res
 }
@@ -553,13 +615,7 @@ pub fn read_to_output(
 fn ensure_store_dirs(root: &ProjectRoot, parts: &[std::ffi::OsString]) -> io::Result<OwnedFd> {
     let mut fd = open_dir_fd_parts(root, &[])?;
     for part in parts {
-        match mkdirat(fd.as_raw_fd(), part, 0o700) {
-            Ok(()) => fsync(fd.as_raw_fd())?,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        let next = openat_dir(fd.as_raw_fd(), part, true)?;
-        fd = next;
+        fd = ensure_dir_0700_at(fd.as_raw_fd(), part)?;
     }
     Ok(fd)
 }
@@ -570,13 +626,19 @@ pub fn put(
     source: impl AsRef<Path>,
 ) -> Result<JsonValue, EvidenceError> {
     let source_fd = open_confined_regular_file(root, source)?;
-    let (store_path, store_parts) = local_parts(root, store)?;
+    let (_, store_parts) = local_parts(root, store)?;
     if store_parts.is_empty() {
         return Err(EvidenceError::Value(
             "evidence store must be a subdirectory inside this project".to_string(),
         ));
     }
-    let store_fd = ensure_store_dirs(root, &store_parts)?;
+    let store_fd = ensure_store_dirs(root, &store_parts).map_err(|e| {
+        if is_symlink_errno(&e) {
+            EvidenceError::Value("symlinks are not allowed".to_string())
+        } else {
+            EvidenceError::Io(e)
+        }
+    })?;
     fchmod(store_fd.as_raw_fd(), 0o700)?;
 
     let stage_name =
@@ -591,13 +653,9 @@ pub fn put(
 
         let payload_fd = evidence_open_excl(stage_fd.as_raw_fd(), OsStr::new("payload"), 0o600)?;
         fchmod(payload_fd.as_raw_fd(), 0o600)?;
-        let HashedEntry { digest, total, .. } = hash_fd(
-            source_fd.as_raw_fd(),
-            None,
-            false,
-            Some(payload_fd.as_raw_fd()),
-        )?
-        .ok_or_else(|| EvidenceError::Value("hashing failed".to_string()))?;
+        let HashedStream { digest, total } =
+            stream_and_hash_fd(source_fd.as_raw_fd(), None, Some(payload_fd.as_raw_fd()))?
+                .ok_or_else(|| EvidenceError::Value("hashing failed".to_string()))?;
         fsync(payload_fd.as_raw_fd())?;
         drop(payload_fd);
 
@@ -634,20 +692,18 @@ pub fn put(
             {
                 cleanup_stage_dir(store_fd.as_raw_fd(), stage_os);
                 stage_exists = false;
-                let uri = result.as_object().unwrap()["uri"].as_str().unwrap();
-                let (status, _) = inspect(root, &store_path, uri, false)?;
-                if status
-                    .as_object()
-                    .and_then(|m| m.get("status"))
-                    .and_then(|v| v.as_str())
-                    != Some("available")
-                {
-                    return Err(EvidenceError::Value(
+                let uri = format!("ava-evidence:sha256:{digest}");
+                match open_and_verify_entry_at(store_fd.as_raw_fd(), &digest, &uri, false)? {
+                    VerifiedEntry::Available { .. } => {
+                        // Ensure a retry after a post-rename store_fd fsync failure persists the entry.
+                        fsync(store_fd.as_raw_fd())?;
+                        Ok(result)
+                    }
+                    VerifiedEntry::Status(_) => Err(EvidenceError::Value(
                         "existing evidence is incomplete or corrupt; preserve it for investigation"
                             .to_string(),
-                    ));
+                    )),
                 }
-                Ok(result)
             }
             Err(e) => Err(EvidenceError::Io(e)),
         }
@@ -667,10 +723,11 @@ fn evidence_root_from_env() -> io::Result<ProjectRoot> {
 }
 
 fn write_cli_error<E: Write>(mut stderr: E, msg: String) {
-    let mut err_obj = BTreeMap::new();
-    err_obj.insert("message".to_string(), JsonValue::String(msg));
-    err_obj.insert("status".to_string(), JsonValue::String("error".to_string()));
-    if let Ok(s) = JsonValue::Object(err_obj).to_standard_string() {
+    let err_obj = json_obj! {
+        "message" => JsonValue::String(msg),
+        "status" => JsonValue::String("error".to_string()),
+    };
+    if let Ok(s) = err_obj.to_standard_string() {
         let _ = writeln!(stderr, "{s}");
     }
 }
@@ -876,5 +933,101 @@ pub(crate) mod test_hooks {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "ava-evidence-unit-{}-{}-{}",
+            std::process::id(),
+            label,
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_and_hash_exact_fd_and_stream_and_hash_fd_cover_exact_short_long_and_empty() {
+        let dir = make_temp_dir("hash-split");
+        let empty_path = dir.join("empty");
+        let data_path = dir.join("data");
+        let out_path = dir.join("out");
+        let payload = b"hello-evidence-hash-split";
+        fs::write(&empty_path, b"").unwrap();
+        fs::write(&data_path, payload).unwrap();
+
+        // Empty payload exact match & mismatch
+        let f = fs::File::open(&empty_path).unwrap();
+        let (digest, bytes) = read_and_hash_exact_fd(f.as_raw_fd(), 0).unwrap().unwrap();
+        assert_eq!(digest, sha256_hex(b""));
+        assert!(bytes.is_empty());
+
+        let f = fs::File::open(&empty_path).unwrap();
+        assert!(read_and_hash_exact_fd(f.as_raw_fd(), 1).unwrap().is_none());
+
+        // Non-empty exact, short-expected (file longer), and long-expected (file shorter)
+        let f = fs::File::open(&data_path).unwrap();
+        let (digest, bytes) = read_and_hash_exact_fd(f.as_raw_fd(), payload.len() as u64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(digest, sha256_hex(payload));
+        assert_eq!(bytes, payload);
+
+        let f = fs::File::open(&data_path).unwrap();
+        assert!(
+            read_and_hash_exact_fd(f.as_raw_fd(), (payload.len() - 1) as u64)
+                .unwrap()
+                .is_none()
+        );
+        let f = fs::File::open(&data_path).unwrap();
+        assert!(
+            read_and_hash_exact_fd(f.as_raw_fd(), (payload.len() + 1) as u64)
+                .unwrap()
+                .is_none()
+        );
+
+        // stream_and_hash_fd: exact without out_fd, short/long mismatch, and unbounded with out_fd
+        let f = fs::File::open(&data_path).unwrap();
+        let streamed = stream_and_hash_fd(f.as_raw_fd(), Some(payload.len() as u64), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(streamed.digest, sha256_hex(payload));
+        assert_eq!(streamed.total, payload.len() as u64);
+
+        let f = fs::File::open(&data_path).unwrap();
+        assert!(
+            stream_and_hash_fd(f.as_raw_fd(), Some((payload.len() - 1) as u64), None)
+                .unwrap()
+                .is_none()
+        );
+        let f = fs::File::open(&data_path).unwrap();
+        assert!(
+            stream_and_hash_fd(f.as_raw_fd(), Some((payload.len() + 1) as u64), None)
+                .unwrap()
+                .is_none()
+        );
+
+        let f = fs::File::open(&data_path).unwrap();
+        let out = fs::File::create(&out_path).unwrap();
+        let streamed = stream_and_hash_fd(f.as_raw_fd(), None, Some(out.as_raw_fd()))
+            .unwrap()
+            .unwrap();
+        drop(out);
+        assert_eq!(streamed.digest, sha256_hex(payload));
+        assert_eq!(streamed.total, payload.len() as u64);
+        assert_eq!(fs::read(&out_path).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

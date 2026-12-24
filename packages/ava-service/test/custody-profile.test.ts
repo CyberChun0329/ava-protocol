@@ -127,4 +127,38 @@ test('a foreign profile is refused before taking over historical material, then 
     credentialProfileFile: join(aPath, '.ava-custody-profile.json') });
   assert.equal((await reopened.read(aReceipt)).payload.toString(), 'Historical A must survive wrong import');
 });
+
+test('export-profile rejects masterKeyFile in custodyOperatorMain before spawning the native binary', async t => {
+  const { access, mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { spawnSync } = await import('node:child_process');
+  const { resolve, join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const rootDirectory = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'custody-export-master-key-'));
+  t.after(() => rm(rootDirectory, { recursive: true, force: true }));
+  const vaultPath = join(rootDirectory, 'missing-vault');
+  const cfgPath = join(rootDirectory, 'export-profile.json');
+  await writeFile(cfgPath, JSON.stringify({
+    vaultPath,
+    custodyBin: join(rootDirectory, 'does-not-exist-ava-custody'),
+    masterKeyFile: join(rootDirectory, 'old.key'),
+  }));
+  const custodyOperator = fileURLToPath(new URL('../src/custody-operator.ts', import.meta.url));
+  const probe = spawnSync(
+    process.execPath,
+    [
+      '--import', import.meta.resolve('tsx'),
+      '--input-type=module',
+      '-e',
+      `import assert from 'node:assert/strict';
+       import { custodyOperatorMain } from ${JSON.stringify(custodyOperator)};
+       await assert.rejects(
+         custodyOperatorMain(['export-profile', ${JSON.stringify(cfgPath)}]),
+         err => err instanceof Error && err.message === 'E_CUSTODY',
+       );`,
+    ],
+    { cwd: rootDirectory, encoding: 'utf8' },
+  );
+  assert.equal(probe.status, 0, probe.stderr);
+  await assert.rejects(access(vaultPath), { code: 'ENOENT' });
+});
 });

@@ -17,6 +17,7 @@ import {
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import {
+  AvaHistoricalVerificationError,
   AvaSdk,
   buildPaymasterCapability,
   buildReceiptMerkleBatch,
@@ -39,6 +40,7 @@ import {
   validateWorkflowSubstratePolicy,
   verifyOffchainReceiptSignature,
   verifyReceiptMerkleProof,
+  withCanonicalSnapshot,
   type OffchainReceipt,
   type OffchainReceiptDomain,
   type SignedEvidenceRegistration,
@@ -105,6 +107,28 @@ test('merkle-batch builds deterministic domain-separated proofs across 1..7 leav
   const d1 = keccak256(toHex('sep-b'));
   assert.notEqual(hashReceiptLeaf(d0), d0);
   assert.equal(hashReceiptNode(d0, d1), hashReceiptNode(d1, d0));
+
+  // Proof depth is bounded at 64 to prevent synchronous keccak256 DoS on untrusted proofs.
+  const sibling = keccak256(toHex('merkle-depth-sibling'));
+  const foldRoot = (digest: Hex, proof: readonly Hex[]) =>
+    proof.reduce((acc, item) => hashReceiptNode(acc, item), hashReceiptLeaf(digest));
+
+  const proof64 = Array.from({ length: 64 }, () => sibling);
+  const root64 = foldRoot(d0, proof64);
+  assert.equal(verifyReceiptMerkleProof(d0, proof64, root64), true);
+
+  const proof65 = Array.from({ length: 65 }, () => sibling);
+  const root65 = foldRoot(d0, proof65);
+  assert.equal(verifyReceiptMerkleProof(d0, proof65, root65), false);
+
+  const poisonedProof65 = new Array<Hex>(65);
+  Object.defineProperty(poisonedProof65, 0, {
+    enumerable: true,
+    get() {
+      throw new Error('must not read or hash proof elements when proof.length > 64');
+    },
+  });
+  assert.equal(verifyReceiptMerkleProof(d0, poisonedProof65, root65), false);
 });
 
 test('offchain-receipt EIP-712 hashing matches exact Solidity abi.encode formula and verifies signatures', async () => {
@@ -156,13 +180,55 @@ test('offchain-receipt EIP-712 hashing matches exact Solidity abi.encode formula
   assert.throws(() => serializeSignedOffchainReceipt({ ...signed, signature: '0x' }), /Invalid signature/);
   assert.throws(() => serializeSignedOffchainReceipt({ ...signed, digest: keccak256(toHex('wrong-digest')) }), /digest mismatch/);
 
+  // Serialization picks only known receipt fields (no extra properties or bigint serialization failures).
+  const withExtra = {
+    ...signed,
+    receipt: { ...signed.receipt, extraSecret: 'must-not-leak', extraBigInt: 99n } as OffchainReceipt,
+  };
+  const cleanWire = serializeSignedOffchainReceipt(withExtra);
+  assert.equal(cleanWire.includes('extraSecret'), false);
+  assert.equal(cleanWire.includes('extraBigInt'), false);
+
   // Verify EOA signature against a mock PublicClient (canonical checkpoint + empty EOA bytecode).
   const checkpoint = { blockNumber: 1n, blockHash: `0x${'11'.repeat(32)}` as Hex, timestamp: 1_700_000_100n };
   const mockClient = {
+    getChainId: async () => 31337,
     getBlock: async () => ({ number: checkpoint.blockNumber, hash: checkpoint.blockHash, timestamp: checkpoint.timestamp }),
     getCode: async () => '0x',
   } as unknown as PublicClient;
   assert.equal(await verifyOffchainReceiptSignature(mockClient, parsed, checkpoint), true);
+
+  // Verification rejects a receipt signed for a different chain without relying on checkpoint lookups.
+  let wrongChainBlocks = 0;
+  const mainnetClient = {
+    getChainId: async () => 1,
+    getBlock: async () => {
+      wrongChainBlocks += 1;
+      return { number: checkpoint.blockNumber, hash: checkpoint.blockHash, timestamp: checkpoint.timestamp };
+    },
+    getCode: async () => '0x',
+  } as unknown as PublicClient;
+  assert.equal(await verifyOffchainReceiptSignature(mainnetClient, parsed, checkpoint), false);
+  assert.equal(wrongChainBlocks, 0);
+
+  // Verification returns false cleanly on non-string or missing digest values instead of throwing TypeError.
+  for (const badDigest of [undefined, null, 123, {}] as const) {
+    assert.equal(
+      await verifyOffchainReceiptSignature(mockClient, { ...parsed, digest: badDigest as unknown as Hex }, checkpoint),
+      false,
+    );
+  }
+
+  // RPC failure while checking chain ID reports read_unavailable via AvaHistoricalVerificationError.
+  const failingChainClient = {
+    getChainId: async () => { throw new Error('rpc down'); },
+    getBlock: async () => ({ number: checkpoint.blockNumber, hash: checkpoint.blockHash, timestamp: checkpoint.timestamp }),
+    getCode: async () => '0x',
+  } as unknown as PublicClient;
+  await assert.rejects(
+    () => verifyOffchainReceiptSignature(failingChainClient, parsed, checkpoint),
+    (err: unknown) => err instanceof AvaHistoricalVerificationError && err.code === 'read_unavailable',
+  );
 
   // Verification rejects a mismatched signer.
   const wrongSignerSigned = await signOffchainReceipt(
@@ -506,4 +572,146 @@ test('readCreatedIds and readCanonicalEvents decode multi-event batch receipts i
     }),
     { code: 'event_missing' },
   );
+});
+
+test('signOffchainReceipt snapshots validated domain and receipt so in-flight caller mutations cannot corrupt the signed envelope', async () => {
+  const mutableDomain = { chainId: 31337, verifyingContract: ANCHOR_ADDR };
+  const mutableReceipt = { ...sampleReceipt('inflight-mutation') };
+  const expectedDigest = offchainReceiptHash(mutableDomain, mutableReceipt);
+
+  let releaseSign!: () => void;
+  const signGate = new Promise<void>(resolve => { releaseSign = resolve; });
+  const pending = signOffchainReceipt(
+    {
+      signTypedData: async args => {
+        await signGate;
+        // Even if the signer inspects or mutates its typedData parameter after signing, the returned envelope stays intact.
+        const signature = await TEST_ACCOUNT.signTypedData(args as Parameters<typeof TEST_ACCOUNT.signTypedData>[0]);
+        (args.domain as { chainId: number }).chainId = 1;
+        (args.message as { uri: string }).uri = 'ava://mutated-in-signer';
+        return signature;
+      },
+    },
+    mutableDomain,
+    mutableReceipt,
+  );
+
+  // Mutate caller-owned objects while signTypedData is in flight.
+  mutableDomain.chainId = 99999;
+  mutableDomain.verifyingContract = EVIDENCE_ADDR;
+  mutableReceipt.uri = 'ava://mutated-by-caller';
+  mutableReceipt.packageId = 999n;
+  mutableReceipt.commitment = keccak256(toHex('mutated-commitment'));
+  releaseSign();
+
+  const signed = await pending;
+  assert.equal(signed.digest, expectedDigest);
+  assert.equal(signed.domain.chainId, 31337);
+  assert.equal(signed.domain.verifyingContract, ANCHOR_ADDR);
+  assert.equal(signed.receipt.version, 'ava.offchain-receipt.v1');
+  assert.equal(signed.receipt.uri, 'ava://offchain/inflight-mutation');
+  assert.equal(signed.receipt.packageId, 1n);
+  assert.equal(offchainReceiptHash(signed.domain, signed.receipt), signed.digest);
+
+  // Serialization and verification succeed against the snapped envelope.
+  const wire = serializeSignedOffchainReceipt(signed);
+  const parsed = parseSignedOffchainReceipt(wire);
+  assert.equal(parsed.digest, expectedDigest);
+
+  const checkpoint = { blockNumber: 1n, blockHash: `0x${'11'.repeat(32)}` as Hex, timestamp: 1_700_000_100n };
+  const mockClient = {
+    getChainId: async () => 31337,
+    getBlock: async () => ({ number: checkpoint.blockNumber, hash: checkpoint.blockHash, timestamp: checkpoint.timestamp }),
+    getCode: async () => '0x',
+  } as unknown as PublicClient;
+  assert.equal(await verifyOffchainReceiptSignature(mockClient, signed, checkpoint), true);
+});
+
+test('verifyOffchainReceiptSignature snapshots signature, checkpoint, and options before getChainId resolves', async () => {
+  const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: ANCHOR_ADDR };
+  const receipt = sampleReceipt('verify-toctou');
+  const validSigned = await signOffchainReceipt(
+    { signTypedData: args => TEST_ACCOUNT.signTypedData(args as Parameters<typeof TEST_ACCOUNT.signTypedData>[0]) },
+    domain,
+    receipt,
+  );
+  const wrongSignerSigned = await signOffchainReceipt(
+    { signTypedData: args => OTHER_ACCOUNT.signTypedData(args as Parameters<typeof OTHER_ACCOUNT.signTypedData>[0]) },
+    domain,
+    receipt,
+  );
+
+  // Start verification with an invalid signature, then swap in a valid signature while getChainId is in flight.
+  const mutableEnvelope = { ...wrongSignerSigned };
+  const mutableCheckpoint = { blockNumber: 5n, blockHash: `0x${'22'.repeat(32)}` as Hex, timestamp: 1_700_000_500n };
+  const mutableOptions = { allowCounterfactualErc6492: false };
+  let releaseChainId!: () => void;
+  const chainIdGate = new Promise<void>(resolve => { releaseChainId = resolve; });
+  const observedBlocks: bigint[] = [];
+  const client = {
+    getChainId: async () => {
+      await chainIdGate;
+      return 31337;
+    },
+    getBlock: async ({ blockNumber }: { blockNumber?: bigint }) => {
+      if (blockNumber !== undefined) observedBlocks.push(blockNumber);
+      return { number: 5n, hash: `0x${'22'.repeat(32)}` as Hex, timestamp: 1_700_000_500n };
+    },
+    getCode: async () => '0x',
+  } as unknown as PublicClient;
+
+  const pending = verifyOffchainReceiptSignature(client, mutableEnvelope, mutableCheckpoint, mutableOptions);
+  mutableEnvelope.signature = validSigned.signature;
+  mutableCheckpoint.blockNumber = 999n;
+  mutableOptions.allowCounterfactualErc6492 = true;
+  releaseChainId();
+
+  assert.equal(await pending, false);
+  assert.deepEqual(observedBlocks, [5n, 5n]);
+
+  // ERC-6492-wrapped signature: flipping allowCounterfactualErc6492 in flight cannot enable or disable simulation.
+  const erc6492Sig = concatHex([validSigned.signature, `0x${'6492'.repeat(16)}` as Hex]);
+  const erc6492Envelope = { ...validSigned, signature: erc6492Sig };
+  for (const initialAllow of [false, true] as const) {
+    let releaseGate!: () => void;
+    const gate = new Promise<void>(resolve => { releaseGate = resolve; });
+    let ethCallCount = 0;
+    const erc6492Client = {
+      getChainId: async () => { await gate; return 31337; },
+      getBlock: async () => ({ number: 5n, hash: `0x${'22'.repeat(32)}` as Hex, timestamp: 1_700_000_500n }),
+      getCode: async () => '0x',
+      request: async ({ method }: { method: string }) => {
+        if (method === 'eth_call') {
+          ethCallCount += 1;
+          return '0x01';
+        }
+        throw new Error(`Unexpected RPC method: ${method}`);
+      },
+    } as unknown as PublicClient;
+    const opts = { allowCounterfactualErc6492: initialAllow };
+    const p = verifyOffchainReceiptSignature(erc6492Client, erc6492Envelope, { blockNumber: 5n, blockHash: `0x${'22'.repeat(32)}` as Hex, timestamp: 1_700_000_500n }, opts);
+    opts.allowCounterfactualErc6492 = !initialAllow;
+    releaseGate();
+    assert.equal(await p, initialAllow);
+    assert.equal(ethCallCount, initialAllow ? 1 : 0);
+  }
+
+  // Preserves active CanonicalSnapshot WeakMap identity inside withCanonicalSnapshot (no extra getBlock checks).
+  let snapshotGetBlockCalls = 0;
+  const snapshotClient = {
+    getChainId: async () => 31337,
+    getBlock: async () => {
+      snapshotGetBlockCalls += 1;
+      return { number: 5n, hash: `0x${'22'.repeat(32)}` as Hex, timestamp: 1_700_000_500n };
+    },
+    getCode: async () => '0x',
+  } as unknown as PublicClient;
+  const verifiedInSnapshot = await withCanonicalSnapshot(snapshotClient, async snapshot => {
+    const before = snapshotGetBlockCalls;
+    const ok = await verifyOffchainReceiptSignature(snapshotClient, validSigned, snapshot);
+    assert.equal(snapshotGetBlockCalls, before, 'managed CanonicalSnapshot must avoid redundant getBlock checks');
+    return ok;
+  });
+  assert.equal(verifiedInSnapshot, true);
+  assert.equal(snapshotGetBlockCalls, 2);
 });

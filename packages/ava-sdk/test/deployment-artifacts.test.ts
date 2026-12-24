@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, zeroHash, type Hex, type PublicClient } from 'viem';
 import { disclosureAbi, packagesAbi } from '../src/abi.js';
 import { exportPublicDeployment, foundryArtifactLoader } from '../src/deployment.js';
+import { quantity } from '../src/deployment-verification.js';
 import { AvaReceiptError } from '../src/receipts.js';
 
 test('loads named contracts from independent Foundry output and rejects ambiguous and invalid names', async () => {
@@ -62,6 +63,39 @@ test('verified deployment export rejects wrong associations and ordering without
     code('invalid_request'));
   await assert.rejects(exportPublicDeployment({ ...live, broadcasts: [broadcasts, { ...broadcasts, chain: 1 }] }),
     code('chain_mismatch'));
+  // Verify boolean chain coercion is rejected before RPC chainId check (offline and live with matching chainId=1).
+  const chain1Run = {
+    ...broadcasts,
+    chain: 1,
+    transactions: transactions.map(tx => ({ ...tx, transaction: { ...tx.transaction, chainId: '0x1' } })),
+  };
+  await assert.rejects(exportPublicDeployment({
+    ...options,
+    broadcasts: { ...chain1Run, chain: true as unknown as number },
+  }), /Invalid deployment chain/);
+  await assert.rejects(exportPublicDeployment({
+    ...options,
+    broadcasts: [chain1Run, { ...chain1Run, chain: true as unknown as number }],
+  }), /Conflicting deployment chains/);
+  const badTxChainRun = {
+    ...chain1Run,
+    transactions: [
+      { ...chain1Run.transactions[0], transaction: { ...chain1Run.transactions[0].transaction, chainId: true as unknown as string } },
+      ...chain1Run.transactions.slice(1),
+    ],
+  };
+  await assert.rejects(exportPublicDeployment({
+    ...options,
+    broadcasts: badTxChainRun,
+  }), /Conflicting transaction chain/);
+  let chain1Calls = 0;
+  const chain1Client = { ...client, getChainId: async () => { chain1Calls += 1; return 1; } } as unknown as PublicClient;
+  await assert.rejects(exportPublicDeployment({
+    ...options,
+    broadcasts: [chain1Run, { ...chain1Run, chain: true as unknown as number }],
+    verification: { client: chain1Client, confirmations: 1 },
+  }), code('chain_mismatch'));
+  assert.equal(chain1Calls, 0);
   await assert.rejects(exportPublicDeployment(live), code('receipt_mismatch'));
   wrongInput = false;
   assert.deepEqual(await exportPublicDeployment(live), offline);
@@ -392,6 +426,93 @@ test('exportPublicDeployment rejects prototype-mutating contract names', async (
     await assert.rejects(
       exportPublicDeployment({ broadcasts, artifact: async () => ({ abi: [] }), allowCoreOnly: true }),
       /Invalid contract name/,
+    );
+  }
+});
+
+test('deployment quantity() bounds decimal and hex length to uint256 before BigInt parsing', () => {
+  const maxUint256 = (1n << 256n) - 1n;
+  assert.equal(quantity(0), 0n);
+  assert.equal(quantity(31337), 31337n);
+  assert.equal(quantity('0'), 0n);
+  assert.equal(quantity(maxUint256.toString()), maxUint256);
+  assert.equal(quantity(`0x${'f'.repeat(64)}`), maxUint256);
+  assert.equal(quantity(`0x${'0'.repeat(63)}1`), 1n);
+
+  const t0 = performance.now();
+  for (const bad of [
+    '9'.repeat(78), // 78 nines > MAX_UINT256
+    '1'.repeat(79),
+    '9'.repeat(200_000),
+    `0x${'f'.repeat(65)}`,
+    `0x${'0'.repeat(200_000)}1`,
+    `0x${'f'.repeat(200_000)}`,
+    -1,
+    1.5,
+  ]) {
+    assert.equal(quantity(bad), undefined, `expected quantity(${String(bad).slice(0, 24)}...) to return undefined`);
+  }
+  assert.ok(performance.now() - t0 < 250, 'oversized quantity strings must fail fast without BigInt DoS');
+});
+
+test('verified deployment export classifies malformed RPC tx.nonce as receipt_mismatch instead of rpc_unavailable', async () => {
+  const from = hex(1, 20), blockHash = hex(10, 32), headHash = hex(12, 32);
+  const transactions = names.map((contractName, index) => ({
+    hash: hex(index + 1, 32),
+    transactionType: 'CREATE',
+    contractName,
+    contractAddress: hex(index + 30, 20),
+    transaction: { from, input: hex(index + 10, 1), nonce: hex(index, 1), chainId: '0x7a69' },
+  }));
+  const broadcasts = {
+    chain: 31337,
+    transactions,
+    receipts: transactions.map(tx => ({ transactionHash: tx.hash, status: '0x1', logs: [] })),
+  };
+  const locate = (hash: Hex) => transactions.findIndex(tx => tx.hash === hash);
+  for (const badNonce of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const client = {
+      getChainId: async () => 31337,
+      getBlock: async ({ blockNumber }: { blockNumber?: bigint }) => ({
+        number: blockNumber ?? 12n,
+        hash: blockNumber === 10n ? blockHash : headHash,
+        timestamp: 10n,
+        transactions: blockNumber === 10n ? transactions.map(tx => tx.hash) : [],
+      }),
+      getTransaction: async ({ hash }: { hash: Hex }) => ({
+        hash,
+        blockHash,
+        blockNumber: 10n,
+        transactionIndex: locate(hash),
+        from,
+        to: null,
+        value: 0n,
+        nonce: locate(hash) === 0 ? badNonce : locate(hash),
+        chainId: 31337,
+        input: transactions[locate(hash)]!.transaction.input,
+      }),
+      getTransactionReceipt: async ({ hash }: { hash: Hex }) => ({
+        transactionHash: hash,
+        blockHash,
+        blockNumber: 10n,
+        transactionIndex: locate(hash),
+        from,
+        to: null,
+        status: 'success',
+        contractAddress: transactions[locate(hash)]!.contractAddress,
+        logs: [],
+      }),
+      getCode: async () => '0x6000',
+    } as unknown as PublicClient;
+    await assert.rejects(
+      exportPublicDeployment({
+        broadcasts,
+        artifact: async () => ({ abi: [] }),
+        allowCoreOnly: true,
+        verification: { client, confirmations: 1 },
+      }),
+      (error: unknown) => error instanceof AvaReceiptError && error.code === 'receipt_mismatch',
+      `bad tx.nonce=${badNonce} must fail with receipt_mismatch`,
     );
   }
 });

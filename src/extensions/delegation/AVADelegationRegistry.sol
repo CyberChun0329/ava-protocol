@@ -9,19 +9,18 @@ import {AVADisclosurePolicyRegistry} from "../../core/AVADisclosurePolicyRegistr
 import {AVAEvidenceRegistry} from "../../core/AVAEvidenceRegistry.sol";
 import {AVAGovernanceKernel} from "../../core/AVAGovernanceKernel.sol";
 import {AVAIdentityRegistry} from "../../core/AVAIdentityRegistry.sol";
-import {IAVADecisionPolicy} from "../../core/interfaces/IAVADecisionPolicy.sol";
-import {IAVARequestPolicy} from "../../core/interfaces/IAVARequestPolicy.sol";
 import {IRuleModuleIdentity, RuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
-import {ECDSA} from "../../vendor/openzeppelin-v4.9.6/utils/cryptography/ECDSA.sol";
 import {SignatureChecker} from "../../vendor/openzeppelin-v4.9.6/utils/cryptography/SignatureChecker.sol";
 import {AVADecisionRegistry} from "../decisions/AVADecisionRegistry.sol";
 import {AVAOffchainAnchorExtension} from "../offchain/AVAOffchainAnchorExtension.sol";
 import {AVARequestAllocation} from "../requests/AVARequestAllocation.sol";
+import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
+import {AVADelegationLib} from "./AVADelegationLib.sol";
 import {IAVADelegationPolicy} from "./IAVADelegationPolicy.sol";
 
-/// @notice Standard extension for institutional opt-in and principal-scoped AI agent delegation across L1 and L2.
-/// @dev Enforces fail-closed institutional allowlists, live Core authority checks, bounded quotas/expiry,
-///      calldata/preimage scope verification, and three-level O(1) revocation without modifying Core contracts.
+/// @notice Grant limited single-hop mandates for signed receipts and on-chain calls.
+/// @dev Enforces explicit action configuration, live Core authority checks, bounded quotas and expiry,
+///      calldata and preimage scope verification, and revocation by mandate, epoch, or admin freeze.
 contract AVADelegationRegistry is RuleModuleIdentity {
     enum L1PreimageKind {
         None,
@@ -103,7 +102,6 @@ contract AVADelegationRegistry is RuleModuleIdentity {
     bytes4 public constant SELECTOR_CREATE_SUPPORTED_REQUEST = AVARequestAllocation.createSupportedRequest.selector;
 
     bytes8 public constant DELEGATED_SIG_MAGIC = bytes8(keccak256("ava.delegated-l1-signature.v1"));
-    bytes32 private constant SCOPE_DECISION_REQUEST = keccak256("ava.delegation.scope.decision-request.v1");
 
     bytes32 private constant EIP712_DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
@@ -123,8 +121,12 @@ contract AVADelegationRegistry is RuleModuleIdentity {
     AVACoreRulePackageRegistry public immutable RULE_PACKAGE_REGISTRY;
     AVADisclosurePolicyRegistry public immutable DISCLOSURE_REGISTRY;
     address private immutable CORRECTIONS;
+    bytes32 private immutable MODULE_CONFIG_HASH;
+    uint256 private immutable INITIAL_CHAIN_ID;
+    bytes32 private immutable INITIAL_DOMAIN_SEPARATOR;
 
     struct StoredMandate {
+        // Packed writes in grantMandate depend on this slot/bit layout.
         bytes32 appId;
         bytes32 workflowKey;
         bytes32 roleKey;
@@ -209,16 +211,20 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         RULE_PACKAGE_REGISTRY = host.RULE_PACKAGE_REGISTRY();
         DISCLOSURE_REGISTRY = host.DISCLOSURE_REGISTRY();
         CORRECTIONS = address(host.CORRECTIONS());
+        MODULE_CONFIG_HASH = keccak256(abi.encode(address(host)));
+        INITIAL_CHAIN_ID = block.chainid;
+        INITIAL_DOMAIN_SEPARATOR =
+            AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     function _moduleConfigurationHash() internal view override returns (bytes32) {
-        return keccak256(abi.encode(address(GOVERNANCE_KERNEL)));
+        return MODULE_CONFIG_HASH;
     }
 
     function domainSeparator() public view returns (bytes32) {
-        return keccak256(
-            abi.encode(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH, block.chainid, address(this))
-        );
+        return block.chainid == INITIAL_CHAIN_ID
+            ? INITIAL_DOMAIN_SEPARATOR
+            : AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     /// @notice ERC-5267 EIP-712 domain introspection for wallets and external verifiers.
@@ -239,7 +245,7 @@ contract AVADelegationRegistry is RuleModuleIdentity {
     }
 
     function decisionRequestScopeHash(uint256 requestId) public pure returns (bytes32) {
-        return keccak256(abi.encode(SCOPE_DECISION_REQUEST, requestId));
+        return AVADelegationLib.decisionRequestScopeHash(requestId);
     }
 
     function delegatedL1Digest(address principalAccount, uint256 mandateId, bytes32 targetDigest)
@@ -247,8 +253,16 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         view
         returns (bytes32)
     {
-        bytes32 structHash =
-            keccak256(abi.encode(DELEGATED_L1_SIGNATURE_TYPEHASH, principalAccount, mandateId, targetDigest));
+        bytes32 typeHash = DELEGATED_L1_SIGNATURE_TYPEHASH;
+        bytes32 structHash;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, typeHash)
+            mstore(add(ptr, 0x20), and(principalAccount, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(ptr, 0x40), mandateId)
+            mstore(add(ptr, 0x60), targetDigest)
+            structHash := keccak256(ptr, 0x80)
+        }
         return _eip712Digest(structHash);
     }
 
@@ -260,17 +274,27 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         uint64 deadline,
         bytes32 nonce
     ) public view returns (bytes32) {
-        bytes32 structHash = keccak256(
-            abi.encode(DELEGATED_EXECUTION_TYPEHASH, principalAccount, mandateId, target, callHash, deadline, nonce)
-        );
+        bytes32 typeHash = DELEGATED_EXECUTION_TYPEHASH;
+        bytes32 structHash;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, typeHash)
+            mstore(add(ptr, 0x20), and(principalAccount, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(ptr, 0x40), mandateId)
+            mstore(add(ptr, 0x60), and(target, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(ptr, 0x80), callHash)
+            mstore(add(ptr, 0xa0), and(deadline, 0xffffffffffffffff))
+            mstore(add(ptr, 0xc0), nonce)
+            structHash := keccak256(ptr, 0xe0)
+        }
         return _eip712Digest(structHash);
     }
 
     function _eip712Digest(bytes32 structHash) private view returns (bytes32) {
-        return ECDSA.toTypedDataHash(domainSeparator(), structHash);
+        return AVAExtensionHelpers.toTypedDataHash(domainSeparator(), structHash);
     }
 
-    /// @notice Application-admin institutional opt-in for delegatable actions. Defaults fail-closed (disabled).
+    /// @notice Enable or disable single-hop delegation for an action. Actions are disabled until configured.
     function configureDelegatableAction(DelegatableActionInput calldata input) external {
         if (input.appId == bytes32(0) || input.roleKey == bytes32(0) || input.actionKey == bytes32(0) || input.selector == bytes4(0)) {
             revert AVACoreTypes.EmptyValue();
@@ -281,15 +305,17 @@ contract AVADelegationRegistry is RuleModuleIdentity {
             if (!AVACoreTypes.hasContractCode(input.target) || _isForbiddenTarget(input.target)) {
                 revert AVACoreTypes.InvalidState(0);
             }
-            if (_isL1Selector(input.selector)) {
+            if (AVADelegationLib.isL1Selector(input.selector)) {
                 if (!input.allowL1 || input.allowL2 || input.maxUsesCap != 0) revert AVACoreTypes.InvalidState(0);
             } else {
                 if (input.allowL1 || !input.allowL2 || input.maxUsesCap == 0) revert AVACoreTypes.InvalidState(0);
             }
-            _validateBuiltinTargetBinding(input.target, input.selector, input.actionKey);
+            AVADelegationLib.validateBuiltinTargetBinding(
+                input.target, input.selector, input.actionKey, address(GOVERNANCE_KERNEL), address(EVIDENCE_REGISTRY)
+            );
         }
 
-        bytes32 key = _actionKey(input.appId, input.roleKey, input.actionKey, input.target, input.selector);
+        bytes32 key = AVADelegationLib.actionKey(input.appId, input.roleKey, input.actionKey, input.target, input.selector);
         DelegatableActionConfig memory cfg = DelegatableActionConfig({
             enabled: input.enabled,
             allowL1: input.enabled && input.allowL1,
@@ -313,7 +339,7 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         );
     }
 
-    /// @notice Principal grants a bounded mandate to an ephemeral AI agent key under an enabled institutional action.
+    /// @notice Principal grants a bounded mandate to a delegate key under an enabled application action.
     function grantMandate(MandateInput calldata input) external returns (uint256 mandateId) {
         if (
             input.appId == bytes32(0) || input.workflowKey == bytes32(0) || input.roleKey == bytes32(0)
@@ -322,10 +348,16 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         ) {
             revert AVACoreTypes.EmptyValue();
         }
-        if (input.delegate == msg.sender) revert AVACoreTypes.InvalidState(0);
+        if (
+            input.delegate == msg.sender
+                || RULE_PACKAGE_REGISTRY.governanceController(input.appId, input.workflowKey) == input.target
+        ) {
+            revert AVACoreTypes.InvalidState(0);
+        }
 
-        DelegatableActionConfig storage cfg =
-            delegatableActions[_actionKey(input.appId, input.roleKey, input.actionKey, input.target, input.selector)];
+        DelegatableActionConfig storage cfg = delegatableActions[
+            AVADelegationLib.actionKey(input.appId, input.roleKey, input.actionKey, input.target, input.selector)
+        ];
         if (!cfg.enabled) revert AVACoreTypes.InvalidState(0);
 
         AUTHORITY_MATRIX.requireAuthorisedSubject(
@@ -347,7 +379,10 @@ contract AVADelegationRegistry is RuleModuleIdentity {
             if (!cfg.allowL2 || input.maxUses == 0 || input.maxUses > cfg.maxUsesCap) {
                 revert AVACoreTypes.InvalidState(0);
             }
-            if (!_isBuiltinL2Selector(input.selector) && input.exactCallHash == bytes32(0) && input.policyModule == address(0)) {
+            if (
+                !AVADelegationLib.isBuiltinL2Selector(input.selector) && input.exactCallHash == bytes32(0)
+                    && input.policyModule == address(0)
+            ) {
                 revert AVACoreTypes.InvalidState(0);
             }
         }
@@ -369,17 +404,20 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         if (input.scopeHash != bytes32(0)) mandate.scopeHash = input.scopeHash;
         if (input.exactCallHash != bytes32(0)) mandate.exactCallHash = input.exactCallHash;
         if (policyIdentity != bytes32(0)) mandate.policyModuleIdentityHash = policyIdentity;
-        mandate.principalAccount = msg.sender;
-        mandate.principalEpoch = principalEpoch[msg.sender];
-        mandate.maxUses = input.maxUses;
-        mandate.delegate = input.delegate;
-        mandate.validAfter = input.validAfter;
-        mandate.target = input.target;
-        mandate.selector = input.selector;
-        mandate.validUntil = input.validUntil;
-        mandate.policyModule = input.policyModule;
-        mandate.grantedAt = uint64(block.timestamp);
-        mandate.allowOffchainReceipts = input.allowOffchainReceipts;
+        uint256 slot8 = uint256(uint160(msg.sender)) | (uint256(principalEpoch[msg.sender]) << 160)
+            | (uint256(input.maxUses) << 224);
+        uint256 slot9 = uint256(uint160(input.delegate)) | (uint256(input.validAfter) << 160);
+        uint256 slot10 = uint256(uint160(input.target)) | (uint256(uint32(input.selector)) << 160)
+            | (uint256(input.validUntil) << 192);
+        uint256 slot11 = uint256(uint160(input.policyModule)) | (uint256(uint64(block.timestamp)) << 160)
+            | (input.allowOffchainReceipts ? (uint256(1) << 224) : 0);
+        assembly ("memory-safe") {
+            let s := mandate.slot
+            sstore(add(s, 8), slot8)
+            sstore(add(s, 9), slot9)
+            sstore(add(s, 10), slot10)
+            sstore(add(s, 11), slot11)
+        }
 
         emit MandateGranted(
             mandateId,
@@ -400,13 +438,13 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         _revokeMandate(mandateId, reasonHash, true);
     }
 
-    /// @notice O(1) kill-switch invalidating all active mandates granted by msg.sender.
+    /// @notice Invalidates all active mandates granted by msg.sender in constant time.
     function bumpPrincipalEpoch() external returns (uint64 newEpoch) {
         newEpoch = ++principalEpoch[msg.sender];
         emit PrincipalEpochBumped(msg.sender, newEpoch);
     }
 
-    /// @notice Institutional emergency circuit-breaker allowing Application Admin to freeze a mandate.
+    /// @notice Allows the application admin to freeze an active mandate.
     function freezeMandate(uint256 mandateId, bytes32 reasonHash) external {
         if (reasonHash == bytes32(0)) revert AVACoreTypes.EmptyValue();
         StoredMandate storage mandate = _mandate(mandateId);
@@ -416,7 +454,7 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         emit MandateFrozen(mandateId, mandate.appId, msg.sender, reasonHash);
     }
 
-    /// @notice Allows the delegated agent itself to renounce its mandate upon completion or suspected compromise.
+    /// @notice A delegate can give up its mandate upon completion or suspected compromise.
     function renounceMandate(uint256 mandateId, bytes32 reasonHash) external {
         _revokeMandate(mandateId, reasonHash, false);
     }
@@ -433,7 +471,7 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         else emit MandateRenounced(mandateId, mandate.appId, msg.sender, reasonHash);
     }
 
-    /// @notice Allows a delegated agent to cancel an unused relayed L2 execution nonce before submission.
+    /// @notice Allows a delegate to cancel an unused relayed execution nonce before submission.
     function cancelDelegatedExecutionNonce(bytes32 nonce) external {
         if (nonce == bytes32(0)) revert AVACoreTypes.EmptyValue();
         if (usedExecutionNonces[msg.sender][nonce]) revert AVACoreTypes.InvalidState(0);
@@ -441,7 +479,7 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         emit DelegatedExecutionNonceCancelled(msg.sender, nonce);
     }
 
-    /// @notice Called strictly by mandate.principalAccount to validate and consume one L2 delegated execution slot.
+    /// @notice Called strictly by mandate.principalAccount to validate and consume one delegated execution slot.
     function consumeExecution(uint256 mandateId, address delegateCaller, address target, bytes calldata callData)
         external
         returns (uint32 useIndex)
@@ -455,7 +493,7 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         return _finalizeL2Consumption(mandateId, mandate, target, selector, callData, callHash);
     }
 
-    /// @notice Called strictly by mandate.principalAccount for relayed EIP-712 signed L2 delegated execution.
+    /// @notice Called strictly by mandate.principalAccount for relayed EIP-712 signed delegated execution.
     function consumeSignedExecution(
         uint256 mandateId,
         address target,
@@ -482,7 +520,7 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         useIndex = _finalizeL2Consumption(mandateId, mandate, target, selector, callData, callHash);
     }
 
-    /// @notice ERC-1271 helper verifying an L1 delegated signature envelope against preimage, scope, live authority, and revocation.
+    /// @notice ERC-1271 helper verifying a delegated off-chain signature envelope against preimage, scope, live authority, and revocation.
     function verifyDelegatedL1Signature(address principalAccount, bytes32 digest, bytes calldata payload)
         external
         view
@@ -560,7 +598,7 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         address target,
         bytes4 selector
     ) external view returns (DelegatableActionConfig memory) {
-        return delegatableActions[_actionKey(appId, roleKey, actionKey, target, selector)];
+        return delegatableActions[AVADelegationLib.actionKey(appId, roleKey, actionKey, target, selector)];
     }
 
     function getMandate(uint256 mandateId) external view returns (Mandate memory) {
@@ -597,6 +635,14 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         if (!_isMandateBaseActive(mandate)) return false;
         if (!mandate.allowOffchainReceipts && mandate.usedCount >= mandate.maxUses) return false;
         if (!_isActionEnabled(mandate, mandate.allowOffchainReceipts)) return false;
+        address policy = mandate.policyModule;
+        if (policy != address(0)) {
+            try IRuleModuleIdentity(policy).moduleIdentityHash() returns (bytes32 currentIdentity) {
+                if (currentIdentity != mandate.policyModuleIdentityHash) return false;
+            } catch {
+                return false;
+            }
+        }
         return AUTHORITY_MATRIX.isAuthorisedSubject(
             mandate.principalAccount, mandate.appId, mandate.roleKey, mandate.actionKey, mandate.principalSubjectId
         );
@@ -605,11 +651,12 @@ contract AVADelegationRegistry is RuleModuleIdentity {
     function _isMandateBaseActive(StoredMandate storage mandate) private view returns (bool) {
         return mandate.appId != bytes32(0) && !mandate.revoked && !mandate.frozen
             && mandate.principalEpoch == principalEpoch[mandate.principalAccount]
-            && block.timestamp >= mandate.validAfter && block.timestamp <= mandate.validUntil;
+            && block.timestamp >= mandate.validAfter && block.timestamp <= mandate.validUntil
+            && RULE_PACKAGE_REGISTRY.governanceController(mandate.appId, mandate.workflowKey) != mandate.target;
     }
 
     function _isActionEnabled(StoredMandate storage mandate, bool offchain) private view returns (bool) {
-        DelegatableActionConfig storage cfg = delegatableActions[_actionKey(
+        DelegatableActionConfig storage cfg = delegatableActions[AVADelegationLib.actionKey(
             mandate.appId, mandate.roleKey, mandate.actionKey, mandate.target, mandate.selector
         )];
         return cfg.enabled && (offchain ? cfg.allowL1 : cfg.allowL2);
@@ -642,7 +689,7 @@ contract AVADelegationRegistry is RuleModuleIdentity {
             revert AVACoreTypes.InvalidState(mandateId);
         }
 
-        if (_isBuiltinL2Selector(selector)) {
+        if (AVADelegationLib.isBuiltinL2Selector(selector)) {
             _validateBuiltinL2Calldata(mandateId, mandate, target, selector, callData);
         }
     }
@@ -702,67 +749,43 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         bytes4 selector,
         bytes calldata callData
     ) private view {
-        if (selector == SELECTOR_REGISTER_EVIDENCE) {
-            AVAEvidenceRegistry.EvidenceRegistrationInput memory input =
-                abi.decode(callData[4:], (AVAEvidenceRegistry.EvidenceRegistrationInput));
-            _requireScopedIdentity(
-                mandateId, mandate, input.appId, input.workflowKey, input.roleKey, input.authorityId, input.evidenceTypeHash
-            );
-            return;
-        }
-        if (selector == SELECTOR_REGISTER_GOVERNED_OBJECT) {
-            AVAGovernanceKernel.GovernedObjectInput memory input =
-                abi.decode(callData[4:], (AVAGovernanceKernel.GovernedObjectInput));
-            _requireScopedIdentity(
-                mandateId, mandate, input.appId, input.workflowKey, input.roleKey, input.authorityId, input.objectTypeKey
-            );
+        if (selector == SELECTOR_REGISTER_EVIDENCE || selector == SELECTOR_REGISTER_GOVERNED_OBJECT) {
+            (bytes32 appId, bytes32 workflowKey, bytes32 roleKey, bytes32 authorityId, bytes32 scopedValue) =
+                AVADelegationLib.extractEvidenceOrObjectCalldata(mandateId, selector == SELECTOR_REGISTER_EVIDENCE, callData);
+            _requireScopedIdentity(mandateId, mandate, appId, workflowKey, roleKey, authorityId, scopedValue);
             return;
         }
         if (selector == SELECTOR_DECISION_CHOOSE) {
-            (
-                uint256 requestId,
-                bytes32 optionKey,
-                ,,
-                bytes32 roleKey,
-                bytes32 authorityId,
-            ) = abi.decode(callData[4:], (uint256, bytes32, uint256, uint256, bytes32, bytes32, bytes32));
+            (uint256 requestId, bytes32 optionKey, bytes32 roleKey, bytes32 authorityId) =
+                AVADelegationLib.extractDecisionChooseCalldata(mandateId, callData);
             if (
                 roleKey != mandate.roleKey || authorityId != mandate.principalSubjectId
                     || (mandate.scopeHash != bytes32(0) && decisionRequestScopeHash(requestId) != mandate.scopeHash)
             ) {
                 revert AVACoreTypes.InvalidState(mandateId);
             }
-            AVADecisionRegistry decisionRegistry = AVADecisionRegistry(target);
-            AVADecisionRegistry.AtomicRequest memory req = decisionRegistry.getRequest(requestId);
-            if (req.input.appId != mandate.appId || req.input.workflowKey != mandate.workflowKey) {
+            (bool ok, bytes32 reqAppId, bytes32 reqWorkflowKey) =
+                AVADelegationLib.readDecisionRequestScope(target, requestId);
+            if (!ok || reqAppId != mandate.appId || reqWorkflowKey != mandate.workflowKey) {
                 revert AVACoreTypes.InvalidState(mandateId);
             }
             // Enforce option-level actionKey isolation: a procedural mandate cannot invoke a substantive Allocation option.
-            IAVADecisionPolicy.Option[] memory admissible =
-                decisionRegistry.getAdmissibleDecisions(requestId, mandate.principalAccount, roleKey, authorityId);
-            bool optionMatched;
-            for (uint256 i; i < admissible.length; ++i) {
-                if (admissible[i].key == optionKey) {
-                    if (admissible[i].actionKey != mandate.actionKey) {
-                        revert AVACoreTypes.NotAuthorised(mandate.delegate, admissible[i].actionKey);
-                    }
-                    optionMatched = true;
-                    break;
-                }
-            }
+            (bool optionMatched, bytes32 matchedActionKey) = AVADelegationLib.findAdmissibleOptionActionKey(
+                target, requestId, mandate.principalAccount, roleKey, authorityId, optionKey
+            );
             if (!optionMatched) revert AVACoreTypes.InvalidState(mandateId);
+            if (matchedActionKey != mandate.actionKey) {
+                revert AVACoreTypes.NotAuthorised(mandate.delegate, matchedActionKey);
+            }
             return;
         }
-        if (selector == SELECTOR_CREATE_REQUEST) {
-            (AVARequestAllocation.RequestInput memory input, bytes32 roleKey, bytes32 authorityId) =
-                abi.decode(callData[4:], (AVARequestAllocation.RequestInput, bytes32, bytes32));
-            _validateRequestCreationScope(mandateId, mandate, input, roleKey, authorityId);
-            return;
-        }
-        if (selector == SELECTOR_CREATE_SUPPORTED_REQUEST) {
-            (AVARequestAllocation.RequestInput memory input,, bytes32 roleKey, bytes32 authorityId) =
-                abi.decode(callData[4:], (AVARequestAllocation.RequestInput, IAVARequestPolicy.WitnessInput[], bytes32, bytes32));
-            _validateRequestCreationScope(mandateId, mandate, input, roleKey, authorityId);
+        if (selector == SELECTOR_CREATE_REQUEST || selector == SELECTOR_CREATE_SUPPORTED_REQUEST) {
+            (uint256 stateId, bytes32 responseClass, bytes32 roleKey, bytes32 authorityId) =
+                AVADelegationLib.extractCreateRequestCalldata(
+                    mandateId, selector == SELECTOR_CREATE_SUPPORTED_REQUEST, callData
+                );
+            (, bytes32 appId, bytes32 workflowKey) = GOVERNANCE_KERNEL.fetchSourceStateTuple(stateId);
+            _requireScopedIdentity(mandateId, mandate, appId, workflowKey, roleKey, authorityId, responseClass);
             return;
         }
     }
@@ -785,18 +808,6 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         }
     }
 
-    function _validateRequestCreationScope(
-        uint256 mandateId,
-        StoredMandate storage mandate,
-        AVARequestAllocation.RequestInput memory input,
-        bytes32 roleKey,
-        bytes32 authorityId
-    ) private view {
-        AVAGovernanceKernel.RecognisedStateReference memory src =
-            GOVERNANCE_KERNEL.getRecognisedStateReference(input.recognisedStateId);
-        _requireScopedIdentity(mandateId, mandate, src.appId, src.workflowKey, roleKey, authorityId, input.responseClass);
-    }
-
     function _verifyL1Preimage(
         StoredMandate storage mandate,
         address principalAccount,
@@ -805,116 +816,57 @@ contract AVADelegationRegistry is RuleModuleIdentity {
         bytes memory encodedPreimage,
         bytes32 digest
     ) private view returns (bool) {
-        if (kind == L1PreimageKind.OffchainReceipt) {
-            if (mandate.selector != SELECTOR_OFFCHAIN_RECEIPT) return false;
-            AVAOffchainAnchorExtension anchor = AVAOffchainAnchorExtension(verifyingContract);
-            if (address(anchor.GOVERNANCE_KERNEL()) != address(GOVERNANCE_KERNEL)) return false;
-            AVAOffchainAnchorExtension.OffchainReceiptData memory receipt =
-                abi.decode(encodedPreimage, (AVAOffchainAnchorExtension.OffchainReceiptData));
-            if (
-                receipt.appId != mandate.appId || receipt.workflowKey != mandate.workflowKey
-                    || receipt.roleKey != mandate.roleKey || receipt.actionKey != mandate.actionKey
-                    || receipt.authorityId != mandate.principalSubjectId || receipt.signer != principalAccount
-                    || receipt.issuedAt < mandate.validAfter || receipt.issuedAt > mandate.validUntil
-                    || (mandate.scopeHash != bytes32(0) && receipt.scopeHash != mandate.scopeHash)
-            ) {
-                return false;
-            }
-            return anchor.receiptDigest(receipt) == digest;
-        }
-        if (kind == L1PreimageKind.SignedEvidenceRegistration) {
-            if (
-                verifyingContract != address(EVIDENCE_REGISTRY) || mandate.selector != SELECTOR_SIGNED_EVIDENCE
-                    || mandate.actionKey != AVACoreTypes.ACTION_REGISTER_EVIDENCE
-            ) {
-                return false;
-            }
-            (AVAEvidenceRegistry.EvidenceRegistrationInput memory input, address signer, uint64 deadline, bytes32 nonce)
-            = abi.decode(encodedPreimage, (AVAEvidenceRegistry.EvidenceRegistrationInput, address, uint64, bytes32));
-            if (
-                signer != principalAccount || input.appId != mandate.appId || input.workflowKey != mandate.workflowKey
-                    || input.roleKey != mandate.roleKey || input.authorityId != mandate.principalSubjectId
-                    || deadline < mandate.validAfter || deadline > mandate.validUntil
-                    || (mandate.scopeHash != bytes32(0) && input.evidenceTypeHash != mandate.scopeHash)
-            ) {
-                return false;
-            }
-            return EVIDENCE_REGISTRY.signedEvidenceDigest(input, signer, deadline, nonce) == digest;
-        }
-        return false;
-    }
+        (bool targetOk, bool isReceipt) = AVADelegationLib.checkL1Target(
+            uint8(kind),
+            verifyingContract,
+            mandate.selector,
+            mandate.actionKey,
+            address(GOVERNANCE_KERNEL),
+            address(EVIDENCE_REGISTRY)
+        );
+        if (!targetOk) return false;
 
-    function _validateBuiltinTargetBinding(address target, bytes4 selector, bytes32 actionKey) private view {
-        if (selector == SELECTOR_OFFCHAIN_RECEIPT) {
-            if (address(AVAOffchainAnchorExtension(target).GOVERNANCE_KERNEL()) != address(GOVERNANCE_KERNEL)) {
-                revert AVACoreTypes.InvalidState(0);
-            }
-            return;
+        (
+            bool parsed,
+            bytes32 signerWord,
+            uint256 ts,
+            bytes32 appId,
+            bytes32 workflowKey,
+            bytes32 roleKey,
+            bytes32 receiptActionKey,
+            bytes32 subjectId,
+            bytes32 scopedValue
+        ) = AVADelegationLib.parseL1Preimage(isReceipt, encodedPreimage);
+        if (
+            !parsed || signerWord != bytes32(uint256(uint160(principalAccount))) || ts < mandate.validAfter
+                || ts > mandate.validUntil || (isReceipt && receiptActionKey != mandate.actionKey)
+                || appId != mandate.appId || workflowKey != mandate.workflowKey || roleKey != mandate.roleKey
+                || subjectId != mandate.principalSubjectId
+                || (mandate.scopeHash != bytes32(0) && scopedValue != mandate.scopeHash)
+        ) {
+            return false;
         }
-        if (selector == SELECTOR_SIGNED_EVIDENCE || selector == SELECTOR_REGISTER_EVIDENCE) {
-            if (target != address(EVIDENCE_REGISTRY) || actionKey != AVACoreTypes.ACTION_REGISTER_EVIDENCE) {
-                revert AVACoreTypes.InvalidState(0);
-            }
-            return;
-        }
-        if (selector == SELECTOR_REGISTER_GOVERNED_OBJECT) {
-            if (target != address(GOVERNANCE_KERNEL) || actionKey != AVACoreTypes.ACTION_REGISTER_GOVERNED_OBJECT) {
-                revert AVACoreTypes.InvalidState(0);
-            }
-            return;
-        }
-        if (selector == SELECTOR_DECISION_CHOOSE) {
-            if (address(AVADecisionRegistry(target).GOVERNANCE_KERNEL()) != address(GOVERNANCE_KERNEL)) {
-                revert AVACoreTypes.InvalidState(0);
-            }
-            return;
-        }
-        if (selector == SELECTOR_CREATE_REQUEST || selector == SELECTOR_CREATE_SUPPORTED_REQUEST) {
-            AVARequestAllocation alloc = AVARequestAllocation(target);
-            if (
-                address(alloc.GOVERNANCE_KERNEL()) != address(GOVERNANCE_KERNEL)
-                    || actionKey != alloc.ACTION_CREATE_REQUEST()
-            ) {
-                revert AVACoreTypes.InvalidState(0);
-            }
-        }
+
+        return AVADelegationLib.verifyL1Digest(isReceipt, verifyingContract, encodedPreimage, digest);
     }
 
     function _isForbiddenTarget(address target) private view returns (bool) {
-        return target == address(this) || target == address(APPLICATION_REGISTRY)
-            || target == address(IDENTITY_REGISTRY) || target == address(AUTHORITY_MATRIX)
-            || target == address(RULE_PACKAGE_REGISTRY) || target == address(DISCLOSURE_REGISTRY)
-            || target == CORRECTIONS;
-    }
-
-    function _isL1Selector(bytes4 selector) private pure returns (bool) {
-        return selector == SELECTOR_OFFCHAIN_RECEIPT || selector == SELECTOR_SIGNED_EVIDENCE;
-    }
-
-    function _isBuiltinL2Selector(bytes4 selector) private pure returns (bool) {
-        return selector == SELECTOR_REGISTER_EVIDENCE || selector == SELECTOR_REGISTER_GOVERNED_OBJECT
-            || selector == SELECTOR_DECISION_CHOOSE || selector == SELECTOR_CREATE_REQUEST
-            || selector == SELECTOR_CREATE_SUPPORTED_REQUEST;
+        return AVADelegationLib.isForbiddenTarget(
+            target,
+            address(this),
+            address(APPLICATION_REGISTRY),
+            address(IDENTITY_REGISTRY),
+            address(AUTHORITY_MATRIX),
+            address(RULE_PACKAGE_REGISTRY),
+            address(DISCLOSURE_REGISTRY),
+            CORRECTIONS,
+            address(0),
+            address(0)
+        );
     }
 
     function _mandate(uint256 mandateId) private view returns (StoredMandate storage mandate) {
         mandate = mandates[mandateId];
         if (mandate.appId == bytes32(0)) revert AVACoreTypes.UnknownReference(mandateId);
-    }
-
-    function _actionKey(bytes32 appId, bytes32 roleKey, bytes32 actionKey, address target, bytes4 selector)
-        private
-        pure
-        returns (bytes32 hash)
-    {
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, appId)
-            mstore(add(ptr, 32), roleKey)
-            mstore(add(ptr, 64), actionKey)
-            mstore(add(ptr, 96), and(target, 0xffffffffffffffffffffffffffffffffffffffff))
-            mstore(add(ptr, 128), and(selector, shl(224, 0xffffffff)))
-            hash := keccak256(ptr, 160)
-        }
     }
 }

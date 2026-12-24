@@ -86,3 +86,35 @@ test('simulation pins numbered and canonical hash points and preserves revert cl
   await sdk.simulate(client, account, call, abi, canonical);
   assert.equal(count, 3);
 });
+
+test('simulation and readBlockParams reject invalid ReadPoint before RPC and strip extra object keys', async () => {
+  const { readBlockParams } = await import('../src/validation.ts');
+  const hash = `0x${'ab'.repeat(32)}` as const;
+  let rpcCalls = 0;
+  let observedBlock: unknown;
+  const client = createPublicClient({ transport: custom({ request: async ({ params }) => {
+    rpcCalls += 1;
+    observedBlock = (params as unknown[])[1];
+    return '0x';
+  } }, { retryCount: 0 }) });
+  const call = { to: addresses.requests, data: '0x12345678' as const };
+
+  for (const invalid of [
+    null,
+    'latest',
+    42,
+    -1n,
+    { blockHash: hash, requireCanonical: false },
+    { blockHash: '0x1234', requireCanonical: true },
+  ]) {
+    assert.throws(() => readBlockParams(invalid as never), TypeError);
+    await assert.rejects(sdk.simulate(client, account, call, undefined, invalid as never), TypeError);
+  }
+  assert.equal(rpcCalls, 0);
+
+  const canonicalWithExtra = { blockHash: hash, requireCanonical: true as const, extraField: 'must-not-leak' };
+  assert.deepEqual(readBlockParams(canonicalWithExtra as never), { blockHash: hash, requireCanonical: true });
+  await sdk.simulate(client, account, call, undefined, canonicalWithExtra as never);
+  assert.equal(rpcCalls, 1);
+  assert.deepEqual(observedBlock, { blockHash: hash, requireCanonical: true });
+});

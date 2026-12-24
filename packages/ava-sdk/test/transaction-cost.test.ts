@@ -88,3 +88,42 @@ test('cap violations and oracle failures cannot become an apparently payable zer
   const recovered = await baseCostQuote(client, [{ ...sample, gasLimit: 30_000n }]);
   assert.equal(recovered.samples[0].status, 'quoted');
 });
+
+test('transactionSample compares transaction hashes case-insensitively', async () => {
+  const { privateKeyToAccount } = await import('viem/accounts');
+  const acc = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+  const raw = await acc.signTransaction({
+    type: 'eip1559', chainId: 31337, to: acc.address, value: 1n, nonce: 0, gas: 30_000n,
+    maxFeePerGas: 20n, maxPriorityFeePerGas: 1n,
+  });
+  const lowerHash = keccak256(raw);
+  const upperHash = (`0x${lowerHash.slice(2).toUpperCase()}`) as `0x${string}`;
+  const sample = await transactionSample({
+    getRawTransaction: async () => raw,
+    getTransactionReceipt: async () => ({
+      transactionHash: lowerHash, status: 'success', blockHash: `0x${'11'.repeat(32)}`,
+      blockNumber: 1n, gasUsed: 21_000n, effectiveGasPrice: 10n,
+    } as never),
+    getChainId: async () => 31337,
+  }, upperHash, 'uppercase-hash');
+  assert.equal(sample.hash, upperHash);
+  assert.equal(sample.gas, 21_000n);
+});
+
+test('baseCostQuote rejects blocks with missing number, missing baseFeePerGas, or malformed hash', async () => {
+  const validHash = `0x${'12'.repeat(32)}` as const;
+  for (const badBlock of [
+    { number: undefined, hash: validHash, baseFeePerGas: 5n },
+    { number: -1n, hash: validHash, baseFeePerGas: 5n },
+    { number: 7n, hash: '0x1234', baseFeePerGas: 5n },
+    { number: 7n, hash: validHash, baseFeePerGas: undefined },
+    { number: 7n, hash: validHash, baseFeePerGas: -1n },
+  ]) {
+    const client = {
+      getChainId: async () => 8453,
+      getBlock: async () => badBlock,
+      request: async () => { throw new Error('must not call oracle'); },
+    } as unknown as Parameters<typeof baseCostQuote>[0];
+    await assert.rejects(() => baseCostQuote(client, []), /Incomplete Base fee snapshot/);
+  }
+});

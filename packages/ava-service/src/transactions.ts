@@ -4,7 +4,8 @@ import { getAddress, isAddress, keccak256, parseTransaction, recoverTransactionA
   type Address, type Hex, type PublicClient, type TransactionSerialized } from 'viem';
 
 import { classifyReceiptPlacement, hasDeployedContractCode, type TransactionRecord } from '@ava-protocol/sdk';
-import { BYTES32_HEX, HEX_BYTES_RE, normalizeChainPin, sameBlockHash } from './chain-policy.ts';
+import { BYTES32_HEX, HEX_BYTES_RE, normalizeChainPin, parseUint256Hex, sameBlockHash } from './chain-policy.ts';
+import { mapBounded } from './concurrency.ts';
 import { inImmediateTxn, openWalDatabase } from './sqlite.ts';
 import { WorkQueue } from './work-queue.ts';
 export type { TransactionRecord } from '@ava-protocol/sdk';
@@ -16,6 +17,7 @@ const SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const MAX_RAW_TX_HEX_LEN = 2 + 128 * 1024 * 2;
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const REPLACEMENT_RECEIPT_CONCURRENCY = 4;
 
 type StoredTransaction = {
   hash: Hex; raw: Hex; sender: Address; target: Address; nonce: string;
@@ -57,7 +59,6 @@ export class AvaTransactions {
   private readonly stmtUpdateContext: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtLookup: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtByHash: ReturnType<DatabaseSync['prepare']>;
-  private readonly stmtLockByHash: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtInsertKey: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtUpdateKeyHash: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtRootHash: ReturnType<DatabaseSync['prepare']>;
@@ -105,52 +106,61 @@ export class AvaTransactions {
     this.targets = [...new Set(options.allowedTargets.map(target => getAddress(target).toLowerCase()))].sort();
     this.targetSet = new Set(this.targets);
     this.db = openWalDatabase(options.databasePath, { synchronous: 'FULL' });
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS t_meta (id TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS t_transactions (
-        hash TEXT PRIMARY KEY, raw TEXT NOT NULL, sender TEXT NOT NULL,
-        target TEXT NOT NULL, nonce TEXT NOT NULL, status TEXT NOT NULL,
-        block_number TEXT, block_hash TEXT, confirmations INTEGER NOT NULL DEFAULT 0,
-        error TEXT, updated_at TEXT NOT NULL, superseded_by TEXT
+    try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS t_meta (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS t_transactions (
+          hash TEXT PRIMARY KEY, raw TEXT NOT NULL, sender TEXT NOT NULL,
+          target TEXT NOT NULL, nonce TEXT NOT NULL, status TEXT NOT NULL,
+          block_number TEXT, block_hash TEXT, confirmations INTEGER NOT NULL DEFAULT 0,
+          error TEXT, updated_at TEXT NOT NULL, superseded_by TEXT
+        );
+        CREATE TABLE IF NOT EXISTS t_keys (key TEXT PRIMARY KEY, hash TEXT NOT NULL);
+      `);
+      this.migrateLegacyTransactionsTable();
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS t_transactions_sender_nonce ON t_transactions(sender, nonce);
+        CREATE INDEX IF NOT EXISTS t_keys_hash ON t_keys(hash);
+      `);
+      this.stmtContext = this.db.prepare("SELECT value FROM t_meta WHERE id = 'context'");
+      this.stmtInsertContext = this.db.prepare("INSERT OR IGNORE INTO t_meta (id, value) VALUES ('context', ?)");
+      this.stmtUpdateContext = this.db.prepare("UPDATE t_meta SET value = ? WHERE id = 'context'");
+      this.stmtLookup = this.db.prepare('SELECT t.* FROM t_transactions t JOIN t_keys k ON t.hash = k.hash WHERE k.key = ?');
+      this.stmtByHash = this.db.prepare('SELECT * FROM t_transactions WHERE hash = ?');
+      this.stmtInsertKey = this.db.prepare('INSERT OR IGNORE INTO t_keys (key, hash) VALUES (?, ?)');
+      this.stmtUpdateKeyHash = this.db.prepare('UPDATE t_keys SET hash = ? WHERE key = ?');
+      this.stmtRootHash = this.db.prepare('SELECT hash FROM t_transactions WHERE sender = ? AND nonce = ? ORDER BY rowid ASC LIMIT 1');
+      this.stmtSenderNonceHashes = this.db.prepare('SELECT hash FROM t_transactions WHERE sender = ? AND nonce = ? ORDER BY rowid DESC');
+      this.stmtBySenderNonce = this.db.prepare('SELECT * FROM t_transactions WHERE sender = ? AND nonce = ? AND superseded_by IS NULL');
+      this.stmtInsertTx = this.db.prepare(`INSERT OR IGNORE INTO t_transactions
+        (hash, raw, sender, target, nonce, status, updated_at, superseded_by) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`);
+      this.stmtUpdateStatus = this.db.prepare('UPDATE t_transactions SET status = ?, error = ?, updated_at = ? WHERE hash = ?');
+      this.stmtUpdateFull = this.db.prepare(`UPDATE t_transactions
+        SET status = ?, block_number = ?, block_hash = ?, confirmations = ?, error = ?, updated_at = ?
+        WHERE hash = ?`);
+      this.stmtSupersedeOthers = this.db.prepare('UPDATE t_transactions SET superseded_by = ? WHERE sender = ? AND nonce = ? AND hash != ?');
+      this.stmtClearSuperseded = this.db.prepare('UPDATE t_transactions SET superseded_by = NULL WHERE hash = ?');
+      this.stmtRebindSenderNonceKeys = this.db.prepare(
+        'UPDATE t_keys SET hash = ? WHERE hash IN (SELECT hash FROM t_transactions WHERE sender = ? AND nonce = ?)',
       );
-      CREATE TABLE IF NOT EXISTS t_keys (key TEXT PRIMARY KEY, hash TEXT NOT NULL);
-    `);
-    this.migrateLegacyTransactionsTable();
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS t_transactions_sender_nonce ON t_transactions(sender, nonce);
-      CREATE INDEX IF NOT EXISTS t_keys_hash ON t_keys(hash);
-    `);
-    this.stmtContext = this.db.prepare("SELECT value FROM t_meta WHERE id = 'context'");
-    this.stmtInsertContext = this.db.prepare("INSERT OR IGNORE INTO t_meta (id, value) VALUES ('context', ?)");
-    this.stmtUpdateContext = this.db.prepare("UPDATE t_meta SET value = ? WHERE id = 'context'");
-    this.stmtLookup = this.db.prepare('SELECT t.* FROM t_transactions t JOIN t_keys k ON t.hash = k.hash WHERE k.key = ?');
-    this.stmtByHash = this.db.prepare('SELECT * FROM t_transactions WHERE hash = ?');
-    this.stmtLockByHash = this.db.prepare('SELECT hash, sender, nonce FROM t_transactions WHERE hash = ?');
-    this.stmtInsertKey = this.db.prepare('INSERT OR IGNORE INTO t_keys (key, hash) VALUES (?, ?)');
-    this.stmtUpdateKeyHash = this.db.prepare('UPDATE t_keys SET hash = ? WHERE key = ?');
-    this.stmtRootHash = this.db.prepare('SELECT hash FROM t_transactions WHERE sender = ? AND nonce = ? ORDER BY rowid ASC LIMIT 1');
-    this.stmtSenderNonceHashes = this.db.prepare('SELECT hash FROM t_transactions WHERE sender = ? AND nonce = ? ORDER BY rowid DESC');
-    this.stmtBySenderNonce = this.db.prepare('SELECT * FROM t_transactions WHERE sender = ? AND nonce = ? AND superseded_by IS NULL');
-    this.stmtInsertTx = this.db.prepare(`INSERT OR IGNORE INTO t_transactions
-      (hash, raw, sender, target, nonce, status, updated_at, superseded_by) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`);
-    this.stmtUpdateStatus = this.db.prepare('UPDATE t_transactions SET status = ?, error = ?, updated_at = ? WHERE hash = ?');
-    this.stmtUpdateFull = this.db.prepare(`UPDATE t_transactions
-      SET status = ?, block_number = ?, block_hash = ?, confirmations = ?, error = ?, updated_at = ?
-      WHERE hash = ?`);
-    this.stmtSupersedeOthers = this.db.prepare('UPDATE t_transactions SET superseded_by = ? WHERE sender = ? AND nonce = ? AND hash != ?');
-    this.stmtClearSuperseded = this.db.prepare('UPDATE t_transactions SET superseded_by = NULL WHERE hash = ?');
-    this.stmtRebindSenderNonceKeys = this.db.prepare(
-      'UPDATE t_keys SET hash = ? WHERE hash IN (SELECT hash FROM t_transactions WHERE sender = ? AND nonce = ?)',
-    );
-    const context = this.context();
-    if (context) {
-      const targetsMatch = JSON.stringify(context.targets) === JSON.stringify(this.targets);
-      const validExpansion = this.allowSourceExpansion
-        && context.targets.every(target => this.targetSet.has(target));
-      if (context.confirmations !== this.requiredConfirmations || (!targetsMatch && !validExpansion)) {
-        this.db.close();
-        throw new TransactionValidationError('Database target set or confirmation policy does not match');
+      const context = this.context();
+      if (context) {
+        const expectedAnchor = this.chainAnchorBlock === 0n ? undefined : this.chainAnchorBlock.toString();
+        if (context.chainId !== this.chainId
+          || context.anchorBlock !== expectedAnchor
+          || (this.expectedGenesisHash && !sameBlockHash(context.genesisHash, this.expectedGenesisHash))) {
+          throw new TransactionValidationError('Database belongs to a different chain genesis, target set, or confirmation policy');
+        }
+        const targetsMatch = JSON.stringify(context.targets) === JSON.stringify(this.targets);
+        const validExpansion = this.allowSourceExpansion
+          && context.targets.every(target => this.targetSet.has(target));
+        if (context.confirmations !== this.requiredConfirmations || (!targetsMatch && !validExpansion)) {
+          throw new TransactionValidationError('Database target set or confirmation policy does not match');
+        }
       }
+    } catch (error) {
+      try { this.db.close(); } catch { /* ignore */ }
+      throw error;
     }
   }
 
@@ -280,7 +290,7 @@ export class AvaTransactions {
           if (!activeNow || activeNow.hash !== existing.hash) {
             throw new TransactionConflictError('Transaction state changed concurrently during replacement');
           }
-          if (this.stmtLockByHash.get(newHash)) {
+          if (this.stmtByHash.get(newHash)) {
             throw new TransactionConflictError('Replacement transaction hash already exists');
           }
           this.stmtInsertTx.run(nextRow.hash, nextRow.raw, nextRow.sender, nextRow.target, nextRow.nonce, nextRow.status, nextRow.updated_at);
@@ -331,8 +341,10 @@ export class AvaTransactions {
         throw new TransactionValidationError('Only legacy, EIP-2930 and EIP-1559 signed calls are supported');
       }
       // Check canonical low-s encoding before recovering the sender address.
-      if (!parsed.r || !parsed.s || BigInt(parsed.s) > SECP256K1_HALF_N
-        || serializeTransaction(parsed, { r: parsed.r, s: parsed.s, v: parsed.v!, yParity: parsed.yParity! }).toLowerCase() !== raw) {
+      const r = parseUint256Hex(parsed.r);
+      const s = parseUint256Hex(parsed.s);
+      if (r === undefined || r === 0n || s === undefined || s === 0n || s > SECP256K1_HALF_N
+        || serializeTransaction(parsed, { r: parsed.r!, s: parsed.s!, v: parsed.v!, yParity: parsed.yParity! }).toLowerCase() !== raw) {
         throw new Error('Noncanonical signature or encoding');
       }
       from = await recoverTransactionAddress({ serializedTransaction: raw as TransactionSerialized });
@@ -390,6 +402,12 @@ export class AvaTransactions {
       }
     }
     const { parsed, from, to } = decoded;
+    const nonce = String(parsed.nonce);
+    // Short-circuit guaranteed local sender/nonce conflicts before firing any chain RPCs.
+    const sameNonce = this.stmtBySenderNonce.get(from, nonce) as StoredTransaction | undefined;
+    if (sameNonce && sameNonce.raw !== raw) {
+      throw new TransactionConflictError('Sender nonce already belongs to different signed bytes');
+    }
     const [contextResult, targetResult] = await Promise.allSettled([
       this.ensureContext(),
       this.assertDeployedTarget(to),
@@ -397,7 +415,7 @@ export class AvaTransactions {
     if (contextResult.status === 'rejected') throw contextResult.reason;
     if (targetResult.status === 'rejected') throw targetResult.reason;
     const row: StoredTransaction = { hash, raw, sender: from, target: to,
-      nonce: String(parsed.nonce), status: 'unknown', block_number: null, block_hash: null,
+      nonce, status: 'unknown', block_number: null, block_hash: null,
       confirmations: 0, error: null, updated_at: new Date().toISOString() };
     // Persist identity and signed bytes before broadcasting to RPC.
     const persisted = this.persist(idempotencyKey, row, heldLockKey);
@@ -542,21 +560,22 @@ export class AvaTransactions {
       targets: this.targets, confirmations: this.requiredConfirmations,
     };
     const serialized = JSON.stringify(current);
-    let existing = this.context();
-    if (!existing) {
-      // A second connection may have bound an empty database since our read.
-      existing = this.stmtInsertContext.run(serialized).changes ? current : this.context();
-    }
-    if (!existing || !sameBlockHash(existing.genesisHash, genesisHash)) {
-      throw new TransactionValidationError('Database belongs to a different chain genesis');
-    }
-    if (existing !== current && JSON.stringify({ ...existing, genesisHash }) !== serialized) {
-      if (!this.allowSourceExpansion || existing.chainId !== chainId || existing.anchorBlock !== current.anchorBlock
-        || existing.confirmations !== this.requiredConfirmations || !existing.targets.every(target => this.targetSet.has(target))) {
-        throw new TransactionValidationError('Database belongs to a different chain genesis, target set, or confirmation policy');
+    inImmediateTxn(this.db, () => {
+      let existing = this.context();
+      if (!existing) {
+        existing = this.stmtInsertContext.run(serialized).changes ? current : this.context();
       }
-      this.stmtUpdateContext.run(serialized);
-    }
+      if (!existing || !sameBlockHash(existing.genesisHash, genesisHash)) {
+        throw new TransactionValidationError('Database belongs to a different chain genesis');
+      }
+      if (existing !== current && JSON.stringify({ ...existing, genesisHash }) !== serialized) {
+        if (!this.allowSourceExpansion || existing.chainId !== chainId || existing.anchorBlock !== current.anchorBlock
+          || existing.confirmations !== this.requiredConfirmations || !existing.targets.every(target => this.targetSet.has(target))) {
+          throw new TransactionValidationError('Database belongs to a different chain genesis, target set, or confirmation policy');
+        }
+        this.stmtUpdateContext.run(serialized);
+      }
+    });
     this.boundGenesisHash = genesisHash;
   }
 
@@ -626,9 +645,9 @@ export class AvaTransactions {
     });
   }
 
-  private senderNonceCandidates(row: StoredTransaction): Hex[] {
+  private replacementHashes(row: StoredTransaction): Hex[] {
     const rows = this.stmtSenderNonceHashes.all(row.sender, row.nonce) as { hash: Hex }[];
-    const out: Hex[] = [row.hash];
+    const out: Hex[] = [];
     for (const r of rows) {
       if (r.hash !== row.hash) out.push(r.hash);
     }
@@ -646,16 +665,81 @@ export class AvaTransactions {
     this.stmtRebindSenderNonceKeys.run(activeHash, sender, nonce);
   }
 
+  private async evaluateCandidateReceipt(
+    key: string,
+    row: StoredTransaction,
+    candidateHash: Hex,
+    receiptResult: PromiseSettledResult<Awaited<ReturnType<PublicClient['getTransactionReceipt']>>>,
+  ): Promise<
+    | { kind: 'matched'; observation: TransactionObservation }
+    | { kind: 'orphaned' }
+    | { kind: 'unavailable' }
+    | { kind: 'not_found' }
+  > {
+    if (receiptResult.status === 'rejected') {
+      return receiptResult.reason instanceof TransactionReceiptNotFoundError
+        ? { kind: 'not_found' }
+        : { kind: 'unavailable' };
+    }
+    try {
+      const receipt = receiptResult.value;
+      if ((receipt.status !== 'success' && receipt.status !== 'reverted')
+        || receipt.transactionHash.toLowerCase() !== candidateHash
+        || receipt.from.toLowerCase() !== row.sender.toLowerCase()
+        || receipt.to?.toLowerCase() !== row.target.toLowerCase()) {
+        throw new Error('Receipt identity or status unavailable');
+      }
+      const [tipResult, canonicalResult] = await Promise.allSettled([
+        this.client.getBlockNumber({ cacheTime: 0 }), this.client.getBlock({ blockNumber: receipt.blockNumber }),
+      ]);
+      if (tipResult.status === 'rejected') throw tipResult.reason;
+      if (canonicalResult.status === 'rejected') throw canonicalResult.reason;
+      const tip = tipResult.value;
+      const canonical = canonicalResult.value;
+      const placement = classifyReceiptPlacement(canonical, receipt);
+      if (placement === 'orphaned') return { kind: 'orphaned' };
+      if (placement !== 'canonical' || tip < receipt.blockNumber) throw new Error('Receipt placement unavailable');
+      const depth = tip - receipt.blockNumber + 1n;
+      const confirmations = Number(depth > MAX_SAFE_BIGINT ? MAX_SAFE_BIGINT : depth);
+      const settled = confirmations >= this.requiredConfirmations;
+      const values = {
+        status: settled ? (receipt.status === 'success' ? 'confirmed' as const : 'reverted' as const) : 'pending' as const,
+        block_number: receipt.blockNumber.toString(),
+        block_hash: receipt.blockHash,
+        confirmations,
+        error: receipt.status === 'reverted' ? 'Transaction execution reverted' : null,
+      };
+      if (candidateHash === row.hash) {
+        const updated = this.update(row, values);
+        return { kind: 'matched', observation: { record: this.record(key, updated), row: updated } };
+      }
+      // A canonical receipt for a superseded hash restores that hash for all keys and aliases.
+      const now = new Date().toISOString();
+      inImmediateTxn(this.db, () => {
+        this.stmtUpdateFull.run(
+          values.status, values.block_number, values.block_hash, values.confirmations, values.error, now, candidateHash,
+        );
+        this.promoteActiveHash(candidateHash, row.sender, row.nonce, true);
+      });
+      const promoted = this.lookup(key)!;
+      return { kind: 'matched', observation: { record: this.record(key, promoted), row: promoted } };
+    } catch {
+      // Another hash at this nonce may still have a verifiable receipt.
+      return { kind: 'unavailable' };
+    }
+  }
+
   private async observeRow(
     key: string,
     row: StoredTransaction,
     mode: 'existing' | 'alias' | 'verified' = 'existing',
+    retryMinedReceipt = true,
   ): Promise<TransactionObservation> {
     // A fresh submission already checked the chain. A new alias needs that check before we bind its key.
-    const candidates = this.senderNonceCandidates(row);
-    const [context, ...receipts] = await Promise.allSettled([
+    // Check the active hash first so the common path avoids querying or polling superseded replacement hashes.
+    const [context, activeReceipt] = await Promise.allSettled([
       mode === 'verified' ? undefined : this.ensureContext(),
-      ...candidates.map(async hash => this.client.getTransactionReceipt({ hash })),
+      this.client.getTransactionReceipt({ hash: row.hash }),
     ] as const);
     if (context.status === 'rejected') {
       if (mode === 'alias' || context.reason instanceof TransactionValidationError) throw context.reason;
@@ -665,61 +749,28 @@ export class AvaTransactions {
 
     let orphaned = false;
     let unavailable = false;
-    for (let i = 0; i < candidates.length; i++) {
-      const candidateHash = candidates[i]!;
-      const receiptResult = receipts[i]!;
-      if (receiptResult.status === 'rejected') {
-        if (!(receiptResult.reason instanceof TransactionReceiptNotFoundError)) unavailable = true;
-        continue;
-      }
-      try {
-        const receipt = receiptResult.value;
-        if ((receipt.status !== 'success' && receipt.status !== 'reverted')
-          || receipt.transactionHash.toLowerCase() !== candidateHash
-          || receipt.from.toLowerCase() !== row.sender.toLowerCase()
-          || receipt.to?.toLowerCase() !== row.target.toLowerCase()) {
-          throw new Error('Receipt identity or status unavailable');
-        }
-        const [tipResult, canonicalResult] = await Promise.allSettled([
-          this.client.getBlockNumber({ cacheTime: 0 }), this.client.getBlock({ blockNumber: receipt.blockNumber }),
-        ]);
-        if (tipResult.status === 'rejected') throw tipResult.reason;
-        if (canonicalResult.status === 'rejected') throw canonicalResult.reason;
-        const tip = tipResult.value;
-        const canonical = canonicalResult.value;
-        const placement = classifyReceiptPlacement(canonical, receipt);
-        if (placement === 'orphaned') {
-          if (candidateHash === row.hash) orphaned = true;
-          continue;
-        }
-        if (placement !== 'canonical' || tip < receipt.blockNumber) throw new Error('Receipt placement unavailable');
-        const depth = tip - receipt.blockNumber + 1n;
-        const confirmations = Number(depth > MAX_SAFE_BIGINT ? MAX_SAFE_BIGINT : depth);
-        const settled = confirmations >= this.requiredConfirmations;
-        const values = {
-          status: settled ? (receipt.status === 'success' ? 'confirmed' as const : 'reverted' as const) : 'pending' as const,
-          block_number: receipt.blockNumber.toString(),
-          block_hash: receipt.blockHash,
-          confirmations,
-          error: receipt.status === 'reverted' ? 'Transaction execution reverted' : null,
-        };
-        if (candidateHash === row.hash) {
-          const updated = this.update(row, values);
-          return { record: this.record(key, updated), row: updated };
-        }
-        // A canonical receipt for a superseded hash restores that hash for all keys and aliases.
-        const now = new Date().toISOString();
-        inImmediateTxn(this.db, () => {
-          this.stmtUpdateFull.run(
-            values.status, values.block_number, values.block_hash, values.confirmations, values.error, now, candidateHash,
-          );
-          this.promoteActiveHash(candidateHash, row.sender, row.nonce, true);
-        });
-        const promoted = this.lookup(key)!;
-        return { record: this.record(key, promoted), row: promoted };
-      } catch {
-        // Another hash at this nonce may still have a verifiable receipt.
-        unavailable = true;
+    const activeOutcome = await this.evaluateCandidateReceipt(key, row, row.hash, activeReceipt);
+    if (activeOutcome.kind === 'matched') return activeOutcome.observation;
+    if (activeOutcome.kind === 'orphaned') orphaned = true;
+    else if (activeOutcome.kind === 'unavailable') unavailable = true;
+
+    const replacements = this.replacementHashes(row);
+    if (replacements.length > 0) {
+      const replacementReceipts = await mapBounded(
+        replacements,
+        REPLACEMENT_RECEIPT_CONCURRENCY,
+        async (hash): Promise<PromiseSettledResult<Awaited<ReturnType<PublicClient['getTransactionReceipt']>>>> => {
+          try {
+            return { status: 'fulfilled', value: await this.client.getTransactionReceipt({ hash }) };
+          } catch (reason) {
+            return { status: 'rejected', reason };
+          }
+        },
+      );
+      for (let i = 0; i < replacements.length; i++) {
+        const outcome = await this.evaluateCandidateReceipt(key, row, replacements[i]!, replacementReceipts[i]!);
+        if (outcome.kind === 'matched') return outcome.observation;
+        if (outcome.kind === 'unavailable') unavailable = true;
       }
     }
     if (unavailable) return this.unverified(key, row, 'Receipt verification unavailable');
@@ -729,8 +780,14 @@ export class AvaTransactions {
     } else {
       try {
         const transaction = await this.client.getTransaction({ hash: row.hash });
-        if (transaction.hash.toLowerCase() !== row.hash || transaction.blockHash != null || transaction.blockNumber != null) {
+        if (transaction.hash.toLowerCase() !== row.hash) {
           return this.unverified(key, row, 'Receipt verification unavailable');
+        }
+        if (transaction.blockHash != null || transaction.blockNumber != null) {
+          // A transaction mined between the receipt check and lookup needs one bounded receipt re-read.
+          return retryMinedReceipt
+            ? this.observeRow(key, row, 'verified', false)
+            : this.unverified(key, row, 'Receipt verification unavailable');
         }
         current = this.uncertain(row, 'Transaction has no canonical receipt yet', 'pending');
       } catch (error) {

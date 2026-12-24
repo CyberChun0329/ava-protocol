@@ -16,8 +16,9 @@ function stripAbsolutePrefix(rawPath: string, prefix: string): string[] | undefi
   const normalizedRaw = sep === '/' ? rawPath.replace(/\/+/g, '/') : rawPath;
   const cleanPrefix = prefix.length > 1 && prefix.endsWith(sep) ? prefix.slice(0, -1) : prefix;
   if (normalizedRaw === cleanPrefix) return [];
-  if (normalizedRaw.startsWith(`${cleanPrefix}${sep}`)) {
-    return splitRawSegments(normalizedRaw.slice(cleanPrefix.length + 1));
+  const prefixWithSep = cleanPrefix === sep ? sep : `${cleanPrefix}${sep}`;
+  if (normalizedRaw.startsWith(prefixWithSep)) {
+    return splitRawSegments(normalizedRaw.slice(prefixWithSep.length));
   }
   return undefined;
 }
@@ -59,7 +60,7 @@ async function escapesProjectOnUnresolvedPath(
       if (code === 'ENOENT' || code === 'ENOTDIR') {
         return isOutside(rootDirectory, resolve(next, ...pending));
       }
-      return false;
+      return true;
     }
     if (!info.isSymbolicLink()) {
       current = next;

@@ -6,7 +6,7 @@ The Node.js 24+ Local Service indexes AVA events, serves queries, and optionally
 
 ## Install
 
-For a [GitHub preview](https://github.com/CyberChun0329/ava-protocol/releases), download the five archives and `SHA256SUMS` to one directory. The following command verifies the complete set and installs the SDK and the service for your host. The native builds were tested on Ubuntu 24.04 x64 and macOS 15 on Apple Silicon.
+For a [GitHub preview](https://github.com/CyberChun0329/ava-protocol/releases/tag/v0.2.0), download the five archives and `SHA256SUMS` to one directory. The following command verifies the complete set and installs the SDK and the service for your host. The native builds were tested on Ubuntu 24.04 x64 and macOS 15 on Apple Silicon.
 
 ```sh
 target=$(node -p 'process.platform + "-" + process.arch') &&
@@ -15,13 +15,13 @@ case "$target" in
   darwin-arm64) shasum -a 256 -c SHA256SUMS ;;
   *) echo "Build the service from source on a supported Unix host." >&2; false ;;
 esac &&
-npm install ./ava-protocol-sdk-0.1.0.tgz "./ava-protocol-local-service-0.1.0-$target.tgz"
+npm install ./ava-protocol-sdk-0.2.0.tgz "./ava-protocol-local-service-0.2.0-$target.tgz"
 ```
 
 When you build from source on your own host, the local archive omits the platform suffix.
 
 ```sh
-npm install ./ava-protocol-sdk-0.1.0.tgz ./ava-protocol-local-service-0.1.0.tgz
+npm install ./ava-protocol-sdk-0.2.0.tgz ./ava-protocol-local-service-0.2.0.tgz
 ```
 
 ```js
@@ -48,7 +48,7 @@ By default, GET requests can read the service without a token. Set `requireAuthO
 
 ### Signed receipts
 
-Set `enableOffchainReceipts: true` and supply `extensions.addresses.offchainAnchor` or `offchainAnchorAddress`. Keep private files and signing keys with the caller. The service stores signed envelopes and batch metadata in SQLite.
+Set `enableOffchainReceipts: true` and configure the anchor address: pass `extensions: new AvaExtensions(sdk, { offchainAnchor })` or `offchainAnchorAddress` to `buildAvaService`, or set `extensions.offchainAnchor` or `offchainAnchorAddress` in the CLI JSON config. Keep private files and signing keys with the caller. The service stores signed envelopes and batch metadata in SQLite.
 
 Start with the result of `signOffchainReceipt`. The SDK serializer encodes the receipt’s bigint fields as decimal strings.
 
@@ -90,6 +90,7 @@ If a receipt disappears, keep the original hash and inspect the chain again. A f
 | `./signing-read` | Pin reads used to prepare external signing requests. |
 | `./custody` | Store encrypted material with `LocalMaterialCustody` and make recipient-bound X25519 + ML-KEM-768 transfers with `generateTransferRecipientKey`, `LocalMaterialCustody.sealTransfer`, and `openSealedTransfer`. |
 | `./custody-operator` | Run local key rotation and profile maintenance through the native Rust custody binary. |
+| `./bin/ava-custody` | Bundled native Rust custody helper executable used by `./custody` and `./custody-operator`. |
 | `./testing` | Run local Foundry fixtures, including `localChain`, `deployLocalCore`, `bootstrapLocalApp`, and `deployDecisionHost`. Use synthetic accounts. |
 | `./cli` | Run the local service from a JSON configuration file. |
 

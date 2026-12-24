@@ -77,8 +77,7 @@ pub fn operate(
             inspect_credentials(project_root, root).map_err(|_| RequestError)
         }
         "export-profile" => {
-            let cred_field = credential_field_name(obj)?;
-            if !has_exact_keys_with_extra(obj, &["operation", "vaultPath"], Some(cred_field)) {
+            if !has_exact_keys(obj, &["operation", "vaultPath", "credentialProfileFile"]) {
                 return Err(RequestError);
             }
             let cred = resolve_credential(obj)?;

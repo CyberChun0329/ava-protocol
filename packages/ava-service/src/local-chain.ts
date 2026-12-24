@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createReadStream } from 'node:fs';
-import { chmod, readFile, stat, writeFile } from 'node:fs/promises';
+import { chmod, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createServer } from 'node:net';
 import {
@@ -22,7 +22,7 @@ import { mnemonicToAccount } from 'viem/accounts';
 import { foundry } from 'viem/chains';
 import { AvaExtensions, AvaSdk, avaAbis, type CoreAddresses } from '@ava-protocol/sdk';
 import { inspectAnvilState } from './anvil-state.js';
-import { BYTES32_HEX, NON_NEGATIVE_DECIMAL_RE } from './chain-policy.ts';
+import { BYTES32_HEX, parseUint256Decimal } from './chain-policy.ts';
 
 const artifactSources: Record<string, string> = {
   DefaultAVACorePolicyBundle: 'DefaultAVACoreRuleModules.sol',
@@ -49,13 +49,28 @@ export function artifact(name: string, source = artifactSources[name] ?? `${name
   artifactCache.set(filePath, pending);
   return pending;
 }
+async function writeCheckpointFile(filePath: string, payload: string): Promise<void> {
+  const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  try {
+    await writeFile(tempPath, payload, { mode: 0o600, flag: 'wx' });
+    await rename(tempPath, filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+      await rm(tempPath, { force: true }).catch(() => {});
+    }
+    throw error;
+  }
+}
 async function availablePort() {
   const server = createServer();
   await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('No local port');
-  await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-  return address.port;
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('No local port');
+    return address.port;
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
 }
 const FOUNDRY_MNEMONIC = 'test test test test test test test test test test test junk';
 const foundryAccountCache = new Map<number, ReturnType<typeof mnemonicToAccount>>();
@@ -68,17 +83,39 @@ function foundryAccount(addressIndex: number): ReturnType<typeof mnemonicToAccou
   return account;
 }
 
-export async function stopProcess(process: ChildProcess) {
-  if (process.exitCode !== null || process.signalCode !== null || process.pid === undefined) return;
+export async function stopProcess(proc: ChildProcess, graceMs = 5_000) {
+  if (proc.exitCode !== null || proc.signalCode !== null || proc.pid === undefined) return;
   await new Promise<void>(resolve => {
+    let settled = false;
     const done = () => {
-      process.off('exit', done);
-      process.off('error', done);
+      if (settled) return;
+      settled = true;
+      clearTimeout(killTimer);
+      proc.off('exit', done);
+      proc.off('error', done);
       resolve();
     };
-    process.once('exit', done);
-    process.once('error', done);
-    if (!process.kill('SIGTERM') && (process.exitCode !== null || process.signalCode !== null)) {
+    const killTimer = setTimeout(() => {
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        done();
+        return;
+      }
+      try {
+        if (!proc.kill('SIGKILL') && (proc.exitCode !== null || proc.signalCode !== null)) {
+          done();
+        }
+      } catch {
+        done();
+      }
+    }, Math.max(1, graceMs));
+    killTimer.unref();
+    proc.once('exit', done);
+    proc.once('error', done);
+    try {
+      if (!proc.kill('SIGTERM') && (proc.exitCode !== null || proc.signalCode !== null)) {
+        done();
+      }
+    } catch {
       done();
     }
   });
@@ -95,7 +132,7 @@ export async function localChain(accountCount = 6, options: { statePath?: string
     throw new RangeError('Local chain accountCount must be an integer of at least 6');
   }
   let genesisTimestamp: bigint | undefined;
-  let expectedHead: { number: string; hash: Hex } | undefined;
+  let expectedHead: { number: bigint; hash: Hex } | undefined;
   const checkpointPath = options.statePath && `${options.statePath}.checkpoint.json`;
   if (options.statePath) {
     let exists = false;
@@ -108,20 +145,21 @@ export async function localChain(accountCount = 6, options: { statePath?: string
     if (exists) {
       try {
         const checkpoint = JSON.parse(await readFile(checkpointPath!, 'utf8'));
+        const headNumber = parseUint256Decimal(checkpoint.head?.number);
         if (checkpoint.version !== 1 || checkpoint.status !== 'saved'
-          || typeof checkpoint.head?.number !== 'string' || !NON_NEGATIVE_DECIMAL_RE.test(checkpoint.head.number)
+          || headNumber === undefined
           || !BYTES32_HEX.test(checkpoint.head.hash)) throw new Error();
-        const state = await inspectAnvilState(createReadStream(options.statePath), BigInt(checkpoint.head.number));
+        const state = await inspectAnvilState(createReadStream(options.statePath), headNumber);
         if (state.genesisTimestamp === undefined || state.sha256 !== checkpoint.sha256) throw new Error();
         genesisTimestamp = state.genesisTimestamp;
-        expectedHead = checkpoint.head;
+        expectedHead = { number: headNumber, hash: checkpoint.head.hash };
       } catch { throw new Error('Invalid persisted Anvil state checkpoint'); }
     } else {
       try { await readFile(checkpointPath!); throw new Error('Missing persisted Anvil state checkpoint data'); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     }
     // An interrupted save leaves a marker and requires checkpoint recovery before reopening.
-    await writeFile(checkpointPath!, JSON.stringify({ version: 1, status: 'running' }), { mode: 0o600 });
+    await writeCheckpointFile(checkpointPath!, JSON.stringify({ version: 1, status: 'running' }));
   }
   const port = await availablePort();
   const rpcUrl = `http://127.0.0.1:${port}`;
@@ -146,7 +184,8 @@ export async function localChain(accountCount = 6, options: { statePath?: string
   });
   let ready = false;
   let lastError: unknown;
-  for (let i = 0; i < 100; i++) {
+  const readyDeadline = Date.now() + 10_000;
+  for (let i = 0; i < 100 && Date.now() < readyDeadline; i++) {
     if (spawnError || process.exitCode !== null || process.signalCode !== null) break;
     try {
       if (await client.getChainId() === 31337) {
@@ -154,8 +193,8 @@ export async function localChain(accountCount = 6, options: { statePath?: string
         break;
       }
     } catch (error) { lastError = error; }
-    if (spawnError || process.exitCode !== null || process.signalCode !== null) break;
-    await new Promise(resolve => setTimeout(resolve, 50));
+    if (spawnError || process.exitCode !== null || process.signalCode !== null || Date.now() >= readyDeadline) break;
+    await new Promise(resolve => setTimeout(resolve, Math.min(50, Math.max(1, readyDeadline - Date.now()))));
   }
   if (!ready) {
     await stopProcess(process);
@@ -163,7 +202,7 @@ export async function localChain(accountCount = 6, options: { statePath?: string
   }
   try {
     if (expectedHead) {
-      const restored = await client.getBlock({ blockNumber: BigInt(expectedHead.number) });
+      const restored = await client.getBlock({ blockNumber: expectedHead.number });
       if (restored.hash !== expectedHead.hash) throw new Error('Persisted Anvil state head mismatch');
       // Restore the saved clock offset separately from block history so new timestamps are at or beyond the saved head.
       const wall = BigInt(Math.floor(Date.now() / 1000));
@@ -189,9 +228,9 @@ export async function localChain(accountCount = 6, options: { statePath?: string
       const state = await inspectAnvilState(createReadStream(options.statePath), head.number);
       if (state.bestBlockNumber !== head.number || !state.containsHead) throw new Error();
       await chmod(options.statePath, 0o600);
-      await writeFile(checkpointPath!, JSON.stringify({ version: 1, status: 'saved',
+      await writeCheckpointFile(checkpointPath!, JSON.stringify({ version: 1, status: 'saved',
         sha256: state.sha256,
-        head: { number: String(head.number), hash: head.hash } }), { mode: 0o600 });
+        head: { number: String(head.number), hash: head.hash } }));
     } catch (cause) {
       await stopProcess(process);
       throw new Error('Could not save persisted Anvil state checkpoint', { cause });

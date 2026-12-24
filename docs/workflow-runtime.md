@@ -12,7 +12,7 @@ Use `@ava-protocol/sdk` to evaluate a graph of workflow steps in the browser or 
 
 | Export | Responsibility |
 | --- | --- |
-| `validateWorkflowGraph(graph)` | Validates graph structure, joins, branches, and delegation declarations. Returns `{ graphHash, order, nodesById, dependentsById }`. |
+| `validateWorkflowGraph(graph)` | Validates graph structure, joins, branches, and delegation declarations. Returns `{ graph, graphHash, order, nodesById, dependentsById }`. |
 | `createWorkflowSpace(graph, spaceId)` | Initializes all nodes as pending in a space pinned to the graph hash. |
 | `recordWorkflowNodeCompletion(graph, space, nodeId, completion)` | Returns a new space recording the outcome and any supplied provenance, including governed object, recognised state and transition, signed receipt and signer, or mandate. |
 | `deriveNodeParentReceiptHash(graph, space, nodeId)` | Derives the L1 parent hash from completed direct dependencies. Uses `zeroHash` for none, the digest for one, and a domain-separated hash over sorted digests for multiple parents. |

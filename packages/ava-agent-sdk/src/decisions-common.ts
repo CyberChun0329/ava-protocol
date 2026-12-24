@@ -77,36 +77,59 @@ interface ValidatedDecisionBatch {
   readonly parts: readonly DecisionInputPart[];
   readonly questions: readonly DecisionQuestion[];
   readonly systemInstructions?: DecisionInputTextPart;
+  readonly fullQuestionNames?: ReadonlySet<string>;
 }
 
-const TRUSTED_INTERNAL_PROVIDERS = /*#__PURE__*/ new WeakMap<DecisionProvider, DecisionProvider['evaluate']>();
-const TRUSTED_BATCH_RESULTS = /*#__PURE__*/ new WeakMap<DecisionBatchResult, number>();
-const VALIDATED_BATCHES = /*#__PURE__*/ new WeakMap<DecisionBatchRequest, ValidatedDecisionBatch>();
-const SHARED_VALIDATED_BATCHES = /*#__PURE__*/ new WeakSet<DecisionBatchRequest>();
+export type ProviderSkipHook = (
+  parts: readonly DecisionInputPart[],
+  systemInstructions: DecisionInputTextPart | undefined,
+  questionCount: number | undefined,
+) => DecisionSkippedReason | undefined;
+
+interface TrustedProviderEntry {
+  readonly evaluate: DecisionProvider['evaluate'];
+  readonly skipHook?: ProviderSkipHook;
+}
+
+type BatchMetadataEntry =
+  | ({ readonly kind: 'request'; readonly shared: boolean } & ValidatedDecisionBatch)
+  | { readonly kind: 'result'; readonly traceHeight: number };
+
+const TRUSTED_PROVIDERS = /*#__PURE__*/ new WeakMap<DecisionProvider, TrustedProviderEntry>();
+const BATCH_METADATA = /*#__PURE__*/ new WeakMap<DecisionBatchRequest | DecisionBatchResult, BatchMetadataEntry>();
+
+function getValidatedBatchEntry(request: DecisionBatchRequest): ({ readonly kind: 'request'; readonly shared: boolean } & ValidatedDecisionBatch) | undefined {
+  if (!request || typeof request !== 'object') return undefined;
+  const entry = BATCH_METADATA.get(request);
+  return entry?.kind === 'request' ? entry : undefined;
+}
 
 export function isSharedValidatedBatch(request: DecisionBatchRequest): boolean {
-  return Boolean(request && typeof request === 'object' && SHARED_VALIDATED_BATCHES.has(request));
+  return getValidatedBatchEntry(request)?.shared === true;
 }
 
-export function markTrustedInternalProvider<T extends DecisionProvider>(provider: T): T {
-  TRUSTED_INTERNAL_PROVIDERS.set(provider, provider.evaluate);
+export function getValidatedBatchFullQuestionNames(request: DecisionBatchRequest): ReadonlySet<string> | undefined {
+  return getValidatedBatchEntry(request)?.fullQuestionNames;
+}
+
+export function markTrustedInternalProvider<T extends DecisionProvider>(provider: T, skipHook?: ProviderSkipHook): T {
+  TRUSTED_PROVIDERS.set(provider, skipHook ? { evaluate: provider.evaluate, skipHook } : { evaluate: provider.evaluate });
   return provider;
 }
 
 function isTrustedInternalProvider(provider: DecisionProvider): boolean {
-  return TRUSTED_INTERNAL_PROVIDERS.get(provider) === provider.evaluate;
+  return TRUSTED_PROVIDERS.get(provider)?.evaluate === provider.evaluate;
 }
 
 export function markTrustedBatchResult(result: DecisionBatchResult, traceHeight = 0): DecisionBatchResult {
-  TRUSTED_BATCH_RESULTS.set(result, traceHeight);
+  BATCH_METADATA.set(result, { kind: 'result', traceHeight });
   return result;
 }
 
-function consumeTrustedBatchResult(provider: DecisionProvider, result: unknown): number | undefined {
+function getTrustedBatchResultHeight(provider: DecisionProvider, result: unknown): number | undefined {
   if (!isTrustedInternalProvider(provider) || !result || typeof result !== 'object') return undefined;
-  const height = TRUSTED_BATCH_RESULTS.get(result as DecisionBatchResult);
-  if (height !== undefined) TRUSTED_BATCH_RESULTS.delete(result as DecisionBatchResult);
-  return height;
+  const entry = BATCH_METADATA.get(result as DecisionBatchResult);
+  return entry?.kind === 'result' ? entry.traceHeight : undefined;
 }
 
 export function defineOwn(target: Record<string, unknown>, key: string, value: unknown): void {
@@ -117,7 +140,7 @@ export function defineOwn(target: Record<string, unknown>, key: string, value: u
     configurable: true,
   });
 }
-const DATA_IMAGE_URL = /^data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{4,}$/;
+const DATA_IMAGE_URL_PREFIX = /^data:image\/[a-zA-Z0-9.+-]+;base64,/;
 const BASE64_PAYLOAD = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/;
 const GS_URI = /^gs:\/\/[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]\/[^\s\0]+$/i;
 const SAFE_MIME = /^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,63}\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,63}$/;
@@ -126,7 +149,15 @@ const FORBIDDEN_CUSTOM_HEADERS = /*#__PURE__*/ keySet('content-type content-leng
 const FORBIDDEN_KEYS = /*#__PURE__*/ keySet('__proto__ constructor prototype');
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_RETRY_DELAY_MS = 30_000;
+export const PROBABILITY_SUM_TOLERANCE = 1e-4;
 const LOOPBACK_HOSTS = /*#__PURE__*/ keySet('localhost 127.0.0.1 [::1]');
+const TRUSTED_TRANSPORT_ERRORS = /*#__PURE__*/ new WeakSet<AvaAgentError>();
+
+function transportError(code: AgentErrorCode, message: string): AvaAgentError {
+  const err = new AvaAgentError(code, message);
+  TRUSTED_TRANSPORT_ERRORS.add(err);
+  return err;
+}
 
 /** Regex-free parser for image URLs already validated by validateAndCloneInputPart. */
 export function parseValidatedDataImageUrl(url: string): { mimeType: string; data: string } | null {
@@ -234,8 +265,13 @@ function isValidBase64Payload(data: string): boolean {
   return data.length >= 4 && (data.length & 3) === 0 && BASE64_PAYLOAD.test(data);
 }
 
+function isValidDataImageUrl(url: string): boolean {
+  const match = DATA_IMAGE_URL_PREFIX.exec(url);
+  return match !== null && isValidBase64Payload(url.slice(match[0].length));
+}
+
 function isValidImageUrl(url: string): boolean {
-  return DATA_IMAGE_URL.test(url) || isValidHttpsUrl(url);
+  return isValidDataImageUrl(url) || isValidHttpsUrl(url);
 }
 
 function isRemoteImageUrl(url: string): boolean {
@@ -251,44 +287,31 @@ export function cloneJsonValue(value: unknown, seen: Set<object>, clone = true):
   if (Array.isArray(value)) {
     if (seen.has(value)) configError('JSON input contains circular reference');
     seen.add(value);
-    if (!clone) {
-      for (let i = 0; i < value.length; i++) {
-        if (value[i] !== undefined) cloneJsonValue(value[i], seen, false);
-      }
-      seen.delete(value);
-      return value;
-    }
-    const out: unknown[] = new Array(value.length);
+    const out: unknown[] | undefined = clone ? new Array(value.length) : undefined;
     for (let i = 0; i < value.length; i++) {
       const item = value[i];
-      out[i] = item === undefined ? null : cloneJsonValue(item, seen, true);
+      const normalized = item === undefined ? null : cloneJsonValue(item, seen, clone);
+      if (out) out[i] = normalized;
     }
     seen.delete(value);
-    return out;
+    return out ?? value;
   }
   if (isPlainObject(value)) {
     if (seen.has(value)) configError('JSON input contains circular reference');
     seen.add(value);
-    if (!clone) {
-      for (const k in value) {
-        if (!Object.hasOwn(value, k)) continue;
-        const v = value[k];
-        if (v !== undefined) cloneJsonValue(v, seen, false);
-      }
-      seen.delete(value);
-      return value;
-    }
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> | undefined = clone ? {} : undefined;
     for (const k in value) {
       if (!Object.hasOwn(value, k)) continue;
       const v = value[k];
       if (v === undefined) continue;
-      const cloned = cloneJsonValue(v, seen, true);
-      if (k === '__proto__') defineOwn(out, k, cloned);
-      else out[k] = cloned;
+      const normalized = cloneJsonValue(v, seen, clone);
+      if (out) {
+        if (k === '__proto__') defineOwn(out, k, normalized);
+        else out[k] = normalized;
+      }
     }
     seen.delete(value);
-    return out;
+    return out ?? value;
   }
   configError('JSON input must contain only JSON-serializable plain values');
 }
@@ -371,6 +394,7 @@ export function meanBy<T>(
     min = Math.min(min, v);
     max = Math.max(max, v);
   }
+  if (min > max) return 0;
   if (min === max) return min === 0 ? 0 : min;
 
   // Keep close scores relative to their nearest bound. For signed scales use
@@ -392,7 +416,8 @@ export function meanBy<T>(
     sum = next;
   }
   const raw = origin + ((sum + correction) / divisor) * scale;
-  const bounded = Math.min(max, Math.max(min, round12(raw)));
+  const candidate = (max - min) >= 1e-6 ? round12(raw) : raw;
+  const bounded = Math.min(max, Math.max(min, candidate));
   return bounded === 0 ? 0 : bounded;
 }
 
@@ -462,11 +487,15 @@ export function findCapabilityViolation(
 }
 
 export function skipReasonForProvider(
-  provider: { readonly id: string; readonly capabilities?: DecisionProviderCapabilities },
+  provider: { readonly id: string; readonly capabilities?: DecisionProviderCapabilities; readonly evaluate?: DecisionProvider['evaluate'] },
   parts: readonly DecisionInputPart[],
   systemInstructions?: DecisionInputTextPart,
   questionCount?: number,
 ): DecisionSkippedReason | undefined {
+  const registered = TRUSTED_PROVIDERS.get(provider as DecisionProvider);
+  if (registered && registered.skipHook && registered.evaluate === provider.evaluate) {
+    return registered.skipHook(parts, systemInstructions, questionCount);
+  }
   const caps = provider.capabilities;
   if (!caps) return undefined;
   if (findCapabilityViolation(provider.id, parts, caps, systemInstructions) !== undefined) {
@@ -487,17 +516,6 @@ function checkPartsAgainstSupport(
 ): void {
   const violation = findCapabilityViolation(provider, parts, support, systemInstructions);
   if (violation !== undefined) configError(violation);
-}
-
-export function validatePartsForSupport(
-  provider: string,
-  input: DecisionInput,
-  support: DecisionModalitySupport,
-  systemInstructions?: DecisionInputTextPart,
-): readonly DecisionInputPart[] {
-  const parts = validateAndCloneParts(input);
-  checkPartsAgainstSupport(provider, parts, support, systemInstructions);
-  return parts;
 }
 
 export function scoreLevelValue(question: ScoreQuestion, index: number): number {
@@ -589,7 +607,7 @@ export function validateDecisionQuestions(
   return questions;
 }
 
-function validateAndCloneParts(input: DecisionInput, clone = true): readonly DecisionInputPart[] {
+export function validateAndCloneParts(input: DecisionInput, clone = true): readonly DecisionInputPart[] {
   const rawParts = normalizeDecisionInput(input);
   if (rawParts.length === 0) configError('Decision input cannot be empty');
   const parts: DecisionInputPart[] = new Array(rawParts.length);
@@ -613,7 +631,7 @@ function validateDecisionBatchRequestWithClone(
   const support = typeof limitOrOptions === 'number' ? undefined : limitOrOptions.support;
   const provider = typeof limitOrOptions === 'number' ? 'Decision' : (limitOrOptions.provider ?? 'Decision');
 
-  const cached = request && typeof request === 'object' ? VALIDATED_BATCHES.get(request) : undefined;
+  const cached = getValidatedBatchEntry(request);
   if (cached !== undefined) {
     if (cached.questions.length > maxQuestions) configError(`Decision batch requires 1..${maxQuestions} questions`);
     if (support) checkPartsAgainstSupport(provider, cached.parts, support, cached.systemInstructions);
@@ -717,6 +735,7 @@ export function prepareBatchForProvider(
   systemInstructions?: DecisionInputTextPart,
   sharedInput = false,
   partsAlreadyIsolated = false,
+  fullQuestionNames?: ReadonlySet<string>,
 ): DecisionBatchRequest {
   if (isTrustedInternalProvider(provider)) {
     const req: DecisionBatchRequest = {
@@ -724,12 +743,14 @@ export function prepareBatchForProvider(
       questions,
       ...(systemInstructions !== undefined ? { systemInstructions } : {}),
     };
-    VALIDATED_BATCHES.set(req, {
+    BATCH_METADATA.set(req, {
+      kind: 'request',
+      shared: sharedInput,
       parts,
       questions,
       ...(systemInstructions !== undefined ? { systemInstructions } : {}),
+      ...(fullQuestionNames !== undefined ? { fullQuestionNames } : {}),
     });
-    if (sharedInput) SHARED_VALIDATED_BATCHES.add(req);
     return req;
   }
   return cloneDecisionBatchForProvider(parts, questions, systemInstructions, !sharedInput && partsAlreadyIsolated);
@@ -750,7 +771,9 @@ export function assertSupportedModalities(
   support: DecisionModalitySupport & { image: boolean; media: boolean },
   systemInstructions?: DecisionInputTextPart,
 ): readonly DecisionInputPart[] {
-  return validatePartsForSupport(provider, input, support, systemInstructions);
+  const parts = validateAndCloneParts(input);
+  checkPartsAgainstSupport(provider, parts, support, systemInstructions);
+  return parts;
 }
 
 export function validateProbabilityMap(
@@ -763,17 +786,228 @@ export function validateProbabilityMap(
   if (!isPlainObject(raw)) throw new AvaAgentError(errorCode, message);
   const out: Record<string, number> | undefined = clone ? {} : undefined;
   let count = 0;
+  let sum = 0;
   for (const key in raw) {
     if (!Object.hasOwn(raw, key)) continue;
     const value = raw[key];
     if (!isSafeRecordKey(key) || (allowedKeys !== undefined && !allowedKeys.has(key)) || !isValidConfidence(value)) {
       throw new AvaAgentError(errorCode, message);
     }
+    sum += value;
     if (out) out[key] = value;
     count++;
   }
-  if (count === 0) throw new AvaAgentError(errorCode, message);
+  if (count === 0 || sum > 1 + PROBABILITY_SUM_TOLERANCE) throw new AvaAgentError(errorCode, message);
   return out ?? (raw as Readonly<Record<string, number>>);
+}
+
+export function isContradictoryChoice(
+  choice: string,
+  probabilities: Readonly<Record<string, number>>,
+  totalOptions?: number,
+): boolean {
+  if (!Object.hasOwn(probabilities, choice)) return true;
+  const chosenProb = probabilities[choice]!;
+  let maxProb = -1;
+  let sum = 0;
+  let reportedCount = 0;
+  for (const key in probabilities) {
+    if (!Object.hasOwn(probabilities, key)) continue;
+    const p = probabilities[key]!;
+    if (p > maxProb) maxProb = p;
+    sum += p;
+    reportedCount++;
+  }
+  if (sum <= 0 || chosenProb < maxProb - 1e-9) return true;
+  if (totalOptions !== undefined && reportedCount < totalOptions) {
+    const omitted = totalOptions - reportedCount;
+    const unassigned = Math.max(0, 1 - sum);
+    if (chosenProb < unassigned / omitted - 1e-9) return true;
+  }
+  return false;
+}
+
+export function validateChoiceProbabilities(
+  raw: unknown,
+  choice: string,
+  errorCode: AgentErrorCode,
+  message: string,
+  options: {
+    readonly allowedKeys?: ReadonlySet<string>;
+    readonly totalOptions?: number;
+    readonly format?: 'map' | 'array' | 'map-or-array';
+    readonly clone?: boolean;
+    readonly contradictoryMessage?: string;
+  } = {},
+): Readonly<Record<string, number>> {
+  const { allowedKeys, format = 'map', clone = true, contradictoryMessage = message } = options;
+  const totalOptions = options.totalOptions ?? allowedKeys?.size;
+  let probabilities: Readonly<Record<string, number>>;
+  if (Array.isArray(raw)) {
+    if (format === 'map' || raw.length === 0) throw new AvaAgentError(errorCode, message);
+    const map: Record<string, number> = {};
+    let sum = 0;
+    for (let i = 0; i < raw.length; i++) {
+      if (!Object.hasOwn(raw, i)) throw new AvaAgentError(errorCode, message);
+      const entry: unknown = raw[i];
+      if (!isPlainObject(entry) || !isSafeRecordKey(entry.value)
+        || (allowedKeys !== undefined && !allowedKeys.has(entry.value))
+        || Object.hasOwn(map, entry.value) || !isValidConfidence(entry.probability)) {
+        throw new AvaAgentError(errorCode, message);
+      }
+      sum += entry.probability;
+      map[entry.value] = entry.probability;
+    }
+    if (sum > 1 + PROBABILITY_SUM_TOLERANCE) throw new AvaAgentError(errorCode, message);
+    probabilities = map;
+  } else {
+    if (format === 'array') throw new AvaAgentError(errorCode, message);
+    probabilities = validateProbabilityMap(raw, errorCode, message, allowedKeys, clone);
+  }
+  if (isContradictoryChoice(choice, probabilities, totalOptions)) {
+    throw new AvaAgentError(errorCode, contradictoryMessage);
+  }
+  return probabilities;
+}
+
+export function validateChoiceAndProbabilities(
+  choice: unknown,
+  rawProbabilities: unknown,
+  allowedKeys: ReadonlySet<string>,
+  options: {
+    readonly format?: 'map' | 'array' | 'map-or-array';
+    readonly invalidChoiceMessage: string;
+    readonly invalidProbabilitiesMessage: string;
+    readonly contradictoryMessage?: string;
+  },
+): { readonly choice: string; readonly probabilities?: Readonly<Record<string, number>> } {
+  if (typeof choice !== 'string' || !allowedKeys.has(choice)) {
+    invalidResponse(options.invalidChoiceMessage);
+  }
+  const probabilities = rawProbabilities !== undefined
+    ? validateChoiceProbabilities(
+        rawProbabilities,
+        choice,
+        'invalid_response',
+        options.invalidProbabilitiesMessage,
+        {
+          allowedKeys,
+          format: options.format ?? 'map',
+          contradictoryMessage: options.contradictoryMessage ?? options.invalidProbabilitiesMessage,
+        },
+      )
+    : undefined;
+  return { choice, ...(probabilities !== undefined ? { probabilities } : {}) };
+}
+
+export function isContradictoryScore(
+  score: number,
+  levelIndex: number,
+  label: string,
+  probabilities: readonly ScoreLevelProbability[] | undefined,
+  question?: ScoreQuestion,
+): boolean {
+  if (question) {
+    const maxIdx = question.levels.length - 1;
+    const tol = scoreTolerance(question);
+    const vCur = scoreLevelValue(question, levelIndex);
+    const lowMid = levelIndex > 0 ? scoreLevelValue(question, levelIndex - 1) * 0.5 + vCur * 0.5 : -Infinity;
+    const highMid = levelIndex < maxIdx ? vCur * 0.5 + scoreLevelValue(question, levelIndex + 1) * 0.5 : Infinity;
+    const inVoronoi = score >= lowMid - tol && score <= highMid + tol;
+    if (probabilities === undefined) return !inVoronoi;
+
+    const labelToIndex = new Map<string, number>();
+    for (let i = 0; i < question.levels.length; i++) labelToIndex.set(question.levels[i]!.label, i);
+    let chosenProb: number | undefined;
+    let maxProb = -1;
+    let weightSum = 0;
+    let sumIdxProb = 0;
+    for (const entry of probabilities) {
+      const idx = labelToIndex.get(entry.label);
+      if (idx === undefined) return true;
+      if (entry.label === label) chosenProb = entry.probability;
+      if (entry.probability > maxProb) maxProb = entry.probability;
+      weightSum += entry.probability;
+      sumIdxProb += idx * entry.probability;
+    }
+    if (chosenProb === undefined || weightSum <= 0) return true;
+    const isMode = chosenProb >= maxProb - 1e-9;
+    if (probabilities.length === question.levels.length || Math.abs(weightSum - 1) <= 1e-6) {
+      const weightedIdx = sumIdxProb / weightSum;
+      const matchesExpectedIdx = Math.abs(weightedIdx - levelIndex) <= 0.5 + 1e-6;
+      if (!matchesExpectedIdx && !isMode) return true;
+      if (!inVoronoi) {
+        const weightedScore = meanBy(probabilities, e => e.value, e => e.probability / weightSum);
+        const scoreTol = Math.max(tol, Math.abs(weightedScore) * 1e-9);
+        if (!matchesExpectedIdx || Math.abs(score - weightedScore) > scoreTol) return true;
+      }
+      return false;
+    }
+    if (!inVoronoi) return true;
+    const unassigned = Math.max(0, 1 - weightSum);
+    const denom = weightSum + unassigned;
+    const minWeightedIdx = sumIdxProb / denom;
+    const maxWeightedIdx = (sumIdxProb + maxIdx * unassigned) / denom;
+    const matchesPossibleExpectedIdx = levelIndex >= minWeightedIdx - 0.5 - 1e-6 && levelIndex <= maxWeightedIdx + 0.5 + 1e-6;
+    return !matchesPossibleExpectedIdx && !isMode;
+  }
+
+  if (probabilities === undefined) return false;
+  const sorted = [...probabilities].sort((a, b) => a.value - b.value);
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i]!.value <= sorted[i - 1]!.value) return true;
+  }
+  const maxPossibleLevelIndex = 254;
+  const labelPos = sorted.findIndex(e => e.label === label);
+  if (labelPos < 0 || levelIndex < labelPos || levelIndex + (sorted.length - 1 - labelPos) > maxPossibleLevelIndex) {
+    return true;
+  }
+  const minVal = sorted[0]!.value;
+  const maxVal = sorted[sorted.length - 1]!.value;
+  const tol = 1e-6;
+  if (levelIndex === 0 && score < minVal - tol) return true;
+  if (levelIndex === maxPossibleLevelIndex && score > maxVal + tol) return true;
+
+  const vCur = sorted[labelPos]!.value;
+  const lowMid = labelPos > 0 ? sorted[labelPos - 1]!.value * 0.5 + vCur * 0.5 : -Infinity;
+  const highMid = labelPos < sorted.length - 1 ? vCur * 0.5 + sorted[labelPos + 1]!.value * 0.5 : Infinity;
+  const inVoronoi = score >= lowMid - tol && score <= highMid + tol;
+
+  let maxProb = -1;
+  let weightSum = 0;
+  let minSumIdxProb = 0;
+  let maxSumIdxProb = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    const p = sorted[i]!.probability;
+    if (p > maxProb) maxProb = p;
+    weightSum += p;
+    const minIdx = i < labelPos ? i : levelIndex + (i - labelPos);
+    const maxIdx = i <= labelPos
+      ? levelIndex - (labelPos - i)
+      : maxPossibleLevelIndex - (sorted.length - 1 - i);
+    minSumIdxProb += minIdx * p;
+    maxSumIdxProb += maxIdx * p;
+  }
+  if (weightSum <= 0) return true;
+  const unassigned = Math.max(0, 1 - weightSum);
+  const isMode = sorted[labelPos]!.probability >= maxProb - 1e-9;
+  const denom = weightSum + unassigned;
+  const minWeightedIdx = minSumIdxProb / denom;
+  const maxWeightedIdx = (maxSumIdxProb + maxPossibleLevelIndex * unassigned) / denom;
+  const matchesPossibleExpectedIdx = levelIndex >= minWeightedIdx - 0.5 - 1e-6
+    && levelIndex <= maxWeightedIdx + 0.5 + 1e-6;
+  if (!matchesPossibleExpectedIdx && !isMode) return true;
+  if (!inVoronoi) {
+    if (sorted.length < 2) return true;
+    const minFullWeightedIdx = minSumIdxProb / weightSum;
+    const maxFullWeightedIdx = maxSumIdxProb / weightSum;
+    const matchesFullExpectedIdx = levelIndex >= minFullWeightedIdx - 0.5 - 1e-6
+      && levelIndex <= maxFullWeightedIdx + 0.5 + 1e-6;
+    const weightedScore = meanBy(sorted, e => e.value, e => e.probability / weightSum);
+    const scoreTol = Math.max(tol, Math.abs(weightedScore) * 1e-9);
+    if (!matchesFullExpectedIdx || Math.abs(score - weightedScore) > scoreTol) return true;
+  }
+  return false;
 }
 
 export function validateScoreProbabilities(
@@ -785,7 +1019,9 @@ export function validateScoreProbabilities(
   if (!Array.isArray(raw) || raw.length === 0) throw new AvaAgentError(errorCode, message);
   const { question, strictKeys = false, clone = true } = options;
   let levelByLabel: Map<string, number> | undefined;
+  let valueTol = 1e-6;
   if (question) {
+    valueTol = scoreTolerance(question);
     levelByLabel = new Map<string, number>();
     for (let i = 0; i < question.levels.length; i++) {
       levelByLabel.set(question.levels[i]!.label, scoreLevelValue(question, i));
@@ -793,6 +1029,7 @@ export function validateScoreProbabilities(
   }
   const seenLabels = new Set<string>();
   const out: ScoreLevelProbability[] | undefined = clone ? [] : undefined;
+  let sum = 0;
   for (let i = 0; i < raw.length; i++) {
     if (!Object.hasOwn(raw, i)) throw new AvaAgentError(errorCode, message);
     const entry = raw[i];
@@ -806,52 +1043,64 @@ export function validateScoreProbabilities(
     }
     if (levelByLabel !== undefined) {
       const expectedValue = levelByLabel.get(entry.label);
-      if (expectedValue === undefined || Math.abs(entry.value - expectedValue) > 1e-6) {
+      if (expectedValue === undefined || Math.abs(entry.value - expectedValue) > valueTol) {
         throw new AvaAgentError(errorCode, message);
       }
     }
     seenLabels.add(entry.label);
+    sum += entry.probability;
     if (out) out.push({ label: entry.label, value: entry.value, probability: entry.probability });
   }
+  if (sum > 1 + PROBABILITY_SUM_TOLERANCE) throw new AvaAgentError(errorCode, message);
   return out ?? (raw as ScoreLevelProbability[]);
 }
 
-export function computeTopMargin(probabilities: Readonly<Record<string, number>> | readonly number[] | undefined): number | undefined {
+export function computeTopMargin(
+  probabilities: Readonly<Record<string, number>> | readonly number[] | undefined,
+  totalCount?: number,
+): number | undefined {
   if (!probabilities) return undefined;
-  let count = 0;
+  if (Array.isArray(probabilities)) return computeTopMarginBy(probabilities, v => v, totalCount);
+  const record = probabilities as Readonly<Record<string, number>>;
+  return computeTopMarginBy(Object.keys(record), k => record[k], totalCount);
+}
+
+export function computeTopMarginBy<T>(
+  items: readonly T[] | undefined,
+  getProbability: (item: T) => unknown,
+  totalCount?: number,
+): number | undefined {
+  if (!items || items.length < 2) return undefined;
   let first = -1;
   let second = -1;
-  const push = (v: unknown): boolean => {
-    if (!isValidConfidence(v)) return false;
-    count++;
+  let sum = 0;
+  for (let i = 0; i < items.length; i++) {
+    const v = getProbability(items[i]!);
+    if (!isValidConfidence(v)) return undefined;
+    sum += v;
     if (v >= first) {
       second = first;
       first = v;
     } else if (v > second) {
       second = v;
     }
-    return true;
-  };
-  if (Array.isArray(probabilities)) {
-    if (probabilities.length < 2) return undefined;
-    for (let i = 0; i < probabilities.length; i++) {
-      if (!push(probabilities[i])) return undefined;
-    }
-  } else {
-    const record = probabilities as Readonly<Record<string, number>>;
-    for (const k in record) {
-      if (!Object.hasOwn(record, k)) continue;
-      if (!push(record[k])) return undefined;
-    }
   }
-  if (count < 2 || first < 0 || second < 0) return undefined;
-  return round12(Math.max(0, first - second));
+  const effectiveSecond = totalCount !== undefined && items.length < totalCount
+    ? Math.max(second, Math.max(0, 1 - sum))
+    : second;
+  return round12(Math.max(0, first - effectiveSecond));
 }
 
 function scoreRange(question: ScoreQuestion): { min: number; max: number } {
   const min = scoreLevelValue(question, 0);
   const max = scoreLevelValue(question, question.levels.length - 1);
   return { min, max };
+}
+
+function scoreTolerance(question: ScoreQuestion): number {
+  const { min, max } = scoreRange(question);
+  const span = max - min;
+  return Number.isFinite(span) ? Math.min(1e-6, span * 1e-6) : 1e-6;
 }
 
 /**
@@ -895,9 +1144,12 @@ export function mapZeroBasedScoreAnswer(
       weightSum += entry.probability;
       probabilities.push({ label: question.levels[entry.index]!.label, value, probability: entry.probability });
     }
+    if (weightSum > 1 + PROBABILITY_SUM_TOLERANCE) {
+      invalidResponse(`${provider} provider returned invalid score probabilities`);
+    }
     if (isDefaultScale) {
       mappedScore = round12(clamped);
-    } else if (seen.size === question.levels.length && weightSum > 0) {
+    } else if (weightSum > 0 && (seen.size === question.levels.length || Math.abs(weightSum - 1) <= 1e-6)) {
       mappedScore = meanBy(probabilities, entry => entry.value, entry => entry.probability / weightSum);
     } else {
       mappedScore = interpolateZeroBasedScore(question, clamped);
@@ -907,13 +1159,17 @@ export function mapZeroBasedScoreAnswer(
   }
 
   const levelIndex = Math.min(maxIdx, Math.max(0, Math.round(clamped)));
+  const label = question.levels[levelIndex]!.label;
+  if (probabilities !== undefined && isContradictoryScore(mappedScore, levelIndex, label, probabilities, question)) {
+    invalidResponse(`${provider} provider returned contradictory score and probabilities`);
+  }
 
   return {
     kind: 'score',
     name: question.name,
     score: mappedScore,
     levelIndex,
-    label: question.levels[levelIndex]!.label,
+    label,
     ...(confidence !== undefined ? { confidence } : {}),
     ...(probabilities !== undefined ? { probabilities } : {}),
     ...meta,
@@ -933,22 +1189,26 @@ function interpolateZeroBasedScore(question: ScoreQuestion, clamped: number): nu
   const hiBound = Math.max(vLo, vHi);
   const span = vHi - vLo;
   const raw = Number.isFinite(span) ? vLo + span * t : vLo * (1 - t) + vHi * t;
-  const bounded = Math.min(hiBound, Math.max(loBound, round12(raw)));
+  const candidate = (hiBound - loBound) >= 1e-6 ? round12(raw) : raw;
+  const bounded = Math.min(hiBound, Math.max(loBound, candidate));
   return bounded === 0 ? 0 : bounded;
 }
 
 export function extractResponseMeta(
   provider: string,
   response: Record<string, unknown>,
+  strict = false,
 ): { responseId?: string; servedModel?: string } {
   const metaErr: () => never = () => invalidResponse(`${provider} provider returned invalid response metadata`);
   const pickId = (val: unknown): string | undefined => {
-    if (val === undefined || val === null) return undefined;
+    if (val === undefined) return undefined;
+    if (!strict && val === null) return undefined;
     if (typeof val !== 'string') metaErr();
-    return val.length > 0 ? val : undefined;
+    if (val.length === 0) return strict ? metaErr() : undefined;
+    return val;
   };
-  const responseId = pickId(response.id) ?? pickId(response.responseId);
-  const rawModel = response.model !== undefined ? response.model : response.modelVersion;
+  const responseId = strict ? pickId(response.id) : (pickId(response.id) ?? pickId(response.responseId));
+  const rawModel = strict ? response.model : (response.model !== undefined ? response.model : response.modelVersion);
   if (rawModel !== undefined && (typeof rawModel !== 'string' || rawModel.length === 0)) metaErr();
   return {
     ...(responseId !== undefined ? { responseId } : {}),
@@ -981,7 +1241,7 @@ export function extractDecisionUsage(raw: unknown): DecisionUsage | undefined {
     ? pickNonNeg(inputDetails, 'cached_tokens')
     : promptDetails && typeof promptDetails.cached_tokens === 'number'
       ? pickNonNeg(promptDetails, 'cached_tokens')
-      : pickNonNeg(raw, 'cachedContentTokenCount', 'cache_read_input_tokens');
+      : pickNonNeg(raw, 'total_cached_tokens', 'totalCachedTokens', 'cachedContentTokenCount', 'cache_read_input_tokens');
   set('cachedTokens', cached);
 
   const cacheWrite = inputDetails && typeof inputDetails.cache_write_tokens === 'number'
@@ -1169,6 +1429,7 @@ export async function invokeUntrusted<T>(
   signal: AbortSignal | undefined,
   timeoutMs: number | undefined,
   call: (effectiveSignal?: AbortSignal) => PromiseLike<T> | Promise<T>,
+  preserveTrustedTransportError = false,
 ): Promise<T> {
   const safeMsg = `${provider} provider failed`;
   return runWithTimeout(signal, timeoutMs, async (effectiveSignal) => {
@@ -1178,6 +1439,10 @@ export async function invokeUntrusted<T>(
       if (effectiveSignal?.aborted) throw new Error('aborted');
       return result;
     } catch (error) {
+      if (preserveTrustedTransportError && !effectiveSignal?.aborted
+        && error instanceof AvaAgentError && TRUSTED_TRANSPORT_ERRORS.has(error)) {
+        throw error;
+      }
       throw providerFailure(error, effectiveSignal, safeMsg);
     }
   }, safeMsg);
@@ -1197,9 +1462,17 @@ function validateHttpBaseUrl(
   allowInsecureHttp = false,
 ): string {
   if (!isNonEmptyString(baseUrl)) configError(`${provider} provider requires a valid baseUrl`);
+  const trimmed = baseUrl.trim();
+  if (/[\x00-\x1f\x7f]/.test(baseUrl) || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    configError(`${provider} baseUrl must not contain whitespace or control characters`);
+  }
   let parsed: URL;
-  try { parsed = new URL(baseUrl); } catch { configError(`${provider} provider received invalid baseUrl`); }
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+  try { parsed = new URL(trimmed); } catch { configError(`${provider} provider received invalid baseUrl`); }
+  const schemeEnd = trimmed.indexOf('://');
+  const afterScheme = schemeEnd >= 0 ? trimmed.slice(schemeEnd + 3) : '';
+  const firstSlash = afterScheme.indexOf('/');
+  const authority = firstSlash >= 0 ? afterScheme.slice(0, firstSlash) : afterScheme;
+  if (parsed.username || parsed.password || authority.includes('@') || trimmed.includes('?') || trimmed.includes('#')) {
     configError(`${provider} baseUrl must not include credentials, query, or fragment`);
   }
   const isHttps = parsed.protocol === 'https:';
@@ -1208,7 +1481,7 @@ function validateHttpBaseUrl(
   if (!isHttps && !(isHttp && (isLoopback || allowInsecureHttp))) {
     configError(`${provider} baseUrl requires https:// (or loopback http://; pass allowInsecureHttp: true for private LAN/Docker http://)`);
   }
-  return baseUrl.replace(/\/+$/, '');
+  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
 }
 
 function validateCustomHeaders(
@@ -1243,7 +1516,7 @@ function assertValidTraceList(
   errorCode: AgentErrorCode,
   depth: number,
   clone = true,
-): readonly Record<string, unknown>[] {
+): { readonly items: readonly Record<string, unknown>[]; readonly height: number } {
   const isTier = kind === 'tiers';
   const allowedKeys = isTier ? TIER_TRACE_KEYS : MEMBER_TRACE_KEYS;
   const label = isTier ? 'tier' : 'member';
@@ -1251,6 +1524,7 @@ function assertValidTraceList(
     throw new AvaAgentError(errorCode, `Invalid ${kind} list in receipt`);
   }
   const cloned: Record<string, unknown>[] | undefined = clone ? [] : undefined;
+  let maxChildHeight = 0;
   for (const item of rawList) {
     if (!isPlainObject(item) || !hasOnlyKeys(item, allowedKeys)
       || typeof item.provider !== 'string' || !item.provider.trim()
@@ -1292,20 +1566,22 @@ function assertValidTraceList(
     }
     const nestedTiers = item.tiers !== undefined ? assertValidTraceList('tiers', item.tiers, errorCode, depth + 1, clone) : undefined;
     const nestedMembers = item.members !== undefined ? assertValidTraceList('members', item.members, errorCode, depth + 1, clone) : undefined;
+    if (nestedTiers && nestedTiers.height > maxChildHeight) maxChildHeight = nestedTiers.height;
+    if (nestedMembers && nestedMembers.height > maxChildHeight) maxChildHeight = nestedMembers.height;
     if (cloned) {
       const entry: Record<string, unknown> = {};
       for (const k of Object.keys(item)) {
         if (item[k] === undefined) continue;
         if (k === 'questions') defineOwn(entry, k, [...item.questions]);
         else if (k === 'escalatedQuestions') defineOwn(entry, k, [...(item.escalatedQuestions as string[])]);
-        else if (k === 'tiers') defineOwn(entry, k, nestedTiers);
-        else if (k === 'members') defineOwn(entry, k, nestedMembers);
+        else if (k === 'tiers') defineOwn(entry, k, nestedTiers!.items);
+        else if (k === 'members') defineOwn(entry, k, nestedMembers!.items);
         else defineOwn(entry, k, item[k]);
       }
       cloned.push(entry);
     }
   }
-  return cloned ?? (rawList as readonly Record<string, unknown>[]);
+  return { items: cloned ?? (rawList as readonly Record<string, unknown>[]), height: 1 + maxChildHeight };
 }
 
 /** Validate (and optionally clone) nested tier traces while preserving own-key insertion order (for v1 digest stability). */
@@ -1315,7 +1591,7 @@ export function assertValidTierTraces(
   depth = 0,
   clone = true,
 ): readonly DecisionTierTrace[] {
-  return assertValidTraceList('tiers', rawTiers, errorCode, depth, clone) as unknown as readonly DecisionTierTrace[];
+  return assertValidTraceList('tiers', rawTiers, errorCode, depth, clone).items as unknown as readonly DecisionTierTrace[];
 }
 
 /** Validate (and optionally clone) nested committee member traces while preserving own-key insertion order (for v1 digest stability). */
@@ -1325,7 +1601,7 @@ export function assertValidMemberTraces(
   depth = 0,
   clone = true,
 ): readonly DecisionMemberTrace[] {
-  return assertValidTraceList('members', rawMembers, errorCode, depth, clone) as unknown as readonly DecisionMemberTrace[];
+  return assertValidTraceList('members', rawMembers, errorCode, depth, clone).items as unknown as readonly DecisionMemberTrace[];
 }
 
 /** Count degraded tiers (recovered errors) and failed committee members recursively across nested traces. */
@@ -1357,13 +1633,17 @@ function parseRetryAfterMs(headerValue: string | null | undefined): number | und
   const trimmed = headerValue.trim();
   if (RETRY_AFTER_SECONDS_RE.test(trimmed)) {
     const secs = Number(trimmed);
-    if (Number.isFinite(secs) && secs >= 0) return Math.min(MAX_RETRY_DELAY_MS, Math.ceil(secs * 1000));
+    if (!Number.isFinite(secs)) return Infinity;
+    if (secs >= 0) {
+      const ms = Math.ceil(secs * 1000);
+      return Number.isFinite(ms) ? ms : Infinity;
+    }
   }
   // Require letters for an HTTP-date. V8 also parses numeric strings such as '-1' as dates.
   if (ALPHA_RE.test(trimmed)) {
     const parsedDate = Date.parse(trimmed);
     if (Number.isFinite(parsedDate)) {
-      return Math.min(MAX_RETRY_DELAY_MS, Math.max(0, parsedDate - Date.now()));
+      return Math.max(0, parsedDate - Date.now());
     }
   }
   return undefined;
@@ -1400,7 +1680,12 @@ function cancelDiscardedBody(body: Pick<ReadableStream, 'cancel'> | null): void 
 }
 
 async function readBoundedText(response: Response, provider: string, signal?: AbortSignal): Promise<string> {
-  const oversized = (): never => invalidResponse(`${provider} provider response exceeded maximum size`);
+  const safeMsg = `${provider} provider failed`;
+  const oversized = (): never => { throw transportError('invalid_response', `${provider} provider response exceeded maximum size`); };
+  if (signal?.aborted) {
+    cancelDiscardedBody(response.body);
+    throw providerFailure(undefined, signal, safeMsg);
+  }
   const cl = response.headers?.get?.('content-length')?.trim();
   if (cl && DIGITS_RE.test(cl) && Number(cl) > MAX_PROVIDER_RESPONSE_BYTES) {
     cancelDiscardedBody(response.body);
@@ -1411,29 +1696,82 @@ async function readBoundedText(response: Response, provider: string, signal?: Ab
     const decoder = new TextDecoder();
     let out = '';
     let totalBytes = 0;
-    const onAbort = () => cancelDiscardedBody(reader);
+    let onAbort: (() => void) | undefined;
+    let rejectPending: ((err: unknown) => void) | undefined;
     try {
-      if (signal?.aborted) onAbort();
-      else signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal) {
+        onAbort = () => {
+          cancelDiscardedBody(reader);
+          const rej = rejectPending;
+          rejectPending = undefined;
+          rej?.(providerFailure(undefined, signal, safeMsg));
+        };
+        if (signal.aborted) {
+          cancelDiscardedBody(reader);
+          throw providerFailure(undefined, signal, safeMsg);
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       for (;;) {
-        const { done, value } = await reader.read();
+        const readPromise = reader.read();
+        const { done, value } = signal
+          ? await new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+              if (signal.aborted) {
+                readPromise.catch(() => {});
+                cancelDiscardedBody(reader);
+                reject(providerFailure(undefined, signal, safeMsg));
+                return;
+              }
+              rejectPending = reject;
+              readPromise.then(
+                res => { rejectPending = undefined; resolve(res); },
+                err => { rejectPending = undefined; reject(err); },
+              );
+            })
+          : await readPromise;
+        if (signal?.aborted) {
+          cancelDiscardedBody(reader);
+          throw providerFailure(undefined, signal, safeMsg);
+        }
         if (done) return out + decoder.decode();
         if (value !== undefined) {
-          totalBytes += value.byteLength;
+          const rawChunk: unknown = value;
+          const chunk = rawChunk instanceof Uint8Array
+            ? rawChunk
+            : ArrayBuffer.isView(rawChunk)
+              ? new Uint8Array(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength)
+              : rawChunk instanceof ArrayBuffer
+                ? new Uint8Array(rawChunk)
+                : null;
+          if (chunk === null) {
+            cancelDiscardedBody(reader);
+            throw transportError('invalid_response', `${provider} provider returned invalid response stream`);
+          }
+          totalBytes += chunk.byteLength;
           if (totalBytes > MAX_PROVIDER_RESPONSE_BYTES) {
             cancelDiscardedBody(reader);
             oversized();
           }
-          out += decoder.decode(value, { stream: true });
+          out += decoder.decode(chunk, { stream: true });
         }
       }
     } finally {
-      signal?.removeEventListener('abort', onAbort);
+      rejectPending = undefined;
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       try { reader.releaseLock(); } catch { /* ignore */ }
     }
   }
-  const text = await response.text();
-  if (text.length * 3 > MAX_PROVIDER_RESPONSE_BYTES && UTF8.encode(text).byteLength > MAX_PROVIDER_RESPONSE_BYTES) {
+  const text = await raceWithAbort(
+    signal,
+    () => Promise.resolve().then(() => response.text()),
+    sig => providerFailure(undefined, sig, safeMsg),
+  );
+  if (signal?.aborted) throw providerFailure(undefined, signal, safeMsg);
+  if (typeof text !== 'string') {
+    throw transportError('invalid_response', `${provider} provider returned non-text response body`);
+  }
+  if (text.length > MAX_PROVIDER_RESPONSE_BYTES
+    || (text.length * 3 > MAX_PROVIDER_RESPONSE_BYTES && UTF8.encode(text).byteLength > MAX_PROVIDER_RESPONSE_BYTES)) {
     oversized();
   }
   return text;
@@ -1453,8 +1791,14 @@ export function createJsonPostTransport(options: {
   timeoutMs?: number;
 }): (body: unknown, signal?: AbortSignal) => Promise<unknown> {
   const { provider } = options;
+  const safeMsg = `${provider} provider failed`;
   const normalizedBase = validateHttpBaseUrl(provider, options.baseUrl, options.allowInsecureHttp === true);
-  const endpoint = `${normalizedBase}${options.path.startsWith('/') ? options.path : `/${options.path}`}`;
+  if (typeof options.path !== 'string') configError(`${provider} provider requires a valid path`);
+  const trimmedPath = options.path.trim();
+  if (trimmedPath.length === 0 || /[?#\s\x00-\x1f\x7f]/.test(trimmedPath)) {
+    configError(`${provider} path must not be empty or include query, fragment, whitespace, or control characters`);
+  }
+  const endpoint = `${normalizedBase}${trimmedPath.startsWith('/') ? trimmedPath : `/${trimmedPath}`}`;
   const fetchFn = options.fetch ?? globalThis.fetch;
   if (typeof fetchFn !== 'function') configError(`${provider} provider requires a fetch implementation`);
   const maxRetries = options.maxRetries ?? 0;
@@ -1463,6 +1807,7 @@ export function createJsonPostTransport(options: {
   if (!isSafeIntInRange(retryBaseDelayMs, 1, MAX_RETRY_DELAY_MS)) {
     configError(`${provider} retryBaseDelayMs must be an integer between 1 and 30000`);
   }
+  const timeoutMs = validateTimeoutMs(options.timeoutMs);
 
   const protectedHeaders = new Set<string>(Object.keys(options.headers ?? {}).map(k => k.toLowerCase()));
   const validatedCustom = validateCustomHeaders(provider, options.customHeaders, protectedHeaders);
@@ -1473,74 +1818,94 @@ export function createJsonPostTransport(options: {
   };
 
   return async (body: unknown, signal?: AbortSignal): Promise<unknown> => {
-    if (signal?.aborted) throw providerFailure(undefined, signal, `${provider} provider failed`);
+    if (signal?.aborted) throw providerFailure(undefined, signal, safeMsg);
     const serialized = JSON.stringify(body);
-    const deadlineMs = options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
-    const waitRetry = async (attempt: number, overrideDelay?: number): Promise<void> => {
-      const delay = overrideDelay ?? Math.min(MAX_RETRY_DELAY_MS, retryBaseDelayMs * (2 ** attempt));
-      if (deadlineMs !== undefined && Date.now() + delay >= deadlineMs) {
-        throw new AvaAgentError('timeout', `${provider} provider timed out`);
-      }
-      await abortableSleep(delay, signal);
-    };
+    return runWithTimeout(signal, timeoutMs, async (effectiveSignal) => {
+      const deadlineMs = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+      const waitRetry = async (attempt: number, overrideDelay?: number): Promise<void> => {
+        const delay = overrideDelay ?? Math.min(MAX_RETRY_DELAY_MS, retryBaseDelayMs * (2 ** attempt));
+        if (deadlineMs !== undefined && Date.now() + delay >= deadlineMs) {
+          throw transportError('timeout', `${provider} provider timed out`);
+        }
+        await abortableSleep(delay, effectiveSignal);
+      };
 
-    for (let attempt = 0; ; attempt++) {
-      if (signal?.aborted) throw providerFailure(undefined, signal, `${provider} provider failed`);
-      let response: Response;
-      try {
-        response = await fetchFn(endpoint, {
-          method: 'POST',
-          headers: { ...baseHeaders },
-          body: serialized,
-          redirect: 'error',
-          ...(signal !== undefined ? { signal } : {}),
-        });
-      } catch (error) {
-        if (signal?.aborted || isAbortLikeError(error)) {
-          throw providerFailure(error, signal, `${provider} provider failed`);
+      const throwIfNonRetryable = (error: unknown): void => {
+        if (effectiveSignal?.aborted || isAbortLikeError(error)) {
+          throw providerFailure(error, effectiveSignal, safeMsg);
         }
-        if (attempt < maxRetries) { await waitRetry(attempt); continue; }
-        throw error;
-      }
+      };
 
-      if (signal?.aborted) {
-        cancelDiscardedBody(response.body);
-        throw providerFailure(undefined, signal, `${provider} provider failed`);
-      }
-      if (!response.ok) {
-        const isTimeoutStatus = response.status === 408 || response.status === 504;
-        const retryableStatus = response.status === 429 || response.status === 502
-          || response.status === 503 || response.status === 529 || isTimeoutStatus;
-        const shouldRetry = retryableStatus && attempt < maxRetries && !signal?.aborted;
-        const retryAfter = shouldRetry && response.headers?.get
-          ? parseRetryAfterMs(response.headers.get('retry-after'))
-          : undefined;
-        cancelDiscardedBody(response.body);
-        if (shouldRetry) {
-          await waitRetry(attempt, retryAfter);
-          continue;
+      for (let attempt = 0; ; attempt++) {
+        if (effectiveSignal?.aborted) throw providerFailure(undefined, effectiveSignal, safeMsg);
+        let response: Response;
+        try {
+          const fetchPromise = Promise.resolve().then(() => fetchFn(endpoint, {
+            method: 'POST',
+            headers: { ...baseHeaders },
+            body: serialized,
+            redirect: 'error',
+            ...(effectiveSignal !== undefined ? { signal: effectiveSignal } : {}),
+          }));
+          if (effectiveSignal) {
+            fetchPromise.then(
+              res => { if (effectiveSignal.aborted) cancelDiscardedBody(res?.body ?? null); },
+              () => {},
+            );
+          }
+          response = await fetchPromise;
+        } catch (error) {
+          throwIfNonRetryable(error);
+          if (attempt < maxRetries) { await waitRetry(attempt); continue; }
+          throw providerFailure(error, effectiveSignal, safeMsg);
         }
-        if (isTimeoutStatus) throw new AvaAgentError('timeout', `${provider} provider timed out`);
-        throw new AvaAgentError('transport_error', `${provider} provider HTTP request failed`);
-      }
-      let rawText: string;
-      try {
-        rawText = await readBoundedText(response, provider, signal);
-      } catch (error) {
-        if (error instanceof AvaAgentError && error.code === 'invalid_response') throw error;
-        if (signal?.aborted || isAbortLikeError(error)) {
-          throw providerFailure(error, signal, `${provider} provider failed`);
+
+        if (effectiveSignal?.aborted) {
+          try { cancelDiscardedBody(response && typeof response === 'object' ? response.body : null); } catch { /* ignore */ }
+          throw providerFailure(undefined, effectiveSignal, safeMsg);
         }
-        if (attempt < maxRetries) { await waitRetry(attempt); continue; }
-        throw new AvaAgentError('transport_error', `${provider} provider body read failed`);
+        if (!response || typeof response !== 'object') {
+          throw transportError('invalid_response', `${provider} provider returned invalid response`);
+        }
+        if (!response.ok) {
+          const isTimeoutStatus = response.status === 408 || response.status === 504;
+          const retryableStatus = response.status === 429 || response.status === 502
+            || response.status === 503 || response.status === 529 || isTimeoutStatus;
+          const shouldRetry = retryableStatus && attempt < maxRetries && !effectiveSignal?.aborted;
+          let retryAfter: number | undefined;
+          if (shouldRetry && response.headers?.get) {
+            try { retryAfter = parseRetryAfterMs(response.headers.get('retry-after')); } catch { retryAfter = undefined; }
+          }
+          try { cancelDiscardedBody(response.body); } catch { /* ignore */ }
+          if (shouldRetry) {
+            if (retryAfter !== undefined && deadlineMs !== undefined && Date.now() + retryAfter >= deadlineMs) {
+              throw transportError('timeout', `${provider} provider timed out`);
+            }
+            if (retryAfter === undefined || retryAfter <= MAX_RETRY_DELAY_MS) {
+              await waitRetry(attempt, retryAfter);
+              continue;
+            }
+          }
+          if (isTimeoutStatus) throw transportError('timeout', `${provider} provider timed out`);
+          throw transportError('transport_error', `${provider} provider HTTP request failed`);
+        }
+        let rawText: string;
+        try {
+          rawText = await readBoundedText(response, provider, effectiveSignal);
+        } catch (error) {
+          if (error instanceof AvaAgentError && TRUSTED_TRANSPORT_ERRORS.has(error)) throw error;
+          throwIfNonRetryable(error);
+          if (attempt < maxRetries) { await waitRetry(attempt); continue; }
+          throw transportError('transport_error', `${provider} provider body read failed`);
+        }
+        if (effectiveSignal?.aborted) throw providerFailure(undefined, effectiveSignal, safeMsg);
+        try {
+          return JSON.parse(rawText);
+        } catch {
+          throw transportError('invalid_response', `${provider} provider returned malformed JSON`);
+        }
       }
-      if (signal?.aborted) throw providerFailure(undefined, signal, `${provider} provider failed`);
-      try {
-        return JSON.parse(rawText);
-      } catch {
-        invalidResponse(`${provider} provider returned malformed JSON`);
-      }
-    }
+    }, safeMsg);
   };
 }
 
@@ -1588,27 +1953,20 @@ export function validateDecisionAnswer(
   }
   if (question.type === 'choice') {
     const choices = (question as MultiChoiceQuestion).choices;
-    if (answer.kind !== 'choice' || typeof answer.choice !== 'string'
+    if (answer.kind !== 'choice'
       || (answer.confidence !== undefined && !isValidConfidence(answer.confidence))) {
       invalidResponse(`${provider} provider returned invalid choice answer`);
     }
-    let probabilities: Readonly<Record<string, number>> | undefined;
-    if (answer.probabilities !== undefined) {
-      const allowed = new Set(choices.map(c => c.value));
-      if (!allowed.has(answer.choice)) invalidResponse(`${provider} provider returned invalid choice answer`);
-      probabilities = validateProbabilityMap(
-        answer.probabilities,
-        'invalid_response',
-        `${provider} provider returned invalid probability map`,
-        allowed,
-      );
-    } else if (!choices.some(c => c.value === answer.choice)) {
-      invalidResponse(`${provider} provider returned invalid choice answer`);
-    }
+    const allowed = new Set(choices.map(c => c.value));
+    const { choice, probabilities } = validateChoiceAndProbabilities(answer.choice, answer.probabilities, allowed, {
+      invalidChoiceMessage: `${provider} provider returned invalid choice answer`,
+      invalidProbabilitiesMessage: `${provider} provider returned invalid probability map`,
+      contradictoryMessage: `${provider} provider returned contradictory choice and probabilities`,
+    });
     return {
       kind: 'choice',
       name: question.name,
-      choice: answer.choice,
+      choice,
       ...(answer.confidence !== undefined ? { confidence: answer.confidence } : {}),
       ...(probabilities !== undefined ? { probabilities } : {}),
       ...meta,
@@ -1617,8 +1975,9 @@ export function validateDecisionAnswer(
   if (question.type === 'score') {
     const sq = question as ScoreQuestion;
     const { min, max } = scoreRange(sq);
+    const tol = scoreTolerance(sq);
     if (answer.kind !== 'score' || !isFiniteNumber(answer.score)
-      || answer.score < min - 1e-6 || answer.score > max + 1e-6
+      || answer.score < min - tol || answer.score > max + tol
       || !Number.isInteger(answer.levelIndex) || answer.levelIndex < 0 || answer.levelIndex >= sq.levels.length
       || answer.label !== sq.levels[answer.levelIndex]!.label
       || (answer.confidence !== undefined && !isValidConfidence(answer.confidence))) {
@@ -1632,10 +1991,15 @@ export function validateDecisionAnswer(
           { question: sq },
         )
       : undefined;
+    const clampedScore = Math.min(max, Math.max(min, answer.score));
+    const normalizedScore = clampedScore === 0 ? 0 : clampedScore;
+    if (isContradictoryScore(normalizedScore, answer.levelIndex, answer.label, probabilities, sq)) {
+      invalidResponse(`${provider} provider returned contradictory score answer`);
+    }
     return {
       kind: 'score',
       name: question.name,
-      score: Math.min(max, Math.max(min, answer.score)),
+      score: normalizedScore,
       levelIndex: answer.levelIndex,
       label: answer.label,
       ...(answer.confidence !== undefined ? { confidence: answer.confidence } : {}),
@@ -1644,21 +2008,6 @@ export function validateDecisionAnswer(
     };
   }
   invalidResponse(`${provider} provider returned unsupported answer kind`);
-}
-
-function measureTraceHeight(
-  tiers?: readonly DecisionTierTrace[],
-  members?: readonly DecisionMemberTrace[],
-): number {
-  let max = 0;
-  for (const list of [tiers, members]) {
-    if (!list) continue;
-    for (const item of list) {
-      const h = 1 + measureTraceHeight(item.tiers, item.members);
-      if (h > max) max = h;
-    }
-  }
-  return max;
 }
 
 interface ValidatedDecisionBatchOutput {
@@ -1685,7 +2034,7 @@ export function validateDecisionBatchResult(
 ): ValidatedDecisionBatchOutput {
   const embedDepth = options.embedDepth ?? 0;
   const providerId = provider.id;
-  const trustedHeight = consumeTrustedBatchResult(provider, rawResult);
+  const trustedHeight = getTrustedBatchResultHeight(provider, rawResult);
   let answers: Record<string, DecisionAnswer>;
   let meta: { responseId?: string; servedModel?: string };
   let usage: DecisionUsage | undefined;
@@ -1716,8 +2065,14 @@ export function validateDecisionBatchResult(
     rawRecord = rawResult;
     meta = assertValidOptionalMeta(rawResult, 'invalid_response', `${providerId} returned invalid batch metadata`);
     usage = normalizeDecisionUsage(providerId, rawResult.usage);
-    tiers = rawResult.tiers !== undefined ? assertValidTierTraces(rawResult.tiers, 'invalid_response', embedDepth) : undefined;
-    members = rawResult.members !== undefined ? assertValidMemberTraces(rawResult.members, 'invalid_response', embedDepth) : undefined;
+    const validatedTiers = rawResult.tiers !== undefined
+      ? assertValidTraceList('tiers', rawResult.tiers, 'invalid_response', embedDepth)
+      : undefined;
+    const validatedMembers = rawResult.members !== undefined
+      ? assertValidTraceList('members', rawResult.members, 'invalid_response', embedDepth)
+      : undefined;
+    tiers = validatedTiers?.items as unknown as readonly DecisionTierTrace[] | undefined;
+    members = validatedMembers?.items as unknown as readonly DecisionMemberTrace[] | undefined;
     answers = {};
     for (const q of questions) {
       if (!Object.hasOwn(rawResult.answers, q.name)) {
@@ -1725,7 +2080,7 @@ export function validateDecisionBatchResult(
       }
       answers[q.name] = validateDecisionAnswer(providerId, q, rawResult.answers[q.name] as DecisionAnswer);
     }
-    traceHeight = measureTraceHeight(tiers, members);
+    traceHeight = Math.max(validatedTiers?.height ?? 0, validatedMembers?.height ?? 0);
   }
   const resolvedProvider = isNonEmptyString(rawRecord.provider) ? rawRecord.provider : undefined;
   const model = isNonEmptyString(rawRecord.model) ? rawRecord.model : undefined;
@@ -1833,5 +2188,5 @@ export function asChoiceProvider(provider: DecisionProvider): ChoiceProvider {
 }
 
 export function buildPredicateDefaultConfidence(probability: number): number {
-  return Math.max(probability, 1 - probability);
+  return round12(Math.max(probability, 1 - probability));
 }

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -96,6 +98,66 @@ describe('examples/decisions-agent live Anvil flows', { concurrency: 2 }, () => 
     assert.equal(summary.delegated.l2MandateActiveBeforeKillSwitch, true);
     assert.equal(summary.delegated.l2MandateActiveAfterKillSwitch, false);
     assert.equal(summary.delegated.principalEpochAfterKillSwitch, '1');
+  });
+
+  test('examples/decisions-agent/local-runtime.ts closes its service, stops Anvil, and removes its temp dir on SIGTERM', { timeout: 30_000 }, async () => {
+    const script = `
+      import { deployLocalCore } from '@ava-protocol/local-service/testing';
+      import { withLocalAnvil, withLocalService } from './examples/decisions-agent/local-runtime.ts';
+      await withLocalAnvil('ava-decisions-agent-sigterm-', async (ctx) => {
+        const core = await deployLocalCore(ctx.chain, { offchainAnchor: true });
+        await withLocalService(ctx, core, { token: 'ava-decisions-sigterm-test-token-32ch' }, async ({ service }) => {
+          console.log(JSON.stringify({
+            dir: ctx.dir,
+            anvilPid: ctx.chain.process.pid,
+            rpcUrl: ctx.chain.rpcUrl,
+            serviceOrigin: service.app.listeningOrigin,
+          }));
+          await new Promise(() => {});
+        });
+      });
+    `;
+    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+      cwd: root,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    const exitPromise = once(child, 'exit');
+    const rl = createInterface({ input: child.stdout });
+    const readyPromise = once(rl, 'line').then(([line]) => JSON.parse(line));
+    let info;
+    let verifiedClean = false;
+    try {
+      info = await Promise.race([
+        readyPromise,
+        exitPromise.then(([code, signal]) => {
+          throw new Error(`Child exited before ready (${signal ?? code}): ${stderr}`);
+        }),
+      ]);
+      assert.equal(existsSync(info.dir), true, 'temp dir should exist while active');
+      child.kill('SIGTERM');
+      const [code, signal] = await exitPromise;
+      assert.equal(signal, null, `expected exit code 143, got signal ${signal}`);
+      assert.equal(code, 143, `expected exit code 143, stderr: ${stderr}`);
+      assert.equal(existsSync(info.dir), false, 'temp dir must be removed on SIGTERM');
+      if (info.anvilPid !== undefined) {
+        assert.throws(() => process.kill(info.anvilPid, 0), { code: 'ESRCH' });
+      }
+      for (const url of [info.rpcUrl, info.serviceOrigin]) {
+        await assert.rejects(() => fetch(url, { signal: AbortSignal.timeout(2_000) }));
+      }
+      verifiedClean = true;
+    } finally {
+      rl.close();
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      if (!verifiedClean && info) {
+        if (info.anvilPid !== undefined) {
+          try { process.kill(info.anvilPid, 'SIGKILL'); } catch {}
+        }
+        await rm(info.dir, { recursive: true, force: true });
+      }
+    }
   });
 });
 

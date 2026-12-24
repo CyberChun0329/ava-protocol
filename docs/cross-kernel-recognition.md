@@ -82,4 +82,4 @@ The EIP-712 domain binds the receiving chain ID and anchor contract. Signed mess
 
 ## 7. TypeScript SDK helpers
 
-`@ava-protocol/sdk` exports [cross-kernel helpers](../packages/ava-sdk/src/cross-kernel.ts) for source keys, leaf hashes, evidence commitments, Merkle trees, and EIP-712 anchor and revocation signing. The [browser test](../packages/ava-sdk/test/browser-bundle.test.ts) checks a minified helper-only entry against a 6,000-byte budget with `viem` external. See [Versioning & Stability](versioning-and-stability.md#axis-4--typescript-sdk--local-service-packages).
+`@ava-protocol/sdk` exports [cross-kernel helpers](../packages/ava-sdk/src/cross-kernel.ts) for source keys, leaf hashes, evidence commitments, Merkle trees, and EIP-712 anchor and revocation signing. The [browser test](../packages/ava-sdk/test/browser-bundle.test.ts) checks a minified helper-only entry against a 6,000-byte budget with `viem` external. See [Versioning & Stability](versioning-and-stability.md#typescript-sdk-and-local-service-packages).

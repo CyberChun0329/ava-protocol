@@ -1,6 +1,6 @@
 {
   "name": "@ava-protocol/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "sideEffects": false,
@@ -20,6 +20,12 @@
       "import": "./dist/costs.js",
       "default": "./dist/costs.js"
     },
+    "./portable-rules": {
+      "types": "./dist/portable-rules.d.ts",
+      "import": "./dist/portable-rules.js",
+      "default": "./dist/portable-rules.js"
+    },
+    "./portable-rules/spec.json": "./spec/portable-rule-v1.json",
     "./package.json": "./package.json"
   },
   "engines": {
@@ -28,6 +34,7 @@
   "files": [
     "dist/**/*.js",
     "dist/**/*.d.ts",
+    "spec",
     "NOTICE"
   ],
   "types": "./dist/index.d.ts",

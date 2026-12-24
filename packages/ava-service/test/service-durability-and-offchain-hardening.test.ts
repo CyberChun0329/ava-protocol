@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import {
   decodeFunctionData,
+  encodeAbiParameters,
+  encodeEventTopics,
   encodeFunctionResult,
   getAddress,
   keccak256,
@@ -113,20 +116,33 @@ function toReceiptPayload(signed: SignedOffchainReceipt) {
 
 const ERC1271_ABI = parseAbi(['function isValidSignature(bytes32 hash, bytes signature) view returns (bytes4)']);
 
-function makeCallHandler(links: Record<string, Address>, erc1271Valid = false) {
+function makeCallHandler(
+  links: Record<string, Address>,
+  erc1271Valid = false,
+  onReadContract?: (functionName: string) => Promise<unknown>,
+) {
   const abiList: Abi[] = [...Object.values(avaAbis), correctionsAbi, executionAbi, offchainAnchorAbi, ERC1271_ABI];
   return async (args: { to: Address; data: Hex }) => {
     for (const abi of abiList) {
+      let decoded: { functionName: string; args?: readonly unknown[] };
       try {
-        const decoded = decodeFunctionData({ abi, data: args.data });
-        if (decoded.functionName === 'isValidSignature' && erc1271Valid) {
-          return { data: encodeFunctionResult({ abi, functionName: 'isValidSignature', result: '0x1626ba7e' }) };
-        }
-        const target = links[decoded.functionName];
-        if (target) {
-          return { data: encodeFunctionResult({ abi, functionName: decoded.functionName, result: target }) };
-        }
-      } catch { /* try next abi */ }
+        decoded = decodeFunctionData({ abi, data: args.data });
+      } catch { continue; }
+      if (decoded.functionName === 'isValidSignature' && erc1271Valid) {
+        return { data: encodeFunctionResult({ abi, functionName: 'isValidSignature', result: '0x1626ba7e' }) };
+      }
+      const target = links[decoded.functionName];
+      if (target) {
+        return { data: encodeFunctionResult({ abi, functionName: decoded.functionName, result: target }) };
+      }
+      if (onReadContract) {
+        const result = await onReadContract(decoded.functionName);
+        return {
+          data: result === undefined
+            ? ('0x' as Hex)
+            : encodeFunctionResult({ abi, functionName: decoded.functionName, result }),
+        };
+      }
     }
     throw new Error(`Unexpected call to ${args.to}`);
   };
@@ -279,8 +295,8 @@ describe('service storage and off-chain receipt admission', { concurrency: 2 }, 
         if (n === 0n) return block0;
         if (reorgAfterFirstBlockCheck) {
           block1ChecksSinceArm += 1;
-          // The historical signature check sees the original block. The final canonicality check observes the reorg.
-          if (block1ChecksSinceArm >= 2) {
+          // Local 65-byte EOA verification avoids an extra getBlock; the trailing canonicality check observes the reorg.
+          if (block1ChecksSinceArm >= 1) {
             activeBlock1 = block1B;
           }
         }
@@ -296,11 +312,18 @@ describe('service storage and off-chain receipt admission', { concurrency: 2 }, 
         if (functionName === 'materializedIdByDigest') return 0n;
         if (functionName === 'requireActiveSubjectReference') return undefined;
         if (functionName === 'getVerifiedPackageContext') {
-          return { appId: APP_ID, workflowKey: WORKFLOW_KEY };
+          return {
+            packageId: 1n,
+            appId: APP_ID,
+            workflowKey: WORKFLOW_KEY,
+            version: 1n,
+            compatibilityKey: zeroHash,
+            authorityId: AUTHORITY_ID,
+          };
         }
         throw new Error(`Unexpected readContract: ${functionName}`);
       },
-      call: makeCallHandler(links, false),
+      call: makeCallHandler(links, false, functionName => client.readContract({ functionName } as never)),
     } as unknown as PublicClient;
 
     const sdk = new AvaSdk({ chainId: 31337, addresses });
@@ -413,11 +436,18 @@ describe('service storage and off-chain receipt admission', { concurrency: 2 }, 
         if (functionName === 'materializedIdByDigest') return 0n;
         if (functionName === 'requireActiveSubjectReference') return undefined;
         if (functionName === 'getVerifiedPackageContext') {
-          return { appId: APP_ID, workflowKey: WORKFLOW_KEY };
+          return {
+            packageId: 1n,
+            appId: APP_ID,
+            workflowKey: WORKFLOW_KEY,
+            version: 1n,
+            compatibilityKey: zeroHash,
+            authorityId: AUTHORITY_ID,
+          };
         }
         throw new Error(`Unexpected readContract: ${functionName}`);
       },
-      call: makeCallHandler(links, true),
+      call: makeCallHandler(links, true, functionName => client.readContract({ functionName } as never)),
       request: async ({ method, params }: { method: string; params?: readonly unknown[] }) => {
         if (method === 'eth_call' && Array.isArray(params) && params[0] && typeof params[0] === 'object') {
           const callObj = params[0] as { to: Address; data: Hex };
@@ -505,6 +535,926 @@ describe('service storage and off-chain receipt admission', { concurrency: 2 }, 
         verifyingContract: getAddress(anchorAddr),
         kind: HierarchicalL1PreimageKind.OffchainReceipt,
       });
+    } finally {
+      await service.app.close();
+    }
+  });
+
+  test('openWalDatabase sets busy_timeout before switching to WAL and closes the handle if pragma setup fails', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ava-sqlite-wal-order-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+
+    // 1. Hold an exclusive lock on a non-WAL database in a worker thread for ~150ms.
+    // Because PRAGMA busy_timeout = 5000 must run BEFORE PRAGMA journal_mode = WAL,
+    // openWalDatabase must wait for the lock instead of throwing SQLITE_BUSY immediately.
+    const contendedPath = join(dir, 'contended.sqlite');
+    const initDb = new DatabaseSync(contendedPath);
+    initDb.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+    initDb.close();
+
+    const workerCode = `
+      const { parentPort, workerData } = require('node:worker_threads');
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(workerData.path);
+      db.exec('BEGIN EXCLUSIVE');
+      parentPort.postMessage('locked');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+      db.exec('COMMIT');
+      db.close();
+      parentPort.postMessage('released');
+    `;
+    const worker = new Worker(workerCode, { eval: true, workerData: { path: contendedPath } });
+    const workerMessages: string[] = [];
+    await new Promise<void>((resolveReady, rejectReady) => {
+      worker.on('message', msg => {
+        workerMessages.push(String(msg));
+        if (msg === 'locked') resolveReady();
+      });
+      worker.on('error', rejectReady);
+    });
+
+    let opened: DatabaseSync | undefined;
+    try {
+      opened = openWalDatabase(contendedPath);
+      assert.equal((opened.prepare('PRAGMA journal_mode').get() as { journal_mode: string }).journal_mode, 'wal');
+      assert.equal((opened.prepare('PRAGMA busy_timeout').get() as { timeout: number }).timeout, 5000);
+    } finally {
+      opened?.close();
+      await worker.terminate();
+    }
+
+    // 2. Verify pragma order and handle cleanup on exec failure without leaking an open handle.
+    const corruptPath = join(dir, 'corrupt.sqlite');
+    await writeFile(corruptPath, 'not a valid sqlite database file');
+    const origExec = DatabaseSync.prototype.exec;
+    const origClose = DatabaseSync.prototype.close;
+    const executedSql: string[] = [];
+    let closedOnFailure = 0;
+    let failedDb: DatabaseSync | undefined;
+    DatabaseSync.prototype.exec = function patchedExec(sql: string) {
+      executedSql.push(sql);
+      try {
+        return origExec.call(this, sql);
+      } catch (err) {
+        failedDb = this;
+        throw err;
+      }
+    };
+    DatabaseSync.prototype.close = function patchedClose() {
+      if (this === failedDb) closedOnFailure += 1;
+      return origClose.call(this);
+    };
+    try {
+      assert.throws(() => openWalDatabase(corruptPath));
+      assert.equal(closedOnFailure, 1, 'openWalDatabase must close the SQLite handle when pragma setup throws');
+      assert.ok(failedDb, 'expected exec to throw on corrupt SQLite file');
+      assert.equal(failedDb.isOpen, false, 'failed SQLite handle must be closed (no FD leak)');
+      const combinedSql = executedSql.join('\n').toLowerCase();
+      const busyIdx = combinedSql.indexOf('pragma busy_timeout = 5000');
+      const walIdx = combinedSql.indexOf('pragma journal_mode = wal');
+      assert.ok(busyIdx >= 0 && walIdx >= 0 && busyIdx < walIdx, `expected busy_timeout before journal_mode = WAL, got: ${combinedSql}`);
+    } finally {
+      DatabaseSync.prototype.exec = origExec;
+      DatabaseSync.prototype.close = origClose;
+    }
+  });
+
+  test('AvaQuery, AvaTransactions, and AvaOffchainStore close DatabaseSync handles when constructor initialization fails', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ava-ctor-close-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const { addresses, anchorAddr } = makeAddresses();
+    const dummyClient = {} as unknown as PublicClient;
+
+    const assertClosedAndCheckpointable = (label: string, dbPath: string, construct: () => unknown) => {
+      const origPrepare = DatabaseSync.prototype.prepare;
+      const origExec = DatabaseSync.prototype.exec;
+      const seen = new Set<DatabaseSync>();
+      DatabaseSync.prototype.prepare = function patchedPrepare(sql: string) {
+        seen.add(this);
+        return origPrepare.call(this, sql);
+      };
+      DatabaseSync.prototype.exec = function patchedExec(sql: string) {
+        seen.add(this);
+        return origExec.call(this, sql);
+      };
+      try {
+        assert.throws(construct, `${label}: expected constructor to throw`);
+      } finally {
+        DatabaseSync.prototype.prepare = origPrepare;
+        DatabaseSync.prototype.exec = origExec;
+      }
+      assert.ok(seen.size > 0, `${label}: expected openWalDatabase to open a DatabaseSync handle`);
+      for (const db of seen) {
+        assert.equal(db.isOpen, false, `${label}: failed constructor leaked an open DatabaseSync handle`);
+      }
+      const checkDb = new DatabaseSync(dbPath);
+      try {
+        const res = checkDb.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number };
+        assert.equal(res.busy, 0, `${label}: expected WAL checkpoint truncate with zero active locks`);
+      } finally {
+        checkDb.close();
+      }
+    };
+
+    // 1. AvaQuery: broken q_blocks schema causes statement preparation to fail after openWalDatabase.
+    const badQueryPath = join(dir, 'bad-query.sqlite');
+    {
+      const setup = openWalDatabase(badQueryPath);
+      setup.exec('CREATE TABLE q_blocks (corrupted TEXT PRIMARY KEY)');
+      setup.close();
+    }
+    assertClosedAndCheckpointable('AvaQuery (bad schema)', badQueryPath, () => new AvaQuery({
+      client: dummyClient,
+      databasePath: badQueryPath,
+      sources: { kernel: { address: addresses.kernel, abi: avaAbis.kernel } },
+    }));
+
+    // 2. AvaTransactions: corrupted JSON in t_meta context causes this.context() to throw after openWalDatabase.
+    const badTxPath = join(dir, 'bad-tx.sqlite');
+    {
+      const setup = openWalDatabase(badTxPath, { synchronous: 'FULL' });
+      setup.exec("CREATE TABLE t_meta (id TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO t_meta VALUES ('context', '{not-json');");
+      setup.close();
+    }
+    assertClosedAndCheckpointable('AvaTransactions (corrupted metadata)', badTxPath, () => new AvaTransactions({
+      client: dummyClient,
+      databasePath: badTxPath,
+      allowedTargets: [addresses.requests],
+    }));
+
+    // 3. AvaOffchainStore: invalid o_receipts schema causes index creation to throw after openWalDatabase.
+    const badOffchainPath = join(dir, 'bad-offchain.sqlite');
+    {
+      const setup = openWalDatabase(badOffchainPath, { synchronous: 'FULL' });
+      setup.exec('CREATE TABLE o_receipts (corrupted TEXT PRIMARY KEY)');
+      setup.close();
+    }
+    assertClosedAndCheckpointable('AvaOffchainStore (bad schema)', badOffchainPath, () => new AvaOffchainStore({
+      client: dummyClient,
+      databasePath: badOffchainPath,
+      chainId: 31337,
+      authorityMatrixAddress: addresses.authority,
+      anchorAddress: anchorAddr,
+    }));
+  });
+
+  test('AvaQuery.iterateSourceEvents matches sourceEvents and AvaOffchainStore.reconcileEvents consumes single-pass iterables', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ava-stream-reconcile-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const { addresses, anchorAddr, links } = makeAddresses();
+    const databasePath = join(dir, 'shared.sqlite');
+
+    const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: anchorAddr };
+    const signed1 = await signOffchainReceipt(SIGNER, domain, makeReceipt('stream-1'));
+    const signed2 = await signOffchainReceipt(SIGNER, domain, makeReceipt('stream-2'));
+
+    const blocks = [0n, 1n, 2n, 3n].map(n => ({
+      number: n,
+      hash: `0x${(n + 1n).toString(16).padStart(64, '0')}` as Hex,
+      parentHash: n === 0n ? zeroHash : (`0x${n.toString(16).padStart(64, '0')}` as Hex),
+      logsBloom: ZERO_BLOOM,
+      timestamp: 1_700_000_000n + n,
+    }));
+
+    const batchAnchoredEv = offchainAnchorAbi.find(i => i.type === 'event' && i.name === 'OffchainBatchAnchored')!;
+    const materializedEv = offchainAnchorAbi.find(i => i.type === 'event' && i.name === 'OffchainReceiptMaterialized')!;
+    const revokedEv = offchainAnchorAbi.find(i => i.type === 'event' && i.name === 'OffchainReceiptRevoked')!;
+
+    const logsByBlockHash = new Map<string, unknown[]>();
+    const client = {
+      getChainId: async () => 31337,
+      getBlockNumber: async () => 3n,
+      getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) =>
+        blocks[Number(args.blockTag === 'latest' ? 3n : (args.blockNumber ?? 3n))]!,
+      getCode: async ({ address }: { address: Address }) =>
+        address.toLowerCase() === SIGNER.address.toLowerCase() ? '0x' : '0x6001',
+      getLogs: async (args: { blockHash?: Hex }) =>
+        args.blockHash ? (logsByBlockHash.get(args.blockHash.toLowerCase()) ?? []) : [],
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (functionName in links) return links[functionName];
+        if (functionName === 'isAuthorisedSubject') return true;
+        if (functionName === 'isReceiptRevoked') return false;
+        if (functionName === 'materializedIdByDigest') return 0n;
+        if (functionName === 'requireActiveSubjectReference') return undefined;
+        if (functionName === 'getVerifiedPackageContext') {
+          return {
+            packageId: 1n,
+            appId: APP_ID,
+            workflowKey: WORKFLOW_KEY,
+            version: 1n,
+            compatibilityKey: zeroHash,
+            authorityId: AUTHORITY_ID,
+          };
+        }
+        throw new Error(`Unexpected readContract: ${functionName}`);
+      },
+      call: makeCallHandler(links, false, functionName => client.readContract({ functionName } as never)),
+    } as unknown as PublicClient;
+
+    const store = new AvaOffchainStore({
+      client,
+      databasePath,
+      chainId: 31337,
+      authorityMatrixAddress: addresses.authority,
+      identityRegistryAddress: addresses.identities,
+      rulePackageRegistryAddress: addresses.packages,
+      anchorAddress: anchorAddr,
+    });
+    const query = new AvaQuery({
+      client,
+      databasePath,
+      sources: { offchainAnchor: { address: anchorAddr, abi: offchainAnchorAbi } },
+    });
+
+    try {
+      await store.submit(signed1);
+      await store.submit(signed2);
+      const batch = store.prepareBatch({
+        appId: APP_ID,
+        workflowKey: WORKFLOW_KEY,
+        packageId: 1n,
+        roleKey: ROLE_SIGNER,
+        authorityId: AUTHORITY_ID,
+      });
+
+      logsByBlockHash.set(blocks[1]!.hash.toLowerCase(), [{
+        address: anchorAddr,
+        topics: encodeEventTopics({
+          abi: [batchAnchoredEv],
+          eventName: 'OffchainBatchAnchored',
+          args: { batchId: 9n, appId: APP_ID, workflowKey: WORKFLOW_KEY },
+        }),
+        data: encodeAbiParameters(
+          [{ type: 'uint256' }, { type: 'bytes32' }, { type: 'uint32' }, { type: 'address' }],
+          [1n, batch.merkleRoot, 2, SIGNER.address],
+        ),
+        blockNumber: 1n,
+        blockHash: blocks[1]!.hash,
+        transactionHash: `0x${'a1'.repeat(32)}` as Hex,
+        transactionIndex: 0,
+        logIndex: 0,
+        removed: false,
+      }]);
+      logsByBlockHash.set(blocks[2]!.hash.toLowerCase(), [{
+        address: anchorAddr,
+        topics: encodeEventTopics({
+          abi: [materializedEv],
+          eventName: 'OffchainReceiptMaterialized',
+          args: { materializedId: 77n, batchId: 9n, appId: APP_ID },
+        }),
+        data: encodeAbiParameters(
+          [{ type: 'bytes32' }, { type: 'address' }, { type: 'address' }],
+          [signed1.digest, SIGNER.address, SIGNER.address],
+        ),
+        blockNumber: 2n,
+        blockHash: blocks[2]!.hash,
+        transactionHash: `0x${'a2'.repeat(32)}` as Hex,
+        transactionIndex: 0,
+        logIndex: 0,
+        removed: false,
+      }]);
+      logsByBlockHash.set(blocks[3]!.hash.toLowerCase(), [{
+        address: anchorAddr,
+        topics: encodeEventTopics({
+          abi: [revokedEv],
+          eventName: 'OffchainReceiptRevoked',
+          args: { receiptDigest: signed2.digest, appId: APP_ID, actor: SIGNER.address },
+        }),
+        data: encodeAbiParameters([{ type: 'bytes32' }], [zeroHash]),
+        blockNumber: 3n,
+        blockHash: blocks[3]!.hash,
+        transactionHash: `0x${'a3'.repeat(32)}` as Hex,
+        transactionIndex: 0,
+        logIndex: 0,
+        removed: false,
+      }]);
+
+      await query.sync();
+
+      // iterateSourceEvents matches sourceEvents across both full scan and fromBlock scan.
+      assert.throws(() => query.iterateSourceEvents('offchainAnchor', -1n), /nonnegative/);
+      const allExpected = query.sourceEvents('offchainAnchor');
+      assert.equal(allExpected.length, 3);
+      assert.deepEqual([...query.iterateSourceEvents('offchainAnchor')], allExpected);
+      assert.deepEqual([...query.iterateSourceEvents('offchainAnchor', 2n)], query.sourceEvents('offchainAnchor', 2n));
+
+      // Interleaved iterateSourceEvents and sourceEvents scans use isolated SQLite cursors without corrupting or truncating each other.
+      const interA = query.iterateSourceEvents('offchainAnchor');
+      const interB = query.iterateSourceEvents('offchainAnchor', 2n);
+      const a0 = interA.next();
+      assert.equal(a0.done, false);
+      assert.deepEqual(query.sourceEvents('otherSource'), []);
+      const b0 = interB.next();
+      assert.equal(b0.done, false);
+      const aRest = [...interA];
+      const bRest = [...interB];
+      assert.deepEqual([a0.value, ...aRest], allExpected);
+      assert.deepEqual([b0.value, ...bRest], allExpected.slice(1));
+
+      // Empty single-pass generator is accepted cleanly (both no-op and checkpointed).
+      let emptySteps = 0;
+      const emptyGen = (function* () { emptySteps += 1; })();
+      store.reconcileEvents(emptyGen, { fullReset: false });
+      assert.equal(emptySteps, 1);
+      assert.equal(store.getBatch(batch.batchId)?.status, 'prepared');
+
+      // Non-empty single-pass generator from liveQuery.iterateSourceEvents reconciles fullReset cleanly on shared WAL DB.
+      store.reconcileEvents(query.iterateSourceEvents('offchainAnchor'), {
+        fullReset: true,
+        checkpoint: { block: 3n, hash: blocks[3]!.hash },
+      });
+      assert.equal(store.getBatch(batch.batchId)?.status, 'anchored');
+      assert.equal(store.getBatch(batch.batchId)?.chainBatchId, '9');
+      assert.equal(store.get(signed1.digest)?.substrate, 'materialized');
+      assert.equal(store.get(signed2.digest)?.substrate, 'revoked');
+      assert.deepEqual(store.getReconcileCheckpoint(), { block: 3n, hash: blocks[3]!.hash });
+
+      // Single-pass non-empty generator also works without fullReset or checkpoint (lazy txn path).
+      store.reconcileEvents([], { fullReset: true, checkpoint: null });
+      assert.equal(store.get(signed1.digest)?.substrate, 'batched-receipt');
+      const oneShot = (function* () {
+        yield* allExpected;
+      })();
+      store.reconcileEvents(oneShot, { fullReset: false });
+      assert.equal(store.getBatch(batch.batchId)?.status, 'anchored');
+      assert.equal(store.get(signed1.digest)?.substrate, 'materialized');
+      assert.equal(store.get(signed2.digest)?.substrate, 'revoked');
+
+      // Direct reconcileEvents with checkpoint/fullReset closes an already-started SQLite iterator if BEGIN IMMEDIATE fails.
+      const startedIter = query.iterateSourceEvents('offchainAnchor');
+      let returnCalls = 0;
+      const origReturn = startedIter.return!.bind(startedIter);
+      startedIter.return = (...args: [] | [undefined]) => {
+        returnCalls += 1;
+        return origReturn(...args);
+      };
+      const peeked = startedIter.next();
+      assert.equal(peeked.done, false);
+      const storeDb = (store as unknown as { db: DatabaseSync }).db;
+      const origStoreExec = storeDb.exec.bind(storeDb);
+      storeDb.exec = ((sql: string) => {
+        if (sql === 'BEGIN IMMEDIATE') throw new Error('SQLITE_BUSY_SIMULATED');
+        return origStoreExec(sql);
+      }) as DatabaseSync['exec'];
+      try {
+        assert.throws(
+          () => store.reconcileEvents(startedIter, { fullReset: false, checkpoint: { block: 3n, hash: blocks[3]!.hash } }),
+          /SQLITE_BUSY_SIMULATED/,
+        );
+      } finally {
+        storeDb.exec = origStoreExec;
+      }
+      assert.equal(returnCalls, 1);
+      const cpDirect = (query as unknown as { db: DatabaseSync }).db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number };
+      assert.equal(cpDirect.busy, 0, 'direct reconcileEvents failure must close iterator so WAL truncate is unblocked');
+
+      // When iter.return() also throws during unwind, reconcileEvents preserves the original error per ES IteratorClose.
+      let throwingReturnCalls = 0;
+      const throwingIter: IterableIterator<typeof allExpected[number]> = {
+        [Symbol.iterator]() { return this; },
+        next() { return { value: allExpected[0]!, done: false }; },
+        return() {
+          throwingReturnCalls += 1;
+          throw new Error('CLOSE_FAILURE_MUST_NOT_MASK');
+        },
+      };
+      storeDb.exec = ((sql: string) => {
+        if (sql === 'BEGIN IMMEDIATE') throw new Error('ORIGINAL_TXN_FAILURE');
+        return origStoreExec(sql);
+      }) as DatabaseSync['exec'];
+      try {
+        assert.throws(
+          () => store.reconcileEvents(throwingIter, { fullReset: false, checkpoint: { block: 3n, hash: blocks[3]!.hash } }),
+          /ORIGINAL_TXN_FAILURE/,
+        );
+      } finally {
+        storeDb.exec = origStoreExec;
+      }
+      assert.equal(throwingReturnCalls, 1);
+    } finally {
+      query.close();
+      store.close();
+    }
+
+    // End-to-end buildAvaService !isFinal peek path closes liveQuery's SQLite iterator even when reconcileEvents throws before stepping prependEvent.
+    const svcDbPath = join(dir, 'svc-peek-cleanup.sqlite');
+    let headBlock = 1n;
+    const svcLogs = new Map<string, unknown[]>([
+      [blocks[1]!.hash.toLowerCase(), [{
+        address: anchorAddr,
+        topics: encodeEventTopics({
+          abi: [batchAnchoredEv],
+          eventName: 'OffchainBatchAnchored',
+          args: { batchId: 9n, appId: APP_ID, workflowKey: WORKFLOW_KEY },
+        }),
+        data: encodeAbiParameters(
+          [{ type: 'uint256' }, { type: 'bytes32' }, { type: 'uint32' }, { type: 'address' }],
+          [1n, keccak256(toHex('batch-root-1')), 1, SIGNER.address],
+        ),
+        blockNumber: 1n,
+        blockHash: blocks[1]!.hash,
+        transactionHash: `0x${'b1'.repeat(32)}` as Hex,
+        transactionIndex: 0,
+        logIndex: 0,
+        removed: false,
+      }]],
+      [blocks[2]!.hash.toLowerCase(), [{
+        address: anchorAddr,
+        topics: encodeEventTopics({
+          abi: [materializedEv],
+          eventName: 'OffchainReceiptMaterialized',
+          args: { materializedId: 77n, batchId: 9n, appId: APP_ID },
+        }),
+        data: encodeAbiParameters(
+          [{ type: 'bytes32' }, { type: 'address' }, { type: 'address' }],
+          [signed1.digest, SIGNER.address, SIGNER.address],
+        ),
+        blockNumber: 2n,
+        blockHash: blocks[2]!.hash,
+        transactionHash: `0x${'b2'.repeat(32)}` as Hex,
+        transactionIndex: 0,
+        logIndex: 0,
+        removed: false,
+      }]],
+    ]);
+    const svcClient = {
+      ...client,
+      getBlockNumber: async () => headBlock,
+      getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) =>
+        blocks[Number(args.blockTag === 'latest' ? headBlock : (args.blockNumber ?? headBlock))]!,
+      getLogs: async (args: { blockHash?: Hex }) =>
+        args.blockHash ? (svcLogs.get(args.blockHash.toLowerCase()) ?? []) : [],
+    } as unknown as PublicClient;
+    const sdk = new AvaSdk({ chainId: 31337, addresses });
+    const service = await buildAvaService({
+      sdk,
+      client: svcClient,
+      databasePath: svcDbPath,
+      token: TOKEN,
+      enableOffchainReceipts: true,
+      offchainAnchorAddress: anchorAddr,
+      readFreshness: 'cached',
+    });
+    try {
+      await service.sync();
+      headBlock = 2n;
+      let failOnce = true;
+      const serviceQueryDb = (service.query as unknown as { db: DatabaseSync }).db;
+      const offchainDb = (service.offchainStore as unknown as { db: DatabaseSync }).db;
+      const origOffchainExec = offchainDb.exec.bind(offchainDb);
+      offchainDb.exec = ((sql: string) => {
+        if (failOnce && sql === 'BEGIN IMMEDIATE') {
+          failOnce = false;
+          throw new Error('SQLITE_BUSY_PEEK_SIMULATED');
+        }
+        return origOffchainExec(sql);
+      }) as DatabaseSync['exec'];
+      try {
+        await assert.rejects(() => service.sync(), /SQLITE_BUSY_PEEK_SIMULATED/);
+      } finally {
+        offchainDb.exec = origOffchainExec;
+      }
+      assert.equal(failOnce, false);
+      const cpAfterPeekThrow = serviceQueryDb.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number };
+      assert.equal(cpAfterPeekThrow.busy, 0, 'server !isFinal peek path must close SQLite iterator on reconcileEvents throw');
+      // Subsequent sync recovers cleanly and reconciles block 2.
+      await service.sync();
+      assert.deepEqual(service.offchainStore?.getReconcileCheckpoint(), { block: 2n, hash: blocks[2]!.hash });
+    } finally {
+      await service.app.close();
+    }
+  });
+
+  test('post-submit revocation applied after an onQueryCommitted failure resets cleanly on subsequent reorg', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-post-submit-reorg-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const { addresses, anchorAddr, links } = makeAddresses();
+    const databasePath = join(dir, 'service.sqlite');
+    const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: anchorAddr };
+    const signed = await signOffchainReceipt(SIGNER, domain, makeReceipt('post-submit-reorg-1'));
+    const revokedEv = offchainAnchorAbi.find(i => i.type === 'event' && i.name === 'OffchainReceiptRevoked')!;
+
+    const block0 = { number: 0n, hash: `0x${'01'.padStart(64, '0')}` as Hex, parentHash: zeroHash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_000n };
+    const block1 = { number: 1n, hash: `0x${'02'.padStart(64, '0')}` as Hex, parentHash: block0.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_001n };
+    const block2A = { number: 2n, hash: keccak256(toHex('post-submit-fork-A:2')), parentHash: block1.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_002n };
+    const block2B = { number: 2n, hash: keccak256(toHex('post-submit-fork-B:2')), parentHash: block1.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_002n };
+
+    let head = 1n;
+    let activeBlock2 = block2A;
+    let submitBlock = block1;
+    const revokeLog = {
+      address: anchorAddr,
+      topics: encodeEventTopics({
+        abi: [revokedEv],
+        eventName: 'OffchainReceiptRevoked',
+        args: { receiptDigest: signed.digest, appId: APP_ID, actor: SIGNER.address },
+      }),
+      data: encodeAbiParameters([{ type: 'bytes32' }], [zeroHash]),
+      blockNumber: 2n,
+      blockHash: block2A.hash,
+      transactionHash: `0x${'c2'.repeat(32)}` as Hex,
+      transactionIndex: 0,
+      logIndex: 0,
+      removed: false,
+    };
+
+    const client = {
+      getChainId: async () => 31337,
+      getBlockNumber: async () => head,
+      getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) => {
+        if (args.blockTag === 'latest') return submitBlock;
+        const n = args.blockNumber ?? head;
+        if (n === 0n) return block0;
+        if (n === 1n) return block1;
+        return activeBlock2;
+      },
+      getCode: async ({ address }: { address: Address }) =>
+        address.toLowerCase() === SIGNER.address.toLowerCase() ? '0x' : '0x6001',
+      getLogs: async (args: { blockHash?: Hex }) =>
+        args.blockHash?.toLowerCase() === block2A.hash.toLowerCase() ? [revokeLog] : [],
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (functionName in links) return links[functionName];
+        if (functionName === 'isAuthorisedSubject') return true;
+        if (functionName === 'isReceiptRevoked') return false;
+        if (functionName === 'materializedIdByDigest') return 0n;
+        if (functionName === 'requireActiveSubjectReference') return undefined;
+        if (functionName === 'getVerifiedPackageContext') {
+          return { packageId: 1n, appId: APP_ID, workflowKey: WORKFLOW_KEY, version: 1n, compatibilityKey: zeroHash, authorityId: AUTHORITY_ID };
+        }
+        throw new Error(`Unexpected readContract: ${functionName}`);
+      },
+      call: makeCallHandler(links, false, functionName => client.readContract({ functionName } as never)),
+    } as unknown as PublicClient;
+
+    const service = await buildAvaService({
+      sdk: new AvaSdk({ chainId: 31337, addresses }),
+      client,
+      databasePath,
+      token: TOKEN,
+      enableOffchainReceipts: true,
+      offchainAnchorAddress: anchorAddr,
+      readFreshness: 'cached',
+    });
+    try {
+      // Index block 2A with a revocation, but fail the off-chain reconcile commit hook so lastOffchainAnchorBlock stays at 1.
+      head = 2n;
+      const offchainDb = (service.offchainStore as unknown as { db: DatabaseSync }).db;
+      const origExec = offchainDb.exec.bind(offchainDb);
+      let failReconcileOnce = true;
+      offchainDb.exec = ((sql: string) => {
+        if (failReconcileOnce && sql === 'BEGIN IMMEDIATE') {
+          failReconcileOnce = false;
+          throw new Error('SQLITE_BUSY_RECONCILE');
+        }
+        return origExec(sql);
+      }) as DatabaseSync['exec'];
+      try {
+        await assert.rejects(() => service.sync(), /SQLITE_BUSY_RECONCILE/);
+      } finally {
+        offchainDb.exec = origExec;
+      }
+      assert.equal(failReconcileOnce, false);
+
+      // Submit the receipt verified at block 1; post-submit catch-up reads block 2A's revocation and marks it revoked.
+      submitBlock = block1;
+      const submittedRes = await service.app.inject({
+        method: 'POST',
+        url: '/v1/offchain/receipts',
+        headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+        payload: toReceiptPayload(signed),
+      });
+      assert.equal(submittedRes.statusCode, 200);
+      assert.equal((submittedRes.json() as { substrate: string }).substrate, 'revoked');
+      assert.equal(service.offchainStore?.getReconcileCheckpoint(), undefined, 'unanchored post-submit apply must clear persisted checkpoint');
+
+      // Now block 2A reorgs to block 2B (no revocation). The next sync must force a full reset and restore 'signed-receipt'.
+      activeBlock2 = block2B;
+      submitBlock = block2B;
+      await service.sync();
+      assert.equal(service.offchainStore?.get(signed.digest)?.substrate, 'signed-receipt');
+    } finally {
+      await service.app.close();
+    }
+  });
+
+  test('post-submit revocation clears persisted checkpoint across restart into reorg or empty index', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-restart-reorg-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const { addresses, anchorAddr, links } = makeAddresses();
+    const databasePath = join(dir, 'service.sqlite');
+    const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: anchorAddr };
+    const signed = await signOffchainReceipt(SIGNER, domain, makeReceipt('restart-reorg-1'));
+    const revokedEv = offchainAnchorAbi.find(i => i.type === 'event' && i.name === 'OffchainReceiptRevoked')!;
+
+    const block0 = { number: 0n, hash: `0x${'01'.padStart(64, '0')}` as Hex, parentHash: zeroHash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_000n };
+    const block1 = { number: 1n, hash: `0x${'02'.padStart(64, '0')}` as Hex, parentHash: block0.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_001n };
+    const block2A = { number: 2n, hash: keccak256(toHex('restart-fork-A:2')), parentHash: block1.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_002n };
+    const block2B = { number: 2n, hash: keccak256(toHex('restart-fork-B:2')), parentHash: block1.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_002n };
+    const revokeLog = {
+      address: anchorAddr,
+      topics: encodeEventTopics({
+        abi: [revokedEv],
+        eventName: 'OffchainReceiptRevoked',
+        args: { receiptDigest: signed.digest, appId: APP_ID, actor: SIGNER.address },
+      }),
+      data: encodeAbiParameters([{ type: 'bytes32' }], [zeroHash]),
+      blockNumber: 2n,
+      blockHash: block2A.hash,
+      transactionHash: `0x${'d2'.repeat(32)}` as Hex,
+      transactionIndex: 0,
+      logIndex: 0,
+      removed: false,
+    };
+
+    let head = 1n;
+    let activeBlock2 = block2A;
+    let submitBlock = block1;
+    const makeClient = () => {
+      const client = {
+        getChainId: async () => 31337,
+        getBlockNumber: async () => head,
+        getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) => {
+          if (args.blockTag === 'latest') return submitBlock;
+          const n = args.blockNumber ?? head;
+          if (n === 0n) return block0;
+          if (n === 1n) return block1;
+          return activeBlock2;
+        },
+        getCode: async ({ address }: { address: Address }) =>
+          address.toLowerCase() === SIGNER.address.toLowerCase() ? '0x' : '0x6001',
+        getLogs: async (args: { blockHash?: Hex }) =>
+          args.blockHash?.toLowerCase() === block2A.hash.toLowerCase() ? [revokeLog] : [],
+        readContract: async ({ functionName }: { functionName: string }) => {
+          if (functionName in links) return links[functionName];
+          if (functionName === 'isAuthorisedSubject') return true;
+          if (functionName === 'isReceiptRevoked') return false;
+          if (functionName === 'materializedIdByDigest') return 0n;
+          if (functionName === 'requireActiveSubjectReference') return undefined;
+          if (functionName === 'getVerifiedPackageContext') {
+            return { packageId: 1n, appId: APP_ID, workflowKey: WORKFLOW_KEY, version: 1n, compatibilityKey: zeroHash, authorityId: AUTHORITY_ID };
+          }
+          throw new Error(`Unexpected readContract: ${functionName}`);
+        },
+        call: makeCallHandler(links, false, functionName => client.readContract({ functionName } as never)),
+      } as unknown as PublicClient;
+      return client;
+    };
+
+    const failNextBeginImmediate = (svc: Awaited<ReturnType<typeof buildAvaService>>) => {
+      const offchainDb = (svc.offchainStore as unknown as { db: DatabaseSync }).db;
+      const origExec = offchainDb.exec.bind(offchainDb);
+      let armed = true;
+      offchainDb.exec = ((sql: string) => {
+        if (armed && sql === 'BEGIN IMMEDIATE') {
+          armed = false;
+          throw new Error('SQLITE_BUSY_RESTART');
+        }
+        return origExec(sql);
+      }) as DatabaseSync['exec'];
+      return () => { offchainDb.exec = origExec; };
+    };
+
+    const first = await buildAvaService({
+      sdk: new AvaSdk({ chainId: 31337, addresses }),
+      client: makeClient(),
+      databasePath,
+      token: TOKEN,
+      enableOffchainReceipts: true,
+      offchainAnchorAddress: anchorAddr,
+      readFreshness: 'cached',
+    });
+    try {
+      head = 2n;
+      const restore = failNextBeginImmediate(first);
+      try {
+        await assert.rejects(() => first.sync(), /SQLITE_BUSY_RESTART/);
+      } finally {
+        restore();
+      }
+      submitBlock = block1;
+      const res = await first.app.inject({
+        method: 'POST',
+        url: '/v1/offchain/receipts',
+        headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+        payload: toReceiptPayload(signed),
+      });
+      assert.equal(res.statusCode, 200);
+      assert.equal((res.json() as { substrate: string }).substrate, 'revoked');
+      assert.equal(first.offchainStore?.getReconcileCheckpoint(), undefined);
+    } finally {
+      await first.app.close();
+    }
+
+    // Restart after block 2A reorgs to block 2B: startup sync must reset o_receipts to 'signed-receipt'.
+    activeBlock2 = block2B;
+    submitBlock = block2B;
+    const restartedReorg = await buildAvaService({
+      sdk: new AvaSdk({ chainId: 31337, addresses }),
+      client: makeClient(),
+      databasePath,
+      token: TOKEN,
+      enableOffchainReceipts: true,
+      offchainAnchorAddress: anchorAddr,
+      readFreshness: 'cached',
+    });
+    try {
+      assert.equal(restartedReorg.offchainStore?.get(signed.digest)?.substrate, 'signed-receipt');
+    } finally {
+      await restartedReorg.app.close();
+    }
+
+    // Restart-into-empty check: write stale revocation with cleared checkpoint, reopen with target < 0 (empty index).
+    const emptyDbPath = join(dir, 'empty-restart.sqlite');
+    const emptyFirst = await buildAvaService({
+      sdk: new AvaSdk({ chainId: 31337, addresses }),
+      client: makeClient(),
+      databasePath: emptyDbPath,
+      token: TOKEN,
+      enableOffchainReceipts: true,
+      offchainAnchorAddress: anchorAddr,
+      readFreshness: 'cached',
+      confirmations: 2,
+    });
+    try {
+      await emptyFirst.offchainStore!.submit(signed);
+      emptyFirst.offchainStore!.reconcileEvents([
+        {
+          source: 'offchainAnchor',
+          address: anchorAddr,
+          event: 'OffchainReceiptRevoked',
+          args: { receiptDigest: signed.digest, appId: APP_ID, actor: SIGNER.address },
+          blockNumber: '2',
+          blockHash: block2A.hash,
+          parentHash: block1.hash,
+          transactionHash: revokeLog.transactionHash,
+          logIndex: 0,
+        },
+      ], { fullReset: false, checkpoint: null });
+      assert.equal(emptyFirst.offchainStore?.get(signed.digest)?.substrate, 'revoked');
+      assert.equal(emptyFirst.offchainStore?.getReconcileCheckpoint(), undefined);
+    } finally {
+      await emptyFirst.app.close();
+    }
+    head = 0n;
+    const emptyRestart = await buildAvaService({
+      sdk: new AvaSdk({ chainId: 31337, addresses }),
+      client: makeClient(),
+      databasePath: emptyDbPath,
+      token: TOKEN,
+      enableOffchainReceipts: true,
+      offchainAnchorAddress: anchorAddr,
+      readFreshness: 'cached',
+      confirmations: 2,
+    });
+    try {
+      assert.equal(emptyRestart.query.health().indexedBlock, undefined);
+      assert.equal(emptyRestart.offchainStore?.get(signed.digest)?.substrate, 'signed-receipt');
+    } finally {
+      await emptyRestart.app.close();
+    }
+  });
+
+  test('in-process A-B-A reorg invalidates non-canonical anchor when post-submit catch-up applies lower-height revocation', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-aba-reorg-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const { addresses, anchorAddr, links } = makeAddresses();
+    const databasePath = join(dir, 'service.sqlite');
+    const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: anchorAddr };
+    const signed = await signOffchainReceipt(SIGNER, domain, makeReceipt('aba-reorg-1'));
+    const revokedEv = offchainAnchorAbi.find(i => i.type === 'event' && i.name === 'OffchainReceiptRevoked')!;
+
+    const block0 = { number: 0n, hash: `0x${'01'.padStart(64, '0')}` as Hex, parentHash: zeroHash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_000n };
+    const block1 = { number: 1n, hash: `0x${'02'.padStart(64, '0')}` as Hex, parentHash: block0.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_001n };
+    const block2A = { number: 2n, hash: keccak256(toHex('aba-fork-A:2')), parentHash: block1.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_002n };
+    const block3A = { number: 3n, hash: keccak256(toHex('aba-fork-A:3')), parentHash: block2A.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_003n };
+    const block2B = { number: 2n, hash: keccak256(toHex('aba-fork-B:2')), parentHash: block1.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_002n };
+    const revokeIn2B = {
+      address: anchorAddr,
+      topics: encodeEventTopics({
+        abi: [revokedEv],
+        eventName: 'OffchainReceiptRevoked',
+        args: { receiptDigest: signed.digest, appId: APP_ID, actor: SIGNER.address },
+      }),
+      data: encodeAbiParameters([{ type: 'bytes32' }], [zeroHash]),
+      blockNumber: 2n,
+      blockHash: block2B.hash,
+      transactionHash: `0x${'e2'.repeat(32)}` as Hex,
+      transactionIndex: 0,
+      logIndex: 0,
+      removed: false,
+    };
+
+    let head = 3n;
+    let activeFork: 'A' | 'B' = 'A';
+    let submitBlock = block1;
+    const client = {
+      getChainId: async () => 31337,
+      getBlockNumber: async () => head,
+      getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) => {
+        if (args.blockTag === 'latest') return submitBlock;
+        const n = args.blockNumber ?? head;
+        if (n === 0n) return block0;
+        if (n === 1n) return block1;
+        if (n === 2n) return activeFork === 'A' ? block2A : block2B;
+        return block3A;
+      },
+      getCode: async ({ address }: { address: Address }) =>
+        address.toLowerCase() === SIGNER.address.toLowerCase() ? '0x' : '0x6001',
+      getLogs: async (args: { blockHash?: Hex }) =>
+        args.blockHash?.toLowerCase() === block2B.hash.toLowerCase() ? [revokeIn2B] : [],
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (functionName in links) return links[functionName];
+        if (functionName === 'isAuthorisedSubject') return true;
+        if (functionName === 'isReceiptRevoked') return false;
+        if (functionName === 'materializedIdByDigest') return 0n;
+        if (functionName === 'requireActiveSubjectReference') return undefined;
+        if (functionName === 'getVerifiedPackageContext') {
+          return { packageId: 1n, appId: APP_ID, workflowKey: WORKFLOW_KEY, version: 1n, compatibilityKey: zeroHash, authorityId: AUTHORITY_ID };
+        }
+        throw new Error(`Unexpected readContract: ${functionName}`);
+      },
+      call: makeCallHandler(links, false, functionName => client.readContract({ functionName } as never)),
+    } as unknown as PublicClient;
+
+    const service = await buildAvaService({
+      sdk: new AvaSdk({ chainId: 31337, addresses }),
+      client,
+      databasePath,
+      token: TOKEN,
+      enableOffchainReceipts: true,
+      offchainAnchorAddress: anchorAddr,
+      readFreshness: 'cached',
+    });
+    try {
+      assert.deepEqual(service.offchainStore?.getReconcileCheckpoint(), { block: 3n, hash: block3A.hash });
+
+      // Reorg to 0->1->2B and fail reconcile on both rollback(1) and indexing(2B), keeping anchor at 3A.
+      activeFork = 'B';
+      head = 2n;
+      const offchainDb = (service.offchainStore as unknown as { db: DatabaseSync }).db;
+      const origExec = offchainDb.exec.bind(offchainDb);
+      let failRemaining = 2;
+      offchainDb.exec = ((sql: string) => {
+        if (failRemaining > 0 && sql === 'BEGIN IMMEDIATE') {
+          failRemaining -= 1;
+          throw new Error('SQLITE_BUSY_ABA');
+        }
+        return origExec(sql);
+      }) as DatabaseSync['exec'];
+      try {
+        await assert.rejects(() => service.sync(), /SQLITE_BUSY_ABA/);
+      } finally {
+        offchainDb.exec = origExec;
+      }
+      // Retry so 2B commits to q_blocks/q_events while reconcile fails again on 2B.
+      failRemaining = 1;
+      offchainDb.exec = ((sql: string) => {
+        if (failRemaining > 0 && sql === 'BEGIN IMMEDIATE') {
+          failRemaining -= 1;
+          throw new Error('SQLITE_BUSY_ABA_2B');
+        }
+        return origExec(sql);
+      }) as DatabaseSync['exec'];
+      try {
+        await assert.rejects(() => service.sync(), /SQLITE_BUSY_ABA_2B/);
+      } finally {
+        offchainDb.exec = origExec;
+      }
+      assert.deepEqual(service.offchainStore?.getReconcileCheckpoint(), { block: 3n, hash: block3A.hash });
+
+      // Post-submit catch-up applies 2B's revocation (2n <= 3n while anchor 3A is no longer canonical).
+      submitBlock = block1;
+      const res = await service.app.inject({
+        method: 'POST',
+        url: '/v1/offchain/receipts',
+        headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+        payload: toReceiptPayload(signed),
+      });
+      assert.equal(res.statusCode, 200);
+      assert.equal((res.json() as { substrate: string }).substrate, 'revoked');
+      assert.equal(service.offchainStore?.getReconcileCheckpoint(), undefined);
+
+      // Reorg back to 0->1->2A->3A; even if rollback onCommitted(1) fails and next sync batch-indexes 2A+3A,
+      // the next reconcile must force a full reset and restore 'signed-receipt'.
+      activeFork = 'A';
+      head = 3n;
+      submitBlock = block3A;
+      failRemaining = 1;
+      offchainDb.exec = ((sql: string) => {
+        if (failRemaining > 0 && sql === 'BEGIN IMMEDIATE') {
+          failRemaining -= 1;
+          throw new Error('SQLITE_BUSY_ABA_ROLLBACK');
+        }
+        return origExec(sql);
+      }) as DatabaseSync['exec'];
+      try {
+        await assert.rejects(() => service.sync(), /SQLITE_BUSY_ABA_ROLLBACK/);
+      } finally {
+        offchainDb.exec = origExec;
+      }
+      await service.sync();
+      assert.equal(service.offchainStore?.get(signed.digest)?.substrate, 'signed-receipt');
+      assert.deepEqual(service.offchainStore?.getReconcileCheckpoint(), { block: 3n, hash: block3A.hash });
     } finally {
       await service.app.close();
     }

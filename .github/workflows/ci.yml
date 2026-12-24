@@ -67,8 +67,8 @@ jobs:
           path: |
             .build/out
             .build/cache
-          key: foundry-ts-${{ runner.os }}-${{ hashFiles('foundry.toml', 'src/**', 'script/**', 'test/helpers/**', 'test/RequestAllocation.t.sol') }}
-          restore-keys: foundry-ts-${{ runner.os }}-
+          key: foundry-prod-${{ runner.os }}-${{ hashFiles('foundry.toml', 'src/**', 'script/**', 'test/helpers/**', 'test/RequestAllocation.t.sol') }}
+          restore-keys: foundry-prod-${{ runner.os }}-
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 24
@@ -82,11 +82,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .build/rust-target
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust/ava-custody/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('rust/ava-custody/Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-
       - name: Install dependencies
         run: npm ci --ignore-scripts
-      - name: Compile the SDK contracts and the RequestExecutor test fixture
+      - name: Compile production contracts and helpers for ABI and Anvil tests
         run: forge build src script test/RequestAllocation.t.sol
       - name: Enforce EIP-170 runtime size check on production contracts
         run: forge build --sizes --offline src
@@ -119,8 +119,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .build/rust-target
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust/ava-custody/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-debug-${{ runner.os }}-${{ hashFiles('rust/ava-custody/Cargo.lock') }}
+          restore-keys: cargo-debug-${{ runner.os }}-
       - name: Run Rust custody test suite
         run: cargo test --manifest-path rust/ava-custody/Cargo.toml --locked
       - name: Lint Rust custody crate with clippy
@@ -223,7 +223,7 @@ jobs:
           path: |
             .build/out
             .build/cache
-          key: foundry-prod-${{ runner.os }}-${{ hashFiles('foundry.toml', 'src/**', 'script/**', 'test/helpers/**') }}
+          key: foundry-prod-${{ runner.os }}-${{ hashFiles('foundry.toml', 'src/**', 'script/**', 'test/helpers/**', 'test/RequestAllocation.t.sol') }}
           restore-keys: foundry-prod-${{ runner.os }}-
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
@@ -237,8 +237,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .build/rust-target
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust/ava-custody/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('rust/ava-custody/Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .tmp/npm-cache
@@ -248,7 +248,7 @@ jobs:
         run: npm ci --ignore-scripts --cache .tmp/npm-cache
       - name: Build production contracts and pack workspace tarballs
         run: |
-          forge build --skip test
+          forge build src script test/RequestAllocation.t.sol
           npm run pack:sdk
       - name: Run independent consumer acceptance (WorkOrder)
         run: npm run test:consumer:new-app

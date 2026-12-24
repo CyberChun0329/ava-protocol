@@ -69,8 +69,8 @@ contract AVABoundConfidentialEvidencePolicy is AVAConfidentialEvidencePolicy {
             mstore(ptr, selector)
             mstore(add(ptr, 4), evidenceId)
             if iszero(staticcall(gas(), bindings, ptr, 0x24, ptr, 0x180)) {
-                returndatacopy(0, 0, returndatasize())
-                revert(0, returndatasize())
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
             }
             if lt(returndatasize(), add(0x160, mul(current, 0x20))) { revert(0, 0) }
             // Binding ABI layout: 0x40=appId, 0x80=privacyPolicyId, 0xe0=workflowKey,

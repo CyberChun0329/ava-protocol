@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { fromRlp, keccak256, parseTransaction, serializeTransaction, toHex, toRlp, type Hex, type TransactionSerializable } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { AvaSigningError } from '../src/signing-errors.ts';
-import { verifySignedIntent } from '../src/signed-intent.ts';
+import { verifyCanonicalSignedPayload, verifySignedIntent } from '../src/signed-intent.ts';
 
 // Public Anvil development account, never used on a live chain.
 const account = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
@@ -85,4 +85,65 @@ test('rejects a valid authorization-list transaction', async () => {
   assert.equal(parseTransaction(raw).type, 'eip7702');
   await assert.rejects(verifySignedIntent(raw, expected()), error =>
     error instanceof AvaSigningError && error.stage === 'signing' && error.code === 'intent_mismatch');
+});
+
+test('verifyCanonicalSignedPayload compares unsignedPayload case-insensitively', async () => {
+  const raw = await account.signTransaction({ ...base, type: 'eip1559', maxFeePerGas: 10n, maxPriorityFeePerGas: 1n });
+  const parsed = parseTransaction(raw);
+  const { r: _r, s: _s, v: _v, yParity: _parity, ...unsigned } = parsed;
+  const unsignedPayload = serializeTransaction(unsigned as TransactionSerializable);
+  const upperUnsigned = `0x${unsignedPayload.slice(2).toUpperCase()}` as Hex;
+  assert.notEqual(upperUnsigned, unsignedPayload);
+
+  const verified = await verifyCanonicalSignedPayload(raw, { ...expected(), unsignedPayload: upperUnsigned });
+  assert.equal(verified.from.toLowerCase(), account.address.toLowerCase());
+
+  const mutatedUnsigned = `${unsignedPayload.slice(0, -1)}${unsignedPayload.endsWith('0') ? '1' : '0'}` as Hex;
+  await assert.rejects(
+    verifyCanonicalSignedPayload(raw, { ...expected(), unsignedPayload: mutatedUnsigned }),
+    /unsigned payload mismatch/,
+  );
+});
+
+test('verifyCanonicalSignedPayload rejects pre-EIP-155 legacy transactions and non-positive or non-integer expected.chainId', async () => {
+  // Sign a legacy transaction without chainId (pre-EIP-155: parsed.chainId === undefined).
+  const preEip155 = await account.signTransaction({
+    type: 'legacy',
+    to,
+    data: '0x1234',
+    value: 7n,
+    nonce: 4,
+    gas: 100000n,
+    gasPrice: 10n,
+  });
+  assert.equal(parseTransaction(preEip155).chainId, undefined);
+
+  for (const badChainId of [undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(
+      verifyCanonicalSignedPayload(preEip155, { ...expected(), chainId: badChainId as never }),
+      /intent mismatch/,
+    );
+  }
+});
+
+test('verifyCanonicalSignedPayload and verifySignedIntent reject legacy RLP transactions with oversized s (> 32 bytes) before BigInt parsing', async () => {
+  const rawLegacy = await account.signTransaction({ ...base, type: 'legacy', gasPrice: 10n });
+  const fields = fromRlp(rawLegacy, 'hex') as Hex[];
+  assert.equal(fields.length, 9);
+  for (const byteLen of [33, 4096]) {
+    const mutated = [...fields];
+    mutated[8] = `0x${'01'.repeat(byteLen)}` as Hex;
+    const crafted = toRlp(mutated);
+    const parsed = parseTransaction(crafted);
+    assert.ok(parsed.s && parsed.s.length > 66, `expected legacy parsed.s length > 66, got ${parsed.s?.length}`);
+
+    await assert.rejects(
+      verifyCanonicalSignedPayload(crafted, expected()),
+      /noncanonical signature/,
+    );
+    await assert.rejects(
+      verifySignedIntent(crafted, expected()),
+      error => error instanceof AvaSigningError && error.stage === 'signing' && error.code === 'intent_mismatch',
+    );
+  }
 });

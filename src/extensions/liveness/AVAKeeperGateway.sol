@@ -70,6 +70,7 @@ contract AVAKeeperGateway {
 
     uint256 public constant MAX_BATCH_SIZE = 32;
     bytes32 private constant COMMITMENT_DOMAIN = keccak256("ava.liveness.timeout-commitment.v1");
+    uint256 private constant EXECUTION_LOCK_SLOT = 1;
 
     AVAGovernanceKernel public immutable GOVERNANCE_KERNEL;
     AVAApplicationRegistry public immutable APPLICATION_REGISTRY;
@@ -80,8 +81,6 @@ contract AVAKeeperGateway {
     mapping(bytes32 => AppGatewayConfig) private appConfigs;
     mapping(bytes32 => mapping(address => bool)) public allowedKeepers;
     mapping(uint256 => StoredTimeoutExecutionRecord) private timeoutExecutions;
-
-    uint256 private executionEntered;
 
     event AppGatewayConfigured(
         bytes32 indexed appId, bytes32 indexed roleKey, bytes32 indexed subjectId, bool allowlistOnly
@@ -109,15 +108,15 @@ contract AVAKeeperGateway {
     modifier nonReentrant() {
         uint256 entered;
         assembly ("memory-safe") {
-            entered := tload(executionEntered.slot)
+            entered := tload(EXECUTION_LOCK_SLOT)
         }
         if (entered != 0) revert AVACoreTypes.InvalidState(0);
         assembly ("memory-safe") {
-            tstore(executionEntered.slot, 1)
+            tstore(EXECUTION_LOCK_SLOT, 1)
         }
         _;
         assembly ("memory-safe") {
-            tstore(executionEntered.slot, 0)
+            tstore(EXECUTION_LOCK_SLOT, 0)
         }
     }
 
@@ -203,13 +202,14 @@ contract AVAKeeperGateway {
         AVAGovernanceKernel.RecognisedStateReference memory state =
             GOVERNANCE_KERNEL.getRecognisedStateReference(recognisedStateId);
         AVALivenessGuard.DeadlineConfig memory cfg = LIVENESS_GUARD.getDeadline(recognisedStateId);
-        return _computeTransitionCommitment(recognisedStateId, state, cfg);
+        return _computeTransitionCommitment(recognisedStateId, state, cfg.timeoutTargetStatus, cfg.outcome);
     }
 
     function _computeTransitionCommitment(
         uint256 recognisedStateId,
         AVAGovernanceKernel.RecognisedStateReference memory state,
-        AVALivenessGuard.DeadlineConfig memory cfg
+        AVACoreTypes.RecognisedStateStatus timeoutTargetStatus,
+        AVALivenessGuard.TimeoutOutcome outcome
     ) private view returns (bytes32) {
         return keccak256(
             abi.encode(
@@ -219,8 +219,8 @@ contract AVAKeeperGateway {
                 recognisedStateId,
                 state.lastTransitionId,
                 state.status,
-                cfg.timeoutTargetStatus,
-                cfg.outcome
+                timeoutTargetStatus,
+                outcome
             )
         );
     }
@@ -304,15 +304,15 @@ contract AVAKeeperGateway {
             revert TimeoutNotTriggerable(recognisedStateId, relation, outcome);
         }
 
-        AVALivenessGuard.DeadlineConfig memory deadlineCfg = LIVENESS_GUARD.getDeadline(recognisedStateId);
-        if (
-            state.status != deadlineCfg.timeoutSourceStatus
-                || deadlineCfg.timeoutTargetStatus != AVACoreTypes.RecognisedStateStatus.Frozen
-        ) {
-            revert ForbiddenTimeoutTransition(recognisedStateId, state.status, deadlineCfg.timeoutTargetStatus);
+        if (state.status != AVACoreTypes.RecognisedStateStatus.Challengeable) {
+            revert ForbiddenTimeoutTransition(
+                recognisedStateId, state.status, AVACoreTypes.RecognisedStateStatus.Frozen
+            );
         }
 
-        bytes32 expectedCommitment = _computeTransitionCommitment(recognisedStateId, state, deadlineCfg);
+        bytes32 expectedCommitment = _computeTransitionCommitment(
+            recognisedStateId, state, AVACoreTypes.RecognisedStateStatus.Frozen, outcome
+        );
         if (transitionCommitment != expectedCommitment) {
             revert InvalidTransitionCommitment(recognisedStateId, expectedCommitment, transitionCommitment);
         }
@@ -352,6 +352,7 @@ contract AVAKeeperGateway {
         );
 
         if (outcome == AVALivenessGuard.TimeoutOutcome.EscalateOnExpiry) {
+            AVALivenessGuard.DeadlineConfig memory deadlineCfg = LIVENESS_GUARD.getDeadline(recognisedStateId);
             emit EscalationRecorded(
                 recognisedStateId,
                 state.appId,
@@ -390,7 +391,8 @@ contract AVAKeeperGateway {
         ];
         for (uint256 i; i < 6;) {
             bytes32 actionKey = forbidden[i];
-            if (AUTHORITY_MATRIX.isAuthorised(address(this), appId, roleKey, actionKey)) {
+            (bool allowed,) = AUTHORITY_MATRIX.permissionState(appId, roleKey, actionKey);
+            if (allowed) {
                 revert GatewayRoleOverPrivileged(appId, roleKey, actionKey);
             }
             unchecked {

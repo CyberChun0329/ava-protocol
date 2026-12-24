@@ -20,6 +20,7 @@ const MAX_WIRE_BYTES = 4 * 1024 * 1024;
 const MAX_PLAINTEXT_BYTES = 2 * 1024 * 1024;
 const MAX_RECORD_BYTES = 2_800_320;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_PENDING = 64;
 const WORKER_IDLE_MS = 3_000;
 const WORKER_EXIT_GRACE_MS = 250;
 const HEX32 = /^0x[0-9a-f]{64}$/;
@@ -77,13 +78,13 @@ export type LocalCustodyOptions = {
   appId: Hex;
   vaultPath: string;
   custodyBin?: string;
-  /** @deprecated Ignored; custody now uses the bundled native Rust binary. */
-  pythonPath?: string;
   rootDirectory?: string;
+  /** Maximum number of queued worker requests while one request is in flight (default 64). */
+  maxPending?: number;
 } & CustodyCredentials;
 export type CustodyOperatorRequest = ({ operation: "prepare"; newMasterKeyFile: string;
   expectedReceipts: readonly MaterialReceipt[] } & CustodyCredentials)
-  | ({ operation: "export-profile" } & CustodyCredentials)
+  | { operation: "export-profile"; credentialProfileFile: string; masterKeyFile?: never }
   | { operation: "install-profile"; activeKeyFile: string; profile: CustodyPortableProfile }
   | { operation: "activate"; generationId: string } | { operation: "inspect" };
 export interface CustodyPortableProfile { version: 1; generationId: string; keyIds: string[];
@@ -126,13 +127,11 @@ export function resolveCustodyBinary(explicitBin?: string): string {
 export async function runCustodyOperator(options: {
   vaultPath: string;
   custodyBin?: string;
-  /** @deprecated Ignored; custody now uses the bundled native Rust binary. */
-  pythonPath?: string;
   rootDirectory?: string;
 }, operation: CustodyOperatorRequest): Promise<CustodyStatus> {
   const result = await callCustody(["custody-operator"], { ...operation, vaultPath: options.vaultPath },
     options.custodyBin, resolve(options.rootDirectory ?? process.cwd()), 300_000);
-  if (!CUSTODY_MODES.has(String(result.mode))) throw custodyError();
+  if (typeof result.mode !== "string" || !CUSTODY_MODES.has(result.mode)) throw custodyError();
   return result as unknown as CustodyStatus;
 }
 
@@ -170,14 +169,11 @@ export async function openSealedTransfer(
   }
   let transferSnapshot: SealedTransferBundle;
   try {
-    if (!hasSealedTransferBundleShape(transfer)) {
-      throw custodyError();
-    }
-    transferSnapshot = cloneSealedTransferBundle(transfer);
+    transferSnapshot = snapshotSealedTransferBundle(transfer);
   } catch {
     throw custodyError();
   }
-  if (!isSealedTransferBundle(transferSnapshot)) {
+  if (!isSealedTransferBundleValues(transferSnapshot)) {
     throw custodyError();
   }
   const expectedReceipt = transferSnapshot.receipt;
@@ -234,11 +230,14 @@ export class LocalMaterialCustody implements MaterialCustody {
     if (legacy === profile || (legacy && options.credentialProfileFile !== undefined)
       || (profile && options.masterKeyFile !== undefined)) throw custodyError();
     if (options.custodyBin !== undefined && typeof options.custodyBin !== "string") throw custodyError();
+    if (options.maxPending !== undefined && (!Number.isSafeInteger(options.maxPending) || options.maxPending < 1)) {
+      throw custodyError();
+    }
     this.credentials = legacy ? { masterKeyFile: options.masterKeyFile! }
       : { credentialProfileFile: options.credentialProfileFile! };
     this.custodyBin = options.custodyBin;
     this.rootDirectory = resolve(options.rootDirectory ?? process.cwd());
-    this.worker = new CustodyWorker(this.custodyBin, this.rootDirectory);
+    this.worker = new CustodyWorker(this.custodyBin, this.rootDirectory, options.maxPending ?? DEFAULT_MAX_PENDING);
   }
 
   async stage(caseId: Hex, materialClass: Hex, payload: Buffer,
@@ -250,13 +249,27 @@ export class LocalMaterialCustody implements MaterialCustody {
       appId: this.appId, caseId, materialClass,
       payloadBase64: payload.toString("base64"), metadata,
     });
-    const verifiedGeneration = await this.ensureWriteVaultV2();
-    const { result } = await this.worker.requestFrameWithGeneration(
-      putFrame,
-      { requiredGeneration: verifiedGeneration },
-    );
-    if (!isReceipt(result, this.appId) || result.caseId !== caseId || result.materialClass !== materialClass) throw custodyError();
-    return result;
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const verifiedGeneration = await this.ensureWriteVaultV2();
+        try {
+          const { result } = await this.worker.requestFrameWithGeneration(
+            putFrame,
+            { requiredGeneration: verifiedGeneration, retryableGenerationMismatch: attempt === 0 },
+          );
+          if (!isReceipt(result, this.appId) || result.caseId !== caseId || result.materialClass !== materialClass) throw custodyError();
+          return result;
+        } catch (error) {
+          if (attempt === 0 && error instanceof WorkerGenerationMismatchError) {
+            continue;
+          }
+          throw error instanceof WorkerGenerationMismatchError ? custodyError() : error;
+        }
+      }
+      throw custodyError();
+    } finally {
+      zeroBuffer(putFrame);
+    }
   }
 
   async read(receipt: MaterialReceipt): Promise<{ payload: Buffer; metadata: Record<string, unknown> }> {
@@ -266,7 +279,7 @@ export class LocalMaterialCustody implements MaterialCustody {
     } catch {
       throw custodyError();
     }
-    if (!isReceipt(receiptSnapshot, this.appId)) throw custodyError();
+    if (!isReceiptValues(receiptSnapshot, this.appId)) throw custodyError();
     const result = await this.call({
       operation: "read", vaultPath: this.vaultPath, ...this.credentials, receipt: receiptSnapshot,
     });
@@ -286,12 +299,11 @@ export class LocalMaterialCustody implements MaterialCustody {
     let recipientPublicKeySnapshot: TransferRecipientPublicKey;
     try {
       expectedReceipt = snapshotReceipt(receipt);
-      if (!hasRecipientPublicKeyShape(recipientPublicKey)) throw custodyError();
-      recipientPublicKeySnapshot = cloneRecipientPublicKey(recipientPublicKey);
+      recipientPublicKeySnapshot = snapshotRecipientPublicKey(recipientPublicKey);
     } catch {
       throw custodyError();
     }
-    if (!isReceipt(expectedReceipt, this.appId) || !isTransferRecipientPublicKey(recipientPublicKeySnapshot)) {
+    if (!isReceiptValues(expectedReceipt, this.appId) || !isTransferRecipientPublicKeyValues(recipientPublicKeySnapshot)) {
       throw custodyError();
     }
     const expectedRecipientKeyId = recipientPublicKeySnapshot.recipientKeyId;
@@ -362,10 +374,13 @@ interface WorkerResponse {
   readonly generation: number;
 }
 
+class WorkerGenerationMismatchError extends Error {}
+
 interface PendingWorkerRequest {
   readonly input: Buffer;
   readonly timeoutMs: number;
   readonly requiredGeneration?: number;
+  readonly retryableGenerationMismatch?: boolean;
   readonly resolve: (response: WorkerResponse) => void;
   readonly reject: (error: Error) => void;
 }
@@ -377,14 +392,23 @@ function setHandleRef(handle: unknown, referenced: boolean): void {
 }
 
 function scheduleGraceSigkill(proc: ChildProcessByStdio<Writable, Readable, null>): void {
-  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  if (proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null) return;
   const killTimer = setTimeout(() => {
-    if (proc.exitCode === null && proc.signalCode === null) {
+    if (proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null) {
       try { proc.kill("SIGKILL"); } catch { /* ignore */ }
     }
   }, WORKER_EXIT_GRACE_MS);
   killTimer.unref();
   proc.once("exit", () => clearTimeout(killTimer));
+}
+
+function zeroBuffer(buf: Buffer | undefined): void {
+  buf?.fill(0);
+}
+
+function clearChunks(chunks: Buffer[]): void {
+  for (let i = 0; i < chunks.length; i++) chunks[i]?.fill(0);
+  chunks.length = 0;
 }
 
 function encodeWorkerFrame(payload: Record<string, unknown>): Buffer {
@@ -396,7 +420,10 @@ function encodeWorkerFrame(payload: Record<string, unknown>): Buffer {
   } catch {
     throw custodyError();
   }
-  if (input.length > MAX_WIRE_BYTES + 1) throw custodyError();
+  if (input.length > MAX_WIRE_BYTES + 1) {
+    zeroBuffer(input);
+    throw custodyError();
+  }
   return input;
 }
 
@@ -404,7 +431,9 @@ function encodeWorkerFrame(payload: Record<string, unknown>): Buffer {
 class CustodyWorker {
   private readonly custodyBin?: string;
   private readonly rootDirectory: string;
-  private readonly queue: PendingWorkerRequest[] = [];
+  private readonly maxPending: number;
+  private queue: (PendingWorkerRequest | undefined)[] = [];
+  private queueHead = 0;
   private child?: ChildProcessByStdio<Writable, Readable, null>;
   private generation = 0;
   private active?: PendingWorkerRequest;
@@ -413,9 +442,10 @@ class CustodyWorker {
   private chunks: Buffer[] = [];
   private bufferedBytes = 0;
 
-  constructor(custodyBin: string | undefined, rootDirectory: string) {
+  constructor(custodyBin: string | undefined, rootDirectory: string, maxPending = DEFAULT_MAX_PENDING) {
     this.custodyBin = custodyBin;
     this.rootDirectory = rootDirectory;
+    this.maxPending = maxPending;
   }
 
   activeGeneration(): number {
@@ -447,19 +477,46 @@ class CustodyWorker {
 
   requestFrameWithGeneration(
     input: Buffer,
-    options: { timeoutMs?: number; requiredGeneration?: number } = {},
+    options: { timeoutMs?: number; requiredGeneration?: number; retryableGenerationMismatch?: boolean } = {},
   ): Promise<WorkerResponse> {
+    if (this.active !== undefined && this.queue.length - this.queueHead >= this.maxPending) {
+      zeroBuffer(input);
+      return Promise.reject(custodyError());
+    }
     const timeoutMs = options.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
     const requiredGeneration = options.requiredGeneration;
+    const retryableGenerationMismatch = options.retryableGenerationMismatch;
     return new Promise((resolveResult, rejectResult) => {
-      this.queue.push({ input, timeoutMs, requiredGeneration, resolve: resolveResult, reject: rejectResult });
+      this.queue.push({
+        input,
+        timeoutMs,
+        requiredGeneration,
+        retryableGenerationMismatch,
+        resolve: resolveResult,
+        reject: rejectResult,
+      });
       if (!this.active) this.pump();
     });
   }
 
+  private dequeue(): PendingWorkerRequest | undefined {
+    if (this.queueHead >= this.queue.length) return undefined;
+    const next = this.queue[this.queueHead];
+    this.queue[this.queueHead] = undefined;
+    this.queueHead += 1;
+    if (this.queueHead === this.queue.length) {
+      this.queue.length = 0;
+      this.queueHead = 0;
+    } else if (this.queueHead >= 64 && this.queueHead * 2 >= this.queue.length) {
+      this.queue = this.queue.slice(this.queueHead);
+      this.queueHead = 0;
+    }
+    return next;
+  }
+
   private pump(): void {
     while (!this.active) {
-      const next = this.queue.shift();
+      const next = this.dequeue();
       if (!next) {
         this.enterIdle();
         return;
@@ -475,7 +532,12 @@ class CustodyWorker {
       if (next.requiredGeneration !== undefined) {
         if (!procHealthy || this.generation !== next.requiredGeneration) {
           if (proc && !procHealthy) this.killWorker(proc);
-          next.reject(custodyError());
+          if (next.retryableGenerationMismatch) {
+            next.reject(new WorkerGenerationMismatchError());
+          } else {
+            zeroBuffer(next.input);
+            next.reject(custodyError());
+          }
           continue;
         }
       } else if (!procHealthy) {
@@ -483,6 +545,7 @@ class CustodyWorker {
         try {
           proc = this.spawnWorker();
         } catch {
+          zeroBuffer(next.input);
           next.reject(custodyError());
           continue;
         }
@@ -490,18 +553,20 @@ class CustodyWorker {
       const liveProc = proc!;
       this.active = next;
       this.setWorkerRef(liveProc, true);
-      this.chunks = [];
+      clearChunks(this.chunks);
       this.bufferedBytes = 0;
       this.activeTimer = setTimeout(() => {
         if (this.active === next) this.failActiveAndKill(liveProc);
       }, next.timeoutMs);
       try {
         liveProc.stdin.write(next.input, (error) => {
+          zeroBuffer(next.input);
           if (error && this.child === liveProc && this.active === next) {
             this.failActiveAndKill(liveProc);
           }
         });
       } catch {
+        zeroBuffer(next.input);
         this.killWorker(liveProc);
         this.active = undefined;
         if (this.activeTimer !== undefined) {
@@ -531,8 +596,13 @@ class CustodyWorker {
   }
 
   private onStdoutData(proc: ChildProcessByStdio<Writable, Readable, null>, chunk: Buffer): void {
-    if (this.child !== proc) return;
+    if (this.child !== proc) {
+      zeroBuffer(chunk);
+      return;
+    }
+    if (chunk.length === 0) return;
     if (!this.active) {
+      zeroBuffer(chunk);
       this.killWorker(proc);
       return;
     }
@@ -540,6 +610,7 @@ class CustodyWorker {
     if (nl === -1) {
       this.bufferedBytes += chunk.length;
       if (this.bufferedBytes > MAX_WIRE_BYTES) {
+        zeroBuffer(chunk);
         this.failActiveAndKill(proc);
         return;
       }
@@ -547,13 +618,14 @@ class CustodyWorker {
       return;
     }
     if (nl !== chunk.length - 1 || this.bufferedBytes + nl > MAX_WIRE_BYTES) {
+      zeroBuffer(chunk);
       this.failActiveAndKill(proc);
       return;
     }
     const lineBuffer = this.chunks.length === 0
       ? chunk.subarray(0, nl)
       : Buffer.concat([...this.chunks, chunk.subarray(0, nl)]);
-    this.chunks = [];
+    clearChunks(this.chunks);
     this.bufferedBytes = 0;
     let parsed: unknown;
     try {
@@ -561,6 +633,9 @@ class CustodyWorker {
     } catch {
       this.failActiveAndKill(proc);
       return;
+    } finally {
+      zeroBuffer(lineBuffer);
+      zeroBuffer(chunk);
     }
     if (!isRecord(parsed)) {
       this.failActiveAndKill(proc);
@@ -585,10 +660,14 @@ class CustodyWorker {
       clearTimeout(this.activeTimer);
       this.activeTimer = undefined;
     }
-    this.chunks = [];
+    clearChunks(this.chunks);
     this.bufferedBytes = 0;
-    if (error) current.reject(error);
-    else current.resolve(response!);
+    if (error) {
+      zeroBuffer(current.input);
+      current.reject(error);
+    } else {
+      current.resolve(response!);
+    }
     this.pump();
   }
 
@@ -607,12 +686,12 @@ class CustodyWorker {
     if (this.child === proc) {
       this.child = undefined;
       this.clearIdleTimer();
-      this.chunks = [];
+      clearChunks(this.chunks);
       this.bufferedBytes = 0;
     }
     proc.stdin.destroy();
     proc.stdout.destroy();
-    if (proc.exitCode === null && proc.signalCode === null) {
+    if (proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null) {
       try {
         proc.kill("SIGKILL");
       } catch {
@@ -632,9 +711,9 @@ class CustodyWorker {
 
   private shutdownIdle(proc: ChildProcessByStdio<Writable, Readable, null>): void {
     this.idleTimer = undefined;
-    if (this.child !== proc || this.active || this.queue.length > 0) return;
+    if (this.child !== proc || this.active || this.queueHead < this.queue.length) return;
     this.child = undefined;
-    this.chunks = [];
+    clearChunks(this.chunks);
     this.bufferedBytes = 0;
     this.setWorkerRef(proc, false);
     try {
@@ -673,13 +752,23 @@ function callCustody(args: readonly string[], request: Record<string, unknown>, 
     } catch {
       return Promise.reject(custodyError());
     }
-    if (input.length > MAX_WIRE_BYTES) return Promise.reject(custodyError());
+    if (input.length > MAX_WIRE_BYTES) {
+      zeroBuffer(input);
+      return Promise.reject(custodyError());
+    }
 
     return new Promise((resolveResult, rejectResult) => {
-      const child = spawn(binaryPath, args, {
-        cwd: rootDirectory, stdio: ["pipe", "pipe", "ignore"], shell: false,
-        env: { ...process.env, AVA_CUSTODY_ROOT: rootDirectory },
-      });
+      let child: ChildProcessByStdio<Writable, Readable, null>;
+      try {
+        child = spawn(binaryPath, args, {
+          cwd: rootDirectory, stdio: ["pipe", "pipe", "ignore"], shell: false,
+          env: { ...process.env, AVA_CUSTODY_ROOT: rootDirectory },
+        });
+      } catch {
+        zeroBuffer(input);
+        rejectResult(custodyError());
+        return;
+      }
       const chunks: Buffer[] = [];
       let received = 0;
       let settled = false;
@@ -687,6 +776,8 @@ function callCustody(args: readonly string[], request: Record<string, unknown>, 
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        clearChunks(chunks);
+        zeroBuffer(input);
         child.stdin.destroy();
         child.stdout.destroy();
         if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
@@ -702,26 +793,47 @@ function callCustody(args: readonly string[], request: Record<string, unknown>, 
       const timer = setTimeout(reject, timeoutMs);
       child.stdout.on("error", reject);
       child.stdout.on("data", (chunk: Buffer) => {
+        if (settled) {
+          zeroBuffer(chunk);
+          return;
+        }
         received += chunk.length;
-        if (received > MAX_WIRE_BYTES) return reject();
+        if (received > MAX_WIRE_BYTES) {
+          zeroBuffer(chunk);
+          return reject();
+        }
         chunks.push(chunk);
       });
       child.on("error", reject);
       child.on("close", (code) => {
         clearTimeout(timer);
-        if (settled) return;
+        if (settled) {
+          clearChunks(chunks);
+          return;
+        }
         if (code !== 0) return reject();
+        let combined: Buffer | undefined;
         try {
-          const result = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          const text = chunks.length === 1
+            ? chunks[0]!.toString("utf8")
+            : (combined = Buffer.concat(chunks)).toString("utf8");
+          const result = JSON.parse(text);
           if (!isRecord(result)) return reject();
           settled = true;
           resolveResult(result);
         } catch {
           reject();
+        } finally {
+          zeroBuffer(combined);
+          clearChunks(chunks);
         }
       });
       child.stdin.on("error", reject);
-      child.stdin.end(input);
+      try {
+        child.stdin.end(input, () => zeroBuffer(input));
+      } catch {
+        reject();
+      }
     });
 }
 
@@ -769,19 +881,16 @@ function hasRecipientPublicKeyShape(value: unknown): value is TransferRecipientP
   return isPlainObject(value) && hasExactKeys(value, RECIPIENT_PUBLIC_KEY_KEYS);
 }
 
-function hasSealedTransferBundleShape(value: unknown): value is SealedTransferBundle {
-  return isPlainObject(value)
-    && hasExactKeys(value, SEALED_TRANSFER_BUNDLE_KEYS)
-    && hasReceiptShape(value.receipt);
-}
-
-function isReceipt(value: unknown, expectedAppId?: Hex): value is MaterialReceipt {
-  if (!hasReceiptShape(value)) return false;
+function isReceiptValues(value: MaterialReceipt, expectedAppId?: Hex): boolean {
   return isHex32(value.resourceId)
     && (expectedAppId === undefined ? isHex32(value.appId) : value.appId === expectedAppId)
     && isHex32(value.caseId)
     && value.policyId === 1 && isHex32(value.materialClass) && isHex32(value.ciphertextHash)
     && value.uri === `ava-private:v1:${value.resourceId.slice(2)}`;
+}
+
+function isReceipt(value: unknown, expectedAppId?: Hex): value is MaterialReceipt {
+  return hasReceiptShape(value) && isReceiptValues(value, expectedAppId);
 }
 
 function snapshotReceipt(value: unknown): MaterialReceipt {
@@ -797,18 +906,25 @@ function snapshotReceipt(value: unknown): MaterialReceipt {
   };
 }
 
-function cloneRecipientPublicKey(key: TransferRecipientPublicKey): TransferRecipientPublicKey {
+function snapshotRecipientPublicKey(value: unknown): TransferRecipientPublicKey {
+  if (!hasRecipientPublicKeyShape(value)) throw custodyError();
   return {
-    version: key.version,
-    suite: key.suite,
-    recipientKeyId: key.recipientKeyId,
-    x25519PublicKeyBase64: key.x25519PublicKeyBase64,
-    mlkem768PublicKeyBase64: key.mlkem768PublicKeyBase64,
+    version: value.version,
+    suite: value.suite,
+    recipientKeyId: value.recipientKeyId,
+    x25519PublicKeyBase64: value.x25519PublicKeyBase64,
+    mlkem768PublicKeyBase64: value.mlkem768PublicKeyBase64,
   };
 }
 
-function cloneSealedTransferBundle(bundle: SealedTransferBundle): SealedTransferBundle {
+function snapshotSealedTransferBundle(value: unknown): SealedTransferBundle {
+  if (!isPlainObject(value) || !hasExactKeys(value, SEALED_TRANSFER_BUNDLE_KEYS)) throw custodyError();
+  const bundle = value as unknown as SealedTransferBundle;
   const receipt = snapshotReceipt(bundle.receipt);
+  if (Object.getOwnPropertyDescriptor(bundle, "receipt")?.get !== undefined) {
+    const secondReceipt = snapshotReceipt(bundle.receipt);
+    if (!receiptsEqual(receipt, secondReceipt)) throw custodyError();
+  }
   return {
     version: bundle.version,
     suite: bundle.suite,
@@ -863,8 +979,7 @@ function hasCanonicalBase64Length(value: unknown, exactBytes: number): boolean {
   return canonicalBase64DecodedLength(value, exactBytes) === exactBytes;
 }
 
-function isTransferRecipientPublicKey(value: unknown): value is TransferRecipientPublicKey {
-  if (!hasRecipientPublicKeyShape(value)) return false;
+function isTransferRecipientPublicKeyValues(value: TransferRecipientPublicKey): boolean {
   return value.version === 1
     && value.suite === TRANSFER_SUITE
     && isHex32(value.recipientKeyId)
@@ -872,12 +987,15 @@ function isTransferRecipientPublicKey(value: unknown): value is TransferRecipien
     && hasCanonicalBase64Length(value.mlkem768PublicKeyBase64, MLKEM768_EK_BYTES);
 }
 
-function isSealedTransferBundle(value: unknown): value is SealedTransferBundle {
-  if (!isPlainObject(value) || !hasExactKeys(value, SEALED_TRANSFER_BUNDLE_KEYS)) return false;
+function isTransferRecipientPublicKey(value: unknown): value is TransferRecipientPublicKey {
+  return hasRecipientPublicKeyShape(value) && isTransferRecipientPublicKeyValues(value);
+}
+
+function isSealedTransferBundleValues(value: SealedTransferBundle): boolean {
   if (value.version !== 1
       || value.suite !== TRANSFER_SUITE
       || !isHex32(value.recipientKeyId)
-      || !isReceipt(value.receipt)
+      || !isReceiptValues(value.receipt)
       || !hasCanonicalBase64Length(value.x25519EphemeralPublicKeyBase64, X25519_KEY_BYTES)
       || !hasCanonicalBase64Length(value.mlkem768CiphertextBase64, MLKEM768_CT_BYTES)
       || !hasCanonicalBase64Length(value.wrapNonceBase64, WRAP_NONCE_BYTES)
@@ -885,6 +1003,12 @@ function isSealedTransferBundle(value: unknown): value is SealedTransferBundle {
     return false;
   }
   return canonicalBase64DecodedLength(value.envelopeBase64, MAX_RECORD_BYTES) > 0;
+}
+
+function isSealedTransferBundle(value: unknown): value is SealedTransferBundle {
+  if (!isPlainObject(value) || !hasExactKeys(value, SEALED_TRANSFER_BUNDLE_KEYS)) return false;
+  const bundle = value as unknown as SealedTransferBundle;
+  return hasReceiptShape(bundle.receipt) && isSealedTransferBundleValues(bundle);
 }
 
 function decodeCanonicalBase64(value: string, maxDecodedBytes?: number): Buffer {

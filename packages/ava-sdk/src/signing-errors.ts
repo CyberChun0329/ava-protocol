@@ -1,6 +1,7 @@
-import { BaseError, ContractFunctionRevertedError, ExecutionRevertedError, HttpRequestError,
+import { BaseError, ContractFunctionRevertedError, HttpRequestError,
   RpcError, RpcRequestError, TimeoutError, UserRejectedRequestError, decodeErrorResult,
   type Abi, type Hex } from 'viem';
+import { isLegacyExecutionRevert, readRejection } from './read-errors.js';
 
 export type SigningStage = 'chain' | 'simulation' | 'preparation' | 'signing';
 export type SigningErrorCode = 'chain_mismatch' | 'contract_reverted' | 'transport_error'
@@ -14,16 +15,13 @@ export class AvaSigningError extends Error {
   }
 }
 
-const LEGACY_REVERT_KEYS = ['message', 'shortMessage', 'details'] as const;
-const EXECUTION_REVERTED_RE = /^execution reverted(?:\b|$)/i;
 const HEX_DATA_RE = /^0x[0-9a-fA-F]+$/;
 
 const codeIs = (item: unknown, code: number) => !!item && typeof item === 'object' && 'code' in item && item.code === code;
-const isLegacyRevert = (item: unknown) => codeIs(item, -32000)
-  && LEGACY_REVERT_KEYS.some(key => {
-    const val = (item as Record<string, unknown>)[key];
-    return typeof val === 'string' && EXECUTION_REVERTED_RE.test(val);
-  });
+const extractHexData = (raw: unknown): Hex | undefined => {
+  const data = raw && typeof raw === 'object' && 'data' in raw ? (raw as { data: unknown }).data : raw;
+  return typeof data === 'string' && HEX_DATA_RE.test(data) ? data as Hex : undefined;
+};
 
 export async function signingStep<T>(stage: SigningStage, abi: Abi, operation: () => Promise<T>): Promise<T> {
   try { return await operation(); }
@@ -34,19 +32,20 @@ export async function signingStep<T>(stage: SigningStage, abi: Abi, operation: (
     if (find(item => item instanceof UserRejectedRequestError || codeIs(item, 4001))) {
       throw new AvaSigningError(stage, 'signer_rejected');
     }
-    if (find(item => item instanceof ExecutionRevertedError || item instanceof ContractFunctionRevertedError
-      || codeIs(item, 3) || isLegacyRevert(item))) {
+    const isContractRevert = error instanceof BaseError
+      ? readRejection(error) !== undefined
+      : codeIs(error, 3) || isLegacyExecutionRevert(error);
+    if (isContractRevert) {
       let errorName: string | undefined;
-      const withData = find(item => item instanceof ContractFunctionRevertedError
-        || (!!item && typeof item === 'object' && 'data' in item));
-      if (withData) {
-        const raw = withData instanceof ContractFunctionRevertedError
-          ? withData.raw
-          : (withData as { data: unknown }).data;
-        const data = raw && typeof raw === 'object' && 'data' in raw ? raw.data : raw;
-        if (typeof data === 'string' && HEX_DATA_RE.test(data)) {
-          try { errorName = decodeErrorResult({ abi, data: data as Hex }).errorName; } catch { /* Unknown selector remains a revert. */ }
-        }
+      const reverted = find(item => item instanceof ContractFunctionRevertedError);
+      let data = reverted instanceof ContractFunctionRevertedError ? extractHexData(reverted.raw) : undefined;
+      if (!data) {
+        const withData = find(item => !!item && typeof item === 'object' && 'data' in item
+          && extractHexData((item as { data: unknown }).data) !== undefined);
+        if (withData) data = extractHexData((withData as { data: unknown }).data);
+      }
+      if (data) {
+        try { errorName = decodeErrorResult({ abi, data }).errorName; } catch { /* Unknown selector remains a revert. */ }
       }
       throw new AvaSigningError(stage, 'contract_reverted', errorName);
     }

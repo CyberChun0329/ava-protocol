@@ -14,6 +14,8 @@ import {SignatureChecker} from "../../vendor/openzeppelin-v4.9.6/utils/cryptogra
 import {AVADecisionRegistry} from "../decisions/AVADecisionRegistry.sol";
 import {AVAOffchainAnchorExtension} from "../offchain/AVAOffchainAnchorExtension.sol";
 import {AVARequestAllocation} from "../requests/AVARequestAllocation.sol";
+import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
+import {AVADelegationLib} from "./AVADelegationLib.sol";
 import {IAVADelegationPolicy} from "./IAVADelegationPolicy.sol";
 
 /// @notice Grant limited mandates for signed receipts and on-chain calls.
@@ -102,6 +104,7 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
     }
 
     struct StoredMandate {
+        // Packed writes in _grantMandate depend on this slot/bit layout.
         // A zero rootMandateId marks an unused entry. The flags identify fields stored only at the root.
         uint64 parentMandateId;
         uint64 rootMandateId;
@@ -135,23 +138,6 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
         bytes32 principalSubjectId;
     }
 
-    struct GrantArgs {
-        uint256 parentMandateId;
-        MandateInput input;
-    }
-
-    struct ChainQuery {
-        uint256 startMandateId;
-        uint8 checkDepth;
-        address forbidDelegate;
-    }
-
-    struct RevokeArgs {
-        uint256 mandateId;
-        bytes32 reasonHash;
-        bool isRenounce;
-    }
-
     uint8 public constant MAX_DELEGATION_DEPTH = 4;
     uint8 private constant FLAG_WF_EQ_ROOT = 1 << 0;
     uint8 private constant FLAG_SCOPE_EQ_ROOT = 1 << 1;
@@ -166,14 +152,6 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
     bytes4 public constant SELECTOR_CREATE_SUPPORTED_REQUEST = AVARequestAllocation.createSupportedRequest.selector;
 
     bytes8 public constant DELEGATED_SIG_MAGIC = bytes8(keccak256("ava.hierarchical-delegated-l1-signature.v1"));
-    bytes32 private constant SCOPE_DECISION_REQUEST = keccak256("ava.delegation.scope.decision-request.v1");
-
-    bytes4 private constant PROBE_DELEGATED_SIG_MAGIC = bytes4(keccak256("DELEGATED_SIG_MAGIC()"));
-    bytes4 private constant PROBE_ACTION_REVISE_RULE = bytes4(keccak256("ACTION_REVISE_RULE()"));
-    bytes4 private constant PROBE_DELEGATION_REGISTRY = bytes4(keccak256("DELEGATION_REGISTRY()"));
-    bytes4 private constant PROBE_HIERARCHICAL_DELEGATION = bytes4(keccak256("HIERARCHICAL_DELEGATION()"));
-    bytes4 private constant PROBE_OWNER = bytes4(keccak256("OWNER()"));
-    bytes32 private constant EXPECTED_ACTION_REVISE_RULE = keccak256("ava.extension.rule-governance.revise.v1");
 
     error DelegatedAccountCannotGrantRoot(address account);
 
@@ -198,6 +176,8 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
     address public immutable V1_DELEGATION_REGISTRY;
     address public immutable RULE_GOVERNANCE;
     bytes32 private immutable MODULE_CONFIG_HASH;
+    uint256 private immutable INITIAL_CHAIN_ID;
+    bytes32 private immutable INITIAL_DOMAIN_SEPARATOR;
 
     mapping(bytes32 => HierarchicalActionConfig) private hierarchicalActions;
     mapping(uint256 => StoredMandate) private mandates;
@@ -274,6 +254,9 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
         RULE_GOVERNANCE = ruleGovernance_;
         MODULE_CONFIG_HASH =
             keccak256(abi.encode(address(host), v1DelegationRegistry_, ruleGovernance_, MAX_DELEGATION_DEPTH));
+        INITIAL_CHAIN_ID = block.chainid;
+        INITIAL_DOMAIN_SEPARATOR =
+            AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     function _moduleConfigurationHash() internal view override returns (bytes32) {
@@ -281,20 +264,9 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
     }
 
     function domainSeparator() public view returns (bytes32) {
-        bytes32 typeHash = EIP712_DOMAIN_TYPEHASH;
-        bytes32 nameHash = EIP712_NAME_HASH;
-        bytes32 verHash = EIP712_VERSION_HASH;
-        bytes32 hash;
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, typeHash)
-            mstore(add(ptr, 0x20), nameHash)
-            mstore(add(ptr, 0x40), verHash)
-            mstore(add(ptr, 0x60), chainid())
-            mstore(add(ptr, 0x80), address())
-            hash := keccak256(ptr, 0xa0)
-        }
-        return hash;
+        return block.chainid == INITIAL_CHAIN_ID
+            ? INITIAL_DOMAIN_SEPARATOR
+            : AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     /// @notice Returns this registry’s signing domain, distinct from single-hop delegation.
@@ -317,12 +289,7 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
     }
 
     function decisionRequestScopeHash(uint256 requestId) public pure returns (bytes32 hash) {
-        bytes32 scopeKey = SCOPE_DECISION_REQUEST;
-        assembly ("memory-safe") {
-            mstore(0x00, scopeKey)
-            mstore(0x20, requestId)
-            hash := keccak256(0x00, 0x40)
-        }
+        return AVADelegationLib.decisionRequestScopeHash(requestId);
     }
 
     function hierarchicalL1Digest(address rootPrincipalAccount, uint256 mandateId, uint8 depth, bytes32 targetDigest)
@@ -371,14 +338,7 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
     }
 
     function _toTypedDataHash(bytes32 structHash) private view returns (bytes32 digest) {
-        bytes32 sep = domainSeparator();
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, shl(240, 0x1901))
-            mstore(add(ptr, 2), sep)
-            mstore(add(ptr, 34), structHash)
-            digest := keccak256(ptr, 66)
-        }
+        return AVAExtensionHelpers.toTypedDataHash(domainSeparator(), structHash);
     }
 
     /// @notice Enable or disable hierarchical delegation for an action. Single-hop settings are independent.
@@ -396,15 +356,17 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
             if (!AVACoreTypes.hasContractCode(input.target) || _isForbiddenTarget(input.target)) {
                 revert AVACoreTypes.InvalidState(0);
             }
-            if (_isL1Selector(input.selector)) {
+            if (AVADelegationLib.isL1Selector(input.selector)) {
                 if (!input.allowL1 || input.allowL2 || input.maxUsesCap != 0) revert AVACoreTypes.InvalidState(0);
             } else {
                 if (input.allowL1 || !input.allowL2 || input.maxUsesCap == 0) revert AVACoreTypes.InvalidState(0);
             }
-            _validateBuiltinTargetBinding(input.target, input.selector, input.actionKey);
+            AVADelegationLib.validateBuiltinTargetBinding(
+                input.target, input.selector, input.actionKey, address(GOVERNANCE_KERNEL), address(EVIDENCE_REGISTRY)
+            );
         }
 
-        bytes32 key = _actionKey(input.appId, input.roleKey, input.actionKey, input.target, input.selector);
+        bytes32 key = AVADelegationLib.actionKey(input.appId, input.roleKey, input.actionKey, input.target, input.selector);
         HierarchicalActionConfig memory cfg = HierarchicalActionConfig({
             enabled: input.enabled,
             allowL1: input.enabled && input.allowL1,
@@ -432,28 +394,43 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
 
     /// @notice The principal account grants a root mandate at depth zero.
     function grantRootMandate(MandateInput calldata input) external returns (uint256 mandateId) {
-        return _grantMandate(GrantArgs({parentMandateId: 0, input: input}));
+        input;
+        return _grantMandate();
     }
 
     /// @notice A delegate may pass on at most the parent’s scope, time window and remaining quota.
     function grantSubMandate(uint256 parentMandateId, MandateInput calldata input) external returns (uint256 mandateId) {
+        input;
         if (parentMandateId == 0) revert AVACoreTypes.EmptyValue();
-        return _grantMandate(GrantArgs({parentMandateId: parentMandateId, input: input}));
+        return _grantMandate();
     }
 
-    function _grantMandate(GrantArgs memory args) private returns (uint256 mandateId) {
-        uint256 parentMandateId = args.parentMandateId;
-        MandateInput memory input = args.input;
+    function _grantMandate() private returns (uint256 mandateId) {
+        uint256 parentMandateId;
+        MandateInput calldata input;
+        if (msg.sig == this.grantSubMandate.selector) {
+            assembly ("memory-safe") {
+                parentMandateId := calldataload(0x04)
+                input := 0x24
+            }
+        } else {
+            assembly ("memory-safe") {
+                input := 0x04
+            }
+        }
         uint64 rootMandateId;
         uint64 epoch;
         uint8 depth;
         bool workflowChecked;
         uint8 inheritFlags;
+        bytes32 actionHash;
+
+        if (input.delegate == address(0)) revert AVACoreTypes.EmptyValue();
 
         if (parentMandateId == 0) {
             if (_isDisallowedRootGranter(msg.sender, true)) revert DelegatedAccountCannotGrantRoot(msg.sender);
             if (
-                !input.allowOffchainReceipts && !_isBuiltinL2Selector(input.selector)
+                !input.allowOffchainReceipts && !AVADelegationLib.isBuiltinL2Selector(input.selector)
                     && input.exactCallHash == bytes32(0) && input.policyModule == address(0)
             ) {
                 revert AVACoreTypes.InvalidState(0);
@@ -462,6 +439,8 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
                 msg.sender, input.appId, input.roleKey, input.actionKey, input.principalSubjectId
             );
             epoch = principalEpoch[msg.sender];
+            actionHash =
+                AVADelegationLib.actionKey(input.appId, input.roleKey, input.actionKey, input.target, input.selector);
         } else {
             StoredMandate storage parent = _mandate(parentMandateId);
             rootMandateId = parent.rootMandateId;
@@ -493,10 +472,12 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
                     revert AVACoreTypes.InvalidState(parentMandateId);
                 }
             }
-            if (input.delegate == root.granter) revert AVACoreTypes.InvalidState(parentMandateId);
-            // Reject a proposed delegate already on the path, even if the parent is still active.
-            (bool active,) = _isChainActive(ChainQuery(parentMandateId, depth, input.delegate));
-            if (!active) revert AVACoreTypes.InvalidState(parentMandateId);
+            // Reject a proposed delegate already on the path (including root.granter), even if the parent is active.
+            bool active;
+            (active,, actionHash,,) = _isChainActive(parentMandateId, depth);
+            if (!active || _isAncestorGranter(parentMandateId, input.delegate)) {
+                revert AVACoreTypes.InvalidState(parentMandateId);
+            }
             workflowChecked = parentWorkflow != bytes32(0);
             if (parentMandateId == rootMandateId) {
                 if (parentWorkflow != bytes32(0)) inheritFlags |= FLAG_WF_EQ_ROOT;
@@ -507,19 +488,13 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
             }
         }
 
-        if (
-            input.appId == bytes32(0) || input.roleKey == bytes32(0) || input.actionKey == bytes32(0)
-                || input.principalSubjectId == bytes32(0) || input.delegate == address(0) || input.target == address(0)
-                || input.selector == bytes4(0)
-        ) {
-            revert AVACoreTypes.EmptyValue();
-        }
-
-        HierarchicalActionConfig storage cfg =
-            hierarchicalActions[_actionKey(input.appId, input.roleKey, input.actionKey, input.target, input.selector)];
+        HierarchicalActionConfig storage cfg = hierarchicalActions[actionHash];
         if (
             input.delegate == msg.sender || !cfg.enabled || depth > cfg.maxDepthCap
-                || (!input.allowOffchainReceipts && !_isBuiltinL2Selector(input.selector) && input.workflowKey == bytes32(0))
+                || (
+                    !input.allowOffchainReceipts && !AVADelegationLib.isBuiltinL2Selector(input.selector)
+                        && input.workflowKey == bytes32(0)
+                )
                 || input.validUntil <= block.timestamp || input.validAfter >= input.validUntil
                 || (cfg.maxDuration != 0 && input.validUntil - input.validAfter > cfg.maxDuration)
                 || (
@@ -554,19 +529,19 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
         if (mandateId > type(uint64).max) revert AVACoreTypes.InvalidState(mandateId);
         uint64 rootId = rootMandateId == 0 ? uint64(mandateId) : rootMandateId;
         StoredMandate storage m = mandates[mandateId];
-        m.parentMandateId = uint64(parentMandateId);
-        m.rootMandateId = rootId;
-        m.grantedAt = uint64(block.timestamp);
-        m.depth = depth;
-        m.maxSubDelegationDepth = input.maxSubDelegationDepth;
-        m.allowSubDelegation = input.allowSubDelegation;
-        m.allowOffchainReceipts = input.allowOffchainReceipts;
-        if (inheritFlags != 0) m.rootInheritFlags = inheritFlags;
-        m.delegate = input.delegate;
-        m.validAfter = input.validAfter;
-        m.granter = msg.sender;
-        m.validUntil = input.validUntil;
-        m.maxUses = input.maxUses;
+        uint256 mSlot0 = uint64(parentMandateId) | (uint256(rootId) << 64) | (uint256(uint64(block.timestamp)) << 128)
+            | (uint256(depth) << 192) | (uint256(input.maxSubDelegationDepth) << 200)
+            | (input.allowSubDelegation ? (uint256(1) << 208) : 0)
+            | (input.allowOffchainReceipts ? (uint256(1) << 216) : 0) | (uint256(inheritFlags) << 240);
+        uint256 mSlot1 = uint256(uint160(input.delegate)) | (uint256(input.validAfter) << 160);
+        uint256 mSlot2 = uint256(uint160(msg.sender)) | (uint256(input.validUntil) << 160)
+            | (uint256(input.maxUses) << 224);
+        assembly ("memory-safe") {
+            let s := m.slot
+            sstore(s, mSlot0)
+            sstore(add(s, 1), mSlot1)
+            sstore(add(s, 2), mSlot2)
+        }
         if (input.workflowKey != bytes32(0) && (inheritFlags & FLAG_WF_EQ_ROOT) == 0) m.workflowKey = input.workflowKey;
         if (input.scopeHash != bytes32(0) && (inheritFlags & FLAG_SCOPE_EQ_ROOT) == 0) m.scopeHash = input.scopeHash;
         if (input.exactCallHash != bytes32(0) && (inheritFlags & FLAG_CALL_EQ_ROOT) == 0) {
@@ -576,10 +551,13 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
             m.policyModule = input.policyModule;
             m.policyModuleIdentityHash = policyIdentity;
         }
+
         if (parentMandateId == 0) {
-            m.target = input.target;
-            m.selector = input.selector;
-            m.principalEpoch = epoch;
+            uint256 mSlot8 = uint256(uint160(input.target)) | (uint256(uint32(input.selector)) << 160)
+                | (uint256(epoch) << 192);
+            assembly ("memory-safe") {
+                sstore(add(m.slot, 8), mSlot8)
+            }
             m.appId = input.appId;
             m.roleKey = input.roleKey;
             m.actionKey = input.actionKey;
@@ -605,7 +583,7 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
 
     /// @notice Revoke the mandate and invalidate its descendants.
     function revokeMandate(uint256 mandateId, bytes32 reasonHash) external {
-        _revokeMandate(RevokeArgs(mandateId, reasonHash, false));
+        _revokeMandate(mandateId, reasonHash, false);
     }
 
     /// @notice Invalidate all mandates rooted at the caller without walking the trees.
@@ -627,13 +605,10 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
 
     /// @notice A delegate can give up its mandate. Its descendants then lose authority too.
     function renounceMandate(uint256 mandateId, bytes32 reasonHash) external {
-        _revokeMandate(RevokeArgs(mandateId, reasonHash, true));
+        _revokeMandate(mandateId, reasonHash, true);
     }
 
-    function _revokeMandate(RevokeArgs memory args) private {
-        uint256 mandateId = args.mandateId;
-        bytes32 reasonHash = args.reasonHash;
-        bool isRenounce = args.isRenounce;
+    function _revokeMandate(uint256 mandateId, bytes32 reasonHash, bool isRenounce) private {
         if (reasonHash == bytes32(0)) revert AVACoreTypes.EmptyValue();
         StoredMandate storage m = _mandate(mandateId);
         StoredMandate storage root = mandates[m.rootMandateId];
@@ -679,8 +654,11 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
             revert AVACoreTypes.NotAuthorised(delegateCaller, root.actionKey);
         }
         bytes32 callHash = keccak256(callData);
-        (bytes4 selector, bool hasPolicy) = _validateL2Preconditions(mandateId, leaf, root, target, callData, callHash);
-        return _finalizeL2Consumption(mandateId, leaf, root, target, selector, callData, callHash, hasPolicy);
+        (bytes4 selector, bool hasPolicy, bytes32 actualWorkflowKey, uint256 packedAncestors) =
+            _validateL2Preconditions(mandateId, leaf, root, target, callData, callHash);
+        return _finalizeL2Consumption(
+            mandateId, leaf, root, actualWorkflowKey, target, selector, callData, callHash, hasPolicy, packedAncestors
+        );
     }
 
     /// @notice Verify the delegate’s signature and charge the path for a relayed call from the root account.
@@ -702,14 +680,17 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
             revert AVACoreTypes.InvalidState(mandateId);
         }
         bytes32 callHash = keccak256(callData);
-        (bytes4 selector, bool hasPolicy) = _validateL2Preconditions(mandateId, leaf, root, target, callData, callHash);
+        (bytes4 selector, bool hasPolicy, bytes32 actualWorkflowKey, uint256 packedAncestors) =
+            _validateL2Preconditions(mandateId, leaf, root, target, callData, callHash);
         bytes32 execDigest =
             hierarchicalExecutionDigest(msg.sender, mandateId, leaf.depth, target, callHash, deadline, nonce);
         if (!_isValidSignature(delegate, execDigest, delegateSignature)) {
             revert AVACoreTypes.NotAuthorised(delegate, root.actionKey);
         }
         usedExecutionNonces[delegate][nonce] = true;
-        useIndex = _finalizeL2Consumption(mandateId, leaf, root, target, selector, callData, callHash, hasPolicy);
+        useIndex = _finalizeL2Consumption(
+            mandateId, leaf, root, actualWorkflowKey, target, selector, callData, callHash, hasPolicy, packedAncestors
+        );
     }
 
     /// @notice Verify an off-chain receipt or evidence signature against the full mandate path.
@@ -740,13 +721,30 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
         }
 
         uint8 depth = leaf.depth;
-        (bool active, bool hasPolicy) = _isChainActive(ChainQuery(mandateId, depth, address(0)));
+        (bool active, bool hasPolicy,, bytes32 leafWorkflow, uint256 packedAncestors) = _isChainActive(mandateId, depth);
         if (!active) return false;
-        if (!_verifyL1Preimage(leaf, root, rootPrincipalAccount, verifyingContract, kind, encodedPreimage, digest)) {
+        (bool preimageOk, bytes32 actualWorkflowKey) = _verifyL1Preimage(
+            leaf, root, leafWorkflow, rootPrincipalAccount, verifyingContract, kind, encodedPreimage, digest
+        );
+        if (!preimageOk) return false;
+        if (
+            leafWorkflow == bytes32(0)
+                && RULE_PACKAGE_REGISTRY.governanceController(root.appId, actualWorkflowKey) == root.target
+        ) {
             return false;
         }
-        if (hasPolicy && !_validateChainPolicies(mandateId, digest, encodedPreimage)) {
-            return false;
+        if (hasPolicy) {
+            uint256 payloadPtr;
+            assembly ("memory-safe") {
+                payloadPtr := add(encodedPreimage, 32)
+            }
+            if (
+                !_validateChainPolicies(
+                    mandateId, packedAncestors, leaf, root, actualWorkflowKey, digest, encodedPreimage.length, payloadPtr
+                )
+            ) {
+                return false;
+            }
         }
 
         bytes32 delegatedDigest = hierarchicalL1Digest(rootPrincipalAccount, mandateId, depth, digest);
@@ -764,7 +762,7 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
         address target,
         bytes4 selector
     ) external view returns (HierarchicalActionConfig memory) {
-        return hierarchicalActions[_actionKey(appId, roleKey, actionKey, target, selector)];
+        return hierarchicalActions[AVADelegationLib.actionKey(appId, roleKey, actionKey, target, selector)];
     }
 
     function getMandate(uint256 mandateId) external view returns (Mandate memory) {
@@ -822,24 +820,25 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
     /// @notice Check the mandate and its ancestors, including current root authority and policy identities.
     ///         A particular call must also satisfy the applicable policies.
     function isMandateActive(uint256 mandateId) external view returns (bool) {
-        (bool active,) = _isChainActive(ChainQuery(mandateId, mandates[mandateId].depth, address(0)));
+        (bool active,,,,) = _isChainActive(mandateId, mandates[mandateId].depth);
         return active;
     }
 
-    function _isChainActive(ChainQuery memory q) private view returns (bool active, bool hasPolicy) {
-        uint256 startMandateId = q.startMandateId;
-        uint8 checkDepth = q.checkDepth;
-        address forbidDelegate = q.forbidDelegate;
+    function _isChainActive(uint256 startMandateId, uint8 checkDepth)
+        private
+        view
+        returns (bool active, bool hasPolicy, bytes32 actionHash, bytes32 leafWorkflow, uint256 packedAncestors)
+    {
         StoredMandate storage first = mandates[startMandateId];
         uint64 rootId = first.rootMandateId;
-        if (rootId == 0) return (false, false);
+        if (rootId == 0) return (false, false, bytes32(0), bytes32(0), 0);
         StoredMandate storage root = mandates[rootId];
-        bytes32 firstWorkflow = _effectiveWorkflowKey(first, root);
+        leafWorkflow = _effectiveWorkflowKey(first, root);
         if (
-            firstWorkflow != bytes32(0)
-                && RULE_PACKAGE_REGISTRY.governanceController(root.appId, firstWorkflow) == root.target
+            leafWorkflow != bytes32(0)
+                && RULE_PACKAGE_REGISTRY.governanceController(root.appId, leafWorkflow) == root.target
         ) {
-            return (false, false);
+            return (false, false, bytes32(0), bytes32(0), 0);
         }
         bool offchain = first.allowOffchainReceipts;
         uint256 currId = startMandateId;
@@ -849,43 +848,50 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
                 node.rootMandateId == 0 || node.revoked || node.frozen || node.allowOffchainReceipts != offchain
                     || block.timestamp < node.validAfter || block.timestamp >= node.validUntil
             ) {
-                return (false, false);
+                return (false, false, bytes32(0), bytes32(0), 0);
             }
-            if (forbidDelegate != address(0) && (forbidDelegate == node.delegate || forbidDelegate == node.granter)) {
-                return (false, false);
-            }
-            if (!offchain && node.usedCount >= node.maxUses) return (false, false);
+            if (!offchain && node.usedCount >= node.maxUses) return (false, false, bytes32(0), bytes32(0), 0);
             address policy = node.policyModule;
             if (policy != address(0)) {
                 hasPolicy = true;
                 try IRuleModuleIdentity(policy).moduleIdentityHash() returns (bytes32 currentIdentity) {
-                    if (currentIdentity != node.policyModuleIdentityHash) return (false, false);
+                    if (currentIdentity != node.policyModuleIdentityHash) {
+                        return (false, false, bytes32(0), bytes32(0), 0);
+                    }
                 } catch {
-                    return (false, false);
+                    return (false, false, bytes32(0), bytes32(0), 0);
                 }
             }
             uint64 parentId = node.parentMandateId;
             if (parentId == 0) {
                 address rootPrincipal = node.granter;
+                actionHash = AVADelegationLib.actionKey(
+                    node.appId, node.roleKey, node.actionKey, node.target, node.selector
+                );
+                HierarchicalActionConfig storage cfg = hierarchicalActions[actionHash];
                 if (
-                    node.depth != 0 || node.principalEpoch != principalEpoch[rootPrincipal]
-                        || !_isActionEnabled(node, offchain, checkDepth)
+                    node.depth != 0 || node.principalEpoch != principalEpoch[rootPrincipal] || !cfg.enabled
+                        || !(offchain ? cfg.allowL1 : cfg.allowL2) || checkDepth > cfg.maxDepthCap
                 ) {
-                    return (false, false);
+                    return (false, false, bytes32(0), bytes32(0), 0);
                 }
                 return (
                     AUTHORITY_MATRIX.isAuthorisedSubject(
                         rootPrincipal, node.appId, node.roleKey, node.actionKey, node.principalSubjectId
                     ),
-                    hasPolicy
+                    hasPolicy,
+                    actionHash,
+                    leafWorkflow,
+                    packedAncestors
                 );
             }
+            packedAncestors |= uint256(parentId) << (steps << 6);
             currId = parentId;
             unchecked {
                 ++steps;
             }
         }
-        return (false, false);
+        return (false, false, bytes32(0), bytes32(0), 0);
     }
 
     function _validateL2Preconditions(
@@ -895,7 +901,7 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
         address target,
         bytes calldata callData,
         bytes32 callHash
-    ) private view returns (bytes4 selector, bool hasPolicy) {
+    ) private view returns (bytes4 selector, bool hasPolicy, bytes32 actualWorkflowKey, uint256 packedAncestors) {
         if (leaf.allowOffchainReceipts || callData.length < 4 || target != root.target) {
             revert AVACoreTypes.InvalidState(mandateId);
         }
@@ -905,10 +911,19 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
             revert AVACoreTypes.InvalidState(mandateId);
         }
         bool active;
-        (active, hasPolicy) = _isChainActive(ChainQuery(mandateId, leaf.depth, address(0)));
+        bytes32 leafWorkflow;
+        (active, hasPolicy,, leafWorkflow, packedAncestors) = _isChainActive(mandateId, leaf.depth);
         if (!active) revert AVACoreTypes.InvalidState(mandateId);
-        if (_isBuiltinL2Selector(selector)) {
-            _validateBuiltinL2Calldata(mandateId, leaf, root, target, selector, callData);
+        if (AVADelegationLib.isBuiltinL2Selector(selector)) {
+            actualWorkflowKey = _validateBuiltinL2Calldata(mandateId, leaf, root, leafWorkflow, target, selector, callData);
+            if (
+                leafWorkflow == bytes32(0)
+                    && RULE_PACKAGE_REGISTRY.governanceController(root.appId, actualWorkflowKey) == root.target
+            ) {
+                revert AVACoreTypes.InvalidState(mandateId);
+            }
+        } else {
+            actualWorkflowKey = leafWorkflow;
         }
     }
 
@@ -916,32 +931,37 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
         uint256 mandateId,
         StoredMandate storage leaf,
         StoredMandate storage root,
+        bytes32 actualWorkflowKey,
         address target,
         bytes4 selector,
         bytes calldata callData,
         bytes32 callHash,
-        bool hasPolicy
+        bool hasPolicy,
+        uint256 packedAncestors
     ) private returns (uint32 leafUseIndex) {
         // Siblings share their ancestors’ remaining quota.
         uint256 currId = mandateId;
-        for (uint256 steps; steps <= MAX_DELEGATION_DEPTH;) {
-            StoredMandate storage node = mandates[currId];
+        uint256 remaining = packedAncestors;
+        while (true) {
             uint32 nextUse;
             unchecked {
-                nextUse = ++node.usedCount;
+                nextUse = ++mandates[currId].usedCount;
             }
             if (currId == mandateId) leafUseIndex = nextUse;
-            uint64 parentId = node.parentMandateId;
-            if (parentId == 0) break;
-            currId = parentId;
-            unchecked {
-                ++steps;
-            }
+            currId = uint64(remaining);
+            if (currId == 0) break;
+            remaining >>= 64;
         }
 
         // Each policy sees the same call, subject to its own mandate’s restrictions.
         if (hasPolicy) {
-            _validateChainPolicies(mandateId, callHash, callData);
+            uint256 payloadPtr;
+            assembly ("memory-safe") {
+                payloadPtr := callData.offset
+            }
+            _validateChainPolicies(
+                mandateId, packedAncestors, leaf, root, actualWorkflowKey, callHash, callData.length, payloadPtr
+            );
         }
 
         emit HierarchicalActionExecuted(
@@ -959,17 +979,19 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
         );
     }
 
-    function _validateChainPolicies(uint256 leafMandateId, bytes32 callHash, bytes memory payload)
-        private
-        view
-        returns (bool)
-    {
-        StoredMandate storage leaf = mandates[leafMandateId];
-        StoredMandate storage root = mandates[leaf.rootMandateId];
+    function _validateChainPolicies(
+        uint256 leafMandateId,
+        uint256 packedAncestors,
+        StoredMandate storage leaf,
+        StoredMandate storage root,
+        bytes32 workflowKey,
+        bytes32 callHash,
+        uint256 payloadLen,
+        uint256 payloadPtr
+    ) private view returns (bool) {
         bool offchain = leaf.allowOffchainReceipts;
         bytes4 validateSel = IAVADelegationPolicy.validateDelegation.selector;
         bytes32 appId = root.appId;
-        bytes32 workflowKey = _effectiveWorkflowKey(leaf, root);
         bytes32 roleKey = root.roleKey;
         bytes32 actionKey = root.actionKey;
         address principalAccount = root.granter;
@@ -982,7 +1004,6 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
         uint256 totalLen;
         assembly ("memory-safe") {
             buf := mload(0x40)
-            let payloadLen := mload(payload)
             let paddedLen := and(add(payloadLen, 31), not(31))
             totalLen := add(0x224, paddedLen)
             mstore(0x40, add(buf, and(add(totalLen, 31), not(31))))
@@ -999,18 +1020,20 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
             mstore(add(head, 0x100), and(target, 0xffffffffffffffffffffffffffffffffffffffff))
             mstore(add(head, 0x120), and(selector, shl(224, 0xffffffff)))
             mstore(add(head, 0x160), callHash)
-            mstore(add(head, 0x180), 0)
             mstore(add(head, 0x1a0), iszero(iszero(offchain)))
             mstore(add(head, 0x1c0), 0x1e0)
             mstore(add(head, 0x1e0), payloadLen)
             if and(payloadLen, 31) {
                 mstore(add(head, add(0x200, sub(paddedLen, 32))), 0)
             }
-            mcopy(add(head, 0x200), add(payload, 32), payloadLen)
+            switch offchain
+            case 0 { calldatacopy(add(head, 0x200), payloadPtr, payloadLen) }
+            default { mcopy(add(head, 0x200), payloadPtr, payloadLen) }
         }
 
         uint256 currId = leafMandateId;
-        for (uint256 steps; steps <= MAX_DELEGATION_DEPTH;) {
+        uint256 remaining = packedAncestors;
+        while (true) {
             StoredMandate storage node = mandates[currId];
             address policy = node.policyModule;
             if (policy != address(0)) {
@@ -1026,19 +1049,17 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
                     if iszero(ok) {
                         if iszero(offchain) {
                             let rds := returndatasize()
-                            returndatacopy(0, 0, rds)
-                            revert(0, rds)
+                            let rptr := mload(0x40)
+                            returndatacopy(rptr, 0, rds)
+                            revert(rptr, rds)
                         }
                     }
                 }
                 if (!ok) return false;
             }
-            uint64 parentId = node.parentMandateId;
-            if (parentId == 0) break;
-            currId = parentId;
-            unchecked {
-                ++steps;
-            }
+            currId = uint64(remaining);
+            if (currId == 0) break;
+            remaining >>= 64;
         }
         return true;
     }
@@ -1047,37 +1068,24 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
         uint256 mandateId,
         StoredMandate storage leaf,
         StoredMandate storage root,
+        bytes32 leafWorkflow,
         address target,
         bytes4 selector,
         bytes calldata callData
-    ) private view {
+    ) private view returns (bytes32 actualWorkflowKey) {
         if (selector == SELECTOR_REGISTER_EVIDENCE || selector == SELECTOR_REGISTER_GOVERNED_OBJECT) {
-            bool isEv = selector == SELECTOR_REGISTER_EVIDENCE;
-            uint256 minWords = isEv ? 10 : 13;
-            if (callData.length < 36) revert AVACoreTypes.InvalidState(mandateId);
-            uint256 off = uint256(_readWordUnchecked(callData, 4, 0));
-            if (off > callData.length - 4 || callData.length - 4 - off < minWords * 32) {
-                revert AVACoreTypes.InvalidState(mandateId);
-            }
-            uint256 base = 4 + off;
-            _requireScopedIdentity(
-                mandateId,
-                leaf,
-                root,
-                _readWordUnchecked(callData, base, 0),
-                _readWordUnchecked(callData, base, 1),
-                _readWordUnchecked(callData, base, 3),
-                _readWordUnchecked(callData, base, isEv ? 8 : 11),
-                _readWordUnchecked(callData, base, isEv ? 6 : 4)
-            );
-            return;
+            bytes32 appId;
+            bytes32 roleKey;
+            bytes32 authorityId;
+            bytes32 scopedValue;
+            (appId, actualWorkflowKey, roleKey, authorityId, scopedValue) = AVADelegationLib
+                .extractEvidenceOrObjectCalldata(mandateId, selector == SELECTOR_REGISTER_EVIDENCE, callData);
+            _requireScopedIdentity(mandateId, leaf, root, leafWorkflow, appId, actualWorkflowKey, roleKey, authorityId, scopedValue);
+            return actualWorkflowKey;
         }
         if (selector == SELECTOR_DECISION_CHOOSE) {
-            if (callData.length < 4 + 6 * 32) revert AVACoreTypes.InvalidState(mandateId);
-            uint256 requestId = uint256(_readWordUnchecked(callData, 4, 0));
-            bytes32 optionKey = _readWordUnchecked(callData, 4, 1);
-            bytes32 roleKey = _readWordUnchecked(callData, 4, 4);
-            bytes32 authorityId = _readWordUnchecked(callData, 4, 5);
+            (uint256 requestId, bytes32 optionKey, bytes32 roleKey, bytes32 authorityId) =
+                AVADelegationLib.extractDecisionChooseCalldata(mandateId, callData);
             bytes32 leafScope = _effectiveScopeHash(leaf, root);
             if (
                 roleKey != root.roleKey || authorityId != root.principalSubjectId
@@ -1085,87 +1093,49 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
             ) {
                 revert AVACoreTypes.InvalidState(mandateId);
             }
-            bytes4 getReqSel = AVADecisionRegistry.getRequest.selector;
-            bool ok;
-            bytes32 reqAppId;
-            bytes32 reqWorkflowKey;
-            assembly ("memory-safe") {
-                let ptr := mload(0x40)
-                mstore(ptr, getReqSel)
-                mstore(add(ptr, 4), requestId)
-                let callOk := staticcall(gas(), target, ptr, 0x24, ptr, 0x60)
-                ok := and(callOk, iszero(lt(returndatasize(), 0x60)))
-                reqAppId := mload(add(ptr, 0x20))
-                reqWorkflowKey := mload(add(ptr, 0x40))
-            }
-            bytes32 leafWorkflow = _effectiveWorkflowKey(leaf, root);
-            if (!ok || reqAppId != root.appId || (leafWorkflow != bytes32(0) && reqWorkflowKey != leafWorkflow))
-            {
+            (bool ok, bytes32 reqAppId, bytes32 reqWorkflowKey) =
+                AVADelegationLib.readDecisionRequestScope(target, requestId);
+            if (
+                !ok || reqAppId != root.appId || reqWorkflowKey == bytes32(0)
+                    || (leafWorkflow != bytes32(0) && reqWorkflowKey != leafWorkflow)
+            ) {
                 revert AVACoreTypes.InvalidState(mandateId);
             }
-            bytes4 getAdmSel = AVADecisionRegistry.getAdmissibleDecisions.selector;
-            address rootAcct = root.granter;
-            bool optionMatched;
-            bytes32 matchedActionKey;
-            assembly ("memory-safe") {
-                let ptr := mload(0x40)
-                mstore(ptr, getAdmSel)
-                mstore(add(ptr, 4), requestId)
-                mstore(add(ptr, 0x24), and(rootAcct, 0xffffffffffffffffffffffffffffffffffffffff))
-                mstore(add(ptr, 0x44), roleKey)
-                mstore(add(ptr, 0x64), authorityId)
-                let callOk := staticcall(gas(), target, ptr, 0x84, 0, 0)
-                let rds := returndatasize()
-                if iszero(callOk) {
-                    returndatacopy(0, 0, rds)
-                    revert(0, rds)
-                }
-                if iszero(lt(rds, 0x40)) {
-                    returndatacopy(ptr, 0, rds)
-                    let off := mload(ptr)
-                    if and(iszero(gt(off, sub(rds, 0x20))), iszero(gt(off, 0xffffffff))) {
-                        let arrLen := mload(add(ptr, off))
-                        let dataStart := add(off, 0x20)
-                        if iszero(gt(arrLen, div(sub(rds, dataStart), 0xc0))) {
-                            let cur := add(ptr, dataStart)
-                            let end := add(cur, mul(arrLen, 0xc0))
-                            for {} lt(cur, end) { cur := add(cur, 0xc0) } {
-                                if eq(mload(cur), optionKey) {
-                                    matchedActionKey := mload(add(cur, 0x40))
-                                    optionMatched := 1
-                                    break
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            (bool optionMatched, bytes32 matchedActionKey) = AVADelegationLib.findAdmissibleOptionActionKey(
+                target, requestId, root.granter, roleKey, authorityId, optionKey
+            );
             if (!optionMatched) revert AVACoreTypes.InvalidState(mandateId);
             if (matchedActionKey != root.actionKey) {
                 revert AVACoreTypes.NotAuthorised(leaf.delegate, matchedActionKey);
             }
-            return;
+            return reqWorkflowKey;
         }
         if (selector == SELECTOR_CREATE_REQUEST || selector == SELECTOR_CREATE_SUPPORTED_REQUEST) {
-            bool supported = selector == SELECTOR_CREATE_SUPPORTED_REQUEST;
-            if (callData.length < (supported ? 292 : 260)) revert AVACoreTypes.InvalidState(mandateId);
-            uint256 stateId = uint256(_readWordUnchecked(callData, 4, 0));
-            bytes32 responseClass = _readWordUnchecked(callData, 4, 2);
-            bytes32 roleKey = _readWordUnchecked(callData, 4, supported ? 7 : 6);
-            bytes32 authorityId = _readWordUnchecked(callData, 4, supported ? 8 : 7);
-            AVAGovernanceKernel.RecognisedStateReference memory src =
-                GOVERNANCE_KERNEL.getRecognisedStateReference(stateId);
-            _requireScopedIdentity(mandateId, leaf, root, src.appId, src.workflowKey, roleKey, authorityId, responseClass);
+            (uint256 stateId, bytes32 responseClass, bytes32 roleKey, bytes32 authorityId) =
+                AVADelegationLib.extractCreateRequestCalldata(
+                    mandateId, selector == SELECTOR_CREATE_SUPPORTED_REQUEST, callData
+                );
+            (, bytes32 appId, bytes32 workflowKey) = GOVERNANCE_KERNEL.fetchSourceStateTuple(stateId);
+            _requireScopedIdentity(
+                mandateId, leaf, root, leafWorkflow, appId, workflowKey, roleKey, authorityId, responseClass
+            );
+            return workflowKey;
         }
     }
 
-    function _readWordUnchecked(bytes calldata data, uint256 base, uint256 wordIndex)
-        private
-        pure
-        returns (bytes32 word)
-    {
-        assembly ("memory-safe") {
-            word := calldataload(add(data.offset, add(base, shl(5, wordIndex))))
+    function _requireScopedIdentity(
+        uint256 mandateId,
+        StoredMandate storage leaf,
+        StoredMandate storage root,
+        bytes32 leafWorkflow,
+        bytes32 appId,
+        bytes32 workflowKey,
+        bytes32 roleKey,
+        bytes32 authorityId,
+        bytes32 scopedValue
+    ) private view {
+        if (!_matchesScope(leaf, root, leafWorkflow, appId, workflowKey, roleKey, authorityId, scopedValue)) {
+            revert AVACoreTypes.InvalidState(mandateId);
         }
     }
 
@@ -1196,183 +1166,90 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
     function _matchesScope(
         StoredMandate storage leaf,
         StoredMandate storage root,
+        bytes32 leafWorkflow,
         bytes32 appId,
         bytes32 workflowKey,
         bytes32 roleKey,
         bytes32 authorityId,
         bytes32 scopedValue
     ) private view returns (bool) {
-        bytes32 leafWorkflow = _effectiveWorkflowKey(leaf, root);
         bytes32 leafScope = _effectiveScopeHash(leaf, root);
-        return appId == root.appId && (leafWorkflow == bytes32(0) || workflowKey == leafWorkflow)
-            && roleKey == root.roleKey && authorityId == root.principalSubjectId
-            && (leafScope == bytes32(0) || scopedValue == leafScope);
-    }
-
-    function _requireScopedIdentity(
-        uint256 mandateId,
-        StoredMandate storage leaf,
-        StoredMandate storage root,
-        bytes32 appId,
-        bytes32 workflowKey,
-        bytes32 roleKey,
-        bytes32 authorityId,
-        bytes32 scopedValue
-    ) private view {
-        if (!_matchesScope(leaf, root, appId, workflowKey, roleKey, authorityId, scopedValue)) {
-            revert AVACoreTypes.InvalidState(mandateId);
-        }
+        return appId == root.appId && workflowKey != bytes32(0)
+            && (leafWorkflow == bytes32(0) || workflowKey == leafWorkflow) && roleKey == root.roleKey
+            && authorityId == root.principalSubjectId && (leafScope == bytes32(0) || scopedValue == leafScope);
     }
 
     function _verifyL1Preimage(
         StoredMandate storage leaf,
         StoredMandate storage root,
+        bytes32 leafWorkflow,
         address rootPrincipalAccount,
         address verifyingContract,
         L1PreimageKind kind,
         bytes memory encodedPreimage,
         bytes32 digest
-    ) private view returns (bool) {
-        bool isReceipt = kind == L1PreimageKind.OffchainReceipt;
-        if (!isReceipt && kind != L1PreimageKind.SignedEvidenceRegistration) return false;
-        if (isReceipt) {
-            if (
-                root.selector != SELECTOR_OFFCHAIN_RECEIPT
-                    || address(AVAOffchainAnchorExtension(verifyingContract).GOVERNANCE_KERNEL())
-                        != address(GOVERNANCE_KERNEL)
-            ) {
-                return false;
-            }
-        } else if (
-            verifyingContract != address(EVIDENCE_REGISTRY) || root.selector != SELECTOR_SIGNED_EVIDENCE
-                || root.actionKey != AVACoreTypes.ACTION_REGISTER_EVIDENCE
-        ) {
-            return false;
-        }
+    ) private view returns (bool, bytes32 actualWorkflowKey) {
+        (bool targetOk, bool isReceipt) = AVADelegationLib.checkL1Target(
+            uint8(kind),
+            verifyingContract,
+            root.selector,
+            root.actionKey,
+            address(GOVERNANCE_KERNEL),
+            address(EVIDENCE_REGISTRY)
+        );
+        if (!targetOk) return (false, bytes32(0));
 
-        uint256 minHead = isReceipt ? 32 : 4 * 32;
-        uint256 minStruct = isReceipt ? 16 * 32 : 10 * 32;
-        if (encodedPreimage.length < minHead) return false;
-        uint256 off = uint256(_readMemWord(encodedPreimage, 0));
-        if (off > encodedPreimage.length || encodedPreimage.length - off < minStruct) return false;
-
-        uint256 base = isReceipt ? off + 32 : off;
-        bytes32 signerWord = _readMemWord(encodedPreimage, isReceipt ? off + 7 * 32 : 1 * 32);
-        uint256 ts = uint256(_readMemWord(encodedPreimage, isReceipt ? off + 12 * 32 : 2 * 32));
+        (
+            bool parsed,
+            bytes32 signerWord,
+            uint256 ts,
+            bytes32 appId,
+            bytes32 workflowKey,
+            bytes32 roleKey,
+            bytes32 receiptActionKey,
+            bytes32 subjectId,
+            bytes32 scopedValue
+        ) = AVADelegationLib.parseL1Preimage(isReceipt, encodedPreimage);
         if (
-            signerWord != bytes32(uint256(uint160(rootPrincipalAccount))) || ts < leaf.validAfter
-                || ts >= leaf.validUntil
-                || (isReceipt && _readMemWord(encodedPreimage, off + 5 * 32) != root.actionKey)
-                || !_matchesScope(
-                    leaf,
-                    root,
-                    _readMemWord(encodedPreimage, base),
-                    _readMemWord(encodedPreimage, base + 32),
-                    _readMemWord(encodedPreimage, base + 3 * 32),
-                    _readMemWord(encodedPreimage, isReceipt ? off + 6 * 32 : off + 8 * 32),
-                    _readMemWord(encodedPreimage, isReceipt ? off + 10 * 32 : off + 6 * 32)
-                )
+            !parsed || signerWord != bytes32(uint256(uint160(rootPrincipalAccount))) || ts < leaf.validAfter
+                || ts >= leaf.validUntil || (isReceipt && receiptActionKey != root.actionKey)
+                || !_matchesScope(leaf, root, leafWorkflow, appId, workflowKey, roleKey, subjectId, scopedValue)
         ) {
-            return false;
+            return (false, bytes32(0));
         }
 
-        bytes4 digestSelector = isReceipt
-            ? AVAOffchainAnchorExtension.receiptDigest.selector
-            : AVAEvidenceRegistry.signedEvidenceDigest.selector;
-        bool ok;
-        bytes32 computedDigest;
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            let len := mload(encodedPreimage)
-            mstore(ptr, digestSelector)
-            mcopy(add(ptr, 4), add(encodedPreimage, 32), len)
-            let callOk := staticcall(gas(), verifyingContract, ptr, add(len, 4), 0x00, 0x20)
-            ok := and(callOk, eq(returndatasize(), 0x20))
-            computedDigest := mload(0x00)
-        }
-        return ok && computedDigest == digest;
-    }
-
-    function _readMemWord(bytes memory data, uint256 offset) private pure returns (bytes32 word) {
-        assembly ("memory-safe") {
-            word := mload(add(add(data, 32), offset))
-        }
-    }
-
-    function _validateBuiltinTargetBinding(address target, bytes4 selector, bytes32 actionKey) private view {
-        if (selector == SELECTOR_SIGNED_EVIDENCE || selector == SELECTOR_REGISTER_EVIDENCE) {
-            if (target != address(EVIDENCE_REGISTRY) || actionKey != AVACoreTypes.ACTION_REGISTER_EVIDENCE) {
-                revert AVACoreTypes.InvalidState(0);
-            }
-        } else if (selector == SELECTOR_REGISTER_GOVERNED_OBJECT) {
-            if (target != address(GOVERNANCE_KERNEL) || actionKey != AVACoreTypes.ACTION_REGISTER_GOVERNED_OBJECT) {
-                revert AVACoreTypes.InvalidState(0);
-            }
-        } else if (
-            selector == SELECTOR_OFFCHAIN_RECEIPT || selector == SELECTOR_DECISION_CHOOSE
-                || selector == SELECTOR_CREATE_REQUEST || selector == SELECTOR_CREATE_SUPPORTED_REQUEST
-        ) {
-            if (address(AVAOffchainAnchorExtension(target).GOVERNANCE_KERNEL()) != address(GOVERNANCE_KERNEL)) {
-                revert AVACoreTypes.InvalidState(0);
-            }
-            if (
-                (selector == SELECTOR_CREATE_REQUEST || selector == SELECTOR_CREATE_SUPPORTED_REQUEST)
-                    && actionKey != AVARequestAllocation(target).ACTION_CREATE_REQUEST()
-            ) {
-                revert AVACoreTypes.InvalidState(0);
-            }
-        }
+        return (AVADelegationLib.verifyL1Digest(isReceipt, verifyingContract, encodedPreimage, digest), workflowKey);
     }
 
     function _isForbiddenTarget(address target) private view returns (bool) {
-        if (
-            target == address(this) || target == address(APPLICATION_REGISTRY) || target == address(IDENTITY_REGISTRY)
-                || target == address(AUTHORITY_MATRIX) || target == address(RULE_PACKAGE_REGISTRY)
-                || target == address(DISCLOSURE_REGISTRY) || target == CORRECTIONS
-                || (V1_DELEGATION_REGISTRY != address(0) && target == V1_DELEGATION_REGISTRY)
-                || (RULE_GOVERNANCE != address(0) && target == RULE_GOVERNANCE)
-        ) {
-            return true;
-        }
-        (bool ok, bytes32 w) = _probeRaw(target, PROBE_ACTION_REVISE_RULE);
-        if (ok && w == EXPECTED_ACTION_REVISE_RULE) return true;
-        if (_probeNonZero(target, PROBE_DELEGATED_SIG_MAGIC)) return true;
-        if (_probeNonZero(target, PROBE_DELEGATION_REGISTRY)) return true;
-        return _probeNonZero(target, PROBE_HIERARCHICAL_DELEGATION);
-    }
-
-    function _probeNonZero(address target, bytes4 selector) private view returns (bool) {
-        (bool ok, bytes32 w) = _probeRaw(target, selector);
-        return ok && w != bytes32(0);
+        return AVADelegationLib.isForbiddenTarget(
+            target,
+            address(this),
+            address(APPLICATION_REGISTRY),
+            address(IDENTITY_REGISTRY),
+            address(AUTHORITY_MATRIX),
+            address(RULE_PACKAGE_REGISTRY),
+            address(DISCLOSURE_REGISTRY),
+            CORRECTIONS,
+            V1_DELEGATION_REGISTRY,
+            RULE_GOVERNANCE
+        );
     }
 
     function _isDisallowedRootGranter(address account, bool allowSelfV2) private view returns (bool) {
+        // Deliberately checks `.code.length == 0` so EIP-7702 delegated EOAs are also probed.
         if (account.code.length == 0) return false;
-        (bool hasV1, bytes32 v1Reg) = _probeRaw(account, PROBE_DELEGATION_REGISTRY);
+        (bool hasV1, bytes32 v1Reg) = AVADelegationLib.probeRaw(account, AVADelegationLib.PROBE_DELEGATION_REGISTRY);
         if (hasV1 && v1Reg != bytes32(0)) return true;
-        (bool hasV2, bytes32 v2Reg) = _probeRaw(account, PROBE_HIERARCHICAL_DELEGATION);
+        (bool hasV2, bytes32 v2Reg) =
+            AVADelegationLib.probeRaw(account, AVADelegationLib.PROBE_HIERARCHICAL_DELEGATION);
         if (hasV2 && v2Reg != bytes32(0)) {
             if (!allowSelfV2 || v2Reg != bytes32(uint256(uint160(address(this))))) return true;
-            (bool hasOwner, bytes32 ownerWord) = _probeRaw(account, PROBE_OWNER);
+            (bool hasOwner, bytes32 ownerWord) = AVADelegationLib.probeRaw(account, AVADelegationLib.PROBE_OWNER);
             if (!hasOwner || ownerWord == bytes32(0)) return true;
             return _isDisallowedRootGranter(address(uint160(uint256(ownerWord))), false);
         }
         return false;
-    }
-
-    function _probeRaw(address target, bytes4 selector) private view returns (bool ok32, bytes32 word) {
-        assembly ("memory-safe") {
-            mstore(0x00, selector)
-            let ok := staticcall(10000, target, 0x00, 0x04, 0x00, 0x20)
-            ok32 := and(ok, eq(returndatasize(), 0x20))
-            if ok32 { word := mload(0x00) }
-        }
-    }
-
-    function _isActionEnabled(StoredMandate storage node, bool offchain, uint8 leafDepth) private view returns (bool) {
-        HierarchicalActionConfig storage cfg =
-            hierarchicalActions[_actionKey(node.appId, node.roleKey, node.actionKey, node.target, node.selector)];
-        return cfg.enabled && (offchain ? cfg.allowL1 : cfg.allowL2) && leafDepth <= cfg.maxDepthCap;
     }
 
     function _isAncestorGranter(uint256 parentMandateId, address candidate) private view returns (bool) {
@@ -1388,34 +1265,8 @@ contract AVAHierarchicalDelegation is RuleModuleIdentity {
         return false;
     }
 
-    function _isL1Selector(bytes4 selector) private pure returns (bool) {
-        return selector == SELECTOR_OFFCHAIN_RECEIPT || selector == SELECTOR_SIGNED_EVIDENCE;
-    }
-
-    function _isBuiltinL2Selector(bytes4 selector) private pure returns (bool) {
-        return selector == SELECTOR_REGISTER_EVIDENCE || selector == SELECTOR_REGISTER_GOVERNED_OBJECT
-            || selector == SELECTOR_DECISION_CHOOSE || selector == SELECTOR_CREATE_REQUEST
-            || selector == SELECTOR_CREATE_SUPPORTED_REQUEST;
-    }
-
     function _mandate(uint256 mandateId) private view returns (StoredMandate storage mandate) {
         mandate = mandates[mandateId];
         if (mandate.rootMandateId == 0) revert AVACoreTypes.UnknownReference(mandateId);
-    }
-
-    function _actionKey(bytes32 appId, bytes32 roleKey, bytes32 actionKey, address target, bytes4 selector)
-        private
-        pure
-        returns (bytes32 hash)
-    {
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, appId)
-            mstore(add(ptr, 32), roleKey)
-            mstore(add(ptr, 64), actionKey)
-            mstore(add(ptr, 96), and(target, 0xffffffffffffffffffffffffffffffffffffffff))
-            mstore(add(ptr, 128), and(selector, shl(224, 0xffffffff)))
-            hash := keccak256(ptr, 160)
-        }
     }
 }

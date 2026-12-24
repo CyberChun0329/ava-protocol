@@ -640,10 +640,34 @@ contract CrossKernelRecognitionHandler is RequestInvariantHandler {
         );
         uint256 prevAnchorId = gp.anchorId;
         uint64 prevExpiry = gp.expiresAt;
+        bytes32[] memory proof = _merkleProof(s, l);
 
-        (uint256 newEvidenceId,) = _registerSignedEvidence(
-            gp.commitment, ga.anchorId, leaf, _merkleProof(s, l), freshWin, "inv:ck-signed-rereg"
-        );
+        if (ga.anchorId < prevAnchorId && !currentlyLive) {
+            (
+                AVAEvidenceRegistry.EvidenceRegistrationInput memory evIn,
+                uint64 dl,
+                bytes32 evNonce,
+                bytes memory sig
+            ) = _prepareSignedEvidence(gp.commitment, "inv:ck-signed-rereg-blocked");
+            (bool ok, bytes memory ret) = address(policy).call(
+                abi.encodeCall(
+                    AVACrossKernelEvidencePolicy.registerSignedForeignEvidence,
+                    (evIn, sourceSigner, dl, evNonce, sig, ga.anchorId, leaf, proof, freshWin)
+                )
+            );
+            if (ok) {
+                invalidSuccess = true;
+            } else {
+                require(
+                    ret.length >= 4 && bytes4(ret) == AVACrossKernelEvidencePolicy.RefreshAnchorNotNewer.selector,
+                    "unexpected signed reregister revert selector"
+                );
+            }
+            return;
+        }
+
+        (uint256 newEvidenceId,) =
+            _registerSignedEvidence(gp.commitment, ga.anchorId, leaf, proof, freshWin, "inv:ck-signed-rereg");
         gp.evidenceId = newEvidenceId;
 
         bool shouldRefresh = ga.anchorId >= prevAnchorId && (candExpiry > prevExpiry || !currentlyLive);
@@ -856,16 +880,17 @@ contract CrossKernelRecognitionHandler is RequestInvariantHandler {
         }
     }
 
-    function _registerSignedEvidence(
-        bytes32 commitment,
-        uint256 anchorId,
-        AVACrossKernelAnchor.ForeignRecognitionLeaf memory leaf,
-        bytes32[] memory proof,
-        uint64 freshWin,
-        string memory uri
-    ) private returns (uint256 evidenceId, bytes32 outCommitment) {
+    function _prepareSignedEvidence(bytes32 commitment, string memory uri)
+        private
+        returns (
+            AVAEvidenceRegistry.EvidenceRegistrationInput memory evIn,
+            uint64 dl,
+            bytes32 evNonce,
+            bytes memory sig
+        )
+    {
         bytes32 signerSubject = keccak256("crosskernel.invariant.signer");
-        AVAEvidenceRegistry.EvidenceRegistrationInput memory evIn = AVAEvidenceRegistry.EvidenceRegistrationInput({
+        evIn = AVAEvidenceRegistry.EvidenceRegistrationInput({
             appId: APP,
             workflowKey: REQUEST_WORKFLOW,
             packageId: requestPackageId,
@@ -877,11 +902,28 @@ contract CrossKernelRecognitionHandler is RequestInvariantHandler {
             authorityId: signerSubject,
             uri: uri
         });
-        uint64 dl = uint64(block.timestamp + 1 hours);
-        bytes32 evNonce = keccak256(abi.encode("ck.inv.ev.nonce", ++nonceCounter));
+        dl = uint64(block.timestamp + 1 hours);
+        evNonce = keccak256(abi.encode("ck.inv.ev.nonce", ++nonceCounter));
         bytes32 evDigest = evidenceRegistry.signedEvidenceDigest(evIn, sourceSigner, dl, evNonce);
+        sig = _sign(SOURCE_SIGNER_PK, evDigest);
+    }
+
+    function _registerSignedEvidence(
+        bytes32 commitment,
+        uint256 anchorId,
+        AVACrossKernelAnchor.ForeignRecognitionLeaf memory leaf,
+        bytes32[] memory proof,
+        uint64 freshWin,
+        string memory uri
+    ) private returns (uint256 evidenceId, bytes32 outCommitment) {
+        (
+            AVAEvidenceRegistry.EvidenceRegistrationInput memory evIn,
+            uint64 dl,
+            bytes32 evNonce,
+            bytes memory sig
+        ) = _prepareSignedEvidence(commitment, uri);
         return policy.registerSignedForeignEvidence(
-            evIn, sourceSigner, dl, evNonce, _sign(SOURCE_SIGNER_PK, evDigest), anchorId, leaf, proof, freshWin
+            evIn, sourceSigner, dl, evNonce, sig, anchorId, leaf, proof, freshWin
         );
     }
 

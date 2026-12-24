@@ -4,15 +4,15 @@ import type { AvaCall, AvaSdk, AvaWallet, CreatedIdSource, SignTransactionOption
 import {
   assertValidCreatedIdEvent, AvaReceiptError, readCreatedId, type CreatedIdEvent, type CreatedIdReceipt,
 } from './receipts.js';
-import {
-  AvaServiceError, type AvaServiceClient, type TransactionObservationOptions,
-} from './service-client.js';
+import type { AvaServiceClient, TransactionObservationOptions } from './service-client.js';
+import { AvaServiceError } from './service-error.js';
 import type { TransactionRecord } from './service-types.js';
 import {
-  copyFields, isBytes32Hex, isNonEmptyHexBytes, isNonZeroAddress, isSafeTxKey, matchesTransaction, snapshotAcceptedHashes, validObservation,
+  copyFields, isBytes32Hex, isIntInRange, isNonEmptyHexBytes, isNonZeroAddress, isSafeTxKey, matchesTransaction, snapshotAcceptedHashes, validObservation,
 } from './validation.js';
 
-const validTiming = (ms?: number) => ms === undefined || (Number.isSafeInteger(ms) && ms > 0 && ms <= 2_147_483_647);
+const validMs = (ms: number | undefined, min: number) => ms === undefined || isIntInRange(ms, min, 2_147_483_647);
+const isTerminal = (status: unknown): status is 'confirmed' | 'reverted' => status === 'confirmed' || status === 'reverted';
 
 function invalidRequest(): never { throw new AvaReceiptError('invalid_request'); }
 function malformed(code = 'transaction_identity_mismatch'): never { throw new AvaServiceError('malformed_response', code); }
@@ -106,7 +106,7 @@ function prepareIdReader(
   if (spec === undefined) return;
   if (!spec) invalidRequest();
   const { eventName, idField, confirmations = defaultConfirmations ?? 1 } = spec;
-  if (!Number.isSafeInteger(confirmations) || confirmations < 1) invalidRequest();
+  if (!isIntInRange(confirmations, 1)) invalidRequest();
   if (spec.kind === 'contract') {
     const { emitter, abi, idType = 'uint', allowZeroId } = spec;
     if (!isNonZeroAddress(emitter)) invalidRequest();
@@ -120,17 +120,15 @@ function prepareIdReader(
     } catch { invalidRequest(); }
   }
   const { kind, source } = spec;
-  if (kind === 'core') {
-    assertValidCreatedIdEvent(sdk.abiForSource(source) ?? invalidRequest(), eventName, idField, 'uint', true);
-    return (hash: Hex) => sdk.createdId(client, hash, { source, eventName, idField }, confirmations);
-  }
-  if (kind !== 'extension' || !extensions) invalidRequest();
-  assertValidCreatedIdEvent(extensions.abiForSource(source) ?? invalidRequest(), eventName, idField, 'uint', true);
-  return (hash: Hex) => extensions.createdId(client, hash, { source, eventName, idField }, confirmations);
+  const host = kind === 'core' ? sdk : kind === 'extension' ? extensions : undefined;
+  if (!host) invalidRequest();
+  assertValidCreatedIdEvent(host.abiForSource(source as never) ?? invalidRequest(), eventName, idField, 'uint', true);
+  return (hash: Hex) => host.createdId(client, hash, { source, eventName, idField } as never, confirmations);
 }
 
 function snapshotObservation(deps: AvaTransactionFlowDependencies, input: Observation) {
   const { signal, pollIntervalMs = deps.defaultPollIntervalMs, timeoutMs = deps.defaultTimeoutMs, acceptedHashes } = input;
+  if (!validMs(timeoutMs, 0) || !validMs(pollIntervalMs, 1)) throw new RangeError('Invalid timing');
   const options: TransactionObservationOptions = {
     signal, pollIntervalMs, timeoutMs, ...copyFields(input, ['maxRetries', 'retryBaseDelayMs']),
   };
@@ -138,10 +136,11 @@ function snapshotObservation(deps: AvaTransactionFlowDependencies, input: Observ
   return { options, readId: prepareIdReader(deps, input.createdId) };
 }
 
+const RECORD_FIELDS = /*#__PURE__*/ 'key hash from to nonce status blockNumber blockHash confirmations error updatedAt'.split(' ') as readonly (keyof TransactionRecord)[];
+const DEP_FIELDS = /*#__PURE__*/ 'sdk client service extensions defaultPollIntervalMs defaultTimeoutMs defaultConfirmations'.split(' ') as readonly (keyof AvaTransactionFlowDependencies)[];
+
 function snapshotRecord(record: TransactionRecord) {
-  return copyFields(record, [
-    'key', 'hash', 'from', 'to', 'nonce', 'status', 'blockNumber', 'blockHash', 'confirmations', 'error', 'updatedAt',
-  ]);
+  return copyFields(record, RECORD_FIELDS);
 }
 
 async function settle(
@@ -149,19 +148,18 @@ async function settle(
   { options, readId }: ReturnType<typeof snapshotObservation>,
   submitted?: TransactionRecord,
 ): Promise<TransactionObservationResult> {
-  const { acceptedHashes, signal, timeoutMs, pollIntervalMs } = options;
+  const { acceptedHashes, signal, timeoutMs } = options;
   const { service } = deps;
+  const matches = (rec: TransactionRecord) => matchesTransaction(rec, key, hash, acceptedHashes);
   // A complete relay response saves a poll. Custom adapters must meet the same receipt requirements.
   let tx = submitted && snapshotRecord(submitted);
-  if (!tx || signal?.aborted || !validTiming(timeoutMs) || !validTiming(pollIntervalMs)
-    || (tx.status !== 'confirmed' && tx.status !== 'reverted')
-    || !matchesTransaction(tx, key, hash, acceptedHashes) || !validObservation(tx)) {
+  if (!tx || signal?.aborted || timeoutMs === 0 || !isTerminal(tx.status) || !matches(tx) || !validObservation(tx)) {
     tx = snapshotRecord(await service.observeTransaction({ key, hash }, options));
-    if (!matchesTransaction(tx, key, hash, acceptedHashes)) malformed();
+    if (!matches(tx)) malformed();
     if (!validObservation(tx)) malformed('malformed_response');
   }
   const { hash: txHash, status } = tx;
-  if (status !== 'confirmed' && status !== 'reverted') malformed('malformed_response');
+  if (!isTerminal(status)) malformed('malformed_response');
   const result = { key, hash: txHash, transaction: tx, outcome: status } as const;
   if (status === 'reverted' || !readId) return result;
   const { blockNumber, blockHash } = result.transaction;
@@ -178,9 +176,11 @@ async function submit(
   observation: ReturnType<typeof snapshotObservation>,
 ): Promise<TransactionFlowResult> {
   const { key, hash, serializedTransaction } = signed;
-  const { signal, timeoutMs } = observation.options;
+  const { signal, timeoutMs, acceptedHashes } = observation.options;
   const submitted = await deps.service[method](key, serializedTransaction, {
-    signal, ...(timeoutMs && timeoutMs > 0 ? { timeoutMs } : {}),
+    signal,
+    ...(timeoutMs && timeoutMs > 0 ? { timeoutMs } : {}),
+    ...(method === 'recoverSubmit' && acceptedHashes ? { acceptedHashes } : {}),
   });
   return { ...await settle(deps, key, hash, observation, submitted), originalHash: hash, serializedTransaction };
 }
@@ -190,9 +190,7 @@ export class AvaTransactionFlow {
   readonly #deps: AvaTransactionFlowDependencies;
 
   constructor(dependencies: AvaTransactionFlowDependencies) {
-    this.#deps = copyFields(dependencies, [
-      'sdk', 'client', 'service', 'extensions', 'defaultPollIntervalMs', 'defaultTimeoutMs', 'defaultConfirmations',
-    ]);
+    this.#deps = copyFields(dependencies, DEP_FIELDS);
   }
 
   /** Sign once, await `onSigned`, then submit under the supplied key and wait for the outcome. */

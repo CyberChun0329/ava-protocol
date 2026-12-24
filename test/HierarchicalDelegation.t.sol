@@ -19,6 +19,7 @@ import {AVAHierarchicalDelegatedAccount} from "../src/extensions/delegation/AVAH
 import {AVAHierarchicalDelegation} from "../src/extensions/delegation/AVAHierarchicalDelegation.sol";
 import {IAVADelegationPolicy} from "../src/extensions/delegation/IAVADelegationPolicy.sol";
 import {AVARecognisedRuleGovernance} from "../src/extensions/governance/AVARecognisedRuleGovernance.sol";
+import {AVALeasePolicy} from "../src/extensions/liveness/AVALeasePolicy.sol";
 import {AVAOffchainAnchorExtension} from "../src/extensions/offchain/AVAOffchainAnchorExtension.sol";
 import {AVARequestAllocation} from "../src/extensions/requests/AVARequestAllocation.sol";
 import {RuleModuleIdentity} from "../src/interfaces/IRuleModuleIdentity.sol";
@@ -209,6 +210,154 @@ contract ScopedWitnessHierarchicalRequestPolicy is DefaultCoreAllocationPolicyMo
         ) {
             revert InvalidRequestPolicyContext(request.requestId);
         }
+    }
+}
+
+/// @notice Denylist policy requiring a resolved non-zero workflowKey and blocking a specific workflow.
+contract WorkflowDenylistDelegationPolicy is IAVADelegationPolicy, RuleModuleIdentity {
+    bytes32 public immutable DENIED_WORKFLOW;
+
+    error DeniedWorkflow(bytes32 workflowKey);
+
+    constructor(bytes32 deniedWorkflow_) {
+        DENIED_WORKFLOW = deniedWorkflow_;
+    }
+
+    function _moduleConfigurationHash() internal view override returns (bytes32) {
+        return keccak256(abi.encode(DENIED_WORKFLOW));
+    }
+
+    function validateDelegation(DelegationExecutionContext calldata context) external view override {
+        if (context.workflowKey == bytes32(0) || context.workflowKey == DENIED_WORKFLOW) {
+            revert DeniedWorkflow(context.workflowKey);
+        }
+    }
+}
+
+/// @notice Dual anchor/governance mock simulating an enrolled workflow governance controller that is also an L1 verifier.
+contract MockDualAnchorGovernanceController is IAVARuleGovernance, RuleModuleIdentity {
+    AVAGovernanceKernel public immutable GOVERNANCE_KERNEL;
+    address public immutable override RULE_PACKAGE_REGISTRY;
+
+    constructor(AVAGovernanceKernel kernel_, address rulePackageRegistry_) {
+        GOVERNANCE_KERNEL = kernel_;
+        RULE_PACKAGE_REGISTRY = rulePackageRegistry_;
+    }
+
+    function _moduleConfigurationHash() internal view override returns (bytes32) {
+        return keccak256(abi.encode(address(GOVERNANCE_KERNEL), RULE_PACKAGE_REGISTRY));
+    }
+
+    function validateGovernanceEnrollment(bytes32, bytes32, uint256) external pure override {}
+
+    function validateRuleRevision(bytes32) external pure override {}
+
+    function receiptDigest(AVAOffchainAnchorExtension.OffchainReceiptData calldata receipt)
+        external
+        view
+        returns (bytes32)
+    {
+        return keccak256(abi.encode(address(this), receipt.appId, receipt.workflowKey, receipt.commitment, receipt.nonce));
+    }
+}
+
+/// @notice Dual decision/governance mock simulating an enrolled governance controller for a builtin L2 selector.
+contract MockDualDecisionGovernanceController is IAVARuleGovernance, RuleModuleIdentity {
+    AVAGovernanceKernel public immutable GOVERNANCE_KERNEL;
+    address public immutable override RULE_PACKAGE_REGISTRY;
+    bytes32 public reqAppId;
+    bytes32 public reqWorkflowKey;
+    bytes32 public optKey;
+    bytes32 public optActionKey;
+    uint256 public chooseCalls;
+
+    constructor(AVAGovernanceKernel kernel_, address rulePackageRegistry_) {
+        GOVERNANCE_KERNEL = kernel_;
+        RULE_PACKAGE_REGISTRY = rulePackageRegistry_;
+    }
+
+    function _moduleConfigurationHash() internal view override returns (bytes32) {
+        return keccak256(abi.encode(address(GOVERNANCE_KERNEL), RULE_PACKAGE_REGISTRY));
+    }
+
+    function setRequest(bytes32 appId_, bytes32 workflowKey_, bytes32 optionKey_, bytes32 actionKey_) external {
+        reqAppId = appId_;
+        reqWorkflowKey = workflowKey_;
+        optKey = optionKey_;
+        optActionKey = actionKey_;
+    }
+
+    function validateGovernanceEnrollment(bytes32, bytes32, uint256) external pure override {}
+
+    function validateRuleRevision(bytes32) external pure override {}
+
+    function getRequest(uint256 requestId) external view returns (uint256, bytes32, bytes32) {
+        return (requestId, reqAppId, reqWorkflowKey);
+    }
+
+    function getAdmissibleDecisions(uint256, address, bytes32, bytes32)
+        external
+        view
+        returns (IAVADecisionPolicy.Option[] memory options)
+    {
+        options = new IAVADecisionPolicy.Option[](1);
+        options[0] = IAVADecisionPolicy.Option({
+            key: optKey,
+            kind: IAVADecisionPolicy.Kind.Pause,
+            actionKey: optActionKey,
+            parametersHash: bytes32(0),
+            notBefore: 0,
+            conditionsHash: bytes32(0)
+        });
+    }
+
+    function choose(uint256, bytes32, uint256, uint256, bytes32, bytes32, bytes32) external returns (uint256) {
+        return ++chooseCalls;
+    }
+}
+
+/// @notice High-gas proxy wrapper burning ~15,000 gas (> 10,000 old stipend, < 50,000 new stipend) before returning probe data.
+contract HighGasProxyForbiddenTarget {
+    uint256 private constant BURN_ROUNDS = 40;
+    bytes32 private immutable REVISE_MARKER = keccak256("ava.extension.rule-governance.revise.v1");
+
+    function ACTION_REVISE_RULE() external view returns (bytes32) {
+        bytes32 acc = REVISE_MARKER;
+        for (uint256 i; i < BURN_ROUNDS; ++i) {
+            acc = keccak256(abi.encodePacked(acc, i));
+        }
+        require(acc != bytes32(0), "keep burn");
+        return REVISE_MARKER;
+    }
+
+    function submitMetric(uint256 value) external pure returns (uint256) {
+        return value;
+    }
+}
+
+/// @notice High-gas proxy wrapper mimicking a delegated root granter whose probe exceeds 10,000 gas.
+contract HighGasProxyDelegatedGranter {
+    uint256 private constant BURN_ROUNDS = 40;
+    address private immutable REG;
+
+    constructor(address reg_) {
+        REG = reg_;
+    }
+
+    function DELEGATION_REGISTRY() external view returns (address) {
+        bytes32 acc = bytes32(uint256(uint160(REG)));
+        for (uint256 i; i < BURN_ROUNDS; ++i) {
+            acc = keccak256(abi.encodePacked(acc, i));
+        }
+        require(acc != bytes32(0), "keep burn");
+        return REG;
+    }
+
+    function grantRoot(AVAHierarchicalDelegation delegation, AVAHierarchicalDelegation.MandateInput calldata input)
+        external
+        returns (uint256)
+    {
+        return delegation.grantRootMandate(input);
     }
 }
 
@@ -2305,7 +2454,8 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
     function testV1AndForeignV2DelegatedAccountsCannotGrantRootMandateWhileMultisigCan() public {
         uint64 nowTs = uint64(block.timestamp);
 
-        // The original registry opts into the hierarchical root-grant selector to test the target’s independent guard.
+        // The original registry rejects hierarchical delegation targets at configuration time.
+        hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, 0));
         v1Delegation.configureDelegatableAction(
             AVADelegationRegistry.DelegatableActionInput({
                 appId: APP,
@@ -2342,37 +2492,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
         });
         bytes memory grantRootCall = abi.encodeCall(AVAHierarchicalDelegation.grantRootMandate, (v2FromV1Input));
 
-        requestVm.prank(rootOwner);
-        uint256 v1MandateId = v1PrincipalAccount.grantMandate(
-            AVADelegationRegistry.MandateInput({
-                appId: APP,
-                workflowKey: REQUEST_WORKFLOW,
-                roleKey: ROLE_SOURCE,
-                actionKey: ACTION_CUSTOM,
-                principalSubjectId: v1SubjectId,
-                delegate: delegateAlpha,
-                target: address(hierarchical),
-                selector: AVAHierarchicalDelegation.grantRootMandate.selector,
-                scopeHash: bytes32(0),
-                exactCallHash: keccak256(grantRootCall),
-                policyModule: address(0),
-                validAfter: nowTs,
-                validUntil: nowTs + 2 hours,
-                maxUses: 2,
-                allowOffchainReceipts: false
-            })
-        );
-
-        // The hierarchical registry rejects a root grant forwarded by an original delegated account.
-        requestVm.prank(delegateAlpha);
-        hvm.expectRevert(
-            abi.encodeWithSelector(
-                AVAHierarchicalDelegation.DelegatedAccountCannotGrantRoot.selector, address(v1PrincipalAccount)
-            )
-        );
-        v1PrincipalAccount.executeDelegated(v1MandateId, address(hierarchical), grantRootCall);
-
-        // The root-grant restriction also applies when that account’s owner forwards the call.
+        // The root-grant restriction still applies independently when that account’s owner forwards the call.
         requestVm.prank(rootOwner);
         hvm.expectRevert(
             abi.encodeWithSelector(
@@ -3070,5 +3190,306 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
         require(
             address(principalAccount).code.length <= 23_552, "AVAHierarchicalDelegatedAccount exceeds 23,552 B headroom"
         );
+    }
+
+    function testWildcardWorkflowKeyResolvesPolicyContextLeasePolicyAndGovernanceIsolation() public {
+        uint64 nowTs = uint64(block.timestamp);
+        // Register a second workflow so we can test denylist, lease scoping, and governanceController isolation.
+        uint256 otherPkgId = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                OTHER_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256("hierarchical.other.compat"),
+                "test:other-wf"
+            ),
+            _coreBindings(appModule)
+        );
+
+        // 1) Workflow-denylist policy receives resolved actualWorkflowKey on wildcard L2 & L1 mandates.
+        WorkflowDenylistDelegationPolicy denyPolicy = new WorkflowDenylistDelegationPolicy(OTHER_WORKFLOW);
+        AVAHierarchicalDelegation.MandateInput memory l2Wild = _evidenceMandate(
+            delegateAlpha, bytes32(0), bytes32(0), bytes32(0), nowTs, nowTs + 4 hours, 5, false, 0
+        );
+        l2Wild.policyModule = address(denyPolicy);
+        requestVm.prank(rootOwner);
+        uint256 mDeny = principalAccount.grantRootMandate(l2Wild);
+
+        bytes memory okCall = abi.encodeCall(
+            AVAEvidenceRegistry.registerEvidence, (_evidenceInput(keccak256("wild.ok.1"), EVIDENCE_TYPE_ALLOWED))
+        );
+        requestVm.prank(delegateAlpha);
+        principalAccount.executeDelegated(mDeny, address(evidenceRegistry), okCall);
+
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory deniedEv =
+            _evidenceInput(keccak256("wild.denied.1"), EVIDENCE_TYPE_ALLOWED);
+        deniedEv.workflowKey = OTHER_WORKFLOW;
+        deniedEv.packageId = otherPkgId;
+        bytes memory deniedCall = abi.encodeCall(AVAEvidenceRegistry.registerEvidence, (deniedEv));
+        requestVm.prank(delegateAlpha);
+        hvm.expectRevert(
+            abi.encodeWithSelector(WorkflowDenylistDelegationPolicy.DeniedWorkflow.selector, OTHER_WORKFLOW)
+        );
+        principalAccount.executeDelegated(mDeny, address(evidenceRegistry), deniedCall);
+
+        // 2) AVALeasePolicy works with wildcard workflowKey mandates using the actual resolved workflowKey.
+        AVALeasePolicy leasePolicy = new AVALeasePolicy(authorityMatrix, address(0), address(0));
+        leasePolicy.grantLease(
+            AVALeasePolicy.LeaseInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                roleKey: ROLE_SOURCE,
+                subjectId: principalSubjectId,
+                leasedAfter: nowTs - 1,
+                leasedUntil: nowTs + 6 hours,
+                maxRenewals: 0,
+                maxRenewalExtension: 0
+            })
+        );
+        AVAHierarchicalDelegation.MandateInput memory l2Lease = _evidenceMandate(
+            delegateBeta, bytes32(0), bytes32(0), bytes32(0), nowTs, nowTs + 4 hours, 5, false, 0
+        );
+        l2Lease.policyModule = address(leasePolicy);
+        requestVm.prank(rootOwner);
+        uint256 mLease = principalAccount.grantRootMandate(l2Lease);
+
+        bytes memory leaseOkCall = abi.encodeCall(
+            AVAEvidenceRegistry.registerEvidence, (_evidenceInput(keccak256("wild.lease.ok"), EVIDENCE_TYPE_ALLOWED))
+        );
+        requestVm.prank(delegateBeta);
+        principalAccount.executeDelegated(mLease, address(evidenceRegistry), leaseOkCall);
+
+        requestVm.prank(delegateBeta);
+        hvm.expectRevert(
+            abi.encodeWithSelector(
+                AVALeasePolicy.NoActiveLease.selector, APP, OTHER_WORKFLOW, ROLE_SOURCE, principalSubjectId
+            )
+        );
+        principalAccount.executeDelegated(mLease, address(evidenceRegistry), deniedCall);
+
+        // 3) Wildcard L1 mandate resolves actualWorkflowKey for AVALeasePolicy and denylist policy.
+        AVAHierarchicalDelegation.MandateInput memory l1Wild = AVAHierarchicalDelegation.MandateInput({
+            appId: APP,
+            workflowKey: bytes32(0),
+            roleKey: ROLE_SOURCE,
+            actionKey: ACTION_ATTEST,
+            principalSubjectId: principalSubjectId,
+            delegate: delegateGamma,
+            target: address(anchor),
+            selector: AVAOffchainAnchorExtension.materializeAnchoredReceipt.selector,
+            scopeHash: bytes32(0),
+            exactCallHash: bytes32(0),
+            policyModule: address(leasePolicy),
+            validAfter: nowTs,
+            validUntil: nowTs + 4 hours,
+            maxUses: 0,
+            allowOffchainReceipts: true,
+            allowSubDelegation: false,
+            maxSubDelegationDepth: 0
+        });
+        requestVm.prank(rootOwner);
+        uint256 mL1Lease = principalAccount.grantRootMandate(l1Wild);
+
+        AVAOffchainAnchorExtension.OffchainReceiptData memory rGood = AVAOffchainAnchorExtension.OffchainReceiptData({
+            kind: AVAOffchainAnchorExtension.ReceiptKind.Attestation,
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: requestPackageId,
+            roleKey: ROLE_SOURCE,
+            actionKey: ACTION_ATTEST,
+            authorityId: principalSubjectId,
+            signer: address(principalAccount),
+            subjectId: principalSubjectId,
+            commitment: keccak256("wild.l1.good"),
+            scopeHash: EVIDENCE_TYPE_ALLOWED,
+            parentReceiptHash: bytes32(0),
+            issuedAt: nowTs,
+            expiresAt: nowTs + 1 hours,
+            nonce: keccak256("wild.l1.n1"),
+            uri: "hierarchical:wild-l1-good"
+        });
+        (bytes32 dGood, bytes memory sigGood) = _buildHierarchicalL1Envelope(mL1Lease, 0, DELEGATE_GAMMA_PK, rGood);
+        require(
+            principalAccount.isValidSignature(dGood, sigGood) == IERC1271.isValidSignature.selector,
+            "wildcard L1 with valid lease must pass"
+        );
+
+        AVAOffchainAnchorExtension.OffchainReceiptData memory rNoLease = rGood;
+        rNoLease.workflowKey = OTHER_WORKFLOW;
+        rNoLease.packageId = otherPkgId;
+        rNoLease.nonce = keccak256("wild.l1.n2");
+        (bytes32 dNoLease, bytes memory sigNoLease) =
+            _buildHierarchicalL1Envelope(mL1Lease, 0, DELEGATE_GAMMA_PK, rNoLease);
+        require(
+            principalAccount.isValidSignature(dNoLease, sigNoLease) != IERC1271.isValidSignature.selector,
+            "wildcard L1 on unleased workflow must fail"
+        );
+
+        // 4) governanceController isolation enforced at execution/L1 verification when mandate workflowKey == 0.
+        MockDualDecisionGovernanceController dualDecision =
+            new MockDualDecisionGovernanceController(kernel, address(packageRegistry));
+        dualDecision.setRequest(APP, REQUEST_WORKFLOW, OPTION_PROCEDURE, ACTION_PROCEDURE);
+        hierarchical.configureHierarchicalAction(
+            AVAHierarchicalDelegation.HierarchicalActionInput({
+                appId: APP,
+                roleKey: ROLE_SOURCE,
+                actionKey: ACTION_PROCEDURE,
+                target: address(dualDecision),
+                selector: AVADecisionRegistry.choose.selector,
+                allowL1: false,
+                allowL2: true,
+                maxDuration: 8 hours,
+                maxUsesCap: 5,
+                maxDepthCap: 2,
+                enabled: true
+            })
+        );
+        requestVm.prank(rootOwner);
+        uint256 mDualL2 = principalAccount.grantRootMandate(
+            AVAHierarchicalDelegation.MandateInput({
+                appId: APP,
+                workflowKey: bytes32(0),
+                roleKey: ROLE_SOURCE,
+                actionKey: ACTION_PROCEDURE,
+                principalSubjectId: principalSubjectId,
+                delegate: delegateDelta,
+                target: address(dualDecision),
+                selector: AVADecisionRegistry.choose.selector,
+                scopeHash: bytes32(0),
+                exactCallHash: bytes32(0),
+                policyModule: address(0),
+                validAfter: nowTs,
+                validUntil: nowTs + 4 hours,
+                maxUses: 5,
+                allowOffchainReceipts: false,
+                allowSubDelegation: false,
+                maxSubDelegationDepth: 0
+            })
+        );
+        bytes memory chooseCall = abi.encodeCall(
+            AVADecisionRegistry.choose,
+            (1, OPTION_PROCEDURE, 0, 0, ROLE_SOURCE, principalSubjectId, REASON)
+        );
+        // Succeeds for REQUEST_WORKFLOW where dualDecision is not governanceController.
+        requestVm.prank(delegateDelta);
+        principalAccount.executeDelegated(mDualL2, address(dualDecision), chooseCall);
+        require(dualDecision.chooseCalls() == 1, "unsealed workflow choose should succeed");
+
+        // Seal dualDecision as governanceController for OTHER_WORKFLOW; wildcard mandate must now reject OTHER_WORKFLOW.
+        packageRegistry.sealGovernance(APP, OTHER_WORKFLOW, otherPkgId, dualDecision);
+        dualDecision.setRequest(APP, OTHER_WORKFLOW, OPTION_PROCEDURE, ACTION_PROCEDURE);
+        requestVm.prank(delegateDelta);
+        hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, mDualL2));
+        principalAccount.executeDelegated(mDualL2, address(dualDecision), chooseCall);
+
+        // Same governanceController isolation for wildcard L1 verification.
+        bytes32 thirdWorkflow = keccak256("hierarchical.third.governed.workflow");
+        uint256 thirdPkgId = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                thirdWorkflow,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256("hierarchical.third.compat"),
+                "test:third-wf"
+            ),
+            _coreBindings(appModule)
+        );
+        MockDualAnchorGovernanceController dualAnchor =
+            new MockDualAnchorGovernanceController(kernel, address(packageRegistry));
+        hierarchical.configureHierarchicalAction(
+            AVAHierarchicalDelegation.HierarchicalActionInput({
+                appId: APP,
+                roleKey: ROLE_SOURCE,
+                actionKey: ACTION_ATTEST,
+                target: address(dualAnchor),
+                selector: AVAOffchainAnchorExtension.materializeAnchoredReceipt.selector,
+                allowL1: true,
+                allowL2: false,
+                maxDuration: 8 hours,
+                maxUsesCap: 0,
+                maxDepthCap: 2,
+                enabled: true
+            })
+        );
+        requestVm.prank(rootOwner);
+        uint256 mDualL1 = principalAccount.grantRootMandate(
+            AVAHierarchicalDelegation.MandateInput({
+                appId: APP,
+                workflowKey: bytes32(0),
+                roleKey: ROLE_SOURCE,
+                actionKey: ACTION_ATTEST,
+                principalSubjectId: principalSubjectId,
+                delegate: delegateDelta,
+                target: address(dualAnchor),
+                selector: AVAOffchainAnchorExtension.materializeAnchoredReceipt.selector,
+                scopeHash: bytes32(0),
+                exactCallHash: bytes32(0),
+                policyModule: address(0),
+                validAfter: nowTs,
+                validUntil: nowTs + 4 hours,
+                maxUses: 0,
+                allowOffchainReceipts: true,
+                allowSubDelegation: false,
+                maxSubDelegationDepth: 0
+            })
+        );
+        packageRegistry.sealGovernance(APP, thirdWorkflow, thirdPkgId, dualAnchor);
+
+        AVAOffchainAnchorExtension.OffchainReceiptData memory rGov = rGood;
+        rGov.workflowKey = thirdWorkflow;
+        rGov.packageId = thirdPkgId;
+        rGov.nonce = keccak256("wild.l1.gov");
+        bytes32 govDigest = dualAnchor.receiptDigest(rGov);
+        bytes32 hGovDigest = hierarchical.hierarchicalL1Digest(address(principalAccount), mDualL1, 0, govDigest);
+        bytes memory govPayload = abi.encode(
+            mDualL1,
+            address(dualAnchor),
+            AVAHierarchicalDelegation.L1PreimageKind.OffchainReceipt,
+            abi.encode(rGov),
+            _signEoa(DELEGATE_DELTA_PK, hGovDigest)
+        );
+        bytes memory govSig = abi.encodePacked(hierarchical.DELEGATED_SIG_MAGIC(), govPayload);
+        require(
+            principalAccount.isValidSignature(govDigest, govSig) != IERC1271.isValidSignature.selector,
+            "wildcard L1 targeting sealed governanceController must fail"
+        );
+    }
+
+    function testHighGasProxyForbiddenTargetAndRootGranterAreDetectedByProbe() public {
+        HighGasProxyForbiddenTarget proxyTarget = new HighGasProxyForbiddenTarget();
+        hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, 0));
+        hierarchical.configureHierarchicalAction(
+            AVAHierarchicalDelegation.HierarchicalActionInput({
+                appId: APP,
+                roleKey: ROLE_SOURCE,
+                actionKey: ACTION_CUSTOM,
+                target: address(proxyTarget),
+                selector: HighGasProxyForbiddenTarget.submitMetric.selector,
+                allowL1: false,
+                allowL2: true,
+                maxDuration: 8 hours,
+                maxUsesCap: 5,
+                maxDepthCap: 2,
+                enabled: true
+            })
+        );
+
+        HighGasProxyDelegatedGranter proxyGranter = new HighGasProxyDelegatedGranter(address(v1Delegation));
+        bytes32 proxySubj = keccak256("hierarchical.proxy.granter.subject");
+        identityRegistry.assignSubject(address(proxyGranter), APP, ROLE_SOURCE, proxySubj, "hierarchical:proxy-granter");
+
+        uint64 nowTs = uint64(block.timestamp);
+        AVAHierarchicalDelegation.MandateInput memory inp = _evidenceMandate(
+            delegateAlpha, REQUEST_WORKFLOW, bytes32(0), bytes32(0), nowTs, nowTs + 2 hours, 2, false, 0
+        );
+        inp.principalSubjectId = proxySubj;
+        hvm.expectRevert(
+            abi.encodeWithSelector(AVAHierarchicalDelegation.DelegatedAccountCannotGrantRoot.selector, address(proxyGranter))
+        );
+        proxyGranter.grantRoot(hierarchical, inp);
     }
 }

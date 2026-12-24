@@ -41,6 +41,7 @@ import {
   stopChild,
   withTempScope,
 } from './local-core-harness.mjs';
+import { createBoundedTextCollector, parseGasSnapshot as parseRawGasSnapshot } from './script-helpers.mjs';
 
 const GAS_SNAPSHOT_PATH = resolve(REPO_ROOT, '.gas-snapshot');
 const TEMP_PREFIX = resolve(REPO_ROOT, '.tmp/benchmark-trust-tiers');
@@ -173,11 +174,15 @@ const executorAbi = parseAbi([
   'function run(address requests, uint256 id, bytes32 response, bytes32 parameters, bytes32 effect)',
 ]);
 
-async function benchmarkLocalEvm(iterations, runDir, spawned) {
+async function benchmarkLocalEvm(iterations, runDir, spawned, { signal } = {}) {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error('Aborted before EVM benchmark');
+  }
   const [artifacts, anvil] = await Promise.all([
     loadCoreArtifacts(BENCH_EXTRA_ARTIFACTS),
-    startEphemeralAnvil(BENCH_CHAIN_ID, runDir, spawned, 'anvil'),
+    startEphemeralAnvil(BENCH_CHAIN_ID, runDir, spawned, 'anvil', { signal }),
   ]);
+  try {
   const { chain, publicClient, wallets } = createAnvilClients(BENCH_CHAIN_ID, 'ava-benchmark-local', anvil.rpcUrl);
 
   // Deploy Core and the execution, challenge and off-chain anchor contracts.
@@ -454,6 +459,9 @@ async function benchmarkLocalEvm(iterations, runDir, spawned) {
     },
     closedLoopStages: stageSummary,
   };
+  } finally {
+    await stopChild(anvil.child);
+  }
 }
 
 const CURATED_GAS_ROWS = [
@@ -486,9 +494,9 @@ async function parseGasSnapshot() {
   assert.equal(existsSync(GAS_SNAPSHOT_PATH), true, `Missing ${GAS_SNAPSHOT_PATH}`);
   const raw = await readFile(GAS_SNAPSHOT_PATH, 'utf8');
   const entries = new Map();
-  for (const line of raw.split('\n')) {
-    const match = line.match(/^([^:]+):([^(]+)\(\)\s+\(gas:\s+(\d+)\)$/);
-    if (match) entries.set(`${match[1]}:${match[2]}`, Number(match[3]));
+  for (const [fullKey, gasStr] of parseRawGasSnapshot(raw)) {
+    const key = fullKey.endsWith('()') ? fullKey.slice(0, -2) : fullKey;
+    entries.set(key, Number(gasStr));
   }
   return {
     snapshotFile: '.gas-snapshot',
@@ -508,7 +516,12 @@ function locateCustodyBinary() {
   return candidates.find(c => existsSync(c.path)) ?? null;
 }
 
-async function benchmarkRustCustody(cryptoIterations, runDir, spawned) {
+async function benchmarkRustCustody(cryptoIterations, runDir, spawned, { signal } = {}) {
+  const throwIfAborted = () => {
+    if (!signal?.aborted) return;
+    throw signal.reason instanceof Error ? signal.reason : new Error('Aborted Rust custody benchmark');
+  };
+  throwIfAborted();
   const found = locateCustodyBinary();
   if (!found) {
     return {
@@ -528,6 +541,7 @@ async function benchmarkRustCustody(cryptoIterations, runDir, spawned) {
 
   const samplePayload = randomBytes(4096);
   const samplePayloadBase64 = samplePayload.toString('base64');
+  throwIfAborted();
   const started = performance.now();
   const worker = spawn(found.path, ['material-custody', '--worker'], {
     cwd: realCustodyRoot,
@@ -538,18 +552,24 @@ async function benchmarkRustCustody(cryptoIterations, runDir, spawned) {
   const rl = createInterface({ input: worker.stdout });
   const lineQueue = [];
   const waiters = [];
-  let workerStderr = '';
+  const workerStderr = createBoundedTextCollector(16_384);
   let workerClosedErr = null;
   const failWaiters = err => {
     if (!workerClosedErr) workerClosedErr = err;
     while (waiters.length > 0) waiters.shift().reject(workerClosedErr);
   };
-  worker.stderr.on('data', chunk => { workerStderr += chunk.toString('utf8'); });
+  const onAbort = () => {
+    const err = signal?.reason instanceof Error ? signal.reason : new Error('Aborted Rust custody benchmark');
+    failWaiters(err);
+  };
+  worker.stderr.on('data', chunk => workerStderr.push(chunk));
+  worker.stdin.on('error', err => failWaiters(new Error(`ava-custody worker stdin error: ${err.message}`)));
+  worker.stdout.on('error', err => failWaiters(new Error(`ava-custody worker stdout error: ${err.message}`)));
   worker.on('error', err => failWaiters(new Error(`ava-custody worker error: ${err.message}`)));
-  worker.on('exit', (code, signal) => {
-    const detail = workerStderr.trim();
+  worker.on('exit', (code, exitSignal) => {
+    const detail = workerStderr.text().trim();
     failWaiters(new Error(
-      `ava-custody worker exited unexpectedly (${signal ? `signal ${signal}` : `code ${code}`}${detail ? `: ${detail}` : ''})`,
+      `ava-custody worker exited unexpectedly (${exitSignal ? `signal ${exitSignal}` : `code ${code}`}${detail ? `: ${detail}` : ''})`,
     ));
   });
   rl.on('close', () => failWaiters(new Error('ava-custody worker stdout closed before response')));
@@ -574,6 +594,8 @@ async function benchmarkRustCustody(cryptoIterations, runDir, spawned) {
     return { result: parsed.result, ms };
   };
 
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) onAbort();
   try {
     // Match LocalMaterialCustody's first write on a new worker, including Vault setup.
     const check = await callWorker({ operation: 'check', vaultPath, masterKeyFile });
@@ -636,8 +658,10 @@ async function benchmarkRustCustody(cryptoIterations, runDir, spawned) {
       },
     };
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     rl.close();
     await stopChild(worker);
+    workerStderr.clear();
   }
 }
 
@@ -675,12 +699,15 @@ function buildThreeTierProjections(steadyClosedLoopGas, coreDeployTotalGas) {
 }
 
 function renderMarkdown(report) {
+  const cryptoIterationsArg = report.rustCustody.status === 'ok'
+    ? ` --crypto-iterations ${report.rustCustody.iterations}`
+    : '';
   const lines = [
     '# AVA Protocol benchmarks',
     '',
     `- **Timestamp (UTC)**: \`${report.timestampUtc}\``,
     `- **Environment**: \`${report.environment.platform}/${report.environment.arch}\` (OS \`${report.environment.osRelease}\`), \`${report.environment.cpuModel}\` (${report.environment.cpuCount} cores), ${report.environment.memoryGiB} GiB RAM, Node \`${report.environment.nodeVersion}\``,
-    `- **Command**: \`node scripts/benchmark_trust_tiers.mjs --iterations ${report.evm.iterations} --crypto-iterations ${report.rustCustody.iterations ?? 0}\``,
+    `- **Command**: \`node scripts/benchmark_trust_tiers.mjs --iterations ${report.evm.iterations}${cryptoIterationsArg}\``,
     '',
     '## Local EVM measurements on Anvil (Cancun)',
     '',
@@ -764,12 +791,11 @@ function renderMarkdown(report) {
 
 async function main() {
   const { format, iterations, cryptoIterations } = parseArgs(process.argv.slice(2));
-  await withTempScope(TEMP_PREFIX, async (spawned, runDir) => {
-    const [evm, gasProfile, rustCustody] = await Promise.all([
-      benchmarkLocalEvm(iterations, runDir, spawned),
-      parseGasSnapshot(),
-      benchmarkRustCustody(cryptoIterations, runDir, spawned),
-    ]);
+  await withTempScope(TEMP_PREFIX, async (spawned, runDir, signal) => {
+    // Run EVM and Rust custody benchmarks sequentially to avoid CPU and fsync contention skewing latencies.
+    const gasProfile = await parseGasSnapshot();
+    const evm = await benchmarkLocalEvm(iterations, runDir, spawned, { signal });
+    const rustCustody = await benchmarkRustCustody(cryptoIterations, runDir, spawned, { signal });
     const projections = buildThreeTierProjections(
       evm.closedLoopStages.closedLoopEndToEnd.gas.steadyP50Gas,
       evm.coreDeployment.totalGas,

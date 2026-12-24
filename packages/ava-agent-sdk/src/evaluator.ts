@@ -8,6 +8,7 @@ import { AvaAgentError, providerFailure, type AgentErrorCode } from './errors.js
 import { canonicalJsonDigest, canonicalJsonStringify } from './history.js';
 import {
   BYTES32_HEX,
+  PROBABILITY_SUM_TOLERANCE,
   USAGE_KEYS,
   VALID_ABSTENTION_REASONS,
   VALID_PROVIDER_ABSTENTION_REASONS,
@@ -16,14 +17,17 @@ import {
   assertValidTierTraces,
   assertValidUsage,
   computeTopMargin,
+  computeTopMarginBy,
   configError,
   countTraceDegradation,
   defineOwn,
   emitSafeTelemetry,
-  findCapabilityViolation,
+  getValidatedBatchFullQuestionNames,
   hasOnlyKeys,
   invalidAdvice,
+  isContradictoryChoice,
   isContradictoryPredicate,
+  isContradictoryScore,
   isFiniteNumber,
   isNonEmptyString,
   isNonZeroBytes32,
@@ -40,12 +44,14 @@ import {
   meanBy,
   runWithAgentTelemetry,
   runWithTimeout,
+  scoreLevelValue,
   skipReasonForProvider,
+  validateChoiceProbabilities,
+  validateDecisionAnswer,
   validateDecisionBatchRequest,
   validateDecisionBatchRequestUncloned,
   validateDecisionBatchResult,
   validateDecisionQuestions,
-  validateProbabilityMap,
   validateScoreProbabilities,
   validateSystemInstructions,
   validateTimeoutMs,
@@ -227,11 +233,16 @@ function effectivePolicyForQuestion(policy: EvaluationPolicy | undefined, questi
   };
 }
 
-function answerMargin(answer: DecisionAnswer): number | undefined {
-  if (answer.kind === 'choice') return computeTopMargin(answer.probabilities);
-  if (answer.kind === 'score' && answer.probabilities) {
-    return computeTopMargin(answer.probabilities.map(entry => entry.probability));
-  }
+function answerMargin(answer: DecisionAnswer, totalCount?: number): number | undefined {
+  if (answer.kind === 'choice') return computeTopMargin(answer.probabilities, totalCount);
+  if (answer.kind === 'score') return computeTopMarginBy(answer.probabilities, entry => entry.probability, totalCount);
+  return undefined;
+}
+
+function questionTotalCount(question: DecisionQuestion | undefined): number | undefined {
+  if (!question) return undefined;
+  if (question.type === 'choice') return question.choices.length;
+  if (question.type === 'score') return question.levels.length;
   return undefined;
 }
 
@@ -255,7 +266,7 @@ function assessQuestion(
       else reason = 'uncertain_predicate';
     }
   } else {
-    margin = answerMargin(answer);
+    margin = answerMargin(answer, questionTotalCount(question));
   }
   if (reason === undefined && policy.minimumConfidence !== undefined) {
     const conf = resolvedAnswer.confidence;
@@ -306,23 +317,33 @@ function assertValidReceiptAnswer(key: string, raw: unknown): void {
       invalidAdvice('Invalid choice answer in assessment receipt');
     }
     if (raw.probabilities !== undefined) {
-      validateProbabilityMap(raw.probabilities, 'invalid_advice', 'Invalid choice probabilities in assessment receipt', undefined, false);
+      validateChoiceProbabilities(
+        raw.probabilities,
+        raw.choice,
+        'invalid_advice',
+        'Invalid choice probabilities in assessment receipt',
+        { clone: false, contradictoryMessage: 'Contradictory choice answer in assessment receipt' },
+      );
     }
     return;
   }
   if (raw.kind === 'score') {
     if (!hasOnlyKeys(raw, SCORE_ANSWER_KEYS)
       || !isFiniteNumber(raw.score)
-      || typeof raw.levelIndex !== 'number' || !Number.isInteger(raw.levelIndex) || raw.levelIndex < 0
+      || !isSafeIntInRange(raw.levelIndex, 0, 254)
       || !isSafeRecordKey(raw.label)
       || (raw.confidence !== undefined && !isValidConfidence(raw.confidence))) {
       invalidAdvice('Invalid score answer in assessment receipt');
     }
+    let probabilities: readonly ScoreLevelProbability[] | undefined;
     if (raw.probabilities !== undefined) {
-      validateScoreProbabilities(raw.probabilities, 'invalid_advice', 'Invalid score probabilities in assessment receipt', {
+      probabilities = validateScoreProbabilities(raw.probabilities, 'invalid_advice', 'Invalid score probabilities in assessment receipt', {
         strictKeys: true,
         clone: false,
       });
+    }
+    if (isContradictoryScore(raw.score, raw.levelIndex, raw.label, probabilities)) {
+      invalidAdvice('Contradictory score answer in assessment receipt');
     }
     return;
   }
@@ -344,7 +365,10 @@ function validateProviderBatch(
   return validateDecisionBatchResult(provider, questions, res, { embedDepth: 1 });
 }
 
-function assertValidAssessmentReceiptStructure(raw: unknown): DecisionAssessmentReceipt {
+function assertValidAssessmentReceiptStructure(
+  raw: unknown,
+  questionsByName?: ReadonlyMap<string, DecisionQuestion>,
+): DecisionAssessmentReceipt {
   if (!isPlainObject(raw) || raw.version !== 'ava.decision-assessment.v1') {
     invalidAdvice('Unsupported decision assessment receipt version');
   }
@@ -364,33 +388,98 @@ function assertValidAssessmentReceiptStructure(raw: unknown): DecisionAssessment
   const entries = Object.entries(raw.assessments);
   if (entries.length === 0) invalidAdvice('Decision assessment receipt contains no assessments');
   const assessmentKeys = new Set<string>();
+  for (const [key] of entries) {
+    if (!isSafeRecordKey(key)) invalidAdvice('Invalid question assessment entry');
+    assessmentKeys.add(key);
+  }
+  const policy = raw.policy !== undefined
+    ? validatePolicy(raw.policy, assessmentKeys, 'invalid_advice', true)
+    : undefined;
   let decided = 0;
   for (const [key, item] of entries) {
-    if (!isSafeRecordKey(key) || !isPlainObject(item)
+    if (!isPlainObject(item)
       || !hasOnlyKeys(item, ASSESSMENT_ITEM_KEYS)
       || item.name !== key
       || (item.status !== 'decided' && item.status !== 'abstained')
       || (item.margin !== undefined && !isValidConfidence(item.margin))) {
       invalidAdvice('Invalid question assessment entry');
     }
-    assessmentKeys.add(key);
     assertValidReceiptAnswer(key, item.answer);
-    const ans = item.answer as { kind: string; reason?: string };
-    if (item.status === 'abstained') {
-      if (typeof item.abstentionReason !== 'string' || !VALID_ABSTENTION_REASONS.has(item.abstentionReason as AbstentionReason)) {
-        invalidAdvice('Invalid abstention reason in assessment receipt');
+    const ans = item.answer as DecisionAnswer;
+    const exactTotal = questionTotalCount(questionsByName?.get(key));
+    if (ans.kind === 'abstain') {
+      if (item.margin !== undefined) {
+        invalidAdvice('Abstain assessment entry cannot carry margin');
       }
-      if (ans.kind === 'abstain' && item.abstentionReason !== ans.reason) {
-        invalidAdvice('Abstention reason does not match abstain answer');
+      if (item.status !== 'abstained' || item.abstentionReason !== ans.reason) {
+        invalidAdvice('Abstain answer requires abstained status with matching abstentionReason');
+      }
+      continue;
+    }
+    if (ans.kind === 'predicate') {
+      if (item.margin !== undefined) {
+        invalidAdvice('Predicate assessment entry cannot carry margin');
+      }
+    } else if (exactTotal !== undefined) {
+      if (item.margin !== answerMargin(ans, exactTotal)) {
+        invalidAdvice('Assessment margin does not match answer probabilities');
       }
     } else {
-      if (ans.kind === 'abstain' || item.abstentionReason !== undefined) {
-        invalidAdvice('Decided assessment entry cannot contain abstain answer or abstentionReason');
+      const fullMargin = answerMargin(ans);
+      if (fullMargin === undefined) {
+        if (item.margin !== undefined) invalidAdvice('Assessment margin does not match answer probabilities');
+      } else {
+        const reportedCount = ans.probabilities === undefined
+          ? 0
+          : (ans.kind === 'choice' ? Object.keys(ans.probabilities).length : ans.probabilities.length);
+        const partialMargin = reportedCount < 255 ? answerMargin(ans, reportedCount + 1) : fullMargin;
+        if (item.margin !== fullMargin && item.margin !== partialMargin) {
+          invalidAdvice('Assessment margin does not match answer probabilities');
+        }
+      }
+    }
+    const effectivePolicy = effectivePolicyForQuestion(policy, key);
+    let expectedReason: AbstentionReason | undefined;
+    if (ans.kind === 'predicate') {
+      const band = effectivePolicy.predicateThresholds;
+      if (band) {
+        if (ans.probability === undefined) {
+          expectedReason = 'missing_probabilities';
+        } else if (ans.probability >= band.acceptAtLeast) {
+          if (ans.outcome !== true) {
+            invalidAdvice('Predicate outcome contradicts predicateThresholds in assessment receipt');
+          }
+        } else if (ans.probability <= band.rejectAtMost) {
+          if (ans.outcome !== false) {
+            invalidAdvice('Predicate outcome contradicts predicateThresholds in assessment receipt');
+          }
+        } else {
+          expectedReason = 'uncertain_predicate';
+        }
+      }
+    }
+    if (expectedReason === undefined && effectivePolicy.minimumConfidence !== undefined) {
+      if (ans.confidence === undefined) expectedReason = 'missing_confidence';
+      else if (ans.confidence < effectivePolicy.minimumConfidence) expectedReason = 'low_confidence';
+    }
+    if (ans.kind !== 'predicate' && expectedReason === undefined && effectivePolicy.minimumMargin !== undefined) {
+      if (item.margin === undefined) expectedReason = 'missing_probabilities';
+      else if (item.margin < effectivePolicy.minimumMargin) expectedReason = 'low_margin';
+    }
+    if (expectedReason !== undefined) {
+      if (item.status !== 'abstained'
+        || typeof item.abstentionReason !== 'string'
+        || !VALID_ABSTENTION_REASONS.has(item.abstentionReason as AbstentionReason)
+        || item.abstentionReason !== expectedReason) {
+        invalidAdvice('Assessment outcome does not match declared policy');
+      }
+    } else {
+      if (item.status !== 'decided' || item.abstentionReason !== undefined) {
+        invalidAdvice('Assessment outcome does not match declared policy');
       }
       decided++;
     }
   }
-  if (raw.policy !== undefined) validatePolicy(raw.policy, assessmentKeys, 'invalid_advice', true);
   if (raw.tiers !== undefined) assertValidTierTraces(raw.tiers, 'invalid_advice', 0, false);
   if (raw.members !== undefined) assertValidMemberTraces(raw.members, 'invalid_advice', 0, false);
   const expectedStatus = decided === entries.length ? 'assessed' : decided === 0 ? 'abstained' : 'partial';
@@ -398,10 +487,29 @@ function assertValidAssessmentReceiptStructure(raw: unknown): DecisionAssessment
   return raw as unknown as DecisionAssessmentReceipt;
 }
 
-/** Canonical assessment receipt hash used as the commitment in an L1 OffchainReceipt. */
+/** Canonical assessment receipt hash used as the commitment in an off-chain receipt. */
 export function assessmentReceiptHash(receipt: DecisionAssessmentReceipt): Hex {
   const validated = assertValidAssessmentReceiptStructure(receipt);
   return canonicalJsonDigest(validated);
+}
+
+function assertAssessmentAnswersMatchQuestions(
+  receipt: DecisionAssessmentReceipt,
+  questions: readonly DecisionQuestion[],
+): void {
+  const assessmentKeySet = new Set(Object.keys(receipt.assessments));
+  if (assessmentKeySet.size !== questions.length || !questions.every(q => assessmentKeySet.has(q.name))) {
+    invalidAdvice('Assessment entries do not match supplied question batch');
+  }
+  for (const q of questions) {
+    const answer = receipt.assessments[q.name]!.answer;
+    if (answer.kind === 'abstain') continue;
+    try {
+      validateDecisionAnswer(receipt.provider, q, answer);
+    } catch {
+      invalidAdvice('Assessment answer does not match supplied question definition');
+    }
+  }
 }
 
 /** Check the receipt commitments against the supplied input, questions and optional system instructions. */
@@ -410,26 +518,34 @@ export function verifyAssessmentInputCommitment(
   request: DecisionBatchRequest,
 ): boolean {
   try {
-    const validated = isPlainObject(receiptOrResult) && Object.hasOwn(receiptOrResult, 'receipt')
-      ? assertVerifiedAssessmentResult(receiptOrResult).receipt
-      : assertValidAssessmentReceiptStructure(receiptOrResult);
     const { parts, questions, systemInstructions } = validateDecisionBatchRequestUncloned(request, {
       maxQuestions: Infinity,
     });
-    return validated.inputCommitment === canonicalJsonDigest([validated.salt, parts])
-      && validated.questionsHash === computeQuestionsHash(questions, systemInstructions);
+    const questionsByName = new Map(questions.map(q => [q.name, q]));
+    const validated = isPlainObject(receiptOrResult) && Object.hasOwn(receiptOrResult, 'receipt')
+      ? assertVerifiedAssessmentResult(receiptOrResult, questionsByName).receipt
+      : assertValidAssessmentReceiptStructure(receiptOrResult, questionsByName);
+    if (validated.inputCommitment !== canonicalJsonDigest([validated.salt, parts])
+      || validated.questionsHash !== computeQuestionsHash(questions, systemInstructions)) {
+      return false;
+    }
+    assertAssessmentAnswersMatchQuestions(validated, questions);
+    return true;
   } catch {
     return false;
   }
 }
 
-function assertVerifiedAssessmentResult(assessment: unknown): {
+function assertVerifiedAssessmentResult(
+  assessment: unknown,
+  questionsByName?: ReadonlyMap<string, DecisionQuestion>,
+): {
   receipt: DecisionAssessmentReceipt;
   receiptHash: Hex;
 } {
   if (!isPlainObject(assessment) || !isPlainObject(assessment.receipt)) invalidAdvice('Invalid decision assessment result');
   if (assessment.usage !== undefined) assertValidUsage(assessment.usage, 'invalid_advice');
-  const receipt = assertValidAssessmentReceiptStructure(assessment.receipt);
+  const receipt = assertValidAssessmentReceiptStructure(assessment.receipt, questionsByName);
   const computedHash = canonicalJsonDigest(receipt);
   if (assessment.receiptHash !== computedHash || assessment.status !== receipt.status) {
     invalidAdvice('Decision assessment receipt hash mismatch');
@@ -446,16 +562,14 @@ export function unresolvedQuestions(
   questions: readonly DecisionQuestion[],
   systemInstructions?: string | DecisionInputTextPart,
 ): DecisionQuestion[] {
-  const { receipt } = assertVerifiedAssessmentResult(assessment);
   const validQuestions = validateDecisionQuestions(questions, Infinity);
   const validSystemInstructions = validateSystemInstructions(systemInstructions);
+  const questionsByName = new Map(validQuestions.map(q => [q.name, q]));
+  const { receipt } = assertVerifiedAssessmentResult(assessment, questionsByName);
   if (receipt.questionsHash !== computeQuestionsHash(validQuestions, validSystemInstructions)) {
     invalidAdvice('Supplied questions or systemInstructions do not match assessment questionsHash');
   }
-  const assessmentKeys = Object.keys(receipt.assessments);
-  if (assessmentKeys.length !== validQuestions.length || !validQuestions.every(q => Object.hasOwn(receipt.assessments, q.name))) {
-    invalidAdvice('Assessment entries do not match supplied question batch');
-  }
+  assertAssessmentAnswersMatchQuestions(receipt, validQuestions);
   return validQuestions.filter(q => receipt.assessments[q.name]?.status === 'abstained');
 }
 
@@ -558,7 +672,13 @@ export class AvaDecisionEvaluator {
           ...(caps ? { support: caps } : {}),
         },
       );
-      const questionNames = new Set(validQuestions.map(q => q.name));
+      const skipReason = skipReasonForProvider(provider, parts, systemInstructions, validQuestions.length);
+      if (skipReason !== undefined) {
+        configError(skipReason === 'batch_limit_exceeded'
+          ? `${providerId} provider cannot evaluate this decision batch size`
+          : `${providerId} provider does not support the supplied input modalities or systemInstructions`);
+      }
+      const questionNames = questionPolicies !== undefined ? new Set(validQuestions.map(q => q.name)) : undefined;
       const policy = validatePolicy({ minimumConfidence, minimumMargin, predicateThresholds, questionPolicies }, questionNames);
 
       const salt = toHex(globalThis.crypto.getRandomValues(new Uint8Array(32)));
@@ -759,6 +879,20 @@ export function tieredDecisionProvider(options: TieredDecisionProviderOptions): 
   const effectiveBatchLimit = capabilities.maxQuestionsPerBatch
     ?? (finiteLimits.length > 0 ? Math.max(1000, ...finiteLimits) : 1000);
 
+  const tieredSkipHook = (
+    parts: readonly import('./types.js').DecisionInputPart[],
+    systemInstructions: DecisionInputTextPart | undefined,
+    questionCount: number | undefined,
+  ): DecisionSkippedReason | undefined => {
+    let sawBatchLimit = false;
+    for (const tier of tiers) {
+      const reason = skipReasonForProvider(tier, parts, systemInstructions, questionCount);
+      if (reason === undefined) return undefined;
+      if (reason === 'batch_limit_exceeded') sawBatchLimit = true;
+    }
+    return sawBatchLimit ? 'batch_limit_exceeded' : 'unsupported_modality';
+  };
+
   return markTrustedInternalProvider({
     id,
     model: primary.model,
@@ -766,18 +900,18 @@ export function tieredDecisionProvider(options: TieredDecisionProviderOptions): 
     async evaluate(request: DecisionBatchRequest, signal?: AbortSignal): Promise<DecisionBatchResult> {
       if (signal?.aborted) throw providerFailure(undefined, signal, 'Tiered evaluation aborted');
       const { parts, questions, systemInstructions } = validateDecisionBatchRequest(request, effectiveBatchLimit);
-      // Escalation changes the question count. Input modality stays fixed.
-      const tierModalityOk = tiers.map(t => !t.capabilities || findCapabilityViolation(t.id, parts, t.capabilities, systemInstructions) === undefined);
-      const tierSkipReason = (i: number, count: number): DecisionSkippedReason | undefined => (
-        !tierModalityOk[i] ? 'unsupported_modality' : count > tierCaps[i]! ? 'batch_limit_exceeded' : undefined
-      );
-      if (!tiers.some((_, i) => tierModalityOk[i] && questions.length <= tierCaps[i]!)) {
+      let fullQuestionNames = getValidatedBatchFullQuestionNames(request);
+      const ensureFullQuestionNames = (): ReadonlySet<string> =>
+        (fullQuestionNames ??= new Set(questions.map(q => q.name)));
+      const tierSkipReason = (i: number, count: number): DecisionSkippedReason | undefined =>
+        skipReasonForProvider(tiers[i]!, parts, systemInstructions, count);
+      if (!tiers.some((_, i) => tierSkipReason(i, questions.length) === undefined)) {
         configError('No configured tier supports the supplied input modalities, systemInstructions, or batch question limit');
       }
       if (policy?.questionPolicies) {
-        const qNames = new Set(questions.map(q => q.name));
+        const knownQuestionNames = ensureFullQuestionNames();
         for (const qName of Object.keys(policy.questionPolicies)) {
-          if (!qNames.has(qName)) configError(`Unknown question name in tiered questionPolicies: ${qName}`);
+          if (!knownQuestionNames.has(qName)) configError(`Unknown question name in tiered questionPolicies: ${qName}`);
         }
       }
 
@@ -800,7 +934,7 @@ export function tieredDecisionProvider(options: TieredDecisionProviderOptions): 
             provider: tier.id,
             model: tier.model,
             questions: attemptedNames,
-            escalatedQuestions: attemptedNames,
+            ...(idx + 1 < tiers.length ? { escalatedQuestions: attemptedNames } : {}),
             skippedReason: skipReason,
           });
           continue;
@@ -809,9 +943,12 @@ export function tieredDecisionProvider(options: TieredDecisionProviderOptions): 
         let canRecoverOnError = false;
         let canEscalateSubset = false;
         for (let j = idx + 1; j < tiers.length; j++) {
-          if (tierModalityOk[j]) {
-            if (1 <= tierCaps[j]!) canEscalateSubset = true;
-            if (pending.length <= tierCaps[j]!) { canRecoverOnError = true; break; }
+          if (tierSkipReason(j, 1) === undefined) {
+            canEscalateSubset = true;
+          }
+          if (tierSkipReason(j, pending.length) === undefined) {
+            canRecoverOnError = true;
+            break;
           }
         }
 
@@ -821,7 +958,15 @@ export function tieredDecisionProvider(options: TieredDecisionProviderOptions): 
             signal,
             tierTimeoutMs,
             async (effectiveSignal) => tier.evaluate(
-              prepareBatchForProvider(tier, parts, pending, systemInstructions, true),
+              prepareBatchForProvider(
+                tier,
+                parts,
+                pending,
+                systemInstructions,
+                true,
+                false,
+                fullQuestionNames ?? (pending.length < questions.length ? ensureFullQuestionNames() : undefined),
+              ),
               effectiveSignal,
             ),
             `${tier.id} tier failed`,
@@ -856,11 +1001,11 @@ export function tieredDecisionProvider(options: TieredDecisionProviderOptions): 
         const nextPending: DecisionQuestion[] = [];
         for (const q of pending) {
           const validatedAns = validated.answers[q.name]!;
-          answers[q.name] = validatedAns;
+          const assessed = assessQuestion(q, validatedAns, effectivePolicyForQuestion(policy, q.name));
+          answers[q.name] = assessed.answer;
           answerTierIndex.set(q.name, idx);
-          if (canEscalateSubset) {
-            const assessed = assessQuestion(q, validatedAns, effectivePolicyForQuestion(policy, q.name));
-            if (assessed.status === 'abstained') nextPending.push(q);
+          if (canEscalateSubset && assessed.status === 'abstained') {
+            nextPending.push(q);
           }
         }
         traces.push({
@@ -894,7 +1039,7 @@ export function tieredDecisionProvider(options: TieredDecisionProviderOptions): 
         tiers: traces,
       }, maxChildTraceHeight + 1);
     },
-  });
+  }, tieredSkipHook);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -975,6 +1120,7 @@ function aggregateCommitteeAnswer(
     const choiceVotes = votes.filter((v): v is MultiChoiceAnswer => v.kind === 'choice');
     const agreeing = findQuorumBucket(choiceVotes, v => v.choice, quorum);
     if (!agreeing) return committeeAbstain(question.name, votes);
+    const winningChoice = agreeing[0]!.choice;
     let probabilities: Record<string, number> | undefined;
     if (agreeing.every(v => v.probabilities !== undefined)) {
       const refKeys = Object.keys(agreeing[0]!.probabilities!);
@@ -984,13 +1130,21 @@ function aggregateCommitteeAnswer(
       });
       if (sameKeySet) {
         probabilities = {};
-        for (const k of refKeys) defineOwn(probabilities, k, meanBy(agreeing, v => v.probabilities![k]!));
+        let probSum = 0;
+        for (const k of refKeys) {
+          const p = meanBy(agreeing, v => v.probabilities![k]!);
+          probSum += p;
+          defineOwn(probabilities, k, p);
+        }
+        if (probSum > 1 + PROBABILITY_SUM_TOLERANCE || isContradictoryChoice(winningChoice, probabilities, question.choices.length)) {
+          probabilities = undefined;
+        }
       }
     }
     return {
       kind: 'choice',
       name: question.name,
-      choice: agreeing[0]!.choice,
+      choice: winningChoice,
       ...optionalMeanConf(agreeing),
       ...(probabilities !== undefined ? { probabilities } : {}),
     };
@@ -1003,17 +1157,68 @@ function aggregateCommitteeAnswer(
   let probabilities: ScoreLevelProbability[] | undefined;
   if (agreeing.every(v => v.probabilities !== undefined)) {
     const refEntries = agreeing[0]!.probabilities!;
-    const maps = agreeing.map(v => new Map(v.probabilities!.map(e => [e.label, e.probability])));
-    if (maps.every(m => m.size === refEntries.length && refEntries.every(e => m.has(e.label)))) {
-      probabilities = refEntries.map(e => ({ label: e.label, value: e.value, probability: meanBy(maps, m => m.get(e.label)!) }));
+    const len = refEntries.length;
+    let sameOrder = true;
+    for (let m = 1; m < agreeing.length; m++) {
+      const probs = agreeing[m]!.probabilities!;
+      if (probs.length !== len) { sameOrder = false; break; }
+      for (let i = 0; i < len; i++) {
+        if (probs[i]!.label !== refEntries[i]!.label) { sameOrder = false; break; }
+      }
+      if (!sameOrder) break;
     }
+    const normalize = len === question.levels.length;
+    const memberVectors = agreeing.map((v) => {
+      const probs = v.probabilities!;
+      if (!normalize) return { probs, denom: 1 };
+      let sum = 0;
+      for (const e of probs) sum += e.probability;
+      return { probs, denom: sum };
+    });
+    if (memberVectors.every(m => m.denom > 0 && Number.isFinite(m.denom))) {
+      if (sameOrder) {
+        probabilities = refEntries.map((e, i) => ({
+          label: e.label,
+          value: e.value,
+          probability: meanBy(memberVectors, m => m.probs[i]!.probability / m.denom),
+        }));
+      } else {
+        const maps = memberVectors.map(m => new Map(m.probs.map(e => [e.label, e.probability / m.denom])));
+        if (maps.every(m => m.size === len && refEntries.every(e => m.has(e.label)))) {
+          probabilities = refEntries.map(e => ({ label: e.label, value: e.value, probability: meanBy(maps, m => m.get(e.label)!) }));
+        }
+      }
+    }
+  }
+  const meanScore = meanBy(agreeing, v => v.score);
+  const label = question.levels[levelIndex]!.label;
+  if (probabilities !== undefined) {
+    let probSum = 0;
+    for (const e of probabilities) probSum += e.probability;
+    if (probSum > 1 + PROBABILITY_SUM_TOLERANCE
+      || isContradictoryScore(meanScore, levelIndex, label, probabilities, question)
+      || isContradictoryScore(meanScore, levelIndex, label, probabilities)) {
+      probabilities = undefined;
+    }
+  }
+  let score = meanScore;
+  if (probabilities === undefined && isContradictoryScore(score, levelIndex, label, undefined, question)) {
+    const maxIdx = question.levels.length - 1;
+    const vCur = scoreLevelValue(question, levelIndex);
+    const lowBound = levelIndex > 0 ? scoreLevelValue(question, levelIndex - 1) * 0.5 + vCur * 0.5 : vCur;
+    const highBound = levelIndex < maxIdx ? vCur * 0.5 + scoreLevelValue(question, levelIndex + 1) * 0.5 : vCur;
+    const clamped = Math.min(highBound, Math.max(lowBound, score));
+    const normalized = clamped === 0 ? 0 : clamped;
+    score = Number.isFinite(normalized) && !isContradictoryScore(normalized, levelIndex, label, undefined, question)
+      ? normalized
+      : (vCur === 0 ? 0 : vCur);
   }
   return {
     kind: 'score',
     name: question.name,
-    score: meanBy(agreeing, v => v.score),
+    score,
     levelIndex,
-    label: question.levels[levelIndex]!.label,
+    label,
     ...optionalMeanConf(agreeing),
     ...(probabilities !== undefined ? { probabilities } : {}),
   };
@@ -1041,6 +1246,26 @@ export function committeeDecisionProvider(options: CommitteeDecisionProviderOpti
   const capabilities = aggregateProviderCapabilities(members, quorum);
   const maxQuestionsPerBatch = capabilities.maxQuestionsPerBatch;
 
+  const committeeSkipHook = (
+    parts: readonly import('./types.js').DecisionInputPart[],
+    systemInstructions: DecisionInputTextPart | undefined,
+    questionCount: number | undefined,
+  ): DecisionSkippedReason | undefined => {
+    let capable = 0;
+    let modalityOk = 0;
+    for (const member of members) {
+      const reason = skipReasonForProvider(member, parts, systemInstructions, questionCount);
+      if (reason === undefined) {
+        capable++;
+        modalityOk++;
+      } else if (reason === 'batch_limit_exceeded') {
+        modalityOk++;
+      }
+    }
+    if (capable >= quorum) return undefined;
+    return modalityOk >= quorum ? 'batch_limit_exceeded' : 'unsupported_modality';
+  };
+
   return markTrustedInternalProvider({
     id,
     model: members.map(m => m.model).join('+'),
@@ -1048,10 +1273,12 @@ export function committeeDecisionProvider(options: CommitteeDecisionProviderOpti
     async evaluate(request: DecisionBatchRequest, signal?: AbortSignal): Promise<DecisionBatchResult> {
       if (signal?.aborted) throw providerFailure(undefined, signal, 'Committee evaluation aborted');
       const { parts, questions, systemInstructions } = validateDecisionBatchRequest(request, maxQuestionsPerBatch ?? 1000);
+      const inheritedFullQuestionNames = getValidatedBatchFullQuestionNames(request);
       const questionNames = questions.map(q => q.name);
 
       const skipReasons = members.map(m => skipReasonForProvider(m, parts, systemInstructions, questions.length));
-      if (skipReasons.filter(r => r === undefined).length < quorum) {
+      let possibleVoters = skipReasons.filter(r => r === undefined).length;
+      if (possibleVoters < quorum) {
         configError(`Fewer than quorum (${quorum}) committee members support the supplied request`);
       }
 
@@ -1060,76 +1287,102 @@ export function committeeDecisionProvider(options: CommitteeDecisionProviderOpti
         | { status: 'voted'; trace: DecisionMemberTrace; answers: Record<string, DecisionAnswer>; usage?: DecisionUsage; model: string; traceHeight: number }
         | { status: 'failed'; trace: DecisionMemberTrace; errorCode: TierRecoverableErrorCode }
         | { status: 'config_error' }
-        | { status: 'cancelled' };
+        | { status: 'cancelled' }
+        | { status: 'aborted' };
 
-      const outcomes = await Promise.all(members.map(async (member, idx): Promise<MemberOutcome> => {
-        const skipReason = skipReasons[idx];
-        if (skipReason !== undefined) {
-          return {
-            status: 'skipped',
-            trace: {
-              provider: member.id,
-              model: member.model,
-              questions: [...questionNames],
-              status: 'skipped',
-              skippedReason: skipReason,
-            },
-          };
+      const memberController = new AbortController();
+      const onOuterAbort = () => memberController.abort(signal?.reason);
+      if (signal) {
+        if (signal.aborted) memberController.abort(signal.reason);
+        else signal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+      const abortSiblings = () => {
+        if (!memberController.signal.aborted) {
+          memberController.abort(new DOMException('Committee evaluation ended early', 'AbortError'));
         }
-        try {
-          const res = await runWithTimeout(
-            signal,
-            memberTimeoutMs,
-            async (effectiveSignal) => member.evaluate(
-              prepareBatchForProvider(member, parts, questions, systemInstructions, true),
-              effectiveSignal,
-            ),
-            `${member.id} committee member failed`,
-          );
-          if (signal?.aborted) return { status: 'cancelled' };
-          const validated = validateProviderBatch(member, questions, res);
-          const resolvedModel = validated.model ?? member.model;
-          return {
-            status: 'voted',
-            model: resolvedModel,
-            answers: validated.answers,
-            traceHeight: validated.traceHeight,
-            ...(validated.usage !== undefined ? { usage: validated.usage } : {}),
-            trace: {
-              provider: member.id,
-              model: resolvedModel,
-              ...(validated.servedModel !== undefined ? { servedModel: validated.servedModel } : {}),
-              ...(validated.responseId !== undefined ? { responseId: validated.responseId } : {}),
-              questions: [...questionNames],
-              status: 'voted',
-              ...(validated.tiers !== undefined ? { tiers: validated.tiers } : {}),
-              ...(validated.members !== undefined ? { members: validated.members } : {}),
-            },
-          };
-        } catch (error) {
-          if (signal?.aborted) return { status: 'cancelled' };
-          if (error instanceof AvaAgentError && error.code === 'invalid_configuration') {
-            return { status: 'config_error' };
+      };
+
+      let outcomes: MemberOutcome[];
+      try {
+        outcomes = await Promise.all(members.map(async (member, idx): Promise<MemberOutcome> => {
+          const skipReason = skipReasons[idx];
+          if (skipReason !== undefined) {
+            return {
+              status: 'skipped',
+              trace: {
+                provider: member.id,
+                model: member.model,
+                questions: [...questionNames],
+                status: 'skipped',
+                skippedReason: skipReason,
+              },
+            };
           }
-          const agentErr = providerFailure(error, signal, `${member.id} committee member failed`);
-          if (agentErr.code === 'cancelled') return { status: 'cancelled' };
-          const code: TierRecoverableErrorCode =
-            agentErr.code === 'timeout' || agentErr.code === 'invalid_response'
-              ? agentErr.code
-              : 'transport_error';
-          return {
-            status: 'failed',
-            errorCode: code,
-            trace: {
-              provider: member.id,
-              model: member.model,
-              questions: [...questionNames],
+          try {
+            const res = await runWithTimeout(
+              memberController.signal,
+              memberTimeoutMs,
+              async (effectiveSignal) => member.evaluate(
+                prepareBatchForProvider(member, parts, questions, systemInstructions, true, false, inheritedFullQuestionNames),
+                effectiveSignal,
+              ),
+              `${member.id} committee member failed`,
+            );
+            if (signal?.aborted) return { status: 'cancelled' };
+            if (memberController.signal.aborted) return { status: 'aborted' };
+            const validated = validateProviderBatch(member, questions, res);
+            const resolvedModel = validated.model ?? member.model;
+            return {
+              status: 'voted',
+              model: resolvedModel,
+              answers: validated.answers,
+              traceHeight: validated.traceHeight,
+              ...(validated.usage !== undefined ? { usage: validated.usage } : {}),
+              trace: {
+                provider: member.id,
+                model: resolvedModel,
+                ...(validated.servedModel !== undefined ? { servedModel: validated.servedModel } : {}),
+                ...(validated.responseId !== undefined ? { responseId: validated.responseId } : {}),
+                questions: [...questionNames],
+                status: 'voted',
+                ...(validated.tiers !== undefined ? { tiers: validated.tiers } : {}),
+                ...(validated.members !== undefined ? { members: validated.members } : {}),
+              },
+            };
+          } catch (error) {
+            if (signal?.aborted) return { status: 'cancelled' };
+            if (error instanceof AvaAgentError && error.code === 'invalid_configuration') {
+              abortSiblings();
+              return { status: 'config_error' };
+            }
+            if (memberController.signal.aborted) return { status: 'aborted' };
+            const agentErr = providerFailure(error, signal, `${member.id} committee member failed`);
+            if (agentErr.code === 'cancelled') {
+              abortSiblings();
+              return { status: 'cancelled' };
+            }
+            possibleVoters -= 1;
+            if (possibleVoters < quorum) abortSiblings();
+            const code: TierRecoverableErrorCode =
+              agentErr.code === 'timeout' || agentErr.code === 'invalid_response'
+                ? agentErr.code
+                : 'transport_error';
+            return {
               status: 'failed',
               errorCode: code,
-            },
-          };
-        }
-      }));
+              trace: {
+                provider: member.id,
+                model: member.model,
+                questions: [...questionNames],
+                status: 'failed',
+                errorCode: code,
+              },
+            };
+          }
+        }));
+      } finally {
+        if (signal) signal.removeEventListener('abort', onOuterAbort);
+      }
 
       if (signal?.aborted) {
         throw providerFailure(undefined, signal, 'Committee evaluation aborted');
@@ -1173,16 +1426,16 @@ export function committeeDecisionProvider(options: CommitteeDecisionProviderOpti
         members: traces,
       }, maxChildTraceHeight + 1);
     },
-  });
+  }, committeeSkipHook);
 }
 
 /* -------------------------------------------------------------------------- */
-/* L1 assessment receipts                                                     */
+/* Off-chain assessment receipts                                              */
 /* -------------------------------------------------------------------------- */
 
 /**
- * Prepare an L1 OffchainReceipt for EIP-712 signing. The commitment is the assessment's receiptHash.
- * Set options.parentReceiptHash explicitly to link to a prior L1 receipt digest.
+ * Prepare an OffchainReceipt for EIP-712 signing. The commitment is the assessment's receiptHash.
+ * Set options.parentReceiptHash explicitly to link to a prior off-chain receipt digest.
  */
 export function prepareDecisionOffchainReceipt(
   assessment: DecisionAssessmentResult,
@@ -1192,7 +1445,7 @@ export function prepareDecisionOffchainReceipt(
   const { receipt, receiptHash: computedHash } = assertVerifiedAssessmentResult(assessment);
   const allowedStatus = assessment.status === 'assessed'
     || (options.allowPartial === true && assessment.status === 'partial');
-  if (!allowedStatus) invalidAdvice('Cannot create L1 OffchainReceipt from an abstained or incomplete assessment');
+  if (!allowedStatus) invalidAdvice('Cannot create OffchainReceipt from an abstained or incomplete assessment');
   return prepareOffchainReceipt({
     kind: options.kind ?? OffchainReceiptKind.Attestation,
     appId: options.appId,

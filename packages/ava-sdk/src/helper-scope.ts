@@ -2,7 +2,7 @@ import type { Address, Hex, PublicClient } from 'viem';
 import { isBytes32Hex } from './validation.js';
 
 export type CanonicalBlockPoint = Readonly<{ blockHash: Hex; requireCanonical: true }>;
-type FixedHelperName = 'corrections' | 'execution' | 'dependencies' | 'workflow-dependencies';
+type FixedHelperName = 'corrections' | 'execution' | 'dependencies';
 
 interface HelperScopeStore {
   readonly blockHash: Hex;
@@ -96,6 +96,11 @@ function getClientCache(point: unknown, client: PublicClient): Map<string, Promi
   return cache;
 }
 
+/** Return whether `point` carries an active pinned block-hash helper scope. */
+export function hasPinnedHelperScope(point: unknown): boolean {
+  return getHelperScopeStore(point) !== undefined;
+}
+
 /** Return an already-cached helper promise in an active pinned block-hash scope, if present. */
 export function peekScopedHelper(
   point: unknown,
@@ -138,6 +143,14 @@ export function registerScopedHelper(
   });
   tracked.catch(() => {});
   cache.set(key, tracked);
+}
+
+/** Return whether the client or batch options can execute Multicall3 calls. */
+export function hasMulticallSupport(
+  client: PublicClient,
+  options: { readonly multicallAddress?: Address; readonly deployless?: boolean } = {},
+): boolean {
+  return Boolean(options.multicallAddress ?? client.chain?.contracts?.multicall3?.address ?? options.deployless);
 }
 
 /** Resolve an immutable Core helper address, deduplicating only within an explicit pinned block-hash scope. */

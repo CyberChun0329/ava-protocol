@@ -12,6 +12,9 @@ interface IDecisionRequestOwner {
 }
 
 /// @notice Require the request to match the decision selected from the policy’s catalogue.
+/// @dev Bind directly as `ALLOCATION` so `AVARequestSupport` can verify `DECISION_REGISTRY()` on decision bridges.
+///      Decision-backed workflows that also require cross-kernel evidence bind `AVACrossKernelEvidencePolicy` as
+///      `EVIDENCE_POLICY` rather than wrapping this contract as `INNER_REQUEST_POLICY`.
 contract AVARecognisedDecisionPolicy is IAVARequestPolicy, IAVAAllocationPolicyModule, RuleModuleIdentity {
     address public immutable DECISION_REGISTRY;
     address public immutable REQUEST_ALLOCATION;
@@ -66,8 +69,8 @@ contract AVARecognisedDecisionPolicy is IAVARequestPolicy, IAVAAllocationPolicyM
             mstore(ptr, selector)
             calldatacopy(add(ptr, 4), 4, sub(size, 4))
             if iszero(staticcall(gas(), registry, ptr, size, 0, 0)) {
-                returndatacopy(0, 0, returndatasize())
-                revert(0, returndatasize())
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
             }
         }
     }

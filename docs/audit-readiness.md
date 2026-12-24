@@ -1,6 +1,6 @@
 # Reviewing AVA Protocol
 
-**0.1.0 is a developer preview.** Independent security review and production-network validation are pending. Use this guide to identify claims to verify, checks to reproduce locally and evidence to request for a deployment.
+**0.2.0 is a developer preview.** Independent security review and production-network validation are pending. Use this guide to identify claims to verify, checks to reproduce locally and evidence to request for a deployment.
 
 ## 1. Audit scope inventory
 
@@ -11,6 +11,7 @@ Record the source revision, enabled modules, chain configuration, deployment add
 | [Application registry](../src/AVAApplicationRegistry.sol) and [Core](../src/core/) | Which subject held the role when the action occurred? Which authority is required now? Can a role change alter the attribution of an old decision? |
 | [Dependencies](../src/core/AVARecognitionDependencies.sol) | Can a later transition or a lost evidence reference invalidate reliance while leaving prior assessments readable? |
 | [Decisions](../src/extensions/decisions/) and [requests](../src/extensions/requests/) | Does the selected response match the approved executor and parameters? Can an attempt lead to a second effect? |
+| [Commitment fulfilment](commitment-fulfillment.md) | Who attests to the original order? Does the guard cover every route? Can a recipient still obtain notice after a correction? |
 | [Challenges](../src/extensions/challenge/) and [governance](../src/extensions/governance/) | Who can admit, resolve and independently review a case before and after a rule change? |
 | [Delegation](../src/extensions/delegation/) and [liveness](../src/extensions/liveness/) | Can mandates widen in a subtree? Can a keeper change a conclusion or override a pending challenge? |
 | [Anchors](../src/extensions/offchain/), [privacy](../src/extensions/privacy/), [downstream records](../src/extensions/downstream/) and [foreign evidence](../src/extensions/crosskernel/) | What binds the signer, source, disclosed material, freshness and permitted use? |
@@ -51,25 +52,25 @@ Inspect the implementation beyond these models.
 
 ## 5. Remaining operational risks
 
-| ID | Exposure | What the operator must verify |
-| --- | --- | --- |
-| RR-1 | One operator controls inclusion and history. | Keep an independent observer and anchor checkpoints outside the operator's control as required by the selected tier. |
-| RR-2 | A source can change before [foreign evidence](cross-kernel-recognition.md) is updated. | Verify the attesting quorum, source finality, freshness and revocation delivery. Record the acceptable delay. |
-| RR-3 | An external system can accept actions outside the contract. | Enforce [complete mediation](spec/external-effects.md), durable deduplication and reconciliation on every route. |
-| RR-4 | A keeper, relayer or reviewer can be unavailable. | Establish who may take over, with which authority and before which deadline. |
-| RR-5 | An equal timestamp may leave order unknown. | Verify the timeline and positions or follow the procedure for `Unknown`. |
-| RR-6 | Clock skew can affect a deadline. | Compare the configured margin with timestamp skew, block period and finality lag. |
-| RR-7 | A canonical block can change before finality. | Pin related reads and check settlement separately before an irreversible effect. |
-| RR-8 | The preview lacks independent assurance. | Use disposable accounts and synthetic records for evaluation. |
-| RR-9 | An unpinned challenge probe can receive empty revert data, including from a call that runs out of gas. | Pin `CHALLENGE_EXTENSION` for production [liveness checks](liveness-extensions.md). The dynamic probe can interpret empty data as an absent selector. |
-| RR-10 | Archived v1 vault records lack a key commitment. | Keep legacy transfer opt-in limited to identified archives. Follow the [reader-first migration](migration-guide.md#vault-v2-cmt-4-rollout-order). |
+| Exposure | What the operator must verify |
+| --- | --- |
+| One operator controls inclusion and history. | Keep an independent observer and anchor checkpoints outside the operator's control as required by the selected tier. |
+| A source can change before [foreign evidence](cross-kernel-recognition.md) is updated. | Verify the attesting quorum, source finality, freshness and revocation delivery. Record the acceptable delay. |
+| An external system can accept actions outside the contract. | Enforce [complete mediation](spec/external-effects.md), durable deduplication and reconciliation on every route. |
+| A keeper, relayer or reviewer can be unavailable. | Establish who may take over, with which authority and before which deadline. |
+| An equal timestamp may leave order unknown. | Verify the timeline and positions or follow the procedure for `Unknown`. |
+| Clock skew can affect a deadline. | Compare the configured margin with timestamp skew, block period and finality lag. |
+| A canonical block can change before finality. | Pin related reads and check settlement separately before an irreversible effect. |
+| The preview lacks independent assurance. | Use disposable accounts and synthetic records for evaluation. |
+| An unpinned challenge probe can receive empty revert data, including from a call that runs out of gas. | Pin `CHALLENGE_EXTENSION` for production [liveness checks](liveness-extensions.md). The dynamic probe can interpret empty data as an absent selector. |
+| Archived v1 vault records lack a key commitment. | Keep legacy transfer opt-in limited to identified archives. Follow the [reader-first migration](migration-guide.md#vault-v2-key-committing-rollout-order). |
 
 ## 6. Run the checks
 
 Run from a clean checkout with Node.js 24 or later, Foundry 1.5.1, stable Rust with Clippy and the [pinned Lean toolchain](../formal/lean/lean-toolchain). The initial Forge build prepares Solidity 0.8.26 and the Anvil fixture. Use [the default compiler settings](../foundry.toml) for release measurements.
 
 ```sh
-npm ci --ignore-scripts --cache .tmp/npm-cache
+npm ci --ignore-scripts
 forge build src script test/RequestAllocation.t.sol
 npm run test:sol
 npm run test:sol:gas

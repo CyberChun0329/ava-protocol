@@ -230,3 +230,315 @@ test('verifyHistoricalDigestSignature enforces invalid_input checks and verifies
     account: contract, digest, signature: contractSignature, checkpoint: saved,
   }), false);
 });
+
+test('readHistoricalCheckpoint brackets historical reads sequentially between boundary checks to reject single-reorg forks', async () => {
+  const blocks = new Map([saved, review].map(block => [toHex(block.blockNumber), {
+    hash: block.blockHash, number: toHex(block.blockNumber), timestamp: toHex(block.timestamp), transactions: [],
+  }]));
+  const trace: string[] = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const sequentialClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        assert.equal(method, 'eth_getBlockByNumber');
+        const num = (params as [Hex])[0];
+        const label = num === toHex(review.blockNumber) ? 'boundary' : 'historical';
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        trace.push(`start:${label}`);
+        try {
+          await new Promise<void>(resolve => setTimeout(resolve, 10));
+          return blocks.get(num) ?? null;
+        } finally {
+          trace.push(`end:${label}`);
+          inFlight -= 1;
+        }
+      },
+    }, { retryCount: 0 }),
+  });
+
+  const snapshot = await sdk.readHistoricalCheckpoint(sequentialClient, saved, review);
+  assert.deepEqual(snapshot, { ...saved, point });
+  assert.equal(maxInFlight, 1, 'boundary -> historical -> boundary checks must not overlap');
+  assert.deepEqual(trace, [
+    'start:boundary', 'end:boundary',
+    'start:historical', 'end:historical',
+    'start:boundary', 'end:boundary',
+  ]);
+
+  // A single monotonic reorg from Fork A (has saved) to Fork B (has review) must fail on the leading boundary check.
+  let fork: 'A' | 'B' = 'A';
+  const reorgClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ params }) => {
+        const num = (params as [Hex])[0];
+        if (num === toHex(review.blockNumber)) {
+          return {
+            hash: fork === 'A' ? differentHash : review.blockHash,
+            number: toHex(review.blockNumber),
+            timestamp: toHex(review.timestamp),
+            transactions: [],
+          };
+        }
+        fork = 'B';
+        return {
+          hash: saved.blockHash,
+          number: toHex(saved.blockNumber),
+          timestamp: toHex(saved.timestamp),
+          transactions: [],
+        };
+      },
+    }, { retryCount: 0 }),
+  });
+  await assert.rejects(
+    sdk.readHistoricalCheckpoint(reorgClient, saved, review),
+    { name: 'AvaHistoricalVerificationError', code: 'orphaned' },
+  );
+});
+
+test('ERC-1271 fallback returning 0x or truncated bytes evaluates to false instead of read_unavailable', async () => {
+  const { client, state } = rpc();
+  state.code = '0x6000';
+  const input = { account: contract, message, signature: contractSignature, checkpoint: saved } as const;
+
+  // Empty fallback (0x -> ContractFunctionZeroDataError) returns false.
+  state.call = () => '0x';
+  assert.equal(await sdk.verifyHistoricalMessageSignature(client, input), false);
+
+  // Truncated non-empty fallback (< 32 bytes -> AbiDecodingDataSizeTooSmallError) returns false.
+  state.call = () => '0x1234';
+  assert.equal(await sdk.verifyHistoricalMessageSignature(client, input), false);
+
+  // Genuine RPC transport failure still classifies as read_unavailable.
+  state.call = () => { throw Object.assign(new Error('upstream timeout'), { code: -32603 }); };
+  await assert.rejects(sdk.verifyHistoricalMessageSignature(client, input), {
+    name: 'AvaHistoricalVerificationError', code: 'read_unavailable',
+  });
+});
+
+test('ERC-1271 historical verification preserves prototype-wrapped and class-instance PublicClients while keeping ccipRead disabled', async () => {
+  const { client, state } = rpc();
+  state.code = '0x6000';
+  const input = { account: contract, message, signature: contractSignature, checkpoint: saved } as const;
+
+  // 1. Prototype-wrapped client via Object.create(client) has no own `request` / `transport` / `chain`.
+  const protoWrapped = Object.create(client) as typeof client;
+  assert.equal(Object.hasOwn(protoWrapped, 'request'), false);
+  assert.equal(await sdk.verifyHistoricalMessageSignature(protoWrapped, input), true);
+  state.magic = 'ffffffff';
+  assert.equal(await sdk.verifyHistoricalMessageSignature(protoWrapped, input), false);
+  state.magic = '1626ba7e';
+
+  // 1b. Frozen client with non-writable own properties also works without throwing on property shadowing.
+  const frozenClient = Object.freeze({ ...client }) as typeof client;
+  assert.equal(await sdk.verifyHistoricalMessageSignature(frozenClient, input), true);
+
+  // 2. Class-instance client where request/getBlock/getCode/transport/ccipRead live on the prototype.
+  class ClassPublicClient {
+    get chain() { return client.chain; }
+    get transport() { return client.transport; }
+    get ccipRead() { return client.ccipRead; }
+    request(args: Parameters<typeof client.request>[0]) { return client.request(args); }
+    getBlock(args: Parameters<typeof client.getBlock>[0]) { return client.getBlock(args); }
+    getCode(args: Parameters<typeof client.getCode>[0]) { return client.getCode(args); }
+  }
+  const instanceClient = new ClassPublicClient() as unknown as typeof client;
+  assert.equal(Object.hasOwn(instanceClient, 'request'), false);
+  assert.equal(await sdk.verifyHistoricalMessageSignature(instanceClient, input), true);
+
+  // OffchainLookup revert still does NOT dispatch inherited ccipRead on prototype-wrapped or class-instance clients.
+  const abi = parseAbi(['error OffchainLookup(address sender, string[] urls, bytes callData, bytes4 callbackFunction, bytes extraData)']);
+  const data = encodeErrorResult({
+    abi,
+    errorName: 'OffchainLookup',
+    args: [contract, ['https://example.invalid/{data}'], '0xab', '0x12345678', '0x'],
+  });
+  state.call = () => { throw Object.assign(new Error('execution reverted'), { code: 3, data }); };
+  assert.equal(await sdk.verifyHistoricalMessageSignature(protoWrapped, input), false);
+  assert.equal(await sdk.verifyHistoricalMessageSignature(instanceClient, input), false);
+  assert.equal(state.offchainRequests, 0);
+  // Original clients remain unmutated.
+  assert.equal(Object.hasOwn(protoWrapped, 'ccipRead'), false);
+  assert.equal(Object.hasOwn(instanceClient, 'ccipRead'), false);
+});
+
+test('verifyHistoricalDigestSignature inside withCanonicalSnapshot skips redundant checkpoint RPCs while preserving reorg detection and standalone checks', async () => {
+  const erc6492Magic = '6492'.repeat(16);
+  const erc6492Sig = `0x${'ab'.repeat(40)}${erc6492Magic}` as Hex;
+  const digest = hashMessage(message);
+  const eoaSig = await wallet.signMessage({ message });
+
+  let latestBlock = {
+    hash: saved.blockHash,
+    number: toHex(saved.blockNumber),
+    timestamp: toHex(saved.timestamp),
+    transactions: [] as Hex[],
+  };
+  let byNumberBlock = latestBlock;
+  let getBlockByNumberCalls = 0;
+  let codeValue: Hex = '0x6000';
+  let onCall: (() => Hex | Promise<Hex>) | undefined;
+
+  const client = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_getBlockByNumber') {
+          getBlockByNumberCalls += 1;
+          const tag = (params as [string])[0];
+          return tag === 'latest' ? latestBlock : byNumberBlock;
+        }
+        if (method === 'eth_getCode') return codeValue;
+        if (method === 'eth_call') {
+          if (onCall) return onCall();
+          const [req] = params as [{ to?: string; data: Hex }];
+          return req.to ? `0x1626ba7e${'0'.repeat(56)}` : '0x01';
+        }
+        throw new Error(`Unexpected method ${method}`);
+      },
+    }, { retryCount: 0 }),
+  });
+
+  // 1. Inside withCanonicalSnapshot: EOA, ERC-1271, and ERC-6492 each use only 2 getBlock calls total (latest + trailing confirm).
+  let escapedSnapshot!: sdk.CanonicalSnapshot;
+  getBlockByNumberCalls = 0;
+  const eoaOk = await sdk.withCanonicalSnapshot(client, async snap => {
+    escapedSnapshot = snap;
+    return sdk.verifyHistoricalDigestSignature(client, {
+      account: wallet.address, digest, signature: eoaSig, checkpoint: snap,
+    });
+  });
+  assert.equal(eoaOk, true);
+  assert.equal(getBlockByNumberCalls, 2);
+
+  getBlockByNumberCalls = 0;
+  const erc1271Ok = await sdk.withCanonicalSnapshot(client, snap =>
+    sdk.verifyHistoricalDigestSignature(client, {
+      account: contract, digest, signature: contractSignature, checkpoint: snap,
+    }),
+  );
+  assert.equal(erc1271Ok, true);
+  assert.equal(getBlockByNumberCalls, 2);
+
+  getBlockByNumberCalls = 0;
+  const erc6492Ok = await sdk.withCanonicalSnapshot(client, snap =>
+    sdk.verifyHistoricalDigestSignature(client, {
+      account: contract, digest, signature: erc6492Sig, checkpoint: snap, allowCounterfactualErc6492: true,
+    }),
+  );
+  assert.equal(erc6492Ok, true);
+  assert.equal(getBlockByNumberCalls, 2);
+
+  // Conflicting timestamp on the trailing height read rejects the outer withCanonicalSnapshot with AvaReadError (2 getBlock calls).
+  byNumberBlock = { ...latestBlock, timestamp: toHex(saved.timestamp + 2n) };
+  getBlockByNumberCalls = 0;
+  await assert.rejects(
+    sdk.withCanonicalSnapshot(client, snap =>
+      sdk.verifyHistoricalDigestSignature(client, {
+        account: wallet.address, digest, signature: eoaSig, checkpoint: snap,
+      }),
+    ),
+    error => error instanceof sdk.AvaReadError && error.name === 'AvaReadError',
+  );
+  assert.equal(getBlockByNumberCalls, 2);
+  byNumberBlock = latestBlock;
+
+  // 2. Reorg during ERC-1271 or ERC-6492 verification (including mid-read RPC error) inside withCanonicalSnapshot fails closed with CanonicalSnapshotChanged.
+  for (const allow6492 of [false, true]) {
+    for (const failRpc of [false, true]) {
+      byNumberBlock = latestBlock;
+      onCall = () => {
+        byNumberBlock = { ...latestBlock, hash: differentHash };
+        if (failRpc) throw Object.assign(new Error('block pruned on reorg'), { code: -32603 });
+        return allow6492 ? '0x01' : `0x1626ba7e${'0'.repeat(56)}`;
+      };
+      await assert.rejects(
+        sdk.withCanonicalSnapshot(client, snap =>
+          sdk.verifyHistoricalDigestSignature(client, {
+            account: contract,
+            digest,
+            signature: allow6492 ? erc6492Sig : contractSignature,
+            checkpoint: snap,
+            allowCounterfactualErc6492: allow6492,
+          }),
+        ),
+        error => error instanceof sdk.CanonicalSnapshotChanged,
+      );
+    }
+  }
+  onCall = undefined;
+
+  // 3. Detached/un-awaited verification started inside withCanonicalSnapshot that outlives the callback still runs trailing checkpoint recheck and rejects on reorg.
+  for (const allow6492 of [false, true]) {
+    byNumberBlock = latestBlock;
+    let releaseCall!: () => void;
+    const callGate = new Promise<void>(resolve => { releaseCall = resolve; });
+    onCall = async () => {
+      await callGate;
+      return allow6492 ? '0x01' : `0x1626ba7e${'0'.repeat(56)}`;
+    };
+    const detached = await sdk.withCanonicalSnapshot(client, async snap => ({
+      pending: sdk.verifyHistoricalDigestSignature(client, {
+        account: contract,
+        digest,
+        signature: allow6492 ? erc6492Sig : contractSignature,
+        checkpoint: snap,
+        allowCounterfactualErc6492: allow6492,
+      }),
+    }));
+    // Reorg occurs AFTER withCanonicalSnapshot finished its own trailing confirmCanonicalSnapshot.
+    byNumberBlock = { ...latestBlock, hash: differentHash };
+    releaseCall();
+    await assert.rejects(detached.pending, { name: 'AvaHistoricalVerificationError', code: 'orphaned' });
+  }
+  onCall = undefined;
+
+  // 4. Different PublicClient inside withCanonicalSnapshot still performs full leading and trailing checkpoint checks.
+  byNumberBlock = latestBlock;
+  let otherClientBlockCalls = 0;
+  const otherClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method }) => {
+        if (method === 'eth_getBlockByNumber') {
+          otherClientBlockCalls += 1;
+          return byNumberBlock;
+        }
+        if (method === 'eth_getCode') return codeValue;
+        if (method === 'eth_call') return `0x1626ba7e${'0'.repeat(56)}`;
+        throw new Error(`Unexpected method ${method}`);
+      },
+    }, { retryCount: 0 }),
+  });
+  getBlockByNumberCalls = 0;
+  const crossClientOk = await sdk.withCanonicalSnapshot(client, snap =>
+    sdk.verifyHistoricalDigestSignature(otherClient, {
+      account: contract, digest, signature: contractSignature, checkpoint: snap,
+    }),
+  );
+  assert.equal(crossClientOk, true);
+  assert.equal(getBlockByNumberCalls, 2);
+  assert.equal(otherClientBlockCalls, 2, 'different PublicClient must run leading and trailing checkpoint checks');
+
+  // 5. Reusing the escaped snapshot AFTER withCanonicalSnapshot returns, or passing a shallow clone, runs full checkpoint verification.
+  byNumberBlock = { ...latestBlock, hash: differentHash };
+  await assert.rejects(
+    sdk.verifyHistoricalDigestSignature(client, {
+      account: contract, digest, signature: contractSignature, checkpoint: escapedSnapshot,
+    }),
+    { name: 'AvaHistoricalVerificationError', code: 'orphaned' },
+  );
+
+  byNumberBlock = latestBlock;
+  getBlockByNumberCalls = 0;
+  const clonedOk = await sdk.withCanonicalSnapshot(client, snap =>
+    sdk.verifyHistoricalDigestSignature(client, {
+      account: contract, digest, signature: contractSignature, checkpoint: { ...snap },
+    }),
+  );
+  assert.equal(clonedOk, true);
+  assert.equal(getBlockByNumberCalls, 4, 'cloned snapshot must still perform leading and trailing checkpoint checks');
+});

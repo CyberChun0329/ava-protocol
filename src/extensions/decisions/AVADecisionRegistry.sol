@@ -106,6 +106,7 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
     }
 
     struct StoredAtomicRequest {
+        // Packed writes in openRequest depend on this slot/bit layout.
         bytes32 requestHash;
         bytes32 responseClass;
         bytes32 burdenHash;
@@ -134,6 +135,7 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
     }
 
     struct StoredDecisionRecord {
+        // Packed writes in _recordDecision depend on this slot/bit layout.
         uint48 requestId;
         uint48 previousDecisionId;
         uint48 supportRevision;
@@ -180,6 +182,7 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
     AVACoreRulePackageRegistry private immutable RULE_PACKAGE_REGISTRY;
     AVAEvidenceRegistry private immutable EVIDENCE_REGISTRY;
     AVARecognitionDependencies private immutable DEPENDENCIES;
+    IAVACorrectionReview private immutable CORRECTIONS;
     bytes32 private immutable MODULE_CONFIG_HASH;
     mapping(uint256 => PackageScope) private packageScopes;
     mapping(uint256 => StoredAtomicRequest) private requests;
@@ -220,6 +223,7 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
         RULE_PACKAGE_REGISTRY = rulePackages;
         EVIDENCE_REGISTRY = evidence;
         DEPENDENCIES = kernel.DEPENDENCIES();
+        CORRECTIONS = IAVACorrectionReview(address(kernel.CORRECTIONS()));
         MODULE_CONFIG_HASH = keccak256(abi.encode(address(kernel), address(requestAllocation)));
     }
 
@@ -248,16 +252,20 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
             scope.workflowKey = input.workflowKey;
         }
         StoredAtomicRequest storage record = requests[id];
-        record.packageId = uint64(input.packageId);
         record.requestHash = input.requestHash;
         record.responseClass = input.responseClass;
         record.burdenHash = input.burdenHash;
-        record.executor = input.executor;
-        record.validUntil = input.validUntil;
-        record.creator = msg.sender;
-        record.createdAt = uint64(block.timestamp);
         record.creatorRoleKey = roleKey;
         record.creatorAuthorityId = authorityId;
+        uint256 slot3 = uint256(uint160(input.executor)) | (uint256(input.validUntil) << 160);
+        uint256 slot4 = uint256(uint160(msg.sender)) | (uint256(uint64(block.timestamp)) << 160);
+        uint256 pkgId = input.packageId;
+        assembly ("memory-safe") {
+            let s := record.slot
+            sstore(add(s, 3), slot3)
+            sstore(add(s, 4), slot4)
+            sstore(add(s, 7), pkgId)
+        }
         requestIdByHash[hashKey] = id;
         _storeSupport(id, record, input, evPolicy, declaredPool, roleKey, authorityId);
         emit RequestOpened(id, input.requestHash, msg.sender);
@@ -385,7 +393,7 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
         returns (IAVADecisionPolicy.Option[] memory admissible)
     {
         (Evaluation memory evaluation,) = _evaluate(
-            id, _request(id), IAVADecisionPolicy.Actor(actor, roleKey, authorityId, uint64(block.timestamp)), bytes32(0)
+            id, _request(id), IAVADecisionPolicy.Actor(actor, roleKey, authorityId, uint64(block.timestamp))
         );
         return evaluation.admissible;
     }
@@ -394,9 +402,15 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
     function _evaluate(
         uint256 requestId,
         StoredAtomicRequest storage record,
-        IAVADecisionPolicy.Actor memory decisionActor,
-        bytes32 selectedKey
+        IAVADecisionPolicy.Actor memory decisionActor
     ) private view returns (Evaluation memory evaluation, IAVADecisionPolicy policy) {
+        bytes32 selectedKey;
+        if (msg.sig == this.choose.selector) {
+            // requestId sits at 0x04; optionKey sits at 0x24.
+            assembly ("memory-safe") {
+                selectedKey := calldataload(0x24)
+            }
+        }
         IAVADecisionPolicy.Request memory req = _requestInput(record);
         address evPolicy;
         (policy, evPolicy) = _policyAndEvidence(req);
@@ -435,7 +449,7 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
             revert AVACoreTypes.InvalidState(requestId);
         }
         (Evaluation memory evaluation, IAVADecisionPolicy policy) = _evaluate(
-            requestId, record, IAVADecisionPolicy.Actor(msg.sender, roleKey, authorityId, uint64(block.timestamp)), optionKey
+            requestId, record, IAVADecisionPolicy.Actor(msg.sender, roleKey, authorityId, uint64(block.timestamp))
         );
         IAVADecisionPolicy.Option[] memory admissible = evaluation.admissible;
         IAVADecisionPolicy.Option memory option;
@@ -455,7 +469,7 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
         IAVARequestPolicy.Witness[] memory witness = evaluation.selectedWitness;
         if (option.kind == IAVADecisionPolicy.Kind.Substantive) {
             if (executionRequestId == 0) revert AVACoreTypes.EmptyValue();
-            _requireExecutionRequest(record, option, executionRequestId, witness);
+            _requireExecutionRequest(requestId, record, option, executionRequestId, witness);
         } else if (executionRequestId != 0) {
             revert AVACoreTypes.InvalidState(executionRequestId);
         }
@@ -478,30 +492,24 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
             record.allocationDecisionId = uint64(id);
             // Only the approval callback for this decision may reuse its evaluation.
             // Clear the proof on return so a later call in the same transaction starts fresh.
-            bool setFastPath =
-                AVARequestAllocation(REQUEST_ALLOCATION).decisionRequestIdByExecution(executionRequestId) == requestId;
             bytes32 proofSlot = ACTIVE_CHOOSE_PROOF_SLOT;
             bytes32 reqSlot = ACTIVE_CHOOSE_REQUEST_SLOT;
             bytes32 polSlot = ACTIVE_CHOOSE_POLICY_SLOT;
-            if (setFastPath) {
-                bytes32 proofHash = _chooseProofHash(
-                    requestId, id, executionRequestId, selectedWitnessHash, msg.sender, roleKey, authorityId
-                );
-                address policyAddr = address(policy);
-                assembly ("memory-safe") {
-                    tstore(proofSlot, proofHash)
-                    tstore(reqSlot, requestId)
-                    tstore(polSlot, policyAddr)
-                }
+            bytes32 proofHash = _chooseProofHash(
+                requestId, id, executionRequestId, selectedWitnessHash, msg.sender, roleKey, authorityId
+            );
+            address policyAddr = address(policy);
+            assembly ("memory-safe") {
+                tstore(proofSlot, proofHash)
+                tstore(reqSlot, requestId)
+                tstore(polSlot, policyAddr)
             }
             AVARequestAllocation(REQUEST_ALLOCATION)
                 .approveFromDecision(executionRequestId, roleKey, authorityId, msg.sender);
-            if (setFastPath) {
-                assembly ("memory-safe") {
-                    tstore(proofSlot, 0)
-                    tstore(reqSlot, 0)
-                    tstore(polSlot, 0)
-                }
+            assembly ("memory-safe") {
+                tstore(proofSlot, 0)
+                tstore(reqSlot, 0)
+                tstore(polSlot, 0)
             }
         }
     }
@@ -514,12 +522,11 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
 
     /// @notice Apply the withdrawal approved by the active Core review of this procedural decision.
     function applyCorrectionReviewWithdrawal(uint256 decisionId, uint256 reviewId) external {
-        IAVACorrectionReview corrections = IAVACorrectionReview(address(GOVERNANCE_KERNEL.CORRECTIONS()));
         StoredDecisionRecord storage target = _decision(decisionId);
         StoredAtomicRequest storage record = _request(target.requestId);
         uint256 packageId = record.packageId;
         PackageScope storage scope = packageScopes[packageId];
-        corrections.requireActiveProcedureWithdrawal(
+        CORRECTIONS.requireActiveProcedureWithdrawal(
             reviewId, msg.sender, decisionId, scope.appId, scope.workflowKey, packageId
         );
         _withdrawProcedure(decisionId, target, record, reviewId);
@@ -534,7 +541,7 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
         uint256 packageId = record.packageId;
         address reviewModule =
             RULE_PACKAGE_REGISTRY.getOptionalModule(packageId, AVACapabilityKeys.PROCEDURE_REVIEW);
-        if (msg.sender != reviewModule) {
+        if (reviewModule == address(0) || msg.sender != reviewModule) {
             revert AVACoreTypes.NotAuthorised(msg.sender, ACTION_RESOLVE_PROCEDURE_CHALLENGE);
         }
         AUTHORITY_MATRIX.requireAuthorisedSubject(
@@ -597,11 +604,6 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
         }
         IAVADecisionPolicy.Option memory option = args.option;
         StoredDecisionRecord storage decision = decisions[id];
-        decision.requestId = uint48(requestId);
-        decision.previousDecisionId = uint48(prevDecisionId);
-        decision.supportRevision = uint48(supportRev);
-        decision.executionRequestId = uint48(executionRequestId);
-        decision.optionNotBefore = option.notBefore;
         bool roleEqCreator = args.roleKey == record.creatorRoleKey;
         bool authEqCreator = args.authorityId == record.creatorAuthorityId;
         bool isProcedural = option.kind != IAVADecisionPolicy.Kind.Substantive;
@@ -612,15 +614,17 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
             if (record.paused) flags |= FLAG_BEFORE_PAUSED;
             if (record.closed) flags |= FLAG_BEFORE_CLOSED;
         }
-        decision.actor = args.actor;
-        decision.evaluatedAt = uint64(block.timestamp);
-        decision.optionKind = option.kind;
-        decision.witnessPoolMask = args.witnessPoolMask;
-        if (flags != 0) decision.flags = flags;
-        decision.optionKey = option.key;
-        if (isProcedural) {
-            decision.optionActionKey = option.actionKey;
+        uint256 slot0 = requestId | (prevDecisionId << 48) | (supportRev << 96) | (executionRequestId << 144)
+            | (uint256(option.notBefore) << 192);
+        uint256 slot1 = uint256(uint160(args.actor)) | (uint256(uint64(block.timestamp)) << 160)
+            | (uint256(uint8(option.kind)) << 224) | (uint256(args.witnessPoolMask) << 232) | (uint256(flags) << 248);
+        assembly ("memory-safe") {
+            let s := decision.slot
+            sstore(s, slot0)
+            sstore(add(s, 1), slot1)
         }
+        decision.optionKey = option.key;
+        if (isProcedural) decision.optionActionKey = option.actionKey;
         decision.optionParametersHash = option.parametersHash;
         if (option.conditionsHash != bytes32(0)) decision.optionConditionsHash = option.conditionsHash;
         if (!roleEqCreator) decision.roleKey = args.roleKey;
@@ -660,9 +664,8 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
         IAVARequestPolicy.RequestContext calldata context,
         IAVARequestPolicy.Witness[] calldata witness
     ) external view override {
-        IAVARequestPolicy.Witness[] memory witnessMem = witness;
         (uint256 requestId, StoredAtomicRequest storage record,) =
-            _executionAtomicRequest(context, witnessMem, 0, address(0), address(0));
+            _executionAtomicRequest(context, witness.length, 0, address(0), address(0));
         IAVADecisionPolicy.Request memory req = _requestInput(record);
         (IAVADecisionPolicy policy, address evPolicy) = _policyAndEvidence(req);
         _requireWitnessLibrary(req.packageId);
@@ -674,8 +677,8 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
             supportRevisions[requestId][record.supportRevision].pool,
             MAX_OPTIONS,
             context.parametersHash,
-            _witnessHash(witnessMem),
-            witnessMem.length
+            _witnessHashCalldata(witness),
+            witness.length
         );
     }
 
@@ -683,10 +686,11 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
         IAVARequestPolicy.RequestContext calldata context,
         IAVARequestPolicy.DecisionContext calldata actor
     ) external view override {
+        actor;
         _requireWitnessLibrary(context.requestId);
         IAVARequestPolicy.Witness[] memory witness =
             AVADecisionWitnessValidation.resolveExecutionWitness(REQUEST_SUPPORT, context);
-        _validateExecutionDecision(context, witness, actor);
+        _validateExecutionDecision(witness.length, _witnessHash(witness));
     }
 
     /// @notice The allocation policy supplies witnesses already resolved by AVARequestSupport.
@@ -695,7 +699,9 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
         IAVARequestPolicy.Witness[] calldata witness,
         IAVARequestPolicy.DecisionContext calldata actor
     ) external view override {
-        _validateExecutionDecision(context, witness, actor);
+        context;
+        actor;
+        _validateExecutionDecision(witness.length, _witnessHashCalldata(witness));
     }
 
     /// @notice Only AVARequestSupport may pass its verified witnesses directly.
@@ -704,107 +710,110 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
         IAVARequestPolicy.Witness[] calldata witness,
         IAVARequestPolicy.DecisionContext calldata actor
     ) external view {
+        context;
+        actor;
         if (msg.sender != REQUEST_SUPPORT) {
             revert AVACoreTypes.NotAuthorised(msg.sender, AVACoreTypes.ACTION_RECORD_ALLOCATION);
         }
-        _validateExecutionDecision(context, witness, actor);
+        _validateExecutionDecision(witness.length, _witnessHashCalldata(witness));
     }
 
-    function _validateExecutionDecision(
-        IAVARequestPolicy.RequestContext memory context,
-        IAVARequestPolicy.Witness[] memory witness,
-        IAVARequestPolicy.DecisionContext memory actor
-    ) private view {
-        bytes32 activeProof;
-        bytes32 proofSlot = ACTIVE_CHOOSE_PROOF_SLOT;
+    function _validateExecutionDecision(uint256 witnessLen, bytes32 witnessHash) private view {
+        IAVARequestPolicy.RequestContext calldata context;
+        IAVARequestPolicy.DecisionContext calldata actor;
+        IAVARequestPolicy.Witness[] calldata preverifiedWitness;
+        bytes4 sig = msg.sig;
+        bool isDirect = sig == this.validateSupportResolvedExecutionDecision.selector;
+        bool isLegacy = sig == this.validateExecutionDecision.selector;
         assembly ("memory-safe") {
-            activeProof := tload(proofSlot)
+            context := 0x04
+            actor := 0x1c4
+            if isLegacy { actor := 0x1a4 }
+            preverifiedWitness.offset := 0
+            preverifiedWitness.length := 0
+            if isDirect {
+                let wPtr := add(0x04, calldataload(0x1a4))
+                preverifiedWitness.length := calldataload(wPtr)
+                preverifiedWitness.offset := add(wPtr, 0x20)
+            }
         }
         // The direct callback has already checked live witnesses. Reuse the choice only
         // if the request, actor and selected witnesses match the call still on the stack.
-        bool supportPreverified = msg.sig == this.validateSupportResolvedExecutionDecision.selector;
-        if (supportPreverified && activeProof != bytes32(0)) {
-            uint256 activeRequestId;
-            address activePolicy;
-            bytes32 reqSlot = ACTIVE_CHOOSE_REQUEST_SLOT;
-            bytes32 polSlot = ACTIVE_CHOOSE_POLICY_SLOT;
-            assembly ("memory-safe") {
-                activeRequestId := tload(reqSlot)
-                activePolicy := and(tload(polSlot), 0xffffffffffffffffffffffffffffffffffffffff)
-            }
-            StoredAtomicRequest storage fastRecord = requests[activeRequestId];
-            uint256 fastAllocId = fastRecord.allocationDecisionId;
-            StoredDecisionRecord storage fastSelected = decisions[fastAllocId];
-            bytes32 fastWitnessHash = _witnessHash(witness);
-            if (
-                context.requestAllocation == REQUEST_ALLOCATION && !context.exactCommitment && witness.length != 0
-                    && fastRecord.creator != address(0) && _matchesContext(fastRecord, context)
-                    && _matchesSelected(fastRecord, fastSelected, context, actor, fastWitnessHash)
-                    && activeProof
-                        == _chooseProofHash(
-                            activeRequestId,
-                            fastAllocId,
-                            context.requestId,
-                            fastWitnessHash,
-                            actor.actor,
-                            actor.roleKey,
-                            actor.authorityId
-                        )
-            ) {
-                _requireFastPathAllowed(
-                    activeRequestId, fastRecord, fastSelected, activePolicy, actor, context.requestId
-                );
-                return;
+        if (preverifiedWitness.length != 0) {
+            bytes32 activeProof = _activeChooseProof();
+            if (activeProof != bytes32(0)) {
+                (uint256 activeRequestId, address activePolicy) = _loadActiveChooseContext();
+                StoredAtomicRequest storage fastRecord = requests[activeRequestId];
+                if (
+                    context.requestAllocation == REQUEST_ALLOCATION && !context.exactCommitment
+                        && fastRecord.creator != address(0) && _matchesContext(fastRecord, context)
+                ) {
+                    uint256 fastAllocId = fastRecord.allocationDecisionId;
+                    StoredDecisionRecord storage fastSelected = decisions[fastAllocId];
+                    if (
+                        _matchesSelected(fastRecord, fastSelected, context, actor, witnessHash)
+                            && _tryActiveChooseFastPath(
+                                activeProof,
+                                activeRequestId,
+                                fastRecord,
+                                fastAllocId,
+                                fastSelected,
+                                activePolicy,
+                                context.requestId,
+                                witnessHash,
+                                actor
+                            )
+                    ) return;
+                }
             }
         }
         IAVADecisionPolicy preverifiedPolicy;
         address evPolicy;
         address approvalPolicy;
-        uint256 preRequestId;
-        address preCreator;
-        address preAllocator;
-        if (msg.sig == this.validateResolvedExecutionDecision.selector) {
-            (preverifiedPolicy, evPolicy, approvalPolicy, preRequestId, preCreator, preAllocator) =
-                AVADecisionWitnessValidation.requireResolvedCallback(
-                    RULE_PACKAGE_REGISTRY, REQUEST_ALLOCATION, REQUEST_SUPPORT, context
-                );
+        uint256 requestId;
+        StoredAtomicRequest storage record;
+        address allocator;
+        {
+            uint256 preRequestId;
+            address preCreator;
+            address preAllocator;
+            if (msg.sig == this.validateResolvedExecutionDecision.selector) {
+                (preverifiedPolicy, evPolicy, approvalPolicy, preRequestId, preCreator, preAllocator) =
+                    AVADecisionWitnessValidation.requireResolvedCallback(
+                        RULE_PACKAGE_REGISTRY, REQUEST_ALLOCATION, REQUEST_SUPPORT, context
+                    );
+            }
+            (requestId, record, allocator) =
+                _executionAtomicRequest(context, witnessLen, preRequestId, preCreator, preAllocator);
         }
-        (uint256 requestId, StoredAtomicRequest storage record, address allocator) =
-            _executionAtomicRequest(context, witness, preRequestId, preCreator, preAllocator);
         uint256 allocationDecisionId = record.allocationDecisionId;
         StoredDecisionRecord storage selected = decisions[allocationDecisionId];
-        bytes32 witnessHash = _witnessHash(witness);
         if (!_matchesSelected(record, selected, context, actor, witnessHash)) {
             revert AVACoreTypes.InvalidState(context.requestId);
         }
-        if (allocator == address(0) && activeProof != bytes32(0)) {
-            uint256 activeRequestId;
-            address activePolicy;
-            bytes32 reqSlot = ACTIVE_CHOOSE_REQUEST_SLOT;
-            bytes32 polSlot = ACTIVE_CHOOSE_POLICY_SLOT;
-            assembly ("memory-safe") {
-                activeRequestId := tload(reqSlot)
-                activePolicy := and(tload(polSlot), 0xffffffffffffffffffffffffffffffffffffffff)
-            }
-            if (
-                activeRequestId == requestId
-                    && activeProof
-                        == _chooseProofHash(
+        if (allocator == address(0)) {
+            bytes32 activeProof = _activeChooseProof();
+            if (activeProof != bytes32(0)) {
+                (uint256 activeRequestId, address activePolicy) = _loadActiveChooseContext();
+                if (
+                    activeRequestId == requestId
+                        && _tryActiveChooseFastPath(
+                            activeProof,
                             requestId,
+                            record,
                             allocationDecisionId,
+                            selected,
+                            activePolicy,
                             context.requestId,
                             witnessHash,
-                            actor.actor,
-                            actor.roleKey,
-                            actor.authorityId
+                            actor
                         )
-            ) {
-                _requireFastPathAllowed(requestId, record, selected, activePolicy, actor, context.requestId);
-                return;
+                ) return;
             }
         }
         IAVADecisionPolicy.Request memory req = _requestInput(record);
         IAVADecisionPolicy policy = preverifiedPolicy;
+        bool supportPreverified = preverifiedWitness.length != 0;
         if (address(policy) == address(0)) {
             if (allocator != address(0) && !supportPreverified) {
                 (policy, evPolicy, approvalPolicy) = _policyEvidenceAndApproval(req);
@@ -833,14 +842,14 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
             params,
             context,
             supportRevisions[requestId][proc.supportRevision].pool,
-            supportPreverified ? witness : new IAVARequestPolicy.Witness[](0)
+            preverifiedWitness
         );
         if (allocator != address(0) && block.timestamp < selectedOption.notBefore) {
             revert AVACoreTypes.InvalidState(context.requestId);
         }
     }
 
-    function _matchesContext(StoredAtomicRequest storage record, IAVARequestPolicy.RequestContext memory context)
+    function _matchesContext(StoredAtomicRequest storage record, IAVARequestPolicy.RequestContext calldata context)
         private
         view
         returns (bool)
@@ -857,8 +866,8 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
     function _matchesSelected(
         StoredAtomicRequest storage record,
         StoredDecisionRecord storage selected,
-        IAVARequestPolicy.RequestContext memory context,
-        IAVARequestPolicy.DecisionContext memory actor,
+        IAVARequestPolicy.RequestContext calldata context,
+        IAVARequestPolicy.DecisionContext calldata actor,
         bytes32 witnessHash
     ) private view returns (bool) {
         uint8 selectedFlags = selected.flags;
@@ -878,7 +887,7 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
         StoredAtomicRequest storage record,
         StoredDecisionRecord storage selected,
         address activePolicy,
-        IAVARequestPolicy.DecisionContext memory actor,
+        IAVARequestPolicy.DecisionContext calldata actor,
         uint256 executionRequestId
     ) private view {
         if (
@@ -929,6 +938,18 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
                 dst := add(dst, 0x140)
             }
             h := keccak256(ptr, sub(dst, ptr))
+        }
+    }
+
+    function _witnessHashCalldata(IAVARequestPolicy.Witness[] calldata witness) private pure returns (bytes32 h) {
+        assembly ("memory-safe") {
+            let len := witness.length
+            let ptr := mload(0x40)
+            mstore(ptr, 0x20)
+            mstore(add(ptr, 0x20), len)
+            let byteLen := mul(len, 0x140)
+            calldatacopy(add(ptr, 0x40), witness.offset, byteLen)
+            h := keccak256(ptr, add(0x40, byteLen))
         }
     }
 
@@ -993,11 +1014,10 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
         bytes32[] memory keys = new bytes32[](2);
         keys[0] = AVACapabilityKeys.DECISION_SET;
         keys[1] = AVACapabilityKeys.EVIDENCE_POLICY;
-        (AVACoreRulePackageRegistry.VerifiedPackageContext memory context, address[] memory modules) =
-            RULE_PACKAGE_REGISTRY.getActiveVerifiedModulesCompact(
-                request.appId, request.workflowKey, request.packageId, keys
-            );
-        if (context.appId != request.appId || context.workflowKey != request.workflowKey || modules[0] == address(0)) {
+        (, address[] memory modules) = RULE_PACKAGE_REGISTRY.getActiveVerifiedModulesCompact(
+            request.appId, request.workflowKey, request.packageId, keys
+        );
+        if (modules[0] == address(0)) {
             revert AVACoreTypes.InvalidState(request.packageId);
         }
         evPolicy = modules[1];
@@ -1072,6 +1092,7 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
     }
 
     function _requireExecutionRequest(
+        uint256 requestId,
         StoredAtomicRequest storage record,
         IAVADecisionPolicy.Option memory option,
         uint256 executionId,
@@ -1081,6 +1102,7 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
         AVADecisionWitnessValidation.requireExecutionRequest(
             REQUEST_ALLOCATION,
             REQUEST_SUPPORT,
+            requestId,
             _requestInput(record),
             record.creator,
             option.parametersHash,
@@ -1089,14 +1111,57 @@ contract AVADecisionRegistry is IAVAResolvedDecisionRegistry, RuleModuleIdentity
         );
     }
 
+    function _activeChooseProof() private view returns (bytes32 activeProof) {
+        bytes32 proofSlot = ACTIVE_CHOOSE_PROOF_SLOT;
+        assembly ("memory-safe") {
+            activeProof := tload(proofSlot)
+        }
+    }
+
+    function _loadActiveChooseContext() private view returns (uint256 activeRequestId, address activePolicy) {
+        bytes32 reqSlot = ACTIVE_CHOOSE_REQUEST_SLOT;
+        bytes32 polSlot = ACTIVE_CHOOSE_POLICY_SLOT;
+        assembly ("memory-safe") {
+            activeRequestId := tload(reqSlot)
+            activePolicy := and(tload(polSlot), 0xffffffffffffffffffffffffffffffffffffffff)
+        }
+    }
+
+    function _tryActiveChooseFastPath(
+        bytes32 activeProof,
+        uint256 requestId,
+        StoredAtomicRequest storage record,
+        uint256 allocationDecisionId,
+        StoredDecisionRecord storage selected,
+        address activePolicy,
+        uint256 executionRequestId,
+        bytes32 witnessHash,
+        IAVARequestPolicy.DecisionContext calldata actor
+    ) private view returns (bool) {
+        if (
+            activeProof
+                != _chooseProofHash(
+                    requestId,
+                    allocationDecisionId,
+                    executionRequestId,
+                    witnessHash,
+                    actor.actor,
+                    actor.roleKey,
+                    actor.authorityId
+                )
+        ) return false;
+        _requireFastPathAllowed(requestId, record, selected, activePolicy, actor, executionRequestId);
+        return true;
+    }
+
     function _executionAtomicRequest(
-        IAVARequestPolicy.RequestContext memory context,
-        IAVARequestPolicy.Witness[] memory witness,
+        IAVARequestPolicy.RequestContext calldata context,
+        uint256 witnessLen,
         uint256 preRequestId,
         address preCreator,
         address preAllocator
     ) private view returns (uint256 requestId, StoredAtomicRequest storage record, address allocator) {
-        if (context.requestAllocation != REQUEST_ALLOCATION || context.exactCommitment || witness.length == 0) {
+        if (context.requestAllocation != REQUEST_ALLOCATION || context.exactCommitment || witnessLen == 0) {
             revert AVACoreTypes.InvalidState(context.requestId);
         }
         address execCreator = preCreator;

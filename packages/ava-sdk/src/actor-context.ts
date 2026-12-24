@@ -1,10 +1,10 @@
-import { zeroHash, type Address, type Hex, type PublicClient } from 'viem';
-import { authorityAbi, kernelAbi } from './abi.js';
-import { readContractsCanonical } from './canonical-batch.js';
+import { isAddress, zeroHash, type Address, type Hex, type PublicClient } from 'viem';
+import { authorityAbi, identitiesAbi, kernelAbi } from './abi.js';
+import { readContractsCanonical, type CanonicalReadCall } from './canonical-batch.js';
 import type { Authority, AvaSdk, ReadPoint } from './index.js';
 import { AvaReadError } from './read-errors.js';
-import { resolveReadPoint, toReadBlockParams } from './read-point.js';
-import { inheritPinnedHelperScope, readPair } from './helper-scope.js';
+import { CanonicalSnapshotChanged, withPinnedReadPoint } from './read-point.js';
+import { isBytes32Hex, isRecord, MAX_UINT64 } from './validation.js';
 
 export interface ActorContextQuery {
   account: Address;
@@ -26,44 +26,108 @@ export interface ActorContext {
 export async function readActorContext(sdk: AvaSdk, client: PublicClient,
   query: ActorContextQuery, point?: ReadPoint): Promise<ActorContext> {
   try {
+    if (!isRecord(query)) throw new AvaReadError();
     const { account, appId, roleKey } = query;
-    const actionKeys = query.actionKeys ? [...query.actionKeys] : [];
-    const chainId = sdk.deployment.chainId;
-    const contracts = sdk.contracts(client);
-    const explicitPoint = point === undefined || typeof point === 'bigint'
-      ? point
-      : inheritPinnedHelperScope(point, { ...point });
-    const [rpcChainId, resolvedPoint] = await readPair(client.getChainId(), resolveReadPoint(client, explicitPoint));
-    if (rpcChainId !== chainId) throw new AvaReadError();
-    const at = toReadBlockParams(resolvedPoint);
-    const [identityLink, authorityLink] = (await readContractsCanonical(client, [
-      { address: contracts.kernel.address, abi: kernelAbi, functionName: 'IDENTITY_REGISTRY' },
-      { address: contracts.kernel.address, abi: kernelAbi, functionName: 'AUTHORITY_MATRIX' },
-    ], resolvedPoint, sdk.batchOptions)) as [Address, Address];
-    if (identityLink.toLowerCase() !== contracts.identities.address.toLowerCase()
-      || authorityLink.toLowerCase() !== contracts.authority.address.toLowerCase()) throw new AvaReadError();
-    const subjectId = await contracts.identities.read.subjectOf([account, appId, roleKey], at);
-    if (subjectId === zeroHash) return { account, appId, roleKey, subjectId: null, authority: null,
-      permissions: actionKeys.map(actionKey => ({ actionKey, allowed: false })), point: resolvedPoint };
-    const context = await contracts.identities.read.getSubjectContext([subjectId], at);
-    if (!context.active || context.subjectId.toLowerCase() !== subjectId.toLowerCase()
-      || context.account.toLowerCase() !== account.toLowerCase()
-      || context.appId.toLowerCase() !== appId.toLowerCase()
-      || context.roleKey.toLowerCase() !== roleKey.toLowerCase()) throw new AvaReadError();
-    const positions = new Map<Hex, number>();
-    for (const key of actionKeys) {
-      if (!positions.has(key)) positions.set(key, positions.size);
+    if (!isAddress(account) || !isBytes32Hex(appId) || !isBytes32Hex(roleKey)) {
+      throw new AvaReadError();
     }
-    const allowed = await readContractsCanonical(client, Array.from(positions.keys(), actionKey => ({
-      address: contracts.authority.address,
-      abi: authorityAbi,
-      functionName: 'isAuthorised',
-      args: [account, appId, roleKey, actionKey],
-    })), resolvedPoint, sdk.batchOptions);
-    const permissions = actionKeys.map(actionKey => ({
-      actionKey, allowed: allowed[positions.get(actionKey)!] === true,
-    }));
-    return { account, appId, roleKey, subjectId, authority: { roleKey, authorityId: subjectId },
-      permissions, point: resolvedPoint };
-  } catch { throw new AvaReadError(); }
+    if (query.actionKeys !== undefined && !Array.isArray(query.actionKeys)) {
+      throw new AvaReadError();
+    }
+    const actionKeys = query.actionKeys ? [...query.actionKeys] : [];
+    if (!actionKeys.every(isBytes32Hex)) throw new AvaReadError();
+    const chainId = sdk.deployment.chainId;
+    const { kernel, identities, authority } = sdk.deployment.addresses;
+    return await withPinnedReadPoint(client, chainId, point, async resolvedPoint => {
+      const [identityLink, authorityLink, subjectId] = (await readContractsCanonical(client, [
+        { address: kernel, abi: kernelAbi, functionName: 'IDENTITY_REGISTRY' },
+        { address: kernel, abi: kernelAbi, functionName: 'AUTHORITY_MATRIX' },
+        { address: identities, abi: identitiesAbi, functionName: 'subjectOf', args: [account, appId, roleKey] },
+      ], resolvedPoint, sdk.batchOptions)) as [Address, Address, Hex];
+      if (identityLink.toLowerCase() !== identities.toLowerCase()
+        || authorityLink.toLowerCase() !== authority.toLowerCase()) throw new AvaReadError();
+      if (subjectId === zeroHash) return { account, appId, roleKey, subjectId: null, authority: null,
+        permissions: actionKeys.map(actionKey => ({ actionKey, allowed: false })), point: resolvedPoint };
+      const positions = new Map<string, number>();
+      const uniqueActions: Hex[] = [];
+      for (const key of actionKeys) {
+        const lower = key.toLowerCase();
+        if (!positions.has(lower)) {
+          positions.set(lower, uniqueActions.length);
+          uniqueActions.push(key);
+        }
+      }
+      const wave2Calls: CanonicalReadCall[] = [
+        { address: identities, abi: identitiesAbi, functionName: 'getSubjectContext', args: [subjectId] },
+        ...uniqueActions.map(actionKey => ({
+          address: authority,
+          abi: authorityAbi,
+          functionName: 'isAuthorised',
+          args: [account, appId, roleKey, actionKey],
+        })),
+      ];
+      const [contextRaw, ...allowed] = await readContractsCanonical(client, wave2Calls, resolvedPoint, sdk.batchOptions);
+      const context = contextRaw as { subjectId: Hex; account: Address; appId: Hex; roleKey: Hex; active: boolean };
+      if (!context.active || context.subjectId.toLowerCase() !== subjectId.toLowerCase()
+        || context.account.toLowerCase() !== account.toLowerCase()
+        || context.appId.toLowerCase() !== appId.toLowerCase()
+        || context.roleKey.toLowerCase() !== roleKey.toLowerCase()) throw new AvaReadError();
+      const permissions = actionKeys.map(actionKey => ({
+        actionKey, allowed: allowed[positions.get(actionKey.toLowerCase())!] === true,
+      }));
+      return { account, appId, roleKey, subjectId, authority: { roleKey, authorityId: subjectId },
+        permissions, point: resolvedPoint };
+    });
+  } catch (error) {
+    if (error instanceof CanonicalSnapshotChanged) throw error;
+    throw new AvaReadError();
+  }
+}
+
+export interface PermissionStateQuery {
+  appId: Hex;
+  roleKey: Hex;
+  actionKey: Hex;
+}
+
+export interface PermissionState {
+  appId: Hex;
+  roleKey: Hex;
+  actionKey: Hex;
+  allowed: boolean;
+  revocationEpoch: bigint;
+  point: ReadPoint;
+}
+
+export async function readPermissionState(
+  sdk: AvaSdk,
+  client: PublicClient,
+  query: PermissionStateQuery,
+  point?: ReadPoint,
+): Promise<PermissionState> {
+  try {
+    const { appId, roleKey, actionKey } = query;
+    if (!isBytes32Hex(appId) || !isBytes32Hex(roleKey) || !isBytes32Hex(actionKey)) {
+      throw new AvaReadError();
+    }
+    const chainId = sdk.deployment.chainId;
+    const { kernel, authority } = sdk.deployment.addresses;
+    return await withPinnedReadPoint(client, chainId, point, async resolvedPoint => {
+      const [authorityLink, state] = (await readContractsCanonical(client, [
+        { address: kernel, abi: kernelAbi, functionName: 'AUTHORITY_MATRIX' },
+        { address: authority, abi: authorityAbi, functionName: 'permissionState', args: [appId, roleKey, actionKey] },
+      ], resolvedPoint, sdk.batchOptions)) as [Address, readonly [boolean, bigint]];
+      if (authorityLink.toLowerCase() !== authority.toLowerCase()) throw new AvaReadError();
+      if (!Array.isArray(state) || state.length !== 2) throw new AvaReadError();
+      const [allowed, revocationEpoch] = state;
+      if (typeof allowed !== 'boolean' || typeof revocationEpoch !== 'bigint'
+        || revocationEpoch < 0n || revocationEpoch > MAX_UINT64) {
+        throw new AvaReadError();
+      }
+      return { appId, roleKey, actionKey, allowed, revocationEpoch, point: resolvedPoint };
+    });
+  } catch (error) {
+    if (error instanceof CanonicalSnapshotChanged) throw error;
+    throw new AvaReadError();
+  }
 }

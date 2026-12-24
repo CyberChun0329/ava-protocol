@@ -148,7 +148,8 @@ async function fixture(objectCount = 1, options: {
     } };
 }
 
-describe('service sync and admission', { concurrency: 6 }, () => {
+// Each fixture runs its own HTTP and RPC servers. Keep the parallel requests inside each test.
+describe('service sync and admission', { concurrency: 2 }, () => {
 test('configured deployment start excludes earlier events without changing source identity', async () => {
   const f = await fixture(1, { startBlock: 2n });
   try {

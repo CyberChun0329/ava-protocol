@@ -2,6 +2,7 @@ import type { ChoiceAnswer, ChoiceProvider, ChoiceQuestion } from './types.js';
 import {
   chatInterruption,
   configError,
+  extractResponseMeta,
   isAnthropicTruncation,
   hasOnlyKeys,
   invalidResponse,
@@ -11,6 +12,7 @@ import {
   isValidConfidence,
   keySet,
   sanitisedEvaluate,
+  validateChoiceAndProbabilities,
 } from './decisions-common.js';
 
 const STRUCTURED_CHOICE_KEYS = /*#__PURE__*/ keySet('choice confidence');
@@ -104,17 +106,6 @@ function invalid(provider: string, message = `${provider} provider returned an i
   invalidResponse(message);
 }
 
-function extractMetadata(provider: string, response: Record<string, unknown>): { responseId?: string; servedModel?: string } {
-  if ((response.id !== undefined && (typeof response.id !== 'string' || response.id.length === 0))
-    || (response.model !== undefined && (typeof response.model !== 'string' || response.model.length === 0))) {
-    invalid(provider);
-  }
-  return {
-    ...(response.id !== undefined ? { responseId: response.id } : {}),
-    ...(response.model !== undefined ? { servedModel: response.model } : {}),
-  };
-}
-
 export function createChoiceProvider(
   id: string,
   displayName: string,
@@ -139,10 +130,21 @@ function choiceAnswer(
   answer: Record<string, unknown>,
   question: ChoiceQuestion,
 ): ChoiceAnswer {
-  if (answer.type !== 'choice' || typeof answer.choice !== 'string'
-    || !question.choices.some(({ value }) => value === answer.choice)
-    || !isValidConfidence(answer.confidence)) invalid(provider);
-  return { kind: 'choice', choice: answer.choice, confidence: answer.confidence, ...extractMetadata(provider, response) };
+  if (answer.type !== 'choice' || !isValidConfidence(answer.confidence)) invalid(provider);
+  const allowed = new Set<string>(question.choices.map(({ value }) => value));
+  const errMsg = `${provider} provider returned an invalid response`;
+  const { choice, probabilities } = validateChoiceAndProbabilities(answer.choice, answer.probabilities, allowed, {
+    format: 'map-or-array',
+    invalidChoiceMessage: errMsg,
+    invalidProbabilitiesMessage: errMsg,
+  });
+  return {
+    kind: 'choice',
+    choice,
+    confidence: answer.confidence,
+    ...(probabilities !== undefined ? { probabilities } : {}),
+    ...extractResponseMeta(provider, response, true),
+  };
 }
 
 function buildChoiceSchema(question: ChoiceQuestion, strict: true): OpenAIStrictChoiceJsonSchema;
@@ -215,7 +217,7 @@ export function openAIChoices({ model, create }: {
     if (!isPlainObject(response) || !Array.isArray(response.answers) || response.answers.length !== 1) invalid('OpenAI');
     const answer: unknown = response.answers[0];
     if (!isPlainObject(answer) || answer.name !== 'ava_option') invalid('OpenAI');
-    if (answer.type === 'refusal') return { kind: 'abstain', reason: 'provider_refusal', ...extractMetadata('OpenAI', response) };
+    if (answer.type === 'refusal') return { kind: 'abstain', reason: 'provider_refusal', ...extractResponseMeta('OpenAI', response, true) };
     return choiceAnswer('OpenAI', response, answer, question);
   });
 }
@@ -226,7 +228,7 @@ export function openAIDecisions({ client, model = 'gpt-6-luna' }: {
   model?: string;
 }): ChoiceProvider {
   if (typeof client?.decisions?.create !== 'function') configError('OpenAI provider requires client.decisions.create');
-  return openAIChoices({ model, create: async (request, signal) => client.decisions.create(request, { signal }) });
+  return openAIChoices({ model, create: async (request, signal) => client.decisions.create(request, signal ? { signal } : undefined) });
 }
 
 export function createStructuredEngineChoices(
@@ -300,7 +302,7 @@ export function openAIChatChoices({ model, create, id = 'openai-chat' }: {
     if (!isPlainObject(response) || !Array.isArray(response.choices) || response.choices.length < 1) invalid('OpenAI Chat');
     const first = response.choices[0];
     if (!isPlainObject(first) || !isPlainObject(first.message)) invalid('OpenAI Chat');
-    const metadata = extractMetadata('OpenAI Chat', response);
+    const metadata = extractResponseMeta('OpenAI Chat', response, true);
     const interruption = chatInterruption(first.finish_reason, first.message.refusal);
     if (interruption === 'refusal') {
       return { kind: 'abstain', reason: 'provider_refusal', ...metadata };
@@ -330,18 +332,22 @@ export function openAIResponsesChoices({ model, create }: {
     if (!isPlainObject(response) || (response.status !== undefined && response.status !== 'completed')) {
       invalid('OpenAI Responses');
     }
-    const metadata = extractMetadata('OpenAI Responses', response);
-    let rawText: string | undefined = typeof response.output_text === 'string' ? response.output_text : undefined;
+    const metadata = extractResponseMeta('OpenAI Responses', response, true);
+    const hasTopLevelText = typeof response.output_text === 'string';
+    const textParts: string[] = [];
     if (Array.isArray(response.output)) {
       for (const item of response.output) {
         if (!isPlainObject(item) || !Array.isArray(item.content)) continue;
         for (const part of item.content) {
           if (!isPlainObject(part)) continue;
           if (part.type === 'refusal') return { kind: 'abstain', reason: 'provider_refusal', ...metadata };
-          if (rawText === undefined && part.type === 'output_text' && typeof part.text === 'string') rawText = part.text;
+          if (!hasTopLevelText && part.type === 'output_text' && typeof part.text === 'string') textParts.push(part.text);
         }
       }
     }
+    const rawText = hasTopLevelText
+      ? (response.output_text as string)
+      : (textParts.length > 0 ? textParts.join('') : undefined);
     return parseJsonChoice('OpenAI Responses', rawText, question, metadata);
   });
 }
@@ -369,7 +375,7 @@ export function anthropicChoices({ model, create, maxTokens = 256 }: {
       tool_choice: { type: 'tool', name: 'ava_choice' },
     }, signal);
     if (!isPlainObject(response) || !Array.isArray(response.content)) invalid('Anthropic');
-    const metadata = extractMetadata('Anthropic', response);
+    const metadata = extractResponseMeta('Anthropic', response, true);
     if (response.stop_reason === 'refusal') return { kind: 'abstain', reason: 'provider_refusal', ...metadata };
     if (isAnthropicTruncation(response.stop_reason)) invalid('Anthropic');
     const toolUses = response.content.filter(item => isPlainObject(item) && item.type === 'tool_use' && item.name === 'ava_choice');

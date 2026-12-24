@@ -5,7 +5,7 @@ import { readContractsCanonicalSettled, unwrapCanonicalResult, type CanonicalRea
 import type { AvaExtensions } from './extensions.js';
 import type { ReadPoint } from './index.js';
 import { AvaReadError, readRejection } from './read-errors.js';
-import { resolveReadPoint, toReadBlockParams } from './read-point.js';
+import { toReadBlockParams, withResolvedReadPoint } from './read-point.js';
 import { ensurePinnedHelperPoint, unwrapSettled } from './helper-scope.js';
 import { hasDeployedContractCode } from './validation.js';
 
@@ -152,7 +152,7 @@ export async function verifyInstallation(extensions: AvaExtensions, client: Publ
   if (requirements.appId === zeroHash || requirements.workflowKey === zeroHash || requirements.activePackageId < 1n) {
     throw new Error('Explicit nonzero application, workflow and active package are required');
   }
-  const readPoint = await resolveReadPoint(client, point);
+  return withResolvedReadPoint(client, point, async readPoint => {
   const scopedPoint = ensurePinnedHelperPoint(readPoint);
   const at = toReadBlockParams(readPoint);
   const sdk = extensions.sdk;
@@ -297,21 +297,21 @@ export async function verifyInstallation(extensions: AvaExtensions, client: Publ
   const correctionOriginsTask = (async (): Promise<InstallationFinding[]> => {
     const origins = requirements.correctionOrigins ?? [];
     if (origins.length === 0) return [];
-    // Let Core verification finish resolving helpers before checking correction origins.
-    await deploymentTask;
-    if (typeof readPoint === 'bigint') {
-      return (await Promise.all(origins.map(origin => inspectSection(`correctionOrigin:${origin}`, async local => {
-        const resolved = await sdk.corrections(client, readPoint);
-        local.push(...await inspectOriginBatch(resolved.address, [origin]));
-      })))).flat();
-    }
-    // A block hash keeps the registry binding stable for this check; if an earlier discovery fails, later origins retry.
+    // Reuse in-flight Core CORRECTIONS discovery on scopedPoint; if an earlier discovery fails, later origins retry.
     const prefixFindings: InstallationFinding[] = [];
     for (let i = 0; i < origins.length; i++) {
       let registry: Awaited<ReturnType<typeof sdk.corrections>>;
       try {
         registry = await sdk.corrections(client, scopedPoint);
       } catch (error) {
+        if (i === 0 && (await deploymentTask).length) {
+          try {
+            registry = await sdk.corrections(client, scopedPoint);
+            return [...prefixFindings, ...await inspectOriginBatch(registry.address, origins.slice(i))];
+          } catch (retryError) {
+            error = retryError;
+          }
+        }
         recordFindingFailure(prefixFindings, `correctionOrigin:${origins[i]}`, error);
         continue;
       }
@@ -465,10 +465,16 @@ export async function verifyInstallation(extensions: AvaExtensions, client: Publ
       const controllerCode = unwrapSettled(govCtrlCodeRes!);
       if (!hasDeployedContractCode(controllerCode)) {
         local.push({ check: 'governanceController:code', status: 'missing', detail: 'No code at required governance controller' });
+      } else {
+        compareInto(local, 'governanceController:registry', unwrapCanonicalResult<Address>(topResults[govCtrlBaseIdx + 1]!), addresses.packages);
+        compareInto(local, 'governanceController:kernel', unwrapCanonicalResult<Address>(topResults[govCtrlBaseIdx + 2]!), addresses.kernel);
+        const controllerIdentity = unwrapCanonicalResult<Hex>(topResults[govCtrlBaseIdx + 3]!);
+        if (controllerIdentity === zeroHash || binding.identityHash === zeroHash) {
+          local.push({ check: 'governanceController:identity', status: 'missing', detail: 'Nonzero governance controller identity is required' });
+        } else {
+          compareInto(local, 'governanceController:identity', controllerIdentity, binding.identityHash);
+        }
       }
-      compareInto(local, 'governanceController:registry', unwrapCanonicalResult<Address>(topResults[govCtrlBaseIdx + 1]!), addresses.packages);
-      compareInto(local, 'governanceController:kernel', unwrapCanonicalResult<Address>(topResults[govCtrlBaseIdx + 2]!), addresses.kernel);
-      compareInto(local, 'governanceController:identity', unwrapCanonicalResult<Hex>(topResults[govCtrlBaseIdx + 3]!), binding.identityHash);
     })
     : [];
 
@@ -496,4 +502,5 @@ export async function verifyInstallation(extensions: AvaExtensions, client: Publ
 
   return { ready: findings.length === 0, point: readPoint, appId: requirements.appId, workflowKey: requirements.workflowKey,
     activePackageId: requirements.activePackageId, findings };
+  });
 }

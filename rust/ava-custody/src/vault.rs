@@ -3,16 +3,17 @@
 //!
 //! Master keys, per-record data encryption keys, and decryption buffers are zeroized on drop.
 
-use crate::credentials::CredentialState;
+use crate::credentials::{CredentialState, MANAGED, SELECTOR};
 use crate::json::{
-    canonical_json, has_exact_keys, is_valid_policy_id_str, parse_unique_json, JsonValue,
+    canonical_json, has_exact_keys, is_valid_policy_id_str, json_obj, parse_unique_json, JsonValue,
     ZeroizingJsonGuard,
 };
 use crate::private_files::{
-    absolute_no_dotdot, b64_decode, b64_decode_array, b64_decode_bytes, b64_encode,
-    b64_encode_into, b64_encoded_len, ct_eq, entry_exists_at, fstat, hex_encode_0x, hmac_sha256,
-    is_mode_dir_0700, open_anchored_abs_dir_fd, publish_private_file_excl_at, random_bytes,
-    read_private_at, sha256_hex_0x, validate_hex32, AtomicPublishError, DirFlock, OwnedFd,
+    absolute_no_dotdot, b64_decode, b64_decode_array, b64_decode_bytes, b64_decode_slice,
+    b64_encode, b64_encode_into, b64_encoded_len, ct_eq, entry_exists_at, fill_random, fstat,
+    hex_encode_0x, hmac_sha256, is_mode_dir_0700, open_anchored_abs_dir_fd,
+    publish_private_file_excl_at, random_bytes, read_private_at, sha256_hex_0x, validate_hex32,
+    AtomicPublishError, DirFlock, OwnedFd, RECEIPT_FIELDS,
 };
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
@@ -107,19 +108,13 @@ pub(crate) fn build_context(
     if !policy_id.is_valid_policy_id() {
         return Err(CustodyError::vault("Invalid policy identifier"));
     }
-    let mut map = BTreeMap::new();
-    map.insert("appId".to_string(), JsonValue::String(hex32(app_id)?));
-    map.insert("caseId".to_string(), JsonValue::String(hex32(case_id)?));
-    map.insert(
-        "materialClass".to_string(),
-        JsonValue::String(hex32(material_class)?),
-    );
-    map.insert("policyId".to_string(), policy_id.clone());
-    map.insert(
-        "resourceId".to_string(),
-        JsonValue::String(hex32(resource_id)?),
-    );
-    Ok(JsonValue::Object(map))
+    Ok(json_obj! {
+        "appId" => JsonValue::String(hex32(app_id)?),
+        "caseId" => JsonValue::String(hex32(case_id)?),
+        "materialClass" => JsonValue::String(hex32(material_class)?),
+        "policyId" => policy_id.clone(),
+        "resourceId" => JsonValue::String(hex32(resource_id)?),
+    })
 }
 
 pub(crate) fn encode_canonical_json(value: &JsonValue) -> Result<Vec<u8>, CustodyError> {
@@ -259,42 +254,46 @@ fn parse_canonical_context(ctx_slice: &[u8]) -> Option<CanonicalContext<'_>> {
 }
 
 impl DecodedCrypto {
-    pub(crate) fn build_receipt_with_hash(&self, ciphertext_hash: String) -> JsonValue {
-        let ctx = parse_canonical_context(&self.ctx_json)
-            .expect("DecodedCrypto::ctx_json is always canonical context JSON");
-        let mut map = BTreeMap::new();
-        map.insert(
-            "appId".to_string(),
-            JsonValue::String(ctx.app_id.to_string()),
-        );
-        map.insert(
-            "caseId".to_string(),
-            JsonValue::String(ctx.case_id.to_string()),
-        );
-        map.insert(
-            "ciphertextHash".to_string(),
-            JsonValue::String(ciphertext_hash),
-        );
-        map.insert(
-            "materialClass".to_string(),
-            JsonValue::String(ctx.material_class.to_string()),
-        );
-        map.insert(
-            "policyId".to_string(),
-            JsonValue::Int(ctx.policy_id.to_string()),
-        );
-        map.insert(
-            "resourceId".to_string(),
-            JsonValue::String(ctx.resource_id.to_string()),
-        );
-        map.insert(
-            "uri".to_string(),
-            JsonValue::String(format!("ava-private:v1:{}", &ctx.resource_id[2..])),
-        );
-        JsonValue::Object(map)
+    pub(crate) fn matches_receipt(&self, receipt: &JsonValue, ciphertext_hash: &str) -> bool {
+        let Some(r_obj) = receipt.as_object() else {
+            return false;
+        };
+        if !has_exact_keys(r_obj, &RECEIPT_FIELDS) {
+            return false;
+        }
+        let Some(ctx) = parse_canonical_context(&self.ctx_json) else {
+            return false;
+        };
+        r_obj["appId"].as_str() == Some(ctx.app_id)
+            && r_obj["caseId"].as_str() == Some(ctx.case_id)
+            && r_obj["ciphertextHash"].as_str() == Some(ciphertext_hash)
+            && r_obj["materialClass"].as_str() == Some(ctx.material_class)
+            && r_obj["policyId"].is_int_eq(ctx.policy_id)
+            && r_obj["resourceId"].as_str() == Some(ctx.resource_id)
+            && r_obj["uri"]
+                .as_str()
+                .and_then(|u| u.strip_prefix("ava-private:v1:"))
+                == Some(&ctx.resource_id[2..])
     }
 
-    pub(crate) fn build_receipt(&self, encoded: &[u8]) -> JsonValue {
+    pub(crate) fn build_receipt_with_hash(
+        &self,
+        ciphertext_hash: String,
+    ) -> Result<JsonValue, CustodyError> {
+        let ctx = parse_canonical_context(&self.ctx_json)
+            .ok_or_else(|| CustodyError::vault("Invalid encrypted record"))?;
+        Ok(json_obj! {
+            "appId" => JsonValue::String(ctx.app_id.to_string()),
+            "caseId" => JsonValue::String(ctx.case_id.to_string()),
+            "ciphertextHash" => JsonValue::String(ciphertext_hash),
+            "materialClass" => JsonValue::String(ctx.material_class.to_string()),
+            "policyId" => JsonValue::Int(ctx.policy_id.to_string()),
+            "resourceId" => JsonValue::String(ctx.resource_id.to_string()),
+            "uri" => JsonValue::String(format!("ava-private:v1:{}", &ctx.resource_id[2..])),
+        })
+    }
+
+    pub(crate) fn build_receipt(&self, encoded: &[u8]) -> Result<JsonValue, CustodyError> {
         self.build_receipt_with_hash(sha256_hex_0x(encoded))
     }
 }
@@ -412,8 +411,8 @@ impl Vault {
         Self::check_unmanaged_dir(fd.as_raw_fd())
     }
 
-    fn check_unmanaged_dir(dir_fd: RawFd) -> Result<(), CustodyError> {
-        for name in [".ava-custody-profile.json", ".ava-custody-managed"] {
+    pub(crate) fn check_unmanaged_dir(dir_fd: RawFd) -> Result<(), CustodyError> {
+        for name in [SELECTOR, MANAGED] {
             if !matches!(entry_exists_at(dir_fd, OsStr::new(name)), Ok(false)) {
                 return Err(CustodyError::vault(
                     "Managed vault requires its selected credential profile",
@@ -423,7 +422,7 @@ impl Vault {
         Ok(())
     }
 
-    fn filename_buf(resource_id: &str) -> Result<[u8; 69], CustodyError> {
+    pub(crate) fn filename_buf(resource_id: &str) -> Result<[u8; 69], CustodyError> {
         let valid = check_hex32(resource_id)?;
         let mut buf = [0u8; 69];
         buf[..64].copy_from_slice(&valid.as_bytes()[2..]);
@@ -462,16 +461,11 @@ impl Vault {
 
         // Read the bounded canonical `context` suffix in O(1) time.
         // `{"appId":"<66B>","caseId":"<66B>","materialClass":"<66B>","policyId":<1..78 digits>,"resourceId":"<66B>"}`
-        let c = before_data_nonce.strip_suffix(b"\"}")?;
-        let (c, res_bytes) = c.split_at(c.len().checked_sub(66)?);
-        let resource_id = std::str::from_utf8(res_bytes).ok()?;
-        if let Some(expected_id) = expected_resource_id {
-            if resource_id != expected_id {
-                return None;
-            }
-        }
-        let c = c.strip_suffix(b",\"resourceId\":\"")?;
-        let policy_len = c
+        const CTX_PREFIX_LEN: usize =
+            10 + 66 + 12 + 66 + 19 + 66 + 13; // {"appId":"..","caseId":"..","materialClass":"..","policyId":
+        const CTX_SUFFIX_LEN: usize = 15 + 66 + 2; // ,"resourceId":".."}
+        let policy_end = before_data_nonce.len().checked_sub(CTX_SUFFIX_LEN)?;
+        let policy_len = before_data_nonce[..policy_end]
             .iter()
             .rev()
             .take(79)
@@ -480,30 +474,16 @@ impl Vault {
         if !(1..=78).contains(&policy_len) {
             return None;
         }
-        let (c, policy_bytes) = c.split_at(c.len() - policy_len);
-        let c = c.strip_suffix(b"\",\"policyId\":")?;
-        let (c, mat_bytes) = c.split_at(c.len().checked_sub(66)?);
-        let c = c.strip_suffix(b"\",\"materialClass\":\"")?;
-        let (c, case_bytes) = c.split_at(c.len().checked_sub(66)?);
-        let c = c.strip_suffix(b"\",\"caseId\":\"")?;
-        let (c, app_bytes) = c.split_at(c.len().checked_sub(66)?);
-        let before_ctx = c.strip_suffix(b"{\"appId\":\"")?;
-        let ctx_slice = &before_data_nonce[before_ctx.len()..];
+        let ctx_len = CTX_PREFIX_LEN + policy_len + CTX_SUFFIX_LEN;
+        let (before_ctx, ctx_slice) =
+            before_data_nonce.split_at(before_data_nonce.len().checked_sub(ctx_len)?);
         let ct_bytes = before_ctx.strip_suffix(b"\",\"context\":")?;
-
-        let app_id = std::str::from_utf8(app_bytes).ok()?;
-        let case_id = std::str::from_utf8(case_bytes).ok()?;
-        let material_class = std::str::from_utf8(mat_bytes).ok()?;
-        let policy_id = std::str::from_utf8(policy_bytes).ok()?;
-        if !validate_hex32(app_id, false)
-            || !validate_hex32(case_id, false)
-            || !validate_hex32(material_class, false)
-            || !validate_hex32(resource_id, false)
-            || !is_valid_policy_id_str(policy_id)
-        {
-            return None;
+        let ctx = parse_canonical_context(ctx_slice)?;
+        if let Some(expected_id) = expected_resource_id {
+            if ctx.resource_id != expected_id {
+                return None;
+            }
         }
-        debug_assert!(parse_canonical_context(ctx_slice).is_some());
 
         let wrap_nonce_b64 = std::str::from_utf8(wrap_nonce_bytes).ok()?;
         let wrap_nonce = b64_decode_array::<12>(wrap_nonce_b64).ok()?;
@@ -654,49 +634,50 @@ impl Vault {
 
         // Verify the canonical JSON bytes without cloning the record or serializing the ciphertext again.
         let ctx_json = encode_canonical_json(&obj["context"])?;
+        let v1_parts: [&[u8]; 11];
+        let v2_parts: [&[u8]; 13];
+        let parts: &[&[u8]] = match key_commitment_b64 {
+            None => {
+                v1_parts = [
+                    b"{\"ciphertext\":\"",
+                    ct_str.as_bytes(),
+                    b"\",\"context\":",
+                    &ctx_json,
+                    b",\"dataNonce\":\"",
+                    data_nonce_b64.as_bytes(),
+                    b"\",\"version\":1,\"wrapNonce\":\"",
+                    wrap_nonce_b64.as_bytes(),
+                    b"\",\"wrappedKey\":\"",
+                    wrapped_key_b64.as_bytes(),
+                    b"\"}",
+                ];
+                &v1_parts
+            }
+            Some(kc) => {
+                v2_parts = [
+                    b"{\"ciphertext\":\"",
+                    ct_str.as_bytes(),
+                    b"\",\"context\":",
+                    &ctx_json,
+                    b",\"dataNonce\":\"",
+                    data_nonce_b64.as_bytes(),
+                    b"\",\"keyCommitment\":\"",
+                    kc.as_bytes(),
+                    b"\",\"version\":2,\"wrapNonce\":\"",
+                    wrap_nonce_b64.as_bytes(),
+                    b"\",\"wrappedKey\":\"",
+                    wrapped_key_b64.as_bytes(),
+                    b"\"}",
+                ];
+                &v2_parts
+            }
+        };
         let mut cursor = encoded;
-        if !is_v2 {
-            let parts: [&[u8]; 11] = [
-                b"{\"ciphertext\":\"",
-                ct_str.as_bytes(),
-                b"\",\"context\":",
-                &ctx_json,
-                b",\"dataNonce\":\"",
-                data_nonce_b64.as_bytes(),
-                b"\",\"version\":1,\"wrapNonce\":\"",
-                wrap_nonce_b64.as_bytes(),
-                b"\",\"wrappedKey\":\"",
-                wrapped_key_b64.as_bytes(),
-                b"\"}",
-            ];
-            for part in parts {
-                let Some(rest) = cursor.strip_prefix(part) else {
-                    return Err(CustodyError::vault("Encrypted record identity mismatch"));
-                };
-                cursor = rest;
-            }
-        } else {
-            let parts: [&[u8]; 13] = [
-                b"{\"ciphertext\":\"",
-                ct_str.as_bytes(),
-                b"\",\"context\":",
-                &ctx_json,
-                b",\"dataNonce\":\"",
-                data_nonce_b64.as_bytes(),
-                b"\",\"keyCommitment\":\"",
-                key_commitment_b64.unwrap().as_bytes(),
-                b"\",\"version\":2,\"wrapNonce\":\"",
-                wrap_nonce_b64.as_bytes(),
-                b"\",\"wrappedKey\":\"",
-                wrapped_key_b64.as_bytes(),
-                b"\"}",
-            ];
-            for part in parts {
-                let Some(rest) = cursor.strip_prefix(part) else {
-                    return Err(CustodyError::vault("Encrypted record identity mismatch"));
-                };
-                cursor = rest;
-            }
+        for part in parts {
+            let Some(rest) = cursor.strip_prefix(*part) else {
+                return Err(CustodyError::vault("Encrypted record identity mismatch"));
+            };
+            cursor = rest;
         }
         if !cursor.is_empty() {
             return Err(CustodyError::vault("Encrypted record identity mismatch"));
@@ -766,65 +747,113 @@ impl Vault {
     pub(crate) fn build_receipt_with_hash(
         mut ctx_map: BTreeMap<String, JsonValue>,
         ciphertext_hash: String,
-    ) -> JsonValue {
-        let uri = format!(
-            "ava-private:v1:{}",
-            &ctx_map["resourceId"].as_str().unwrap()[2..]
-        );
+    ) -> Result<JsonValue, CustodyError> {
+        let res_hex = ctx_map
+            .get("resourceId")
+            .and_then(JsonValue::as_str)
+            .and_then(|s| s.strip_prefix("0x"))
+            .ok_or_else(|| CustodyError::vault("Invalid encrypted record"))?;
+        let uri = format!("ava-private:v1:{res_hex}");
         ctx_map.insert(
             "ciphertextHash".to_string(),
             JsonValue::String(ciphertext_hash),
         );
         ctx_map.insert("uri".to_string(), JsonValue::String(uri));
-        JsonValue::Object(ctx_map)
+        Ok(JsonValue::Object(ctx_map))
     }
 
-    pub(crate) fn build_receipt(ctx_map: BTreeMap<String, JsonValue>, encoded: &[u8]) -> JsonValue {
+    pub(crate) fn build_receipt(
+        ctx_map: BTreeMap<String, JsonValue>,
+        encoded: &[u8],
+    ) -> Result<JsonValue, CustodyError> {
         Self::build_receipt_with_hash(ctx_map, sha256_hex_0x(encoded))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn put(
-        &self,
-        app_id: &str,
-        case_id: &str,
-        policy_id: JsonValue,
-        material_class: &str,
-        payload: &[u8],
+    /// Write `4B meta_len || canonical(metadata)` into a pre-sized zeroizing buffer with
+    /// room for `payload_reserve` payload bytes plus the 16-byte AES-GCM tag.
+    fn encode_metadata_prefix(
         metadata: &JsonValue,
-        resource_id: Option<&str>,
-    ) -> Result<JsonValue, CustodyError> {
-        let dir_lock = self.lock_shared_and_check()?;
-        let dir_raw = dir_lock.as_raw_fd();
-        let generated_id;
-        let res_id = match resource_id {
-            Some(id) => id,
-            None => {
-                let rand =
-                    random_bytes::<32>().map_err(|_| CustodyError::vault("CSPRNG failure"))?;
-                generated_id = hex_encode_0x(&rand);
-                &generated_id
-            }
+        payload_len: usize,
+        payload_reserve: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, CustodyError> {
+        if payload_len > MAX_PLAINTEXT_BYTES {
+            return Err(CustodyError::vault("Plaintext exceeds the 2 MiB limit"));
+        }
+        if metadata.as_object().is_none() {
+            return Err(CustodyError::vault("Metadata must be a JSON object"));
+        }
+        let max_meta = MAX_PLAINTEXT_BYTES
+            .checked_sub(4 + payload_len)
+            .ok_or_else(|| CustodyError::vault("Plaintext exceeds the 2 MiB limit"))?;
+        let (meta_min, meta_max) = crate::json::canonical_size_bounds(metadata)
+            .map_err(|_| CustodyError::vault("Invalid JSON value"))?;
+        if meta_min > max_meta {
+            return Err(CustodyError::vault("Plaintext exceeds the 2 MiB limit"));
+        }
+
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(
+            4 + meta_max.min(max_meta) + payload_reserve + 16,
+        ));
+        plaintext.extend_from_slice(&[0u8; 4]);
+        crate::json::write_canonical_json_bounded(metadata, &mut plaintext, 4 + max_meta).map_err(
+            |e| match e {
+                crate::json::JsonError::InvalidJson("JSON output exceeds size limit") => {
+                    CustodyError::vault("Plaintext exceeds the 2 MiB limit")
+                }
+                _ => CustodyError::vault("Invalid JSON value"),
+            },
+        )?;
+        let meta_len = plaintext.len() - 4;
+        plaintext[..4].copy_from_slice(&(meta_len as u32).to_be_bytes());
+        Ok(plaintext)
+    }
+
+    pub(crate) fn encode_plaintext_base64(
+        payload_b64: &str,
+        metadata: &JsonValue,
+    ) -> Result<Zeroizing<Vec<u8>>, CustodyError> {
+        let bytes = payload_b64.as_bytes();
+        if bytes.len() > b64_encoded_len(MAX_PLAINTEXT_BYTES) {
+            return Err(CustodyError::vault("Plaintext exceeds the 2 MiB limit"));
+        }
+        if !bytes.len().is_multiple_of(4) {
+            return Err(CustodyError::vault("Invalid base64"));
+        }
+        let decoded_upper = (bytes.len() / 4) * 3;
+        let padding = if bytes.ends_with(b"==") {
+            2
+        } else if bytes.ends_with(b"=") {
+            1
+        } else {
+            0
         };
-        let context = build_context(res_id, app_id, case_id, &policy_id, material_class)?;
-        if payload.len() > MAX_PLAINTEXT_BYTES {
-            return Err(CustodyError::vault("Plaintext exceeds the 2 MiB limit"));
+        let exact_payload_len = decoded_upper - padding;
+        let mut plaintext = Self::encode_metadata_prefix(metadata, exact_payload_len, decoded_upper)?;
+        let payload_start = plaintext.len();
+        plaintext.resize(payload_start + decoded_upper, 0);
+        let written = b64_decode_slice(bytes, &mut plaintext[payload_start..])
+            .map_err(|_| CustodyError::vault("Invalid base64"))?;
+        if written != exact_payload_len {
+            return Err(CustodyError::vault("Invalid base64"));
         }
-        let meta = encode_metadata(metadata)?;
-        if payload.len() + meta.len() + 4 > MAX_PLAINTEXT_BYTES {
-            return Err(CustodyError::vault("Plaintext exceeds the 2 MiB limit"));
+        if written < decoded_upper {
+            plaintext[payload_start + written..].zeroize();
+            plaintext.truncate(payload_start + written);
         }
+        Ok(plaintext)
+    }
 
-        let mut plaintext = Zeroizing::new(Vec::with_capacity(4 + meta.len() + payload.len() + 16));
-        plaintext.extend_from_slice(&(meta.len() as u32).to_be_bytes());
-        plaintext.extend_from_slice(&meta);
-        drop(meta);
-        plaintext.extend_from_slice(payload);
+    fn encrypt_and_publish_plaintext(
+        &self,
+        dir_lock: DirFlock,
+        context: JsonValue,
+        mut plaintext: Zeroizing<Vec<u8>>,
+    ) -> Result<JsonValue, CustodyError> {
+        let dir_raw = dir_lock.as_raw_fd();
 
-        // Draw the 32-byte DEK and both 12-byte nonces in one CSPRNG call.
-        let rand_mat = Zeroizing::new(
-            random_bytes::<56>().map_err(|_| CustodyError::vault("CSPRNG failure"))?,
-        );
+        // Draw the 32-byte DEK and both 12-byte nonces directly into zeroizing storage.
+        let mut rand_mat = Zeroizing::new([0u8; 56]);
+        fill_random(&mut *rand_mat).map_err(|_| CustodyError::vault("CSPRNG failure"))?;
         let dek = &rand_mat[..32];
         let wrap_nonce: &[u8; 12] = rand_mat[32..44].try_into().unwrap();
         let data_nonce: &[u8; 12] = rand_mat[44..56].try_into().unwrap();
@@ -845,8 +874,8 @@ impl Vault {
             .map_err(|_| CustodyError::vault("Encryption failed"))?;
         wrapped_key[32..].copy_from_slice(wrap_tag.as_slice());
 
-        // Bellare and Hoang's CMT-4 UtC construction derives a 32-byte key commitment and a
-        // content encryption subkey from the DEK, binding both to the nonce and v2 content AAD.
+        // Derive a 32-byte key commitment and a separate content encryption subkey from the DEK,
+        // binding both to the nonce and v2 content AAD.
         let key_commitment = derive_v2_key_commitment(dek, data_nonce, &content_aad);
         let enc_key = derive_v2_enc_key(dek, data_nonce, &content_aad);
         let enc_cipher = Aes256Gcm::new((&*enc_key).into());
@@ -856,9 +885,10 @@ impl Vault {
             .map_err(|_| CustodyError::vault("Encryption failed"))?;
 
         // Sorted keys are ciphertext, context, dataNonce, keyCommitment, version, wrapNonce,
-        // and wrappedKey.
+        // and wrappedKey. Fixed overhead is 245 bytes (literals + fixed-width base64 fields).
         let ct_b64_len = b64_encoded_len(plaintext.len());
-        let mut encoded = Vec::with_capacity(15 + ct_b64_len + 12 + ctx_json.len() + 240);
+        let expected_len = 245 + ct_b64_len + ctx_json.len();
+        let mut encoded = Vec::with_capacity(expected_len);
         encoded.extend_from_slice(b"{\"ciphertext\":\"");
         b64_encode_into(&plaintext, &mut encoded);
         drop(plaintext);
@@ -874,9 +904,17 @@ impl Vault {
         encoded.extend_from_slice(b"\",\"wrappedKey\":\"");
         b64_encode_into(&*wrapped_key, &mut encoded);
         encoded.extend_from_slice(b"\"}");
+        debug_assert_eq!(encoded.len(), expected_len);
         drop(wrapped_key);
         drop(rand_mat);
 
+        let JsonValue::Object(ctx_map) = context else {
+            return Err(CustodyError::vault("Invalid encrypted record"));
+        };
+        let res_id = ctx_map
+            .get("resourceId")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| CustodyError::vault("Invalid encrypted record"))?;
         let filename = Self::filename_buf(res_id)?;
         publish_private_file_excl_at(
             dir_raw,
@@ -894,17 +932,71 @@ impl Vault {
             | AtomicPublishError::Rename
             | AtomicPublishError::SyncDir => CustodyError::vault("Encrypted record write failed"),
         })?;
+        drop(dir_lock);
 
-        let JsonValue::Object(ctx_map) = context else {
-            unreachable!("build_context always returns an object")
+        Self::build_receipt(ctx_map, &encoded)
+    }
+
+    fn prepare_put_context(
+        &self,
+        app_id: &str,
+        case_id: &str,
+        policy_id: &JsonValue,
+        material_class: &str,
+        resource_id: Option<&str>,
+    ) -> Result<(DirFlock, JsonValue), CustodyError> {
+        let dir_lock = self.lock_shared_and_check()?;
+        let generated_id;
+        let res_id = match resource_id {
+            Some(id) => id,
+            None => {
+                let rand =
+                    random_bytes::<32>().map_err(|_| CustodyError::vault("CSPRNG failure"))?;
+                generated_id = hex_encode_0x(&rand);
+                &generated_id
+            }
         };
-        Ok(Self::build_receipt(ctx_map, &encoded))
+        let context = build_context(res_id, app_id, case_id, policy_id, material_class)?;
+        Ok((dir_lock, context))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn put_plaintext(
+        &self,
+        app_id: &str,
+        case_id: &str,
+        policy_id: JsonValue,
+        material_class: &str,
+        plaintext: Zeroizing<Vec<u8>>,
+        resource_id: Option<&str>,
+    ) -> Result<JsonValue, CustodyError> {
+        let (dir_lock, context) =
+            self.prepare_put_context(app_id, case_id, &policy_id, material_class, resource_id)?;
+        self.encrypt_and_publish_plaintext(dir_lock, context, plaintext)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put(
+        &self,
+        app_id: &str,
+        case_id: &str,
+        policy_id: JsonValue,
+        material_class: &str,
+        payload: &[u8],
+        metadata: &JsonValue,
+        resource_id: Option<&str>,
+    ) -> Result<JsonValue, CustodyError> {
+        let (dir_lock, context) =
+            self.prepare_put_context(app_id, case_id, &policy_id, material_class, resource_id)?;
+        let mut plaintext = Self::encode_metadata_prefix(metadata, payload.len(), payload.len())?;
+        plaintext.extend_from_slice(payload);
+        self.encrypt_and_publish_plaintext(dir_lock, context, plaintext)
     }
 
     pub fn receipt(&self, resource_id: &str) -> Result<JsonValue, CustodyError> {
         let dir_lock = self.lock_shared_and_check()?;
         let (encoded, decoded) = Self::load_decoded_at(dir_lock.as_raw_fd(), resource_id)?;
-        Ok(decoded.build_receipt(&encoded))
+        decoded.build_receipt(&encoded)
     }
 
     pub fn read(
@@ -961,16 +1053,10 @@ impl Vault {
             authorizer,
             validator,
         )?;
-        let mut map = BTreeMap::new();
-        map.insert(
-            "contentKeyBase64".to_string(),
-            JsonValue::String(b64_encode(&*opened.dek)),
-        );
-        map.insert(
-            "envelopeBase64".to_string(),
-            JsonValue::String(b64_encode(&opened.encoded)),
-        );
-        Ok(JsonValue::Object(map))
+        Ok(json_obj! {
+            "contentKeyBase64" => JsonValue::String(b64_encode(&*opened.dek)),
+            "envelopeBase64" => JsonValue::String(b64_encode(&opened.encoded)),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1027,7 +1113,7 @@ impl Vault {
             let dir_lock = self.lock_shared()?;
             Self::load_decoded_at(dir_lock.as_raw_fd(), resource_id)?
         };
-        let receipt = decoded.build_receipt(&encoded);
+        let receipt = decoded.build_receipt(&encoded)?;
         let kept_encoded = if keep_encoded {
             encoded
         } else {
@@ -1062,9 +1148,11 @@ impl Vault {
     ) -> Result<OpenedTransferRecord, CustodyError> {
         let (receipt, encoded, decoded) =
             self.prepare_authorized_record(resource_id, persona, role, purpose, authorizer, true)?;
-        let ct_hash = receipt.as_object().unwrap()["ciphertextHash"]
-            .as_str()
-            .unwrap();
+        let ct_hash = receipt
+            .as_object()
+            .and_then(|m| m.get("ciphertextHash"))
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| CustodyError::vault("Invalid encrypted record"))?;
         let receipt_canonical = Self::encode_receipt_from_ctx_json(&decoded.ctx_json, ct_hash);
         let dek = if let Some(val_fn) = validator {
             let (dek, payload, metadata) = Self::decrypt_record(decoded, self.key_ring_slice())?;
@@ -1142,15 +1230,15 @@ impl Vault {
         Ok(encoded)
     }
 
-    pub(crate) fn verify_restored_record_at(
-        dir_fd: RawFd,
+    pub(crate) fn verify_record_bytes(
+        encoded: &[u8],
         resource_id: &str,
         expected_receipt_bytes: &[u8],
         key_cache: &mut KeyScheduleCache<'_>,
     ) -> Result<(), CustodyError> {
-        let (encoded, decoded) = Self::load_decoded_at(dir_fd, resource_id)?;
+        let decoded = Self::parse_and_verify_record(encoded, Some(resource_id))?;
         let actual_receipt_bytes =
-            Self::encode_receipt_from_ctx_json(&decoded.ctx_json, &sha256_hex_0x(&encoded));
+            Self::encode_receipt_from_ctx_json(&decoded.ctx_json, &sha256_hex_0x(encoded));
         if actual_receipt_bytes != expected_receipt_bytes {
             return Err(CustodyError::vault("Vault receipt mismatch"));
         }
@@ -1493,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v2_deterministic_kat_and_cmt4_forged_dek_rejection() {
+    fn test_v2_deterministic_kat_and_key_commitment_forged_dek_rejection() {
         let td = VaultTestDir::new("v2-kat");
         let master_key = [0x11u8; 32];
         let dek = [0x22u8; 32];
@@ -1511,7 +1599,7 @@ mod tests {
         let mut meta_map = BTreeMap::new();
         meta_map.insert("kind".to_string(), JsonValue::String("v2-kat".to_string()));
         let metadata = JsonValue::Object(meta_map);
-        let payload = b"Deterministic CMT-4 v2 KAT payload";
+        let payload = b"Deterministic key-committed v2 KAT payload";
 
         let encoded = build_deterministic_v2_record(
             &master_key,
@@ -1600,8 +1688,9 @@ mod tests {
             CustodyError::vault("Encrypted record authentication failed")
         );
 
-        // CMT-4 rejects a forged DEK before AES-GCM decryption. The ciphertext is valid for
-        // the forged key, while the commitment binds the record to the original DEK.
+        // Key-commitment verification rejects a forged DEK before AES-GCM decryption. The
+        // ciphertext is valid for the forged key, while the commitment binds the record to the
+        // original DEK.
         let forged_dek = Zeroizing::new([0x99u8; 32]);
         let forged_enc_key = derive_v2_enc_key(&*forged_dek, &data_nonce, &expected_content_aad);
         let mut forged_pt = Vec::new();
@@ -1849,5 +1938,205 @@ mod tests {
             Vault::parse_and_verify_record(&injected, Some(&res_id)).err(),
             Some(CustodyError::vault("Invalid encrypted record"))
         );
+    }
+
+    #[test]
+    fn test_put_rejects_oversized_metadata_and_round_trips() {
+        let td = VaultTestDir::new("put-meta-bounds");
+        let master_key = [0x31u8; 32];
+        let vault_dir = td.dir.join("vault");
+        let vault = Vault::new(&vault_dir, &master_key, Box::new(|_, _, _, _| Ok(true))).unwrap();
+        let app_id = hex_id(1);
+        let case_id = hex_id(2);
+        let mat_class = hex_id(3);
+        let persona = hex_id(4);
+        let role = hex_id(5);
+        let purpose = hex_id(6);
+
+        // Error precedence: oversized payload is rejected before non-object metadata.
+        let too_big_payload = vec![0xAAu8; MAX_PLAINTEXT_BYTES + 1];
+        assert_eq!(
+            vault
+                .put(
+                    &app_id,
+                    &case_id,
+                    JsonValue::int_u64(1),
+                    &mat_class,
+                    &too_big_payload,
+                    &JsonValue::Null,
+                    Some(&hex_id(0x10)),
+                )
+                .unwrap_err(),
+            CustodyError::vault("Plaintext exceeds the 2 MiB limit")
+        );
+        assert_eq!(
+            vault
+                .put(
+                    &app_id,
+                    &case_id,
+                    JsonValue::int_u64(1),
+                    &mat_class,
+                    b"ok",
+                    &JsonValue::Null,
+                    Some(&hex_id(0x11)),
+                )
+                .unwrap_err(),
+            CustodyError::vault("Metadata must be a JSON object")
+        );
+
+        // Metadata alone exceeds MAX_PLAINTEXT_BYTES.
+        let oversized_meta = json_obj! {
+            "blob" => JsonValue::String("a".repeat(MAX_PLAINTEXT_BYTES + 1)),
+        };
+        assert_eq!(
+            vault
+                .put(
+                    &app_id,
+                    &case_id,
+                    JsonValue::int_u64(1),
+                    &mat_class,
+                    b"",
+                    &oversized_meta,
+                    Some(&hex_id(0x12)),
+                )
+                .unwrap_err(),
+            CustodyError::vault("Plaintext exceeds the 2 MiB limit")
+        );
+
+        // Payload and metadata fit individually, but 4 + meta + payload exceeds MAX_PLAINTEXT_BYTES.
+        let near_max_payload = vec![0xBBu8; MAX_PLAINTEXT_BYTES - 10];
+        let small_overflow_meta = json_obj! {
+            "k" => JsonValue::String("123456".to_string()),
+        };
+        assert_eq!(
+            vault
+                .put(
+                    &app_id,
+                    &case_id,
+                    JsonValue::int_u64(1),
+                    &mat_class,
+                    &near_max_payload,
+                    &small_overflow_meta,
+                    Some(&hex_id(0x13)),
+                )
+                .unwrap_err(),
+            CustodyError::vault("Plaintext exceeds the 2 MiB limit")
+        );
+
+        // Payload leaves fewer than 4 header bytes (checked_sub returns None).
+        let header_overflow_payload = vec![0xCCu8; MAX_PLAINTEXT_BYTES - 3];
+        assert_eq!(
+            vault
+                .put(
+                    &app_id,
+                    &case_id,
+                    JsonValue::int_u64(1),
+                    &mat_class,
+                    &header_overflow_payload,
+                    &JsonValue::Object(BTreeMap::new()),
+                    Some(&hex_id(0x14)),
+                )
+                .unwrap_err(),
+            CustodyError::vault("Plaintext exceeds the 2 MiB limit")
+        );
+
+        // Float bounds bracket max_meta (min=9 <= 12 < max=30), overflowing during bounded write.
+        let float_meta = json_obj! {
+            "f" => JsonValue::Float(1.23456789),
+        };
+        let float_payload = vec![0xDDu8; MAX_PLAINTEXT_BYTES - 4 - 12];
+        assert_eq!(
+            vault
+                .put(
+                    &app_id,
+                    &case_id,
+                    JsonValue::int_u64(1),
+                    &mat_class,
+                    &float_payload,
+                    &float_meta,
+                    Some(&hex_id(0x15)),
+                )
+                .unwrap_err(),
+            CustodyError::vault("Plaintext exceeds the 2 MiB limit")
+        );
+
+        // No record files were written for any rejected put.
+        assert_eq!(fs::read_dir(&vault_dir).unwrap().count(), 0);
+
+        // Valid round-trip at the exact MAX_PLAINTEXT_BYTES boundary (`{"k":"v"}` is 9 bytes).
+        let exact_id = hex_id(0x20);
+        let exact_meta = json_obj! {
+            "k" => JsonValue::String("v".to_string()),
+        };
+        let exact_payload = vec![0x5Au8; MAX_PLAINTEXT_BYTES - 4 - 9];
+        let exact_receipt = vault
+            .put(
+                &app_id,
+                &case_id,
+                JsonValue::int_u64(1),
+                &mat_class,
+                &exact_payload,
+                &exact_meta,
+                Some(&exact_id),
+            )
+            .unwrap();
+        assert_eq!(
+            exact_receipt.as_object().unwrap()["resourceId"].as_str(),
+            Some(exact_id.as_str())
+        );
+        let (got_payload, got_meta) = vault.read(&exact_id, &persona, &role, &purpose).unwrap();
+        assert_eq!(got_payload, exact_payload);
+        assert_eq!(got_meta, exact_meta);
+
+        // Valid round-trip with structured metadata (including float).
+        let struct_id = hex_id(0x21);
+        let struct_payload = b"streamed-metadata-round-trip";
+        let receipt = vault
+            .put(
+                &app_id,
+                &case_id,
+                JsonValue::int_u64(1),
+                &mat_class,
+                struct_payload,
+                &float_meta,
+                Some(&struct_id),
+            )
+            .unwrap();
+        assert_eq!(
+            receipt.as_object().unwrap()["resourceId"].as_str(),
+            Some(struct_id.as_str())
+        );
+        let (got_payload, got_meta) = vault.read(&struct_id, &persona, &role, &purpose).unwrap();
+        assert_eq!(got_payload, struct_payload);
+        assert_eq!(got_meta, float_meta);
+    }
+
+    #[test]
+    fn fail_closed_on_malformed_decoded_context_and_receipt_maps() {
+        let bad_decoded = DecodedCrypto {
+            version: RecordVersion::V1,
+            ctx_json: b"{}".to_vec(),
+            wrap_nonce: [0u8; 12],
+            wrapped_key: [0u8; 48],
+            data_nonce: [0u8; 12],
+            ciphertext: Vec::new(),
+        };
+        let empty_receipt = json_obj! {
+            "appId" => JsonValue::String(hex_id(1)),
+            "caseId" => JsonValue::String(hex_id(2)),
+            "ciphertextHash" => JsonValue::String(hex_id(3)),
+            "materialClass" => JsonValue::String(hex_id(4)),
+            "policyId" => JsonValue::int_u64(1),
+            "resourceId" => JsonValue::String(hex_id(5)),
+            "uri" => JsonValue::String(format!("ava-private:v1:{}", &hex_id(5)[2..])),
+        };
+        assert!(!bad_decoded.matches_receipt(&empty_receipt, &hex_id(3)));
+        assert!(bad_decoded.build_receipt_with_hash(hex_id(3)).is_err());
+
+        // Missing or malformed resourceId in build_receipt_with_hash fails closed without panicking.
+        assert!(Vault::build_receipt_with_hash(BTreeMap::new(), hex_id(3)).is_err());
+        let mut bad_ctx = BTreeMap::new();
+        bad_ctx.insert("resourceId".to_string(), JsonValue::String("x".to_string()));
+        assert!(Vault::build_receipt_with_hash(bad_ctx, hex_id(3)).is_err());
     }
 }

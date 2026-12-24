@@ -8,8 +8,14 @@ const QUANTITY_HEX_RE = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/;
 const OPTIONAL_HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
 const EXECUTION_REVERTED_RE = /^execution reverted(?:\b|$)/i;
 const address = (value: unknown): value is Address => typeof value === 'string' && ADDRESS_HEX.test(value);
-const quantity = (value: unknown): value is Hex => typeof value === 'string' && QUANTITY_HEX_RE.test(value);
+const quantity = (value: unknown): value is Hex =>
+  typeof value === 'string' && value.length <= 66 && QUANTITY_HEX_RE.test(value);
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
+  if (!record(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
 const BLOCK_TAGS = new Set(['latest', 'earliest', 'pending', 'safe', 'finalized']);
 const ALLOWED_METHODS = new Set([
   'eth_chainId', 'eth_getBlockByNumber', 'eth_getTransactionCount', 'eth_gasPrice',
@@ -19,11 +25,29 @@ const CALL_BLOCK_KEYS = new Set(['blockHash', 'requireCanonical']);
 const INPUT_KEYS = new Set(['method', 'params']);
 const TX_KEYS = new Set(['from', 'to', 'data', 'value', 'gas', 'gasPrice', 'maxFeePerGas', 'maxPriorityFeePerGas', 'nonce']);
 const TX_QUANTITY_KEYS = ['value', 'gas', 'gasPrice', 'maxFeePerGas', 'maxPriorityFeePerGas', 'nonce'] as const;
-const keys = (value: Record<string, unknown>, allowed: ReadonlySet<string>) => Object.keys(value).every(key => allowed.has(key));
+const snapshotPlain = (value: unknown, allowed: ReadonlySet<string>): Record<string, unknown> | undefined => {
+  try {
+    if (!isPlainRecord(value)) return undefined;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      if (!allowed.has(key)) return undefined;
+      out[key] = value[key];
+    }
+    return out;
+  } catch {
+    return undefined;
+  }
+};
 const blockTag = (value: unknown) => quantity(value) || (typeof value === 'string' && BLOCK_TAGS.has(value));
-const callBlock = (value: unknown) => blockTag(value) || (record(value) && keys(value, CALL_BLOCK_KEYS) &&
-  typeof value.blockHash === 'string' && BYTES32_HEX.test(value.blockHash) &&
-  (value.requireCanonical === undefined || typeof value.requireCanonical === 'boolean'));
+const sanitizeCallBlock = (value: unknown): unknown => {
+  if (blockTag(value)) return value;
+  const snap = snapshotPlain(value, CALL_BLOCK_KEYS);
+  if (!snap || typeof snap.blockHash !== 'string' || !BYTES32_HEX.test(snap.blockHash)
+    || (snap.requireCanonical !== undefined && typeof snap.requireCanonical !== 'boolean')) {
+    return undefined;
+  }
+  return snap;
+};
 
 export function createSigningReadDispatcher({ client, allowedTargets, maxGas = 30_000_000n }: {
   client: Pick<PublicClient, 'request'>; allowedTargets: readonly Address[]; maxGas?: bigint;
@@ -33,11 +57,22 @@ export function createSigningReadDispatcher({ client, allowedTargets, maxGas = 3
   const defaultGasHex = `0x${maxGas.toString(16)}`;
   const target = (value: unknown) => address(value) && targets.has(value.toLowerCase());
   return async (actor, input) => {
-    if (!record(input) || !keys(input, INPUT_KEYS) || typeof input.method !== 'string') return invalid;
-    const method = input.method;
+    const req = snapshotPlain(input, INPUT_KEYS);
+    if (!req || typeof req.method !== 'string') return invalid;
+    const method = req.method;
     if (!ALLOWED_METHODS.has(method)) return missing;
-    if (!address(actor) || (input.params !== undefined && !Array.isArray(input.params))) return invalid;
-    const params = (input.params ?? []) as unknown[];
+    if (!address(actor)) return invalid;
+    let params: unknown[];
+    try {
+      if (req.params !== undefined && !Array.isArray(req.params)) return invalid;
+      const rawParams = (req.params ?? []) as unknown[];
+      const len = rawParams.length;
+      if (!Number.isInteger(len) || len < 0 || len > 2) return invalid;
+      params = [];
+      for (let i = 0; i < len; i++) params.push(rawParams[i]);
+    } catch {
+      return invalid;
+    }
     let forwarded = params;
     switch (method) {
       case 'eth_chainId':
@@ -56,22 +91,30 @@ export function createSigningReadDispatcher({ client, allowedTargets, maxGas = 3
         break;
       case 'eth_call':
       case 'eth_estimateGas': {
-        const tx = params[0];
-        if (params.length < 1 || params.length > 2 || !record(tx) || !keys(tx, TX_KEYS) ||
+        if (params.length < 1 || params.length > 2) return invalid;
+        const tx = snapshotPlain(params[0], TX_KEYS);
+        if (!tx ||
           !address(tx.from) || tx.from.toLowerCase() !== actor.toLowerCase() || !target(tx.to) ||
           (tx.data !== undefined && (typeof tx.data !== 'string' || tx.data.length > 262146 || !OPTIONAL_HEX_BYTES_RE.test(tx.data))) ||
           TX_QUANTITY_KEYS.some(key => tx[key] !== undefined && !quantity(tx[key])) ||
-          (tx.gas !== undefined && BigInt(tx.gas as string) > maxGas) ||
-          (params.length === 2 && !(method === 'eth_call' ? callBlock(params[1]) : blockTag(params[1])))) return invalid;
-        forwarded = [{ ...tx, gas: tx.gas ?? defaultGasHex }, ...params.slice(1)];
+          (tx.gas !== undefined && BigInt(tx.gas as string) > maxGas)) return invalid;
+        if (params.length === 2) {
+          const second = method === 'eth_call' ? sanitizeCallBlock(params[1]) : (blockTag(params[1]) ? params[1] : undefined);
+          if (second === undefined) return invalid;
+          forwarded = [{ ...tx, gas: tx.gas ?? defaultGasHex }, second];
+        } else {
+          forwarded = [{ ...tx, gas: tx.gas ?? defaultGasHex }];
+        }
         break;
       }
       default:
         return missing;
     }
-    const request = client.request as (request: { method: string; params: unknown[] }, options: { retryCount: number }) => Promise<unknown>;
     try {
-      return { result: await request({ method, params: forwarded }, { retryCount: 0 }) };
+      return {
+        result: await (client as { request: (request: { method: string; params: unknown[] }, options: { retryCount: number }) => Promise<unknown> })
+          .request({ method, params: forwarded }, { retryCount: 0 }),
+      };
     } catch (error) {
       if (method === 'eth_call' || method === 'eth_estimateGas') {
         let cause: unknown = error;

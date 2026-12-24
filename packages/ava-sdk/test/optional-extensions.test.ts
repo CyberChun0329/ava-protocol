@@ -1045,7 +1045,7 @@ test('verifyCore requires Core metadata and reports Core errors first during par
   assert.equal(coreRan, true);
 });
 
-test('memoizes linked livenessGuard and crossKernelAnchor at fixed block, and re-reads sequentially on bigint blockNumber', async () => {
+test('memoizes linked livenessGuard and crossKernelAnchor at fixed block and pinned bigint blockNumber', async () => {
   // A supplied block hash lets direct and linked checks reuse the same guard and anchor reads.
   const fixedCounts = new Map<string, number>();
   const fixedClient = mockRpc(makeEntries(), {}, {
@@ -1067,10 +1067,10 @@ test('memoizes linked livenessGuard and crossKernelAnchor at fixed block, and re
   assert.equal(fixedCounts.get(`${optionalAddrs.crossKernelAnchor}:eth_getCode`), 1);
   assert.equal(fixedCounts.get(`${optionalAddrs.crossKernelAnchor}:GOVERNANCE_KERNEL`), 1);
 
-  // A block number is sent to RPC as a height and each check reads the contract separately.
+  // A bigint block number pins to its canonical block hash and reuses memoized checks within that snapshot.
   const bigintCounts = new Map<string, number>();
   const bigintClient = mockRpc(makeEntries(), {}, {
-    expectedBlock: '0x2a',
+    expectedBlock: fixedPoint,
     onCall: (target, op) => {
       const k = `${target}:${op}`;
       bigintCounts.set(k, (bigintCounts.get(k) ?? 0) + 1);
@@ -1083,10 +1083,75 @@ test('memoizes linked livenessGuard and crossKernelAnchor at fixed block, and re
     crossKernelEvidencePolicy: optionalAddrs.crossKernelEvidencePolicy,
   }, { point: 42n });
 
-  assert.equal(bigintCounts.get(`${optionalAddrs.livenessGuard}:eth_getCode`), 2);
-  assert.equal(bigintCounts.get(`${optionalAddrs.livenessGuard}:GOVERNANCE_KERNEL`), 2);
-  assert.equal(bigintCounts.get(`${optionalAddrs.crossKernelAnchor}:eth_getCode`), 2);
-  assert.equal(bigintCounts.get(`${optionalAddrs.crossKernelAnchor}:GOVERNANCE_KERNEL`), 2);
+  assert.equal(bigintCounts.get(`${optionalAddrs.livenessGuard}:eth_getCode`), 1);
+  assert.equal(bigintCounts.get(`${optionalAddrs.livenessGuard}:GOVERNANCE_KERNEL`), 1);
+  assert.equal(bigintCounts.get(`${optionalAddrs.crossKernelAnchor}:eth_getCode`), 1);
+  assert.equal(bigintCounts.get(`${optionalAddrs.crossKernelAnchor}:GOVERNANCE_KERNEL`), 1);
+});
+
+test('verifyOptionalExtensions overlaps eth_chainId with resolveReadPoint when point is omitted and verifyCore is false', async () => {
+  const entries = makeEntries();
+  let chainIdCalls = 0;
+  let blockCalls = 0;
+  let inFlightBlock = 0;
+  let inFlightChain = 0;
+  let overlapped = false;
+  let releaseBoth!: () => void;
+  const gate = new Promise<void>(r => { releaseBoth = r; });
+
+  const overlapClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') {
+          chainIdCalls += 1;
+          inFlightChain += 1;
+          try {
+            if (inFlightBlock > 0) {
+              overlapped = true;
+              releaseBoth();
+            } else {
+              await Promise.race([gate, new Promise(r => setTimeout(r, 25))]);
+            }
+            return '0x7a69';
+          } finally {
+            inFlightChain -= 1;
+          }
+        }
+        if (method === 'eth_getBlockByNumber') {
+          blockCalls += 1;
+          inFlightBlock += 1;
+          try {
+            if (inFlightChain > 0) {
+              overlapped = true;
+              releaseBoth();
+            } else {
+              await Promise.race([gate, new Promise(r => setTimeout(r, 25))]);
+            }
+            return { hash: fixedPoint.blockHash, number: '0x2a', transactions: [] };
+          } finally {
+            inFlightBlock -= 1;
+          }
+        }
+        if (method === 'eth_getCode') return '0x6000';
+        assert.equal(method, 'eth_call');
+        const [call] = params as [{ to: Address; data: Hex }, unknown];
+        const target = call.to.toLowerCase() as Address;
+        const entry = entries[target]!;
+        const decoded = decodeFunctionData({ abi: entry.abi, data: call.data });
+        return encodeFunctionResult({
+          abi: entry.abi,
+          functionName: decoded.functionName,
+          result: entry.values[decoded.functionName],
+        });
+      },
+    }, { retryCount: 0 }),
+  });
+
+  await verifyOptionalExtensions(deployment, overlapClient, { crossKernelAnchor: optionalAddrs.crossKernelAnchor });
+  assert.equal(chainIdCalls, 1, 'eth_chainId should be called once');
+  assert.equal(blockCalls, 1, 'latest block should be resolved once');
+  assert.equal(overlapped, true, 'eth_chainId and latest-block lookup should execute in parallel');
 });
 
 // Live Anvil fixture for Core, all six optional extensions and their inner modules.

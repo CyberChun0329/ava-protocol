@@ -3,7 +3,7 @@ pragma solidity ^0.8.26;
 
 import {IRuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
 
-/// @notice Optional domain-specific policy hook for scoped AI agent delegation.
+/// @notice Optional domain-specific policy hook for scoped delegation.
 /// @dev Implementations must be deterministic, read-only, and pinned by immutable moduleIdentityHash.
 interface IAVADelegationPolicy is IRuleModuleIdentity {
     struct DelegationExecutionContext {

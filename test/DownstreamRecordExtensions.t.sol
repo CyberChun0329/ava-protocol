@@ -14,6 +14,7 @@ import {
     AVAAllocationRecordExtension,
     AVAConsequenceRecordExtension
 } from "../src/extensions/downstream/AVADownstreamRecordExtensions.sol";
+import {IAVADownstreamRecordSource} from "../src/extensions/downstream/IAVADownstreamRecordSource.sol";
 import {IAVAStandingRevision} from "../src/extensions/standing/IAVAStandingRevision.sol";
 import {RequestAllocationFixture} from "./helpers/RequestAllocationFixture.sol";
 import {PermissiveApplicationModule} from "./helpers/PermissiveApplicationModule.sol";
@@ -379,6 +380,91 @@ contract DownstreamRecordExtensionsTest is RequestAllocationFixture {
         kernel.transitionRecognisedState(_transitionInput(stateId, AVACoreTypes.RecognisedStateStatus.Challengeable));
         kernel.vestRecognisedState(_transitionInput(stateId, AVACoreTypes.RecognisedStateStatus.Vested));
         requestVm.stopPrank();
+    }
+
+    function testEvidenceVoidedStateAllowsConsequenceAndStandingWithFreshEvidenceAndInterfaceInheritance() public {
+        uint256 vestedStateId = _createVestedState(AVACoreTypes.Stage.Verification, keccak256("downstream.voided.ev"));
+        AVAGovernanceKernel.RecognisedStateReference memory state = kernel.getRecognisedStateReference(vestedStateId);
+
+        // Verify compile-time IAVADownstreamRecordSource inheritance on allocation and consequence extensions.
+        IAVADownstreamRecordSource allocSource = allocations;
+        IAVADownstreamRecordSource conseqSource = consequences;
+        require(allocSource.GOVERNANCE_KERNEL() == kernel && conseqSource.GOVERNANCE_KERNEL() == kernel, "kernel");
+
+        // Register fresh usable evidence in the same scope before revoking the state's original evidence.
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 freshEv = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: keccak256("downstream.fresh.ev"),
+                evidenceTypeHash: keccak256("downstream.evidence"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:downstream-fresh-ev"
+            })
+        );
+
+        // Transition state to Voided, then revoke its original evidence.
+        _transitionState(vestedStateId, AVACoreTypes.RecognisedStateStatus.Voided, false);
+        authorityMatrix.setPermission(APP, ROLE_VERIFIER, AVACoreTypes.ACTION_RECORD_EVIDENCE_LIFECYCLE, true);
+        requestVm.prank(VERIFIER_ACTOR);
+        evidenceRegistry.recordEvidenceLifecycle(
+            state.evidenceReceiptId,
+            ROLE_VERIFIER,
+            _authority(ROLE_VERIFIER),
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("downstream.revoke.orig"),
+            "test:revoke-orig"
+        );
+
+        // Reusing the revoked evidence itself must still revert.
+        requestVm.prank(ALLOCATOR_ACTOR);
+        requestVm.expectRevert();
+        consequences.recordConsequence(_consequenceInput(vestedStateId, state.evidenceReceiptId, "test:bad-conseq"));
+
+        requestVm.prank(ALLOCATOR_ACTOR);
+        requestVm.expectRevert();
+        standing.recordStandingUpdate(_standingInput(vestedStateId, state.evidenceReceiptId, -50, "test:bad-standing"));
+
+        // Allocations on Voided states remain disallowed even with fresh evidence.
+        requestVm.prank(ALLOCATOR_ACTOR);
+        DownstreamRevertVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(AVACoreTypes.RecognisedStateStatus.Voided))
+        );
+        allocations.recordAllocation(_allocationInput(vestedStateId, freshEv, 10, "test:bad-alloc"));
+
+        // Consequence and negative standing succeed on the evidence-voided state with fresh usable evidence.
+        requestVm.startPrank(ALLOCATOR_ACTOR);
+        uint256 conseqId = consequences.recordConsequence(_consequenceInput(vestedStateId, freshEv, "test:ok-conseq"));
+        uint256 standId = standing.recordStandingUpdate(_standingInput(vestedStateId, freshEv, -50, "test:ok-standing"));
+        requestVm.stopPrank();
+        require(conseqSource.getDownstreamSource(conseqId).evidenceId == freshEv, "consequence source mismatch");
+        require(standing.getStandingUpdate(standId).delta == -50, "negative standing delta mismatch");
+
+        // Vested states with revoked original evidence remain strict even when fresh evidence is supplied.
+        uint256 strictVestedId = _createVestedState(AVACoreTypes.Stage.Verification, keccak256("downstream.strict.vested"));
+        uint256 strictOrigEv = kernel.getRecognisedStateReference(strictVestedId).evidenceReceiptId;
+        requestVm.prank(VERIFIER_ACTOR);
+        evidenceRegistry.recordEvidenceLifecycle(
+            strictOrigEv,
+            ROLE_VERIFIER,
+            _authority(ROLE_VERIFIER),
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("downstream.revoke.strict"),
+            "test:revoke-strict"
+        );
+        requestVm.prank(ALLOCATOR_ACTOR);
+        requestVm.expectRevert();
+        allocations.recordAllocation(_allocationInput(strictVestedId, freshEv, 10, "test:strict-alloc"));
+        requestVm.prank(ALLOCATOR_ACTOR);
+        requestVm.expectRevert();
+        consequences.recordConsequence(_consequenceInput(strictVestedId, freshEv, "test:strict-conseq"));
     }
 
     function _transitionState(uint256 stateId, AVACoreTypes.RecognisedStateStatus toStatus, bool restoration) private {

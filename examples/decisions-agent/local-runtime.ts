@@ -9,20 +9,78 @@ import { DEMO_APP_ID, DEMO_WORKFLOW_KEY } from './consumer/workflow.ts';
 export type LocalRuntimeContext = { readonly chain: LocalChain; readonly dir: string };
 export type LocalServiceHandle = { readonly service: Awaited<ReturnType<typeof buildAvaService>>; readonly httpClient: AvaServiceClient };
 
-/** Run a demo with a disposable Anvil chain and temporary directory, and clean up on completion or failure. */
+const activeServiceCleanups = new WeakMap<LocalRuntimeContext, Set<() => Promise<unknown>>>();
+
+/** Run a demo with a disposable Anvil chain and temporary directory, and clean up on completion, failure, or termination signal. */
 export async function withLocalAnvil<T>(tempPrefix: string, run: (ctx: LocalRuntimeContext) => Promise<T>): Promise<T> {
-  let chain: LocalChain | undefined;
+  let dirPromise: Promise<string> | undefined;
   let dir: string | undefined;
-  try {
-    dir = await mkdtemp(join(tmpdir(), tempPrefix));
-    chain = await localChain(6);
-    return await run({ chain, dir });
-  } finally {
-    try {
-      await chain?.close();
-    } finally {
-      if (dir) await rm(dir, { recursive: true, force: true });
+  let chainPromise: Promise<LocalChain> | undefined;
+  let chain: LocalChain | undefined;
+  const serviceCleanups = new Set<() => Promise<unknown>>();
+  let cleanupPromise: Promise<void> | undefined;
+  let hasPrimaryError = false;
+  let cleanupError: unknown;
+  let hasCleanupError = false;
+  const recordCleanupError = (error: unknown) => {
+    if (!hasCleanupError) {
+      cleanupError = error;
+      hasCleanupError = true;
     }
+  };
+  const cleanup = () => {
+    cleanupPromise ??= (async () => {
+      const active = [...serviceCleanups];
+      serviceCleanups.clear();
+      for (const result of await Promise.allSettled(active.map(close => close()))) {
+        if (result.status === 'rejected') recordCleanupError(result.reason);
+      }
+      const activeChain = chain ?? (chainPromise ? await chainPromise.catch(() => undefined) : undefined);
+      try {
+        await activeChain?.close();
+      } catch (error) {
+        recordCleanupError(error);
+      }
+      const activeDir = dir ?? (dirPromise ? await dirPromise.catch(() => undefined) : undefined);
+      if (activeDir) {
+        try {
+          await rm(activeDir, { recursive: true, force: true });
+        } catch (error) {
+          recordCleanupError(error);
+        }
+      }
+    })();
+    return cleanupPromise;
+  };
+  let exiting = false;
+  const onSignal = (exitCode: number) => {
+    if (exiting) return;
+    exiting = true;
+    cleanup().then(() => process.exit(exitCode), () => process.exit(exitCode));
+  };
+  const onSigint = () => onSignal(130);
+  const onSigterm = () => onSignal(143);
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
+  try {
+    if (exiting) return await new Promise<never>(() => {});
+    dirPromise = mkdtemp(join(tmpdir(), tempPrefix));
+    dir = await dirPromise;
+    if (exiting) return await new Promise<never>(() => {});
+    chainPromise = localChain(6);
+    chain = await chainPromise;
+    if (exiting) return await new Promise<never>(() => {});
+    const ctx: LocalRuntimeContext = { chain, dir };
+    activeServiceCleanups.set(ctx, serviceCleanups);
+    return await run(ctx);
+  } catch (error) {
+    hasPrimaryError = true;
+    throw error;
+  } finally {
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+    await cleanup();
+    if (!hasPrimaryError && hasCleanupError) throw cleanupError;
   }
 }
 
@@ -44,16 +102,29 @@ export async function withLocalService<T>(
   options: { readonly token: string; readonly confirmations?: number },
   run: (handle: LocalServiceHandle) => Promise<T>,
 ): Promise<T> {
-  const service = await buildAvaService({
+  const servicePromise = buildAvaService({
     client: ctx.chain.client, sdk: core.sdk, extensions: core.extensions,
     databasePath: join(ctx.dir, 'service.sqlite'), token: options.token,
     ...(options.confirmations !== undefined ? { confirmations: options.confirmations } : {}),
     enableOffchainReceipts: true,
   });
+  let closePromise: Promise<unknown> | undefined;
+  const closeService = () => (closePromise ??= servicePromise.then(
+    service => service.app.close(),
+    () => undefined,
+  ));
+  const cleanups = activeServiceCleanups.get(ctx);
+  cleanups?.add(closeService);
   try {
+    const service = await servicePromise;
+    if (closePromise) return await new Promise<never>(() => {});
     await service.app.listen({ host: '127.0.0.1', port: 0 });
     return await run({ service, httpClient: new AvaServiceClient(service.app.listeningOrigin, options.token) });
   } finally {
-    await service.app.close();
+    try {
+      await closeService();
+    } finally {
+      cleanups?.delete(closeService);
+    }
   }
 }

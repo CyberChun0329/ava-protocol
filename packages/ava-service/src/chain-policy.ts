@@ -4,7 +4,26 @@ export const LOCAL_CHAIN_ID = 31337;
 export const ADDRESS_HEX = /^0x[0-9a-fA-F]{40}$/;
 export const BYTES32_HEX = /^0x[0-9a-fA-F]{64}$/;
 export const HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})+$/;
-export const NON_NEGATIVE_DECIMAL_RE = /^(0|[1-9][0-9]*)$/;
+export const MAX_UINT256 = (1n << 256n) - 1n;
+export const UINT256_DECIMAL_RE = /^(0|[1-9][0-9]{0,77})$/;
+export const UINT256_HEX_RE = /^0x[0-9a-fA-F]{1,64}$/;
+
+/** Parse a canonical base-10 uint256 string (no leading zeros except "0", <= 2^256 - 1). */
+export function parseUint256Decimal(value: unknown): bigint | undefined {
+  if (typeof value !== 'string' || value.length > 78 || !UINT256_DECIMAL_RE.test(value)) {
+    return undefined;
+  }
+  const parsed = BigInt(value);
+  return parsed <= MAX_UINT256 ? parsed : undefined;
+}
+
+/** Parse a bounded hex uint256 string (0x followed by 1..64 hex digits, <= 2^256 - 1). */
+export function parseUint256Hex(value: unknown): bigint | undefined {
+  if (typeof value !== 'string' || value.length > 66 || !UINT256_HEX_RE.test(value)) {
+    return undefined;
+  }
+  return BigInt(value);
+}
 
 /** Compare block hash bytes while preserving the wire and stored representations. */
 export function sameBlockHash(left: unknown, right: string): boolean {

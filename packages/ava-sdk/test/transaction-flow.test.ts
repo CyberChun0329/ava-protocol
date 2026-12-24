@@ -876,3 +876,68 @@ test('AvaTransactionFlow distinguishes originalHash from settled replacement has
   assert.equal(recoveredUnreplaced.createdId?.id, 77n);
   assert.equal(recoveredUnreplaced.createdId?.transactionHash, unreplacedRes.originalHash);
 });
+
+test('execute rejects invalid timeoutMs and pollIntervalMs before signing, onSigned, or submitting', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const { client, wallet, signCount } = mockClient();
+  let onSignedCalls = 0;
+  let submitCalls = 0;
+  const service = {
+    submit: async () => { submitCalls++; throw new Error('must not submit'); },
+    recoverSubmit: async () => { submitCalls++; throw new Error('must not recover'); },
+    observeTransaction: async () => { throw new Error('must not observe'); },
+  };
+  const flow = new AvaTransactionFlow({ sdk, client, service });
+  const call = { to: addresses.evidence, data: '0x1234' as Hex };
+  for (const bad of [{ timeoutMs: -5 }, { timeoutMs: NaN }, { pollIntervalMs: 0 }, { pollIntervalMs: -1 }] as const) {
+    await assert.rejects(
+      flow.execute({
+        wallet, key: 'bad-timing', call, ...bad,
+        onSigned: () => { onSignedCalls++; },
+      }),
+      RangeError,
+    );
+  }
+  assert.equal(signCount(), 0);
+  assert.equal(onSignedCalls, 0);
+  assert.equal(submitCalls, 0);
+});
+
+test('AvaTransactionFlow.recover forwards acceptedHashes to service.recoverSubmit and survives fee replacement', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const { client, wallet } = mockClient();
+  const replacementHash = `0x${'cc'.repeat(32)}` as Hex;
+  let captured: { key: string; hash: Hex; serializedTransaction: Hex } | undefined;
+  let forwardedAcceptedHashes: readonly Hex[] | undefined;
+
+  const service = {
+    submit: async () => { throw new AvaServiceError('transport', 'transport_error'); },
+    recoverSubmit: async (key: string, _serialized: Hex, options?: { acceptedHashes?: readonly Hex[] }) => {
+      forwardedAcceptedHashes = options?.acceptedHashes;
+      return makeRecord(key, replacementHash, 'pending');
+    },
+    observeTransaction: async ({ key }: Pick<TransactionRecord, 'key' | 'hash'>) => makeRecord(key, replacementHash, 'confirmed'),
+  };
+
+  const flow = new AvaTransactionFlow({ sdk, client, service });
+  await assert.rejects(
+    flow.execute({
+      wallet,
+      key: 'flow:fee-replaced-recover',
+      call: sdk.allocate(1n, { roleKey: zeroHash, authorityId: zeroHash }),
+      onSigned: signed => { captured = signed; },
+    }),
+  );
+  assert.ok(captured);
+
+  const recovered = await flow.recover({
+    key: captured.key,
+    serializedTransaction: captured.serializedTransaction,
+    expectedHash: captured.hash,
+    acceptedHashes: [replacementHash],
+  });
+  assert.deepEqual(forwardedAcceptedHashes, [replacementHash]);
+  assert.equal(recovered.outcome, 'confirmed');
+  assert.equal(recovered.originalHash, captured.hash);
+  assert.equal(recovered.hash, replacementHash);
+});

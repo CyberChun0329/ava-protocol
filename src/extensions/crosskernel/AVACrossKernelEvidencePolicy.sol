@@ -12,7 +12,7 @@ import {
 import {IAVARequestPolicy} from "../../core/interfaces/IAVARequestPolicy.sol";
 import {IAVATransitionGuard} from "../../core/interfaces/IAVATransitionGuard.sol";
 import {IAVAApplicationModule} from "../../interfaces/IAVAApplicationModule.sol";
-import {IRuleModuleIdentity, RuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
+import {RuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
 import {AVACrossKernelAnchor} from "./AVACrossKernelAnchor.sol";
 
 interface IAVACrossKernelRequestSupportOwner {
@@ -60,26 +60,24 @@ contract AVACrossKernelEvidencePolicy is
     }
 
     struct StoredForeignEvidenceProof {
-        // Slot 0 (32B)
-        bytes32 sourceStateCommitment;
-        // Slot 1 (28B): 8 + 8 + 8 + 4
+        // Slot 0 (32B): 8 + 8 + 8 + 8 (hot live-check path; sourceRecognisedStateId == 0 selects largeForeignIds)
+        uint64 anchorId;
+        uint64 expiresAt;
         uint64 sourceRecognisedStateId;
         uint64 sourceTransitionId;
-        uint64 sourceObjectId;
-        uint32 foreignScopeId;
-        // Slot 2 (26B): 8 + 8 + 8 + 1 + 1
-        uint64 attestedAt;
-        uint64 expiresAt;
-        uint64 anchorId;
-        AVACoreTypes.RecognisedStateStatus sourceStatus;
-        bool hasLargeIds;
-        // Slot 3 (20B)
+        // Slot 1 (32B)
+        bytes32 sourceStateCommitment;
+        // Slot 2 (32B): 20 + 8 + 4
         address attestedBy;
+        uint64 attestedAt;
+        uint32 foreignScopeId;
+        // Slot 3 (9B): 8 + 1
+        uint64 sourceObjectId;
+        AVACoreTypes.RecognisedStateStatus sourceStatus;
     }
 
     bytes32 public constant FOREIGN_EVIDENCE_DOMAIN = keccak256("ava.extension.crosskernel.evidence-commitment.v1");
     bytes32 public constant DEFAULT_FOREIGN_EVIDENCE_TYPE = keccak256("ava.evidence.crosskernel.recognition.v1");
-    bytes32 private constant LEAF_DOMAIN = keccak256("ava.extension.crosskernel.recognition-leaf.v1");
     bytes32 private constant ACTION_REQUIRE_USABLE_EVIDENCE = keccak256("ava.core.require-usable-evidence.v1");
     bytes32 private constant REQUEST_COMMITMENT_DOMAIN = keccak256("ava.request-allocation.commitment.v1");
 
@@ -134,6 +132,10 @@ contract AVACrossKernelEvidencePolicy is
         address refreshedBy
     );
 
+    /// @dev Decision-backed workflows (`AVARecognisedDecisionPolicy` / `AVAResolvedDecisionPolicy`) require direct
+    ///      `ALLOCATION` binding for `DECISION_REGISTRY()` bridge verification and resolved callbacks, so they cannot
+    ///      be wrapped as `innerRequestPolicy_`; bind this contract as `EVIDENCE_POLICY` instead, which enforces live
+    ///      foreign proofs on all request witnesses.
     constructor(
         AVACrossKernelAnchor crossKernelAnchor_,
         bytes32 foreignEvidenceTypeHash_,
@@ -147,6 +149,16 @@ contract AVACrossKernelEvidencePolicy is
         bytes32 innerEvIdentity = _pinOptionalIdentity(innerEvidencePolicy_);
         bytes32 innerVerIdentity = _pinOptionalIdentity(innerVerificationModule_);
         bytes32 innerReqIdentity = _pinOptionalIdentity(innerRequestPolicy_);
+        if (innerRequestPolicy_ != address(0)) {
+            bytes4 decisionRegSel = bytes4(keccak256("DECISION_REGISTRY()"));
+            bool isDecisionPolicy;
+            assembly ("memory-safe") {
+                mstore(0x00, decisionRegSel)
+                let ok := staticcall(50000, innerRequestPolicy_, 0x00, 0x04, 0x00, 0x20)
+                isDecisionPolicy := and(and(ok, eq(returndatasize(), 0x20)), iszero(iszero(mload(0x00))))
+            }
+            if (isDecisionPolicy) revert InvalidRequestPolicyContext(0);
+        }
 
         AVAGovernanceKernel kernel = crossKernelAnchor_.GOVERNANCE_KERNEL();
         AVAEvidenceRegistry evidenceRegistry = kernel.EVIDENCE_REGISTRY();
@@ -193,22 +205,34 @@ contract AVACrossKernelEvidencePolicy is
         AVACrossKernelAnchor.ForeignRecognitionLeaf calldata leaf,
         bytes32 finalityRuleHash
     ) public pure returns (bytes32) {
-        return keccak256(
-            abi.encode(
-                FOREIGN_EVIDENCE_DOMAIN,
-                localAppId,
-                leaf.sourceChainId,
-                leaf.sourceKernel,
-                leaf.sourceAppId,
-                leaf.sourceRecognisedStateId,
-                leaf.sourceTransitionId,
-                leaf.sourceObjectId,
-                leaf.sourceStatus,
-                leaf.sourceStateCommitment,
-                leaf.sourceRulePackageHash,
-                finalityRuleHash
-            )
-        );
+        bytes32 domain = FOREIGN_EVIDENCE_DOMAIN;
+        uint256 sourceChainId = leaf.sourceChainId;
+        address sourceKernel = leaf.sourceKernel;
+        bytes32 sourceAppId = leaf.sourceAppId;
+        uint256 sourceRecognisedStateId = leaf.sourceRecognisedStateId;
+        uint256 sourceTransitionId = leaf.sourceTransitionId;
+        uint256 sourceObjectId = leaf.sourceObjectId;
+        uint8 sourceStatus = uint8(leaf.sourceStatus);
+        bytes32 sourceStateCommitment = leaf.sourceStateCommitment;
+        bytes32 sourceRulePackageHash = leaf.sourceRulePackageHash;
+        bytes32 h;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, domain)
+            mstore(add(ptr, 0x20), localAppId)
+            mstore(add(ptr, 0x40), sourceChainId)
+            mstore(add(ptr, 0x60), and(sourceKernel, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(ptr, 0x80), sourceAppId)
+            mstore(add(ptr, 0xa0), sourceRecognisedStateId)
+            mstore(add(ptr, 0xc0), sourceTransitionId)
+            mstore(add(ptr, 0xe0), sourceObjectId)
+            mstore(add(ptr, 0x100), and(sourceStatus, 0xff))
+            mstore(add(ptr, 0x120), sourceStateCommitment)
+            mstore(add(ptr, 0x140), sourceRulePackageHash)
+            mstore(add(ptr, 0x160), finalityRuleHash)
+            h := keccak256(ptr, 0x180)
+        }
+        return h;
     }
 
     /// @notice Verifies a foreign leaf through the anchor and stores its proof under the local application and evidence commitment.
@@ -223,7 +247,7 @@ contract AVACrossKernelEvidencePolicy is
         (evidenceCommitment, expiresAt) =
             _verifyAndComputeCommitment(localAppId, anchorId, leaf, proof, freshnessWindowSeconds);
         StoredForeignEvidenceProof storage p = proofs[localAppId][evidenceCommitment];
-        if (p.attestedAt != 0) {
+        if (p.anchorId != 0) {
             revert ForeignProofAlreadyRegistered(localAppId, evidenceCommitment);
         }
         _storeProof(p, localAppId, evidenceCommitment, anchorId, leaf, expiresAt);
@@ -242,7 +266,7 @@ contract AVACrossKernelEvidencePolicy is
         (evidenceCommitment, expiresAt) =
             _verifyAndComputeCommitment(localAppId, newAnchorId, leaf, proof, freshnessWindowSeconds);
         StoredForeignEvidenceProof storage p = proofs[localAppId][evidenceCommitment];
-        if (p.attestedAt == 0) {
+        if (p.anchorId == 0) {
             revert ForeignProofNotRegistered(localAppId, evidenceCommitment);
         }
         _tryRefreshProof(p, localAppId, evidenceCommitment, newAnchorId, expiresAt, true);
@@ -273,7 +297,7 @@ contract AVACrossKernelEvidencePolicy is
             revert ForeignEvidenceCommitmentMismatch(evidenceCommitment, input.commitment);
         }
         StoredForeignEvidenceProof storage p = proofs[localAppId][evidenceCommitment];
-        if (p.attestedAt == 0) {
+        if (p.anchorId == 0) {
             _storeProof(p, localAppId, evidenceCommitment, anchorId, leaf, expiresAt);
         } else {
             _tryRefreshProof(p, localAppId, evidenceCommitment, anchorId, expiresAt, false);
@@ -287,43 +311,43 @@ contract AVACrossKernelEvidencePolicy is
         returns (ForeignEvidenceProof memory)
     {
         StoredForeignEvidenceProof storage p = proofs[localAppId][evidenceCommitment];
-        uint64 attestedAt = p.attestedAt;
-        if (attestedAt == 0) {
+        uint256 anchorId = p.anchorId;
+        if (anchorId == 0) {
             ForeignEvidenceProof memory empty;
             return empty;
         }
-        uint256 anchorId = p.anchorId;
         AVACrossKernelAnchor.AnchorRecord memory anchor = CROSS_KERNEL_ANCHOR.getAnchor(anchorId);
         uint256 sourceChainId = anchor.sourceChainId;
         address sourceKernel = anchor.sourceKernel;
         ForeignScope storage scope = foreignScopeById[p.foreignScopeId];
         bytes32 sourceAppId = scope.sourceAppId;
         bytes32 sourceRulePackageHash = scope.sourceRulePackageHash;
-        uint256 sourceRecognisedStateId;
+        uint256 sourceRecognisedStateId = p.sourceRecognisedStateId;
         uint256 sourceTransitionId;
         uint256 sourceObjectId;
-        if (p.hasLargeIds) {
+        if (sourceRecognisedStateId == 0) {
             LargeForeignIds storage large = largeForeignIds[localAppId][evidenceCommitment];
             sourceRecognisedStateId = large.sourceRecognisedStateId;
             sourceTransitionId = large.sourceTransitionId;
             sourceObjectId = large.sourceObjectId;
         } else {
-            sourceRecognisedStateId = p.sourceRecognisedStateId;
             sourceTransitionId = p.sourceTransitionId;
             sourceObjectId = p.sourceObjectId;
         }
         AVACoreTypes.RecognisedStateStatus sourceStatus = p.sourceStatus;
         bytes32 sourceStateCommitment = p.sourceStateCommitment;
-        bytes32 leafHash = _computeLeafHash(
-            sourceChainId,
-            sourceKernel,
-            sourceAppId,
-            sourceRecognisedStateId,
-            sourceTransitionId,
-            sourceObjectId,
-            sourceStatus,
-            sourceStateCommitment,
-            sourceRulePackageHash
+        bytes32 leafHash = CROSS_KERNEL_ANCHOR.computeLeafHash(
+            AVACrossKernelAnchor.ForeignRecognitionLeaf({
+                sourceChainId: sourceChainId,
+                sourceKernel: sourceKernel,
+                sourceAppId: sourceAppId,
+                sourceRecognisedStateId: sourceRecognisedStateId,
+                sourceTransitionId: sourceTransitionId,
+                sourceObjectId: sourceObjectId,
+                sourceStatus: sourceStatus,
+                sourceStateCommitment: sourceStateCommitment,
+                sourceRulePackageHash: sourceRulePackageHash
+            })
         );
         return ForeignEvidenceProof({
             localAppId: localAppId,
@@ -340,7 +364,7 @@ contract AVACrossKernelEvidencePolicy is
             leafHash: leafHash,
             anchorId: anchorId,
             expiresAt: p.expiresAt,
-            attestedAt: attestedAt,
+            attestedAt: p.attestedAt,
             attestedBy: p.attestedBy
         });
     }
@@ -359,12 +383,13 @@ contract AVACrossKernelEvidencePolicy is
             return (false, AVACrossKernelAnchor.ProofFailureReason.AnchorInactive);
         }
         StoredForeignEvidenceProof storage p = proofs[ev.appId][ev.commitment];
-        if (p.attestedAt == 0) {
+        uint256 anchorId = p.anchorId;
+        if (anchorId == 0) {
             return (false, AVACrossKernelAnchor.ProofFailureReason.AnchorNotFound);
         }
         (uint256 srcStateId, uint256 srcTransitionId) = _loadSourceStateAndTransition(p, ev.appId, ev.commitment);
         (live, reason,,) = CROSS_KERNEL_ANCHOR.evaluateForeignProof(
-            ev.appId, p.anchorId, srcStateId, srcTransitionId, p.expiresAt
+            ev.appId, anchorId, srcStateId, srcTransitionId, p.expiresAt
         );
     }
 
@@ -417,7 +442,7 @@ contract AVACrossKernelEvidencePolicy is
         bool isCorrectionPath = context.actionKey == AVACoreTypes.ACTION_RESOLVE_CHALLENGE;
         if (isCorrectionPath) {
             // Challenge resolution needs a registered proof for this commitment. Live reliance also checks its current validity.
-            if (proofs[context.appId][ev.commitment].attestedAt == 0) {
+            if (proofs[context.appId][ev.commitment].anchorId == 0) {
                 revert ForeignProofNotRegistered(context.appId, ev.commitment);
             }
             return;
@@ -448,12 +473,10 @@ contract AVACrossKernelEvidencePolicy is
         uint256 recognisedStateId,
         AVACoreTypes.RecognisedStateStatus,
         AVACoreTypes.RecognisedStateStatus toStatus,
-        AVACoreTypes.TransitionKind kind
+        AVACoreTypes.TransitionKind
     ) external view override {
         if (
-            kind == AVACoreTypes.TransitionKind.ChallengeCorrection
-                || kind == AVACoreTypes.TransitionKind.AuthorisedRepair
-                || toStatus == AVACoreTypes.RecognisedStateStatus.Frozen
+            toStatus == AVACoreTypes.RecognisedStateStatus.Frozen
                 || toStatus == AVACoreTypes.RecognisedStateStatus.Downgraded
                 || toStatus == AVACoreTypes.RecognisedStateStatus.Voided
         ) {
@@ -470,6 +493,9 @@ contract AVACrossKernelEvidencePolicy is
         view
         override
     {
+        if (request.requestAllocation == address(0) || !_isRequestCaller(request.requestAllocation)) {
+            revert InvalidRequestPolicyContext(request.requestId);
+        }
         _validateForeignWitnesses(request, witness);
         if (INNER_REQUEST_POLICY != address(0)) {
             _requirePinnedIdentity(INNER_REQUEST_POLICY, INNER_REQUEST_POLICY_IDENTITY);
@@ -485,6 +511,9 @@ contract AVACrossKernelEvidencePolicy is
         Witness[] calldata witness,
         DecisionContext calldata decision
     ) external view override {
+        if (request.requestAllocation == address(0) || !_isRequestCaller(request.requestAllocation)) {
+            revert InvalidRequestPolicyContext(request.requestId);
+        }
         _validateForeignWitnesses(request, witness);
         if (INNER_REQUEST_POLICY != address(0)) {
             _requirePinnedIdentity(INNER_REQUEST_POLICY, INNER_REQUEST_POLICY_IDENTITY);
@@ -502,7 +531,15 @@ contract AVACrossKernelEvidencePolicy is
 
     /// @inheritdoc IAVAAllocationPolicyModule
     function validateAllocation(AllocationPolicyContext calldata context) external view override {
-        _enforceForeignEvidenceIfApplicable(context.record.appId, context.record.evidenceReceiptId);
+        AVAGovernanceKernel.RecognisedStateReference memory state =
+            GOVERNANCE_KERNEL.getRecognisedStateReference(context.record.recognisedStateId);
+        if (state.appId != context.record.appId) {
+            revert AVACoreTypes.CrossApplicationReference(context.record.appId, state.appId);
+        }
+        _enforceForeignEvidenceIfApplicable(state.appId, state.evidenceReceiptId);
+        if (context.record.evidenceReceiptId != state.evidenceReceiptId) {
+            _enforceForeignEvidenceIfApplicable(context.record.appId, context.record.evidenceReceiptId);
+        }
         if (INNER_REQUEST_POLICY != address(0)) {
             _requirePinnedIdentity(INNER_REQUEST_POLICY, INNER_REQUEST_POLICY_IDENTITY);
             IAVAAllocationPolicyModule(INNER_REQUEST_POLICY).validateAllocation(context);
@@ -576,9 +613,9 @@ contract AVACrossKernelEvidencePolicy is
         uint256 transitionId = leaf.sourceTransitionId;
         uint256 objectId = leaf.sourceObjectId;
         bool isLarge = (stateId | transitionId | objectId) > type(uint64).max;
-        p.sourceStateCommitment = leaf.sourceStateCommitment;
+        p.anchorId = uint64(anchorId);
+        p.expiresAt = expiresAt;
         if (isLarge) {
-            p.foreignScopeId = scopeId;
             largeForeignIds[localAppId][evidenceCommitment] = LargeForeignIds({
                 sourceRecognisedStateId: stateId,
                 sourceTransitionId: transitionId,
@@ -588,14 +625,12 @@ contract AVACrossKernelEvidencePolicy is
             p.sourceRecognisedStateId = uint64(stateId);
             p.sourceTransitionId = uint64(transitionId);
             p.sourceObjectId = uint64(objectId);
-            p.foreignScopeId = scopeId;
         }
-        p.attestedAt = uint64(block.timestamp);
-        p.expiresAt = expiresAt;
-        p.anchorId = uint64(anchorId);
-        p.sourceStatus = leaf.sourceStatus;
-        if (isLarge) p.hasLargeIds = true;
+        p.sourceStateCommitment = leaf.sourceStateCommitment;
         p.attestedBy = msg.sender;
+        p.attestedAt = uint64(block.timestamp);
+        p.foreignScopeId = scopeId;
+        p.sourceStatus = leaf.sourceStatus;
         emit ForeignEvidenceProofRegistered(
             localAppId,
             evidenceCommitment,
@@ -637,40 +672,12 @@ contract AVACrossKernelEvidencePolicy is
         bytes32 localAppId,
         bytes32 evidenceCommitment
     ) private view returns (uint256 sourceRecognisedStateId, uint256 sourceTransitionId) {
-        if (p.hasLargeIds) {
+        sourceRecognisedStateId = p.sourceRecognisedStateId;
+        if (sourceRecognisedStateId == 0) {
             LargeForeignIds storage large = largeForeignIds[localAppId][evidenceCommitment];
             return (large.sourceRecognisedStateId, large.sourceTransitionId);
         }
-        return (p.sourceRecognisedStateId, p.sourceTransitionId);
-    }
-
-    function _computeLeafHash(
-        uint256 sourceChainId,
-        address sourceKernel,
-        bytes32 sourceAppId,
-        uint256 sourceRecognisedStateId,
-        uint256 sourceTransitionId,
-        uint256 sourceObjectId,
-        AVACoreTypes.RecognisedStateStatus sourceStatus,
-        bytes32 sourceStateCommitment,
-        bytes32 sourceRulePackageHash
-    ) private pure returns (bytes32 h) {
-        bytes32 domain = LEAF_DOMAIN;
-        uint8 statusVal = uint8(sourceStatus);
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, domain)
-            mstore(add(ptr, 0x20), sourceChainId)
-            mstore(add(ptr, 0x40), and(sourceKernel, 0xffffffffffffffffffffffffffffffffffffffff))
-            mstore(add(ptr, 0x60), sourceAppId)
-            mstore(add(ptr, 0x80), sourceRecognisedStateId)
-            mstore(add(ptr, 0xa0), sourceTransitionId)
-            mstore(add(ptr, 0xc0), sourceObjectId)
-            mstore(add(ptr, 0xe0), and(statusVal, 0xff))
-            mstore(add(ptr, 0x100), sourceStateCommitment)
-            mstore(add(ptr, 0x120), sourceRulePackageHash)
-            h := keccak256(ptr, 0x140)
-        }
+        return (sourceRecognisedStateId, p.sourceTransitionId);
     }
 
     function _tryRefreshProof(
@@ -685,6 +692,12 @@ contract AVACrossKernelEvidencePolicy is
         uint64 currentExpiresAt = p.expiresAt;
         if (newAnchorId < currentAnchorId) {
             if (revertOnIneligible) revert RefreshAnchorNotNewer(currentAnchorId, newAnchorId);
+            (uint256 srcStateId, uint256 srcTransitionId) =
+                _loadSourceStateAndTransition(p, localAppId, evidenceCommitment);
+            (bool currentlyLive,,,) = CROSS_KERNEL_ANCHOR.evaluateForeignProof(
+                localAppId, currentAnchorId, srcStateId, srcTransitionId, currentExpiresAt
+            );
+            if (!currentlyLive) revert RefreshAnchorNotNewer(currentAnchorId, newAnchorId);
             return;
         }
         if (expiresAt <= currentExpiresAt) {
@@ -715,12 +728,16 @@ contract AVACrossKernelEvidencePolicy is
         view
     {
         StoredForeignEvidenceProof storage p = proofs[appId][commitment];
-        if (p.attestedAt == 0) {
+        uint256 anchorId = p.anchorId;
+        if (anchorId == 0) {
+            if (signalUnavailable && msg.sender != address(GOVERNANCE_KERNEL)) {
+                revert AVACoreTypes.EvidenceUnavailable(evidenceId);
+            }
             revert ForeignProofNotRegistered(appId, commitment);
         }
         (uint256 srcStateId, uint256 srcTransitionId) = _loadSourceStateAndTransition(p, appId, commitment);
         (bool live, AVACrossKernelAnchor.ProofFailureReason reason,,) = CROSS_KERNEL_ANCHOR.evaluateForeignProof(
-            appId, p.anchorId, srcStateId, srcTransitionId, p.expiresAt
+            appId, anchorId, srcStateId, srcTransitionId, p.expiresAt
         );
         if (!live) {
             if (signalUnavailable) {
@@ -732,8 +749,7 @@ contract AVACrossKernelEvidencePolicy is
 
     function _validateDefaultExactSupport(RequestContext calldata request, Witness[] calldata witness) private view {
         if (
-            request.requestAllocation == address(0) || !_isRequestCaller(request.requestAllocation)
-                || request.requestId == 0 || request.appId == bytes32(0) || request.workflowKey == bytes32(0)
+            request.requestId == 0 || request.appId == bytes32(0) || request.workflowKey == bytes32(0)
                 || request.packageId == 0 || request.primaryRecognisedStateId == 0 || request.executor == address(0)
                 || request.responseClass == bytes32(0) || request.parametersHash == bytes32(0)
                 || request.burdenHash == bytes32(0) || request.validUntil <= block.timestamp || !request.exactCommitment
@@ -742,26 +758,36 @@ contract AVACrossKernelEvidencePolicy is
             revert InvalidRequestPolicyContext(request.requestId);
         }
         Witness calldata source = witness[0];
+        bytes32 expectedCommitment;
+        {
+            bytes32 domain = REQUEST_COMMITMENT_DOMAIN;
+            address reqAlloc = request.requestAllocation;
+            bytes32 appId = request.appId;
+            address executor = request.executor;
+            bytes32 responseClass = request.responseClass;
+            bytes32 parametersHash = request.parametersHash;
+            bytes32 burdenHash = request.burdenHash;
+            uint64 validUntil = request.validUntil;
+            assembly ("memory-safe") {
+                let ptr := mload(0x40)
+                mstore(ptr, domain)
+                mstore(add(ptr, 0x20), chainid())
+                mstore(add(ptr, 0x40), and(reqAlloc, 0xffffffffffffffffffffffffffffffffffffffff))
+                mstore(add(ptr, 0x60), appId)
+                mstore(add(ptr, 0x80), and(executor, 0xffffffffffffffffffffffffffffffffffffffff))
+                mstore(add(ptr, 0xa0), responseClass)
+                mstore(add(ptr, 0xc0), parametersHash)
+                mstore(add(ptr, 0xe0), burdenHash)
+                mstore(add(ptr, 0x100), and(validUntil, 0xffffffffffffffff))
+                expectedCommitment := keccak256(ptr, 0x120)
+            }
+        }
         if (
             source.recognisedStateId != request.primaryRecognisedStateId || source.transitionId == 0
                 || source.governedObjectId == 0 || source.packageId != request.packageId
                 || source.objectTypeKey == bytes32(0) || source.subjectId == bytes32(0) || source.evidenceReceiptId == 0
                 || source.scope.claimHash != request.commitment || source.scope.useHash != request.responseClass
-                || source.scope.burdenHash != request.burdenHash
-                || request.commitment
-                    != keccak256(
-                        abi.encode(
-                            REQUEST_COMMITMENT_DOMAIN,
-                            block.chainid,
-                            request.requestAllocation,
-                            request.appId,
-                            request.executor,
-                            request.responseClass,
-                            request.parametersHash,
-                            request.burdenHash,
-                            request.validUntil
-                        )
-                    )
+                || source.scope.burdenHash != request.burdenHash || request.commitment != expectedCommitment
         ) {
             revert InvalidRequestPolicyContext(request.requestId);
         }
@@ -776,15 +802,8 @@ contract AVACrossKernelEvidencePolicy is
         }
     }
 
-    function _pinOptionalIdentity(address module) private view returns (bytes32 identity) {
-        if (module == address(0)) return bytes32(0);
-        if (!AVACoreTypes.hasContractCode(module)) revert AVACoreTypes.EmptyValue();
-        identity = IRuleModuleIdentity(module).moduleIdentityHash();
-        if (identity == bytes32(0)) revert AVACoreTypes.InvalidState(0);
-    }
-
     function _requirePinnedIdentity(address module, bytes32 expectedIdentity) private view {
-        if (IRuleModuleIdentity(module).moduleIdentityHash() != expectedIdentity) {
+        if (!_hasPinnedIdentity(module, expectedIdentity)) {
             revert InnerModuleIdentityMismatch(module);
         }
     }

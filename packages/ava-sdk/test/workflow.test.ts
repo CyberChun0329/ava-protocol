@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { encodeAbiParameters, keccak256, toHex, zeroHash, type Address, type Hex, type PublicClient } from 'viem';
+import { CanonicalSnapshotChanged } from '../src/read-point.ts';
 import {
   AvaExtensions,
   AvaReadError,
@@ -148,6 +149,23 @@ test('validateWorkflowGraph computes deterministic graphHash, topological order,
       { id: 'b', stage: 'handoff', actionKey: ACTION_ESCALATE, when: { fromNodeId: 'a', equalsOutcome: 'ok' } },
     ],
   }), /dependsOn/i);
+
+  // Malformed node.substrate objects and non-boolean flags are rejected.
+  for (const badSubstrate of [
+    null,
+    'onchain',
+    [],
+    { multiPartyRecognisedStateChange: 'yes' },
+    { triggersAllocationGate: 1 },
+    { entersDisputeOrCorrection: null },
+  ]) {
+    assert.throws(() => validateWorkflowGraph({
+      version: 'ava.workflow-graph.v1',
+      appId: APP_ID,
+      workflowKey: WORKFLOW_KEY,
+      nodes: [{ id: 'a', stage: 'attribution', actionKey: ACTION_SCREEN, substrate: badSubstrate as never }],
+    }), /substrate/i);
+  }
 });
 
 test('evaluateWorkflowSpace enforces mandate requirements, conditional branching, quorum resilience, and L0/L1/L2 routing', () => {
@@ -510,4 +528,553 @@ test('the runtime checks restored states and abstentions and rejects malformed d
     ...graph,
     nodes: [{ id: 'bad', stage: 'attribution', actionKey: ACTION_SCREEN, delegation: { allowed: 'yes' as unknown as boolean } }],
   }), /Invalid delegation configuration/);
+});
+
+test('workflow regressions: signer-scoped L1 revocation, chunked dependency reads with kernel verification, and picked spaceStateHash', async () => {
+  const ALICE = '0x000000000000000000000000000000000000a11c' as Address;
+  const BOB = '0x000000000000000000000000000000000000b0b0' as Address;
+  const SHARED_DIGEST = keccak256(toHex('shared.l1.digest'));
+  const coreAddresses = Object.fromEntries(
+    Object.keys(avaAbis).map((k, i) => [k, `0x${(i + 1).toString(16).padStart(40, '0')}`]),
+  ) as CoreAddresses;
+  const sdk = new AvaSdk({ chainId: 31337, addresses: coreAddresses });
+  const offchainAnchor = '0x00000000000000000000000000000000000000f1' as Address;
+  const extensions = new AvaExtensions(sdk, { offchainAnchor });
+  const blockHash = keccak256(toHex('block.regression'));
+
+  // 1. Bob revoking digest D must NOT invalidate Alice's node with the same digest D.
+  const dualSignerGraph: WorkflowGraph = {
+    version: 'ava.workflow-graph.v1',
+    appId: APP_ID,
+    workflowKey: WORKFLOW_KEY,
+    nodes: [
+      { id: 'alice_node', stage: 'attribution', actionKey: ACTION_REVIEW },
+      { id: 'bob_node', stage: 'attribution', actionKey: ACTION_REVIEW },
+    ],
+  };
+  let dualSpace = createWorkflowSpace(dualSignerGraph, 'space:dual-signer');
+  dualSpace = recordWorkflowNodeCompletion(dualSignerGraph, dualSpace, 'alice_node', {
+    outcome: 'ok', l1ReceiptDigest: SHARED_DIGEST, l1Signer: ALICE,
+  });
+  dualSpace = recordWorkflowNodeCompletion(dualSignerGraph, dualSpace, 'bob_node', {
+    outcome: 'ok', l1ReceiptDigest: SHARED_DIGEST, l1Signer: BOB,
+  });
+  const dualClient = {
+    getChainId: async () => 31337,
+    getBlock: async () => ({ number: 20n, hash: blockHash, timestamp: 1_700_000_000n }),
+    request: async ({ method, params }: { method: string; params?: unknown[] }) => {
+      assert.equal(method, 'eth_call');
+      const call = (params as [{ data: Hex }])[0];
+      const isBob = call.data.toLowerCase().includes(BOB.slice(2).toLowerCase());
+      return encodeAbiParameters([{ type: 'bool' }], [isBob]);
+    },
+  } as unknown as PublicClient;
+
+  const syncedDual = await syncWorkflowSpace(dualClient, sdk, dualSignerGraph, dualSpace, POLICY, { extensions });
+  assert.deepEqual(syncedDual.evaluation.invalidatedReliances.map(i => i.nodeId), ['bob_node']);
+
+  // 2. dependenciesCurrentBatch is chunked into <=128-ID calls and verifies GOVERNANCE_KERNEL().
+  const manyNodes = Array.from({ length: 130 }, (_, idx) => ({
+    id: `n_${idx}`,
+    stage: 'verification' as const,
+    actionKey: ACTION_VERIFY,
+  }));
+  const manyGraph: WorkflowGraph = {
+    version: 'ava.workflow-graph.v1',
+    appId: APP_ID,
+    workflowKey: WORKFLOW_KEY,
+    nodes: manyNodes,
+  };
+  let manySpace = createWorkflowSpace(manyGraph, 'space:many-deps');
+  for (let i = 0; i < 130; i++) {
+    manySpace = recordWorkflowNodeCompletion(manyGraph, manySpace, `n_${i}`, {
+      outcome: 'vested',
+      governedObjectId: BigInt(i + 1),
+    });
+  }
+  const depsAddr = '0x00000000000000000000000000000000000000d1' as Address;
+  const { decodeFunctionData, encodeFunctionResult, parseAbi } = await import('viem');
+  const syncTestAbi = parseAbi([
+    'function DEPENDENCIES() view returns (address)',
+    'function GOVERNANCE_KERNEL() view returns (address)',
+    'function dependenciesCurrentBatch(uint256[] objectIds) view returns (bool[])',
+  ]);
+  const chunkSizes: number[] = [];
+  let kernelChecked = false;
+  let badKernelHost = false;
+  const chunkClient = {
+    getChainId: async () => 31337,
+    getBlock: async () => ({ number: 21n, hash: blockHash, timestamp: 1_700_000_000n }),
+    request: async ({ method, params }: { method: string; params?: unknown[] }) => {
+      assert.equal(method, 'eth_call');
+      const call = (params as [{ to: Address; data: Hex }])[0];
+      const decoded = decodeFunctionData({ abi: syncTestAbi, data: call.data });
+      if (decoded.functionName === 'DEPENDENCIES') {
+        return encodeFunctionResult({ abi: syncTestAbi, functionName: 'DEPENDENCIES', result: depsAddr });
+      }
+      if (decoded.functionName === 'GOVERNANCE_KERNEL') {
+        kernelChecked = true;
+        return encodeFunctionResult({
+          abi: syncTestAbi,
+          functionName: 'GOVERNANCE_KERNEL',
+          result: badKernelHost ? ALICE : coreAddresses.kernel,
+        });
+      }
+      if (decoded.functionName === 'dependenciesCurrentBatch') {
+        const ids = decoded.args[0] as readonly bigint[];
+        chunkSizes.push(ids.length);
+        return encodeFunctionResult({
+          abi: syncTestAbi,
+          functionName: 'dependenciesCurrentBatch',
+          result: ids.map(() => true),
+        });
+      }
+      throw new Error('Unexpected call');
+    },
+  } as unknown as PublicClient;
+
+  const syncedMany = await syncWorkflowSpace(chunkClient, sdk, manyGraph, manySpace, POLICY);
+  assert.equal(kernelChecked, true, 'GOVERNANCE_KERNEL() must be verified on discovered DEPENDENCIES host');
+  assert.deepEqual(chunkSizes, [128, 2]);
+  assert.equal(Object.keys(syncedMany.liveChecks.dependencyCurrentByObjectId ?? {}).length, 130);
+
+  badKernelHost = true;
+  await assert.rejects(() => syncWorkflowSpace(chunkClient, sdk, manyGraph, manySpace, POLICY), AvaReadError);
+
+  // 2b. A mid-read reorg during syncWorkflowSpace classifies as CanonicalSnapshotChanged instead of generic AvaReadError.
+  const reorgedBlockHash = keccak256(toHex('block.regression.reorged'));
+  const reorgClient = {
+    getChainId: async () => 31337,
+    getBlock: async (params: { blockTag?: string; blockNumber?: bigint }) => ({
+      number: 21n,
+      hash: params.blockTag === 'latest' ? blockHash : reorgedBlockHash,
+      timestamp: 1_700_000_000n,
+    }),
+    request: async () => {
+      throw Object.assign(new Error('header not found'), { code: -32603 });
+    },
+  } as unknown as PublicClient;
+  await assert.rejects(
+    () => syncWorkflowSpace(reorgClient, sdk, dualSignerGraph, dualSpace, POLICY, { extensions }),
+    (err: unknown) => err instanceof CanonicalSnapshotChanged,
+  );
+
+  // 3. spaceStateHash matches pre- and post-serialization even if raw state.nodes has extra own properties.
+  const rawWithExtra = {
+    ...dualSpace,
+    nodes: {
+      ...dualSpace.nodes,
+      alice_node: { ...dualSpace.nodes.alice_node!, extraVolatileProp: 'ignored-on-serialize' },
+    },
+  };
+  const roundtripped = parseWorkflowSpace(dualSignerGraph, serializeWorkflowSpace(dualSignerGraph, rawWithExtra));
+  assert.equal(
+    evaluateWorkflowSpace(dualSignerGraph, rawWithExtra, POLICY).spaceStateHash,
+    evaluateWorkflowSpace(dualSignerGraph, roundtripped, POLICY).spaceStateHash,
+  );
+});
+
+test('syncWorkflowSpace shares the pinned dependencies helper cache with sdk.objectDependencies', async () => {
+  const { createPublicClient, custom, decodeFunctionData, encodeFunctionResult, parseAbi } = await import('viem');
+  const coreAddresses: CoreAddresses = {
+    applications: '0x0000000000000000000000000000000000000001',
+    identities: '0x0000000000000000000000000000000000000002',
+    authority: '0x0000000000000000000000000000000000000003',
+    packages: '0x0000000000000000000000000000000000000004',
+    disclosure: '0x0000000000000000000000000000000000000005',
+    evidence: '0x0000000000000000000000000000000000000006',
+    kernel: '0x0000000000000000000000000000000000000007',
+    requests: '0x0000000000000000000000000000000000000008',
+    challenges: '0x0000000000000000000000000000000000000009',
+  };
+  const depsAddr = '0x00000000000000000000000000000000000000d1' as Address;
+  const blockHash = keccak256(toHex('block.pinned.dependencies.share'));
+  const sdk = new AvaSdk({ chainId: 31337, addresses: coreAddresses });
+  const graph: WorkflowGraph = {
+    version: 'ava.workflow-graph.v1',
+    appId: APP_ID,
+    workflowKey: WORKFLOW_KEY,
+    nodes: [{ id: 'verify', stage: 'verification', actionKey: ACTION_VERIFY }],
+  };
+  const space = recordWorkflowNodeCompletion(graph, createWorkflowSpace(graph, 'space:pinned-deps'), 'verify', {
+    outcome: 'vested',
+    governedObjectId: 11n,
+  });
+
+  const helperAbi = parseAbi([
+    'function DEPENDENCIES() view returns (address)',
+    'function GOVERNANCE_KERNEL() view returns (address)',
+    'function dependenciesCurrentBatch(uint256[] objectIds) view returns (bool[])',
+    'function getDependencies(uint256 objectId) view returns ((uint256 recognisedStateId,uint256 transitionId)[])',
+  ]);
+  const calls: string[] = [];
+  const client = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      async request({ method, params }) {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getBlockByHash' || method === 'eth_getBlockByNumber') {
+          return { number: '0x15', hash: blockHash, timestamp: '0x65f00000', transactions: [] };
+        }
+        assert.equal(method, 'eth_call');
+        const [{ to, data }] = params as [{ to: Address; data: Hex }];
+        const decoded = decodeFunctionData({ abi: helperAbi, data });
+        calls.push(decoded.functionName);
+        if (decoded.functionName === 'DEPENDENCIES') {
+          assert.equal(to.toLowerCase(), coreAddresses.kernel.toLowerCase());
+          return encodeFunctionResult({ abi: helperAbi, functionName: 'DEPENDENCIES', result: depsAddr });
+        }
+        if (decoded.functionName === 'GOVERNANCE_KERNEL') {
+          assert.equal(to.toLowerCase(), depsAddr.toLowerCase());
+          return encodeFunctionResult({ abi: helperAbi, functionName: 'GOVERNANCE_KERNEL', result: coreAddresses.kernel });
+        }
+        if (decoded.functionName === 'dependenciesCurrentBatch') {
+          assert.equal(to.toLowerCase(), depsAddr.toLowerCase());
+          const ids = decoded.args[0] as readonly bigint[];
+          return encodeFunctionResult({ abi: helperAbi, functionName: 'dependenciesCurrentBatch', result: ids.map(() => true) });
+        }
+        if (decoded.functionName === 'getDependencies') {
+          assert.equal(to.toLowerCase(), depsAddr.toLowerCase());
+          return encodeFunctionResult({
+            abi: helperAbi,
+            functionName: 'getDependencies',
+            result: [{ recognisedStateId: 3n, transitionId: 9n }],
+          });
+        }
+        throw new Error(`Unexpected call: ${data}`);
+      },
+    }, { retryCount: 0 }),
+  });
+
+  await sdk.withPinnedHelpers({ blockHash, requireCanonical: true }, async pinned => {
+    const synced = await syncWorkflowSpace(client, sdk, graph, space, POLICY, { point: pinned });
+    assert.equal(synced.liveChecks.dependencyCurrentByObjectId?.['11'], true);
+    const depsAfterSync = calls.filter(fn => fn === 'DEPENDENCIES').length;
+    const kernelAfterSync = calls.filter(fn => fn === 'GOVERNANCE_KERNEL').length;
+    assert.equal(depsAfterSync, 1);
+    assert.equal(kernelAfterSync, 1);
+
+    const deps = await sdk.objectDependencies(client, 11n, pinned);
+    assert.deepEqual(deps, [{ recognisedStateId: 3n, transitionId: 9n }]);
+    assert.equal(calls.filter(fn => fn === 'DEPENDENCIES').length, 1, 'objectDependencies must reuse cached dependencies helper without extra DEPENDENCIES() RPC');
+    assert.equal(calls.filter(fn => fn === 'GOVERNANCE_KERNEL').length, 1, 'objectDependencies must reuse cached dependencies helper without extra GOVERNANCE_KERNEL() RPC');
+    assert.equal(calls.filter(fn => fn === 'getDependencies').length, 1);
+  });
+});
+
+test('syncWorkflowSpace validates recognised state reference id and marks cross-app or cross-workflow states ineligible', async () => {
+  const { decodeFunctionData, encodeFunctionResult, parseAbi } = await import('viem');
+  const coreAddresses = Object.fromEntries(
+    Object.keys(avaAbis).map((k, i) => [k, `0x${(i + 1).toString(16).padStart(40, '0')}`]),
+  ) as CoreAddresses;
+  const sdk = new AvaSdk({ chainId: 31337, addresses: coreAddresses });
+  const graph: WorkflowGraph = {
+    version: 'ava.workflow-graph.v1',
+    appId: APP_ID,
+    workflowKey: WORKFLOW_KEY,
+    nodes: [
+      { id: 'verify_milestone', stage: 'verification', actionKey: ACTION_VERIFY },
+      { id: 'allocate_action', stage: 'allocation', actionKey: ACTION_ALLOCATE, dependsOn: ['verify_milestone'] },
+    ],
+  };
+  const space = recordWorkflowNodeCompletion(graph, createWorkflowSpace(graph, 'space:ref-scope'), 'verify_milestone', {
+    outcome: 'vested',
+    recognisedStateId: 20n,
+    transitionId: 3n,
+  });
+  const blockHash = keccak256(toHex('block.ref.scope'));
+  const refAbi = parseAbi([
+    'function getRecognisedStateReference(uint256 id) view returns ((uint256 id, uint256 governedObjectId, bytes32 appId, bytes32 workflowKey, uint256 packageId, uint8 stage, uint8 status, bytes32 subjectId, uint256 evidenceReceiptId, uint256 disclosurePolicyId, uint256 lastTransitionId) stateRef)',
+  ]);
+
+  const makeRefClient = (ref: { id: bigint; appId: Hex; workflowKey: Hex; status?: number; lastTransitionId?: bigint }) => ({
+    getChainId: async () => 31337,
+    getBlock: async () => ({ number: 30n, hash: blockHash, timestamp: 1_700_000_000n }),
+    request: async ({ method, params }: { method: string; params?: unknown[] }) => {
+      assert.equal(method, 'eth_call');
+      const [{ data }] = params as [{ data: Hex }];
+      const decoded = decodeFunctionData({ abi: refAbi, data });
+      assert.equal(decoded.functionName, 'getRecognisedStateReference');
+      return encodeFunctionResult({
+        abi: refAbi,
+        functionName: 'getRecognisedStateReference',
+        result: {
+          id: ref.id,
+          governedObjectId: 10n,
+          appId: ref.appId,
+          workflowKey: ref.workflowKey,
+          packageId: 1n,
+          stage: 2,
+          status: ref.status ?? RecognitionStatus.Vested,
+          subjectId: zeroHash,
+          evidenceReceiptId: 1n,
+          disclosurePolicyId: 1n,
+          lastTransitionId: ref.lastTransitionId ?? 3n,
+        },
+      });
+    },
+  } as unknown as PublicClient);
+
+  // 1. Matching id, appId, and workflowKey stays eligible and leaves downstream ready.
+  const ok = await syncWorkflowSpace(makeRefClient({ id: 20n, appId: APP_ID, workflowKey: WORKFLOW_KEY }), sdk, graph, space, POLICY);
+  assert.deepEqual(ok.evaluation.invalidatedReliances, []);
+  assert.deepEqual(ok.evaluation.ready.map(r => r.nodeId), ['allocate_action']);
+
+  // 2. Mismatched ref.id throws AvaReadError.
+  await assert.rejects(
+    () => syncWorkflowSpace(makeRefClient({ id: 999n, appId: APP_ID, workflowKey: WORKFLOW_KEY }), sdk, graph, space, POLICY),
+    AvaReadError,
+  );
+
+  // 3. Cross-app or cross-workflow state is marked ineligible/invalidated and pauses downstream allocation.
+  const otherApp = keccak256(toHex('ava.workflow.other.app'));
+  const otherWf = keccak256(toHex('ava.workflow.other.pipeline'));
+  for (const foreign of [
+    { id: 20n, appId: otherApp, workflowKey: WORKFLOW_KEY },
+    { id: 20n, appId: APP_ID, workflowKey: otherWf },
+  ]) {
+    const synced = await syncWorkflowSpace(makeRefClient(foreign), sdk, graph, space, POLICY);
+    assert.equal(synced.liveChecks.recognisedStateById?.['20']?.status, RecognitionStatus.None);
+    assert.deepEqual(synced.evaluation.ready, []);
+    assert.ok(synced.evaluation.invalidatedReliances.some(i => i.nodeId === 'verify_milestone' && i.reason === 'upstream_state_changed'));
+    assert.ok(synced.evaluation.paused.some(p => p.nodeId === 'allocate_action' && p.reason === 'upstream_state_changed'));
+  }
+});
+
+test('syncWorkflowSpace does not poison pinned helper cache on wrong chainId or mid-read reorg', async () => {
+  const { createPublicClient, custom, decodeFunctionData, encodeFunctionResult, parseAbi } = await import('viem');
+  const coreAddresses: CoreAddresses = {
+    applications: '0x0000000000000000000000000000000000000001',
+    identities: '0x0000000000000000000000000000000000000002',
+    authority: '0x0000000000000000000000000000000000000003',
+    packages: '0x0000000000000000000000000000000000000004',
+    disclosure: '0x0000000000000000000000000000000000000005',
+    evidence: '0x0000000000000000000000000000000000000006',
+    kernel: '0x0000000000000000000000000000000000000007',
+    requests: '0x0000000000000000000000000000000000000008',
+    challenges: '0x0000000000000000000000000000000000000009',
+  };
+  const poisonedDepsAddr = '0x000000000000000000000000000000000000bad1' as Address;
+  const realDepsAddr = '0x00000000000000000000000000000000000000d1' as Address;
+  const blockHash = keccak256(toHex('block.pinned.cache.safety'));
+  const reorgedHash = keccak256(toHex('block.pinned.cache.reorged'));
+  const sdk = new AvaSdk({ chainId: 31337, addresses: coreAddresses });
+  const graph: WorkflowGraph = {
+    version: 'ava.workflow-graph.v1',
+    appId: APP_ID,
+    workflowKey: WORKFLOW_KEY,
+    nodes: [{ id: 'verify', stage: 'verification', actionKey: ACTION_VERIFY }],
+  };
+  const space = recordWorkflowNodeCompletion(graph, createWorkflowSpace(graph, 'space:pinned-safety'), 'verify', {
+    outcome: 'vested',
+    governedObjectId: 11n,
+  });
+  const helperAbi = parseAbi([
+    'function DEPENDENCIES() view returns (address)',
+    'function GOVERNANCE_KERNEL() view returns (address)',
+    'function dependenciesCurrentBatch(uint256[] objectIds) view returns (bool[])',
+    'function getDependencies(uint256 objectId) view returns ((uint256 recognisedStateId,uint256 transitionId)[])',
+  ]);
+
+  // Case 1: Wrong chainId during syncWorkflowSpace must not poison pinned cache.
+  {
+    let chainIdHex: Hex = '0x1';
+    let advertisedDeps: Address = poisonedDepsAddr;
+    const callTargets: { fn: string; to: Address }[] = [];
+    const client = createPublicClient({
+      cacheTime: 0,
+      transport: custom({
+        async request({ method, params }) {
+          if (method === 'eth_chainId') return chainIdHex;
+          if (method === 'eth_getBlockByHash' || method === 'eth_getBlockByNumber') {
+            return { number: '0x15', hash: blockHash, timestamp: '0x65f00000', transactions: [] };
+          }
+          assert.equal(method, 'eth_call');
+          const [{ to, data }] = params as [{ to: Address; data: Hex }];
+          const decoded = decodeFunctionData({ abi: helperAbi, data });
+          callTargets.push({ fn: decoded.functionName, to });
+          if (decoded.functionName === 'DEPENDENCIES') {
+            return encodeFunctionResult({ abi: helperAbi, functionName: 'DEPENDENCIES', result: advertisedDeps });
+          }
+          if (decoded.functionName === 'GOVERNANCE_KERNEL') {
+            return encodeFunctionResult({ abi: helperAbi, functionName: 'GOVERNANCE_KERNEL', result: coreAddresses.kernel });
+          }
+          if (decoded.functionName === 'dependenciesCurrentBatch') {
+            const ids = decoded.args[0] as readonly bigint[];
+            return encodeFunctionResult({ abi: helperAbi, functionName: 'dependenciesCurrentBatch', result: ids.map(() => true) });
+          }
+          if (decoded.functionName === 'getDependencies') {
+            return encodeFunctionResult({
+              abi: helperAbi,
+              functionName: 'getDependencies',
+              result: [{ recognisedStateId: 5n, transitionId: 2n }],
+            });
+          }
+          throw new Error(`Unexpected call: ${data}`);
+        },
+      }, { retryCount: 0 }),
+    });
+
+    await sdk.withPinnedHelpers({ blockHash, requireCanonical: true }, async pinned => {
+      await assert.rejects(() => syncWorkflowSpace(client, sdk, graph, space, POLICY, { point: pinned }), AvaReadError);
+
+      // Switch to the expected chain and real dependencies helper; subsequent reads must not reuse poisonedDepsAddr.
+      chainIdHex = '0x7a69';
+      advertisedDeps = realDepsAddr;
+      callTargets.length = 0;
+
+      const deps = await sdk.objectDependencies(client, 11n, pinned);
+      assert.deepEqual(deps, [{ recognisedStateId: 5n, transitionId: 2n }]);
+      assert.equal(callTargets.some(c => c.to.toLowerCase() === poisonedDepsAddr.toLowerCase()), false);
+      assert.equal(callTargets.some(c => c.fn === 'DEPENDENCIES'), true);
+      assert.equal(callTargets.some(c => c.fn === 'getDependencies' && c.to.toLowerCase() === realDepsAddr.toLowerCase()), true);
+
+      // Subsequent syncWorkflowSpace reuses the valid cached realDepsAddr without hitting poisonedDepsAddr.
+      callTargets.length = 0;
+      const synced = await syncWorkflowSpace(client, sdk, graph, space, POLICY, { point: pinned });
+      assert.equal(synced.liveChecks.dependencyCurrentByObjectId?.['11'], true);
+      assert.equal(callTargets.some(c => c.to.toLowerCase() === poisonedDepsAddr.toLowerCase()), false);
+      assert.equal(callTargets.some(c => c.fn === 'dependenciesCurrentBatch' && c.to.toLowerCase() === realDepsAddr.toLowerCase()), true);
+    });
+  }
+
+  // Case 2: Mid-read reorg (CanonicalSnapshotChanged) after GOVERNANCE_KERNEL() check must not poison pinned cache.
+  {
+    let triggerReorgAfterDepRead = true;
+    let reorgActive = false;
+    let advertisedDeps: Address = poisonedDepsAddr;
+    const callTargets: { fn: string; to: Address }[] = [];
+    const client = createPublicClient({
+      cacheTime: 0,
+      transport: custom({
+        async request({ method, params }) {
+          if (method === 'eth_chainId') return '0x7a69';
+          if (method === 'eth_getBlockByHash') {
+            return { number: '0x15', hash: blockHash, timestamp: '0x65f00000', transactions: [] };
+          }
+          if (method === 'eth_getBlockByNumber') {
+            return { number: '0x15', hash: reorgActive ? reorgedHash : blockHash, timestamp: '0x65f00000', transactions: [] };
+          }
+          assert.equal(method, 'eth_call');
+          const [{ to, data }] = params as [{ to: Address; data: Hex }];
+          const decoded = decodeFunctionData({ abi: helperAbi, data });
+          callTargets.push({ fn: decoded.functionName, to });
+          if (decoded.functionName === 'DEPENDENCIES') {
+            return encodeFunctionResult({ abi: helperAbi, functionName: 'DEPENDENCIES', result: advertisedDeps });
+          }
+          if (decoded.functionName === 'GOVERNANCE_KERNEL') {
+            return encodeFunctionResult({ abi: helperAbi, functionName: 'GOVERNANCE_KERNEL', result: coreAddresses.kernel });
+          }
+          if (decoded.functionName === 'dependenciesCurrentBatch') {
+            if (triggerReorgAfterDepRead) reorgActive = true;
+            const ids = decoded.args[0] as readonly bigint[];
+            return encodeFunctionResult({ abi: helperAbi, functionName: 'dependenciesCurrentBatch', result: ids.map(() => true) });
+          }
+          if (decoded.functionName === 'getDependencies') {
+            return encodeFunctionResult({
+              abi: helperAbi,
+              functionName: 'getDependencies',
+              result: [{ recognisedStateId: 8n, transitionId: 4n }],
+            });
+          }
+          throw new Error(`Unexpected call: ${data}`);
+        },
+      }, { retryCount: 0 }),
+    });
+
+    await sdk.withPinnedHelpers({ blockHash, requireCanonical: true }, async pinned => {
+      await assert.rejects(
+        () => syncWorkflowSpace(client, sdk, graph, space, POLICY, { point: pinned }),
+        (err: unknown) => err instanceof CanonicalSnapshotChanged,
+      );
+
+      // Restore canonical view and legitimate helper address; subsequent calls must rediscover realDepsAddr.
+      triggerReorgAfterDepRead = false;
+      reorgActive = false;
+      advertisedDeps = realDepsAddr;
+      callTargets.length = 0;
+
+      const synced = await syncWorkflowSpace(client, sdk, graph, space, POLICY, { point: pinned });
+      assert.equal(synced.liveChecks.dependencyCurrentByObjectId?.['11'], true);
+      assert.equal(callTargets.some(c => c.to.toLowerCase() === poisonedDepsAddr.toLowerCase()), false);
+      assert.equal(callTargets.some(c => c.fn === 'DEPENDENCIES'), true);
+      assert.equal(callTargets.some(c => c.fn === 'dependenciesCurrentBatch' && c.to.toLowerCase() === realDepsAddr.toLowerCase()), true);
+
+      callTargets.length = 0;
+      const deps = await sdk.objectDependencies(client, 11n, pinned);
+      assert.deepEqual(deps, [{ recognisedStateId: 8n, transitionId: 4n }]);
+      assert.equal(callTargets.some(c => c.to.toLowerCase() === poisonedDepsAddr.toLowerCase()), false);
+      assert.equal(callTargets.some(c => c.fn === 'getDependencies' && c.to.toLowerCase() === realDepsAddr.toLowerCase()), true);
+    });
+  }
+});
+
+test('parseWorkflowSpace rejects oversized decimal strings before BigInt parsing', () => {
+  const graph = enterprisePipelineGraph();
+  const base = createWorkflowSpace(graph, 'space:bigint-cap');
+  const completed = recordWorkflowNodeCompletion(graph, base, 'verify_milestone', {
+    outcome: 'vested',
+    recognisedStateId: 20n,
+    transitionId: 3n,
+  });
+  const parsedWire = JSON.parse(serializeWorkflowSpace(graph, completed)) as {
+    nodes: Record<string, Record<string, unknown>>;
+  };
+  parsedWire.nodes.verify_milestone!.recognisedStateId = '9'.repeat(200_000);
+  const t0 = performance.now();
+  assert.throws(
+    () => parseWorkflowSpace(graph, JSON.stringify(parsedWire)),
+    /Invalid serialized bigint field/,
+  );
+  assert.ok(performance.now() - t0 < 250, 'oversized serialized bigint must fail fast');
+});
+
+test('syncWorkflowSpace rejects out-of-range uint8 status words in getRecognisedStateReference with AvaReadError', async () => {
+  const { parseAbiParameters } = await import('viem');
+  const coreAddresses: CoreAddresses = {
+    applications: '0x0000000000000000000000000000000000000011',
+    identities: '0x0000000000000000000000000000000000000012',
+    authority: '0x0000000000000000000000000000000000000013',
+    packages: '0x0000000000000000000000000000000000000014',
+    disclosure: '0x0000000000000000000000000000000000000015',
+    evidence: '0x0000000000000000000000000000000000000016',
+    kernel: '0x0000000000000000000000000000000000000017',
+    requests: '0x0000000000000000000000000000000000000018',
+    challenges: '0x0000000000000000000000000000000000000019',
+  };
+  const sdk = new AvaSdk({ chainId: 31337, addresses: coreAddresses });
+  const graph: WorkflowGraph = {
+    version: 'ava.workflow-graph.v1',
+    appId: APP_ID,
+    workflowKey: WORKFLOW_KEY,
+    nodes: [
+      { id: 'verify_milestone', stage: 'verification', actionKey: ACTION_VERIFY },
+      { id: 'allocate_action', stage: 'allocation', actionKey: ACTION_ALLOCATE, dependsOn: ['verify_milestone'] },
+    ],
+  };
+  const space = recordWorkflowNodeCompletion(graph, createWorkflowSpace(graph, 'space:ref-status-bounds'), 'verify_milestone', {
+    outcome: 'vested',
+    recognisedStateId: 20n,
+    transitionId: 3n,
+  });
+  const blockHash = keccak256(toHex('block.ref.status.bounds'));
+  for (const dirtyStatusWord of [256n, 1n << 60n]) {
+    const encoded = encodeAbiParameters(
+      parseAbiParameters('(uint256,uint256,bytes32,bytes32,uint256,uint256,uint256,bytes32,uint256,uint256,uint256)'),
+      [[20n, 10n, APP_ID, WORKFLOW_KEY, 1n, 2n, dirtyStatusWord, zeroHash, 1n, 1n, 3n]],
+    );
+    const client = {
+      getChainId: async () => 31337,
+      getBlock: async () => ({ number: 30n, hash: blockHash, timestamp: 1_700_000_000n }),
+      request: async ({ method }: { method: string }) => {
+        assert.equal(method, 'eth_call');
+        return encoded;
+      },
+    } as unknown as PublicClient;
+    await assert.rejects(
+      () => syncWorkflowSpace(client, sdk, graph, space, POLICY),
+      AvaReadError,
+      `dirty uint8 status word ${dirtyStatusWord} must throw AvaReadError`,
+    );
+  }
 });

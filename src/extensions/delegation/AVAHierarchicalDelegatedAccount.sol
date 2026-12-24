@@ -1,56 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.26;
 
-import {AVACoreTypes} from "../../core/AVACoreTypes.sol";
-import {IERC1271} from "../../vendor/openzeppelin-v4.9.6/interfaces/IERC1271.sol";
-import {SignatureChecker} from "../../vendor/openzeppelin-v4.9.6/utils/cryptography/SignatureChecker.sol";
+import {AVABaseDelegatedAccount} from "./AVABaseDelegatedAccount.sol";
 import {AVAHierarchicalDelegation} from "./AVAHierarchicalDelegation.sol";
 
 /// @notice The principal account for hierarchical delegation.
-/// @dev Register the account as the principal’s subject account. Core checks its authority
+/// @dev Register the account as the principal's subject account. Core checks its authority
 ///      while AVAHierarchicalDelegation checks the path from the delegate to the root.
-contract AVAHierarchicalDelegatedAccount is IERC1271 {
-    bytes4 private constant ERC1271_MAGIC_VALUE = IERC1271.isValidSignature.selector;
-    bytes4 private constant ERC1271_INVALID_VALUE = bytes4(0xffffffff);
-    uint256 private constant DELEGATED_LOCK_SLOT = 1;
-
-    address public immutable OWNER;
+contract AVAHierarchicalDelegatedAccount is AVABaseDelegatedAccount {
     AVAHierarchicalDelegation public immutable HIERARCHICAL_DELEGATION;
-    bytes8 private immutable DELEGATED_SIG_MAGIC;
 
-    constructor(address owner_, AVAHierarchicalDelegation registry_) {
-        if (
-            owner_ == address(0) || !AVACoreTypes.hasContractCode(address(registry_)) || owner_ == address(registry_)
-        ) {
-            revert AVACoreTypes.EmptyValue();
-        }
-        OWNER = owner_;
+    constructor(address owner_, AVAHierarchicalDelegation registry_)
+        AVABaseDelegatedAccount(owner_, address(registry_))
+    {
         HIERARCHICAL_DELEGATION = registry_;
-        DELEGATED_SIG_MAGIC = registry_.DELEGATED_SIG_MAGIC();
-    }
-
-    modifier onlyOwner() {
-        _requireOwner();
-        _;
-    }
-
-    modifier nonReentrantDelegated() {
-        if (_isDelegatedLocked()) revert AVACoreTypes.InvalidState(0);
-        assembly ("memory-safe") {
-            tstore(DELEGATED_LOCK_SLOT, 1)
-        }
-        _;
-        assembly ("memory-safe") {
-            tstore(DELEGATED_LOCK_SLOT, 0)
-        }
-    }
-
-    /// @notice The owner can call a target directly without a mandate.
-    function execute(address target, bytes calldata data) external onlyOwner returns (bytes memory result) {
-        if (target == address(0) || target == address(this)) {
-            revert AVACoreTypes.InvalidState(0);
-        }
-        return _callTarget(target, data);
     }
 
     function grantRootMandate(AVAHierarchicalDelegation.MandateInput calldata input)
@@ -63,96 +26,15 @@ contract AVAHierarchicalDelegatedAccount is IERC1271 {
         _forwardRegistry();
     }
 
-    function revokeMandate(uint256 mandateId, bytes32 reasonHash) external onlyOwner {
-        mandateId;
-        reasonHash;
-        _forwardRegistry();
+    function _registry() internal view override returns (address) {
+        return address(HIERARCHICAL_DELEGATION);
     }
 
-    function bumpPrincipalEpoch() external onlyOwner returns (uint64 newEpoch) {
-        newEpoch;
-        _forwardRegistry();
-    }
-
-    /// @notice A delegate can call within its mandate but cannot send ETH.
-    function executeDelegated(uint256 mandateId, address target, bytes calldata data)
-        external
-        nonReentrantDelegated
-        returns (bytes memory result)
-    {
-        _requireDelegatableTarget(mandateId, target);
-        HIERARCHICAL_DELEGATION.consumeExecution(mandateId, msg.sender, target, data);
-        return _callTarget(target, data);
-    }
-
-    /// @notice Relay a call signed by the delegate under the HierarchicalExecution domain.
-    function executeDelegatedWithSignature(
-        uint256 mandateId,
-        address target,
-        bytes calldata data,
-        uint64 deadline,
-        bytes32 nonce,
-        bytes calldata delegateSignature
-    ) external nonReentrantDelegated returns (bytes memory result) {
-        _requireDelegatableTarget(mandateId, target);
-        HIERARCHICAL_DELEGATION.consumeSignedExecution(mandateId, target, data, deadline, nonce, delegateSignature);
-        return _callTarget(target, data);
-    }
-
-    /// @notice Check an owner signature or a delegated receipt or evidence signature under ERC-1271.
-    function isValidSignature(bytes32 hash, bytes calldata signature) external view override returns (bytes4) {
-        if (signature.length > 65 && bytes8(signature[0:8]) == DELEGATED_SIG_MAGIC) {
-            try HIERARCHICAL_DELEGATION.isValidHierarchicalL1Signature(address(this), hash, signature[8:]) returns (
-                bool valid
-            ) {
-                return valid ? ERC1271_MAGIC_VALUE : ERC1271_INVALID_VALUE;
-            } catch {
-                return ERC1271_INVALID_VALUE;
-            }
-        }
-        return SignatureChecker.isValidSignatureNow(OWNER, hash, signature)
-            ? ERC1271_MAGIC_VALUE
-            : ERC1271_INVALID_VALUE;
-    }
-
-    function _requireOwner() private view {
-        if (msg.sender != OWNER) revert AVACoreTypes.NotAuthorised(msg.sender, bytes32(0));
-        if (_isDelegatedLocked()) revert AVACoreTypes.InvalidState(0);
-    }
-
-    function _forwardRegistry() private {
-        address registry = address(HIERARCHICAL_DELEGATION);
-        assembly ("memory-safe") {
-            let size := calldatasize()
-            let ptr := mload(0x40)
-            calldatacopy(ptr, 0, size)
-            let ok := call(gas(), registry, 0, ptr, size, 0, 0)
-            let rsize := returndatasize()
-            returndatacopy(ptr, 0, rsize)
-            if iszero(ok) { revert(ptr, rsize) }
-            return(ptr, rsize)
-        }
-    }
-
-    function _isDelegatedLocked() private view returns (bool locked) {
-        assembly ("memory-safe") {
-            locked := tload(DELEGATED_LOCK_SLOT)
-        }
-    }
-
-    function _requireDelegatableTarget(uint256 mandateId, address target) private view {
-        if (target == address(0) || target == address(this) || target == address(HIERARCHICAL_DELEGATION)) {
-            revert AVACoreTypes.InvalidState(mandateId);
-        }
-    }
-
-    function _callTarget(address target, bytes calldata data) private returns (bytes memory result) {
-        bool ok;
-        (ok, result) = target.call(data);
-        if (!ok) {
-            assembly ("memory-safe") {
-                revert(add(result, 32), mload(result))
-            }
+    function _verifyDelegatedL1(bytes32 hash, bytes calldata payload) internal view override returns (bool) {
+        try HIERARCHICAL_DELEGATION.isValidHierarchicalL1Signature(address(this), hash, payload) returns (bool valid) {
+            return valid;
+        } catch {
+            return false;
         }
     }
 }

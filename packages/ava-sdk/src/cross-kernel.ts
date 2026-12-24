@@ -3,7 +3,6 @@ import {
   encodeAbiParameters,
   hashTypedData,
   keccak256,
-  stringToHex,
   type Address,
   type Hex,
 } from 'viem';
@@ -17,6 +16,7 @@ import {
   assertNonZeroAddress,
   assertNonZeroBytes32,
   BYTES32_PARAM as B32,
+  hashStr,
   MAX_UINT256 as MAX_U256,
   MAX_UINT64 as MAX_U64,
   normalizeEip712Domain,
@@ -70,7 +70,6 @@ export const CROSS_KERNEL_UPSTREAM_REVOCATION_EIP712_TYPES: {
   ];
 } = { CrossKernelUpstreamRevocation: REVOCATION_FIELDS as never };
 
-const hashStr = (s: string): Hex => keccak256(stringToHex(s));
 const deriveTypeHash = (name: string, fields: readonly FieldSpec[]): Hex =>
   hashStr(`${name}(${fields.map(f => `${f.type} ${f.name}`).join(',')})`);
 

@@ -2422,3 +2422,130 @@ test('recovery keeps the ID until the driver can identify and finalise the activ
   assert.equal(await restartedStore.hasIdempotencyKey(expectedKey2), true);
   assert.equal(await restartedStore.hasConsumedRecovery(reqKeyFor(desc), 12n), true);
 });
+
+test('reconcileInFlight passes recovery to readActiveAttempt, guards legacy reported records, and preserves probe report kinds', async () => {
+  // 1. Pass { descriptor, recovery } to driver.readActiveAttempt when flight.recoveryId !== undefined.
+  const desc1 = baseDescriptor({ requestId: 9101n });
+  const store1 = new InMemoryFencedExecutionStore();
+  const adapter1 = new FencedExecutionAdapter(store1);
+  // Seed attempt 1 as FailedNoEffect (reportId 70n), then crash during uncommitted recovery attempt 2 (recoveryId 15n).
+  const firstKey = deriveEffectIdempotencyKey({ ...desc1, attemptId: 1n });
+  const reqKey1 = `${desc1.chainId}:${desc1.requestsAddress.toLowerCase()}:${desc1.appId.toLowerCase()}:${desc1.requestId}`;
+  store1.setRequest(reqKey1, {
+    status: 'failed_no_effect',
+    frozen: false,
+    completed: false,
+    latestAttemptId: 1n,
+    latestReportId: 70n,
+    latestReportKind: SplitReportKind.FailedNoEffect,
+    effectHash: null,
+    pendingFinalization: null,
+    inFlight: null,
+  });
+  store1.markIdempotencyKeyUsed(firstKey);
+  const recovery = { recoveryId: 15n, expectedReportId: 70n, authoriser: REVIEWER_ADDR };
+  let capturedSnapshot: FencedRequestRecord | undefined;
+  await assert.rejects(
+    adapter1.execute(
+      desc1,
+      {
+        async checkSupport() { return { usable: true }; },
+        async beginAttempt() {
+          capturedSnapshot = adapter1.getState(desc1);
+          throw new Error('crash after on-chain beginAttempt');
+        },
+        async executeExternal() { throw new Error('unreachable'); },
+        async recordCompletion() {},
+        async reportAttempt() {},
+      },
+      { recovery, allocator: ALLOCATOR_ADDR, executor: EXECUTOR_ADDR },
+    ),
+  );
+  assert.ok(capturedSnapshot);
+  store1.setRequest(reqKey1, capturedSnapshot);
+
+  let receivedRecoveryId: bigint | undefined;
+  const r1 = await adapter1.reconcileInFlight(desc1, {
+    async readActiveAttempt(params) {
+      receivedRecoveryId = params.recovery?.recoveryId;
+      return params.recovery ? { attemptId: 2n, recoveryId: params.recovery.recoveryId } : { attemptId: 2n };
+    },
+    async probeExternalState() { return { state: 'confirmed_completed', effectHash: EFFECT_HASH_2 }; },
+    async recordCompletion() { return { txHash: TX_HASH_1 }; },
+    async reportAttempt() { throw new Error('unexpected'); },
+  });
+  assert.equal(receivedRecoveryId, 15n);
+  assert.equal(r1.action, 'finalized');
+  assert.equal(r1.result?.attemptId, 2n);
+
+  // 2. Legacy in_flight record with inFlight: null AND already-reported latestAttemptId must NOT re-finalize attempt 1,
+  //    and must preserve probeOutcome's actual SplitReportKind (PartialEffect = 2 / ContradictoryEffect = 4).
+  for (const [probeState, expectedKind] of [
+    ['confirmed_partial_effect', SplitReportKind.PartialEffect],
+    ['contradictory', SplitReportKind.ContradictoryEffect],
+  ] as const) {
+    const desc2 = baseDescriptor({ requestId: expectedKind === 2 ? 9102n : 9103n });
+    const store2 = new InMemoryFencedExecutionStore();
+    const reqKey2 = `${desc2.chainId}:${desc2.requestsAddress.toLowerCase()}:${desc2.appId.toLowerCase()}:${desc2.requestId}`;
+    store2.setRequest(reqKey2, {
+      status: 'in_flight',
+      frozen: false,
+      completed: false,
+      latestAttemptId: 1n,
+      latestReportId: 77n,
+      latestReportKind: SplitReportKind.FailedNoEffect,
+      effectHash: null,
+      pendingFinalization: null,
+      inFlight: null,
+    });
+    const adapter2 = new FencedExecutionAdapter(store2);
+    let reportCalled = 0;
+    const rec = await adapter2.reconcileInFlight(desc2, {
+      async recordCompletion() { throw new Error('must not finalize already-reported attempt'); },
+      async reportAttempt() { reportCalled += 1; },
+      async probeExternalState() { return { state: probeState }; },
+    });
+    assert.equal(reportCalled, 0, 'already-reported latestAttemptId must not be re-finalized');
+    assert.equal(rec.action, 'frozen');
+    assert.equal(rec.state.frozen, true);
+    assert.equal(rec.state.latestReportKind, expectedKind);
+  }
+
+  // 3. classifyExternalEffectOutcome guards null/non-record context and ignores prototype-inherited error.
+  const nullCtx = classifyExternalEffectOutcome(
+    { status: 'completed', effectHash: EFFECT_HASH_1 },
+    null as never,
+  );
+  assert.equal(nullCtx.kind, 'Completed');
+  const inheritedErr = Object.assign(Object.create({ error: ExternalEffectError.noEffect('inherited') }), {
+    status: 'completed',
+    effectHash: EFFECT_HASH_1,
+  });
+  const ownStatus = classifyExternalEffectOutcome(inheritedErr, 'bad-context' as never);
+  assert.equal(ownStatus.kind, 'Completed');
+
+  // 4. Raw structured outcomes with an own `error` property must stay classified by `status`,
+  //    never downgraded by the `{ error, probe }` wrapper branch.
+  const noEffectErr = ExternalEffectError.noEffect('wrapper must not override explicit status');
+  assert.equal(
+    classifyExternalEffectOutcome({ status: 'partial_effect', error: noEffectErr } as never).kind,
+    'PartialEffect',
+  );
+  assert.equal(
+    classifyExternalEffectOutcome({ status: 'contradictory_effect', error: noEffectErr } as never).kind,
+    'ContradictoryEffect',
+  );
+  assert.equal(
+    classifyExternalEffectOutcome({ status: 'unknown', error: noEffectErr } as never).kind,
+    'OutcomeUnknown',
+  );
+  assert.equal(
+    classifyExternalEffectOutcome({ status: 'completed', effectHash: EFFECT_HASH_1, error: undefined } as never).kind,
+    'Completed',
+  );
+  // Wrapper without a string `status` still classifies via `error` / `probe`.
+  assert.equal(
+    classifyExternalEffectOutcome({ error: noEffectErr }).kind,
+    'FailedNoEffect',
+  );
+});

@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.26;
 
+import {AVAApplicationRegistry} from "../src/AVAApplicationRegistry.sol";
 import {AVAAuthorityMatrix} from "../src/core/AVAAuthorityMatrix.sol";
 import {AVACoreRulePackageRegistry} from "../src/core/AVACoreRulePackageRegistry.sol";
 import {AVACoreTypes} from "../src/core/AVACoreTypes.sol";
 import {AVACorrectionRegistry} from "../src/core/AVACorrectionRegistry.sol";
+import {AVADisclosurePolicyRegistry} from "../src/core/AVADisclosurePolicyRegistry.sol";
 import {AVAEvidenceRegistry} from "../src/core/AVAEvidenceRegistry.sol";
 import {AVAGovernanceKernel} from "../src/core/AVAGovernanceKernel.sol";
 import {AVAIdentityRegistry} from "../src/core/AVAIdentityRegistry.sol";
+import {AVAWorkflowPolicyRouter} from "../src/core/AVAWorkflowPolicyRouter.sol";
 import {AVARequestAllocation} from "../src/extensions/requests/AVARequestAllocation.sol";
 import {AVADecisionRegistry} from "../src/extensions/decisions/AVADecisionRegistry.sol";
 import {AVAProcedureAdjudication} from "../src/extensions/decisions/AVAProcedureAdjudication.sol";
@@ -133,6 +136,10 @@ contract EIP7702AndBatchEvidenceTest is RequestAllocationFixture {
 
     function testExtensionConstructorsRejectEip7702DelegatedEoaAndAllowOptionalStandingRevision() public {
         _etchDelegatedEoa();
+
+        // Identity registry constructor rejects EIP-7702 delegated EOA
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAIdentityRegistry(AVAApplicationRegistry(DELEGATED_EOA));
 
         // Decision and procedure contracts
         requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
@@ -370,5 +377,191 @@ contract EIP7702AndBatchEvidenceTest is RequestAllocationFixture {
         evidenceRegistry.areEvidenceAvailableForPackages(evidenceIds, shorter);
         requestVm.expectRevert();
         evidenceRegistry.requireUsableEvidenceReferencesForPackages(evidenceIds, shorter);
+    }
+
+    function testCoreConstructorsRejectEip7702DelegatedEoa() public {
+        _etchDelegatedEoa();
+        AVAWorkflowPolicyRouter router = kernel.POLICY_ROUTER();
+
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAAuthorityMatrix(AVAApplicationRegistry(DELEGATED_EOA), identityRegistry);
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAAuthorityMatrix(applicationRegistry, AVAIdentityRegistry(DELEGATED_EOA));
+
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVADisclosurePolicyRegistry(AVAApplicationRegistry(DELEGATED_EOA), authorityMatrix);
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVADisclosurePolicyRegistry(applicationRegistry, AVAAuthorityMatrix(DELEGATED_EOA));
+
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVACoreRulePackageRegistry(AVAApplicationRegistry(DELEGATED_EOA), authorityMatrix);
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVACoreRulePackageRegistry(applicationRegistry, AVAAuthorityMatrix(DELEGATED_EOA));
+
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAEvidenceRegistry(AVAAuthorityMatrix(DELEGATED_EOA), identityRegistry, packageRegistry, disclosureRegistry);
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAEvidenceRegistry(authorityMatrix, AVAIdentityRegistry(DELEGATED_EOA), packageRegistry, disclosureRegistry);
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAEvidenceRegistry(authorityMatrix, identityRegistry, AVACoreRulePackageRegistry(DELEGATED_EOA), disclosureRegistry);
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAEvidenceRegistry(authorityMatrix, identityRegistry, packageRegistry, AVADisclosurePolicyRegistry(DELEGATED_EOA));
+
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAWorkflowPolicyRouter(AVACoreRulePackageRegistry(DELEGATED_EOA), evidenceRegistry, disclosureRegistry);
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAWorkflowPolicyRouter(packageRegistry, AVAEvidenceRegistry(DELEGATED_EOA), disclosureRegistry);
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAWorkflowPolicyRouter(packageRegistry, evidenceRegistry, AVADisclosurePolicyRegistry(DELEGATED_EOA));
+
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAGovernanceKernel(
+            AVAAuthorityMatrix(DELEGATED_EOA), identityRegistry, packageRegistry, evidenceRegistry, disclosureRegistry, router
+        );
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAGovernanceKernel(
+            authorityMatrix, AVAIdentityRegistry(DELEGATED_EOA), packageRegistry, evidenceRegistry, disclosureRegistry, router
+        );
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAGovernanceKernel(
+            authorityMatrix, identityRegistry, AVACoreRulePackageRegistry(DELEGATED_EOA), evidenceRegistry, disclosureRegistry, router
+        );
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAGovernanceKernel(
+            authorityMatrix, identityRegistry, packageRegistry, AVAEvidenceRegistry(DELEGATED_EOA), disclosureRegistry, router
+        );
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAGovernanceKernel(
+            authorityMatrix, identityRegistry, packageRegistry, evidenceRegistry, AVADisclosurePolicyRegistry(DELEGATED_EOA), router
+        );
+        requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
+        new AVAGovernanceKernel(
+            authorityMatrix, identityRegistry, packageRegistry, evidenceRegistry, disclosureRegistry, AVAWorkflowPolicyRouter(DELEGATED_EOA)
+        );
+    }
+
+    function testRegisterEvidencePairCachesSameScopeAndRejectsInvalidSecond() public {
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory first = AVAEvidenceRegistry.EvidenceRegistrationInput({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: requestPackageId,
+            roleKey: ROLE_SOURCE,
+            subjectId: _authority(ROLE_SOURCE),
+            commitment: keccak256("pair.first"),
+            evidenceTypeHash: EVIDENCE_TYPE,
+            disclosurePolicyId: requestPolicyId,
+            authorityId: _authority(ROLE_SOURCE),
+            uri: "ava://pair-1"
+        });
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory second = AVAEvidenceRegistry.EvidenceRegistrationInput({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: requestPackageId,
+            roleKey: ROLE_SOURCE,
+            subjectId: _authority(ROLE_SOURCE),
+            commitment: keccak256("pair.second"),
+            evidenceTypeHash: EVIDENCE_TYPE,
+            disclosurePolicyId: requestPolicyId,
+            authorityId: _authority(ROLE_SOURCE),
+            uri: "ava://pair-2"
+        });
+
+        // Warm package/evidence slots before measuring pair vs two single calls.
+        requestVm.prank(SOURCE_ACTOR);
+        evidenceRegistry.registerEvidence(first);
+
+        first.commitment = keccak256("pair.single.a");
+        second.commitment = keccak256("pair.single.b");
+        uint256 g0 = gasleft();
+        requestVm.prank(SOURCE_ACTOR);
+        evidenceRegistry.registerEvidence(first);
+        requestVm.prank(SOURCE_ACTOR);
+        evidenceRegistry.registerEvidence(second);
+        uint256 twoSingleGas = g0 - gasleft();
+
+        first.commitment = keccak256("pair.batched.a");
+        second.commitment = keccak256("pair.batched.b");
+        uint256 g1 = gasleft();
+        requestVm.prank(SOURCE_ACTOR);
+        (uint256 idA, uint256 idB) = evidenceRegistry.registerEvidencePair(first, second);
+        uint256 pairGas = g1 - gasleft();
+
+        require(pairGas < twoSingleGas, "registerEvidencePair must save gas vs two single calls");
+        require(evidenceRegistry.getEvidenceReference(idA).commitment == first.commitment, "first commitment mismatch");
+        require(evidenceRegistry.getEvidenceReference(idB).commitment == second.commitment, "second commitment mismatch");
+
+        // Second item with different subject / invalid disclosure policy must still be validated and roll back both.
+        uint256 nextBefore = evidenceRegistry.nextEvidenceId();
+        second.subjectId = keccak256("unknown.subject");
+        requestVm.prank(SOURCE_ACTOR);
+        (bool ok, bytes memory reason) = address(evidenceRegistry).call(
+            abi.encodeCall(evidenceRegistry.registerEvidencePair, (first, second))
+        );
+        require(
+            !ok
+                && keccak256(reason)
+                    == keccak256(abi.encodeWithSelector(AVACoreTypes.UnknownReference.selector, uint256(second.subjectId))),
+            "unexpected subject revert"
+        );
+        require(evidenceRegistry.nextEvidenceId() == nextBefore, "failed pair must roll back first item");
+
+        second.subjectId = _authority(ROLE_SOURCE);
+        second.disclosurePolicyId = 999999;
+        requestVm.prank(SOURCE_ACTOR);
+        (ok, reason) = address(evidenceRegistry).call(
+            abi.encodeCall(evidenceRegistry.registerEvidencePair, (first, second))
+        );
+        require(
+            !ok
+                && keccak256(reason)
+                    == keccak256(abi.encodeWithSelector(AVACoreTypes.UnknownReference.selector, uint256(999999))),
+            "unexpected disclosure revert"
+        );
+        require(evidenceRegistry.nextEvidenceId() == nextBefore, "failed pair disclosure must roll back first item");
+
+        // Cross-app second item must reset cached subjectId and disclosurePolicyId on appChanged.
+        bytes32 appB = keccak256("eip7702.pair.app.b");
+        bytes32 subjectB = keccak256("eip7702.pair.subject.b");
+        applicationRegistry.registerApplication(appB, keccak256("app.b.id"), keccak256("app.b.auth"), address(this), "ava://app-b");
+        identityRegistry.assignSubject(SOURCE_ACTOR, appB, ROLE_SOURCE, subjectB, "ava://subject-b");
+        authorityMatrix.setPermission(appB, ROLE_SOURCE, AVACoreTypes.ACTION_REGISTER_EVIDENCE, true);
+
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory crossApp = AVAEvidenceRegistry.EvidenceRegistrationInput({
+            appId: appB,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: requestPackageId,
+            roleKey: ROLE_SOURCE,
+            subjectId: _authority(ROLE_SOURCE),
+            commitment: keccak256("pair.cross.app.subject"),
+            evidenceTypeHash: EVIDENCE_TYPE,
+            disclosurePolicyId: requestPolicyId,
+            authorityId: subjectB,
+            uri: "ava://cross-app-1"
+        });
+        requestVm.prank(SOURCE_ACTOR);
+        (ok, reason) = address(evidenceRegistry).call(
+            abi.encodeCall(evidenceRegistry.registerEvidencePair, (first, crossApp))
+        );
+        require(
+            !ok
+                && keccak256(reason)
+                    == keccak256(abi.encodeWithSelector(AVACoreTypes.CrossApplicationReference.selector, appB, APP)),
+            "cross-app subject reuse must revert"
+        );
+        require(evidenceRegistry.nextEvidenceId() == nextBefore, "failed cross-app subject must roll back first item");
+
+        crossApp.subjectId = subjectB;
+        crossApp.commitment = keccak256("pair.cross.app.disclosure");
+        requestVm.prank(SOURCE_ACTOR);
+        (ok, reason) = address(evidenceRegistry).call(
+            abi.encodeCall(evidenceRegistry.registerEvidencePair, (first, crossApp))
+        );
+        require(
+            !ok
+                && keccak256(reason)
+                    == keccak256(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, requestPolicyId)),
+            "cross-app disclosure reuse must revert"
+        );
+        require(evidenceRegistry.nextEvidenceId() == nextBefore, "failed cross-app disclosure must roll back first item");
     }
 }

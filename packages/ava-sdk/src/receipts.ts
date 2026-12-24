@@ -4,7 +4,8 @@ import type { AvaCall } from './index.js';
 import type { CanonicalSnapshot } from './read-point.js';
 import { matchesCall } from './signed-intent.js';
 import { classifyReceiptPlacement, readReceiptPlacement, receiptMatchesTransaction } from './receipt-placement.js';
-import { copyFields, isBytes32Hex, isHexString, isNonZeroAddress } from './validation.js';
+import { unwrapSettled } from './helper-scope.js';
+import { copyFields, isBytes32Hex, isHexString, isIntInRange, isNonZeroAddress, isRecord } from './validation.js';
 
 export type ReceiptErrorCode = 'invalid_request' | 'chain_mismatch' | 'not_mined' | 'not_confirmed'
   | 'reverted' | 'orphaned' | 'invalid_receipt' | 'receipt_mismatch' | 'helper_mismatch'
@@ -13,9 +14,18 @@ export class AvaReceiptError extends Error {
   readonly name = 'AvaReceiptError';
   constructor(readonly code: ReceiptErrorCode) { super(`AVA receipt ${code}`); }
 }
+const ERR_INVALID_REQUEST = 'invalid_request';
+const ERR_RECEIPT_MISMATCH = 'receipt_mismatch';
+const ERR_INVALID_RECEIPT = 'invalid_receipt';
+const ERR_INVALID_ID = 'invalid_id';
+const ERR_RPC_UNAVAILABLE = 'rpc_unavailable';
+const ERR_ORPHANED = 'orphaned';
+const ERR_EVENT_AMBIGUOUS = 'event_ambiguous';
 function failReceipt(code: ReceiptErrorCode): never { throw new AvaReceiptError(code); }
-const isPosInt = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 1;
-const isNonNegInt = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+const low = (s: string) => s.toLowerCase();
+const isPosInt = (v: unknown): v is number => isIntInRange(v, 1);
+const isNonNegInt = (v: unknown): v is number => isIntInRange(v, 0);
+const isReceiptNotFound = (err: unknown): boolean => err instanceof TransactionReceiptNotFoundError;
 export interface CanonicalEventInput {
   chainId: number;
   emitter: Address;
@@ -58,19 +68,19 @@ export interface CreatedIdReceipt<T extends bigint | Hex = bigint> {
 }
 
 function selectEvent(abi: Abi, name: string): AbiEvent {
-  if (!Array.isArray(abi) || !name) failReceipt('invalid_request');
+  if (!Array.isArray(abi) || !name) failReceipt(ERR_INVALID_REQUEST);
   const events = abi.filter((item): item is AbiEvent => item?.type === 'event' && item.name === name);
   const event = events[0];
-  if (events.length !== 1 || event.anonymous || !Array.isArray(event.inputs)) failReceipt('invalid_request');
+  if (events.length !== 1 || event.anonymous || !Array.isArray(event.inputs)) failReceipt(ERR_INVALID_REQUEST);
   return event;
 }
 
 function validateIdField(event: AbiEvent, name: string, type: 'uint' | 'bytes32' = 'uint', preflight = false) {
-  if (!name || (type !== 'uint' && type !== 'bytes32')) failReceipt('invalid_request');
+  if (!name || (type !== 'uint' && type !== 'bytes32')) failReceipt(ERR_INVALID_REQUEST);
   if (!preflight && type === 'uint') return;
   const fields = event.inputs.filter(field => field?.name === name);
   if (fields.length !== 1 || (type === 'bytes32' ? fields[0].type !== type : !/^u?int\d*$/.test(fields[0].type))) {
-    failReceipt('invalid_request');
+    failReceipt(ERR_INVALID_REQUEST);
   }
 }
 
@@ -87,25 +97,23 @@ export function assertValidCreatedIdEvent(
 }
 
 type EventRequest = CanonicalEventInput & Partial<CreatedIdInput | CreatedBytes32IdInput>;
+const EVENT_REQUEST_FIELDS = /*#__PURE__*/ 'chainId emitter eventName confirmations logIndex idField idType allowZeroId'.split(' ') as readonly (keyof EventRequest)[];
 
 function validateEventRequest<T extends EventRequest>(hash: Hex, input: T) {
   try {
-    const { abi, ...meta } = input;
-    copyFields(input, [
-      'chainId', 'emitter', 'eventName', 'confirmations', 'logIndex', 'idField', 'idType', 'allowZeroId',
-    ], meta);
+    const meta = copyFields(input, EVENT_REQUEST_FIELDS) as T;
     // Copy the selected event and its nested parameters without cloning unrelated ABI entries.
-    const request = structuredClone({ ...meta, abi: [selectEvent(abi, meta.eventName)] });
+    const request = structuredClone({ ...meta, abi: [selectEvent(input.abi, meta.eventName)] });
     const required = request.confirmations ?? 1;
     if (!isPosInt(request.chainId) || !isBytes32Hex(hash)
         || !isNonZeroAddress(request.emitter) || !isPosInt(required)
         || (request.logIndex !== undefined && !isNonNegInt(request.logIndex))) {
-      failReceipt('invalid_request');
+      failReceipt(ERR_INVALID_REQUEST);
     }
     const definition = request.abi[0];
     return { request, required, definition, topic: toEventSelector(definition) };
   } catch {
-    failReceipt('invalid_request');
+    failReceipt(ERR_INVALID_REQUEST);
   }
 }
 
@@ -118,18 +126,18 @@ function validateCreatedIdRequest(hash: Hex, input: CreatedIdInput | CreatedByte
 
 function decodeCreatedId(args: unknown, request: CreatedIdInput | CreatedBytes32IdInput,
   idType: 'uint' | 'bytes32'): bigint | Hex {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) failReceipt('invalid_id');
-  const value = (args as Record<string, unknown>)[request.idField];
+  if (!isRecord(args)) failReceipt(ERR_INVALID_ID);
+  const value = args[request.idField];
   if (idType === 'bytes32') {
-    if (!isBytes32Hex(value)) failReceipt('invalid_id');
-    const id = value.toLowerCase() as Hex;
-    if (id === zeroHash && request.allowZeroId !== true) failReceipt('invalid_id');
+    if (!isBytes32Hex(value)) failReceipt(ERR_INVALID_ID);
+    const id = low(value) as Hex;
+    if (id === zeroHash && request.allowZeroId !== true) failReceipt(ERR_INVALID_ID);
     return id;
   }
 
   const integer = isNonNegInt(value) ? BigInt(value) : value;
   if (typeof integer !== 'bigint' || integer < 0n || (integer === 0n && request.allowZeroId !== true)) {
-    failReceipt('invalid_id');
+    failReceipt(ERR_INVALID_ID);
   }
   return integer;
 }
@@ -159,7 +167,7 @@ export async function readCreatedIdVerifiedChain(client: PublicClient, hash: Hex
 /** Read exactly two distinct numeric IDs in receipt log order. */
 export async function readCreatedIdPair(client: PublicClient, hash: Hex,
   input: CreatedIdInput): Promise<[CreatedIdReceipt<bigint>, CreatedIdReceipt<bigint>]> {
-  if (input?.idType !== undefined && input.idType !== 'uint') failReceipt('invalid_request');
+  if (input?.idType !== undefined && input.idType !== 'uint') failReceipt(ERR_INVALID_REQUEST);
   const [first, second] = await readCreatedIdRange(client, hash, input, 2, 2);
   return [first as CreatedIdReceipt<bigint>, second as CreatedIdReceipt<bigint>];
 }
@@ -180,9 +188,8 @@ export async function readCreatedIds(client: PublicClient, hash: Hex,
   input: (CreatedIdInput | CreatedBytes32IdInput) & MultiEventCountOptions): Promise<CreatedIdReceipt<bigint | Hex>[]> {
   const minCount = input?.minCount ?? 1;
   const maxCount = input?.maxCount;
-  if (!isPosInt(minCount)
-    || (maxCount !== undefined && (!Number.isSafeInteger(maxCount) || maxCount < minCount))) {
-    failReceipt('invalid_request');
+  if (!isPosInt(minCount) || (maxCount !== undefined && !isIntInRange(maxCount, minCount))) {
+    failReceipt(ERR_INVALID_REQUEST);
   }
   return readCreatedIdRange(client, hash, input, minCount, maxCount);
 }
@@ -194,20 +201,17 @@ function normalizeBoundedMatches<T>(
   requireDistinctValues: boolean,
 ): void {
   if (found.length < minCount) failReceipt('event_missing');
-  if (maxCount !== undefined && found.length > maxCount) failReceipt('event_ambiguous');
+  if (maxCount !== undefined && found.length > maxCount) failReceipt(ERR_EVENT_AMBIGUOUS);
   if (found.some(log => !isNonNegInt(log.logIndex))) {
-    failReceipt('receipt_mismatch');
+    failReceipt(ERR_RECEIPT_MISMATCH);
   }
   if (found.length > 1) {
     found.sort((a, b) => a.logIndex - b.logIndex);
     const seenValues = requireDistinctValues ? new Set<T>() : undefined;
     for (let i = 0; i < found.length; i++) {
       const item = found[i]!;
-      if (i > 0 && item.logIndex === found[i - 1]!.logIndex) failReceipt('event_ambiguous');
-      if (seenValues) {
-        if (seenValues.has(item.value)) failReceipt('event_ambiguous');
-        seenValues.add(item.value);
-      }
+      if ((i > 0 && item.logIndex === found[i - 1]!.logIndex) || seenValues?.has(item.value)) failReceipt(ERR_EVENT_AMBIGUOUS);
+      seenValues?.add(item.value);
     }
   }
 }
@@ -247,12 +251,11 @@ export async function readCanonicalEvents(
 ): Promise<CanonicalEventReceipt[]> {
   const minCount = input?.minCount ?? 1;
   const maxCount = input?.maxCount;
-  if (!isNonNegInt(minCount)
-    || (maxCount !== undefined && (!Number.isSafeInteger(maxCount) || maxCount < minCount))) {
-    failReceipt('invalid_request');
+  if (!isNonNegInt(minCount) || (maxCount !== undefined && !isIntInRange(maxCount, minCount))) {
+    failReceipt(ERR_INVALID_REQUEST);
   }
   if (input && 'logIndex' in input && (input as { logIndex?: unknown }).logIndex !== undefined) {
-    failReceipt('invalid_request');
+    failReceipt(ERR_INVALID_REQUEST);
   }
   const validated = validateEventRequest(hash, input);
   const { request } = validated;
@@ -303,65 +306,70 @@ async function readEvents<T>(client: PublicClient, hash: Hex,
         client.getChainId(),
         client.getTransactionReceipt({ hash }),
       ]);
-      if (chainIdRes.status === 'rejected') throw chainIdRes.reason;
-      if (chainIdRes.value !== request.chainId) failReceipt('chain_mismatch');
-      if (receiptRes.status === 'rejected') throw receiptRes.reason;
-      receipt = receiptRes.value;
+      if (unwrapSettled(chainIdRes) !== request.chainId) failReceipt('chain_mismatch');
+      receipt = unwrapSettled(receiptRes);
     }
-    const transactionHash = hash.toLowerCase();
-    if (receipt.transactionHash.toLowerCase() !== transactionHash) failReceipt('receipt_mismatch');
-    if (!isBytes32Hex(receipt.blockHash) || !isNonNegInt(receipt.transactionIndex)) {
-      failReceipt('invalid_receipt');
+    if (!receipt || typeof receipt !== 'object' || typeof receipt.transactionHash !== 'string') {
+      failReceipt(ERR_INVALID_RECEIPT);
+    }
+    if (low(receipt.transactionHash) !== low(hash)) failReceipt(ERR_RECEIPT_MISMATCH);
+    if (!isBytes32Hex(receipt.blockHash)
+      || typeof receipt.blockNumber !== 'bigint' || receipt.blockNumber < 0n
+      || !isNonNegInt(receipt.transactionIndex)
+      || !Array.isArray(receipt.logs)) {
+      failReceipt(ERR_INVALID_RECEIPT);
     }
     const [headRes, canonicalRes] = await Promise.allSettled([
-      client.getBlockNumber({ cacheTime: 0 }),
+      client.getBlock({ blockTag: 'latest' }),
       client.getBlock({ blockNumber: receipt.blockNumber }),
     ]);
-    if (headRes.status === 'rejected') throw headRes.reason;
-    const head = headRes.value;
-    if (head < receipt.blockNumber || head - receipt.blockNumber + 1n < BigInt(required)) {
-      failReceipt('not_confirmed');
+    const head = unwrapSettled(headRes);
+    if (!isBytes32Hex(head?.hash) || typeof head.number !== 'bigint' || head.number < 0n) {
+      failReceipt(ERR_RPC_UNAVAILABLE);
     }
-    if (canonicalRes.status === 'rejected') throw canonicalRes.reason;
-    const canonical = canonicalRes.value;
+    const depth = head.number - receipt.blockNumber + 1n;
+    if (depth < BigInt(required)) failReceipt('not_confirmed');
+    const canonical = unwrapSettled(canonicalRes);
     const placement = classifyReceiptPlacement(canonical, receipt);
     if (placement !== 'canonical') {
-      failReceipt(placement === 'block_hash_unavailable' ? 'rpc_unavailable'
-        : placement === 'orphaned' ? 'orphaned' : 'receipt_mismatch');
+      failReceipt(placement === 'block_hash_unavailable' ? ERR_RPC_UNAVAILABLE
+        : placement === ERR_ORPHANED ? ERR_ORPHANED : ERR_RECEIPT_MISMATCH);
     }
+    const confirmedHead = head.number === receipt.blockNumber ? canonical : await client.getBlock({ blockNumber: head.number });
+    if (!isBytes32Hex(confirmedHead?.hash)) failReceipt(ERR_RPC_UNAVAILABLE);
+    if (low(confirmedHead.hash) !== low(head.hash)) failReceipt(ERR_ORPHANED);
     if (receipt.status === 'reverted') failReceipt('reverted');
-    if (receipt.status !== 'success') failReceipt('invalid_receipt');
-    const found = scanReceiptEvents(receipt, validated, transform, requestedLogIndex);
-    const confirmations = Number(head - receipt.blockNumber + 1n);
-    return { found, receipt, confirmations };
+    if (receipt.status !== 'success') failReceipt(ERR_INVALID_RECEIPT);
+    return { found: scanReceiptEvents(receipt, validated, transform, requestedLogIndex), receipt, confirmations: Number(depth) };
   } catch (error) {
     if (error instanceof AvaReceiptError) throw error;
-    if (error instanceof TransactionReceiptNotFoundError || (error instanceof BaseError
-      && error.walk(item => item instanceof TransactionReceiptNotFoundError) instanceof TransactionReceiptNotFoundError)) {
+    if (isReceiptNotFound(error) || (error instanceof BaseError && isReceiptNotFound(error.walk(isReceiptNotFound)))) {
       failReceipt('not_mined');
     }
-    failReceipt('rpc_unavailable');
+    failReceipt(ERR_RPC_UNAVAILABLE);
   }
 }
 
 function scanReceiptEvents<T>(receipt: TransactionReceipt,
   { request, topic }: ReturnType<typeof validateEventRequest>,
   transform: (args: unknown) => T, requestedLogIndex?: number) {
-  const transactionHash = receipt.transactionHash.toLowerCase();
-  const blockHash = receipt.blockHash.toLowerCase();
-  const emitter = request.emitter.toLowerCase();
+  if (!Array.isArray(receipt.logs)) failReceipt(ERR_INVALID_RECEIPT);
+  const txHash = low(receipt.transactionHash), bHash = low(receipt.blockHash), emitter = low(request.emitter);
   const abi: Abi = request.abi;
   const found: { value: T; logIndex: number }[] = [];
   for (const log of receipt.logs) {
+    if (!log || typeof log.address !== 'string' || !Array.isArray(log.topics)
+      || (log.topics.length > 0 && typeof log.topics[0] !== 'string')) {
+      failReceipt(ERR_INVALID_RECEIPT);
+    }
     if (requestedLogIndex !== undefined && log.logIndex !== requestedLogIndex) continue;
-    if (log.address.toLowerCase() !== emitter) continue;
-    if (log.topics[0]?.toLowerCase() !== topic) continue;
+    if (low(log.address) !== emitter || !log.topics[0] || low(log.topics[0]) !== topic) continue;
     let decoded;
     try { decoded = decodeEventLog({ abi, data: log.data, topics: log.topics, strict: true }); }
-    catch { failReceipt('invalid_receipt'); }
-    if (log.removed || log.blockHash?.toLowerCase() !== blockHash || log.blockNumber !== receipt.blockNumber
-        || log.transactionHash?.toLowerCase() !== transactionHash || log.logIndex === null) {
-      failReceipt('receipt_mismatch');
+    catch { failReceipt(ERR_INVALID_RECEIPT); }
+    if (log.removed || typeof log.blockHash !== 'string' || low(log.blockHash) !== bHash || log.blockNumber !== receipt.blockNumber
+        || typeof log.transactionHash !== 'string' || low(log.transactionHash) !== txHash || log.logIndex === null) {
+      failReceipt(ERR_RECEIPT_MISMATCH);
     }
     found.push({ value: transform(decoded.args), logIndex: log.logIndex });
   }
@@ -438,7 +446,9 @@ export async function observeBroadcastIntent(client: PublicClient, hash: Hex,
     if (txRes.status === 'rejected') throw txRes.reason;
     const transaction = txRes.value;
     const comparableHash = hash.toLowerCase();
-    if (transaction.hash.toLowerCase() !== comparableHash || transaction.from.toLowerCase() !== expected.account.toLowerCase()
+    if (!transaction || typeof transaction.hash !== 'string' || typeof transaction.from !== 'string'
+      || transaction.hash.toLowerCase() !== comparableHash || transaction.from.toLowerCase() !== expected.account.toLowerCase()
+      || (transaction.to !== undefined && transaction.to !== null && typeof transaction.to !== 'string')
       || typeof transaction.input !== 'string' || typeof transaction.value !== 'bigint'
       || (transaction.chainId !== undefined && transaction.chainId !== expected.chainId)
       || !matchesCall({ to: transaction.to, data: transaction.input, value: transaction.value }, expected.call)) {
@@ -448,35 +458,45 @@ export async function observeBroadcastIntent(client: PublicClient, hash: Hex,
       return { hash, status: 'pending', code: 'not_mined' };
     }
     if (headRes.status === 'rejected') return { hash, status: 'unavailable', code: 'rpc_unavailable' };
+    const isValidHead = (b: { hash?: unknown; number?: unknown; timestamp?: unknown } | null | undefined): b is { hash: Hex; number: bigint; timestamp: bigint } =>
+      isBytes32Hex(b?.hash) && typeof b.number === 'bigint' && b.number >= 0n && typeof b.timestamp === 'bigint';
     let head = headRes.value;
-    if (!head?.hash || head.number === null || typeof head.timestamp !== 'bigint') {
+    if (!isValidHead(head)) {
       return { hash, status: 'unavailable', code: 'rpc_unavailable' };
     }
     if (receiptRes.status === 'rejected') throw receiptRes.reason;
     const receipt = receiptRes.value;
     const verifyHead = async (outcome: BroadcastIntentObservation): Promise<BroadcastIntentObservation> => {
-      let currentHash: Hex | null | undefined;
+      let currentBlock: Awaited<ReturnType<PublicClient['getBlock']>>;
       try {
-        currentHash = (await client.getBlock({ blockNumber: head.number! }))?.hash;
+        currentBlock = await client.getBlock({ blockNumber: head.number });
       } catch {
         return { hash, status: 'unavailable', code: 'rpc_unavailable' };
       }
-      if (!currentHash) return { hash, status: 'unavailable', code: 'rpc_unavailable' };
-      if (currentHash.toLowerCase() !== head.hash!.toLowerCase()) return { hash, status: 'orphaned', code: 'orphaned' };
+      if (!isBytes32Hex(currentBlock?.hash) || currentBlock.number !== head.number) {
+        return { hash, status: 'unavailable', code: 'rpc_unavailable' };
+      }
+      if (currentBlock.hash.toLowerCase() !== head.hash.toLowerCase()) return { hash, status: 'orphaned', code: 'orphaned' };
       return outcome;
     };
-    if (!Number.isSafeInteger(receipt.transactionIndex) || receipt.transactionIndex < 0
+    if (!receipt || !Number.isSafeInteger(receipt.transactionIndex) || receipt.transactionIndex < 0
       || !receiptMatchesTransaction(transaction, receipt, hash)) {
       return await verifyHead({ hash, status: 'mismatch', code: 'receipt_mismatch' });
     }
-    if (typeof receipt.blockNumber === 'bigint' && head.number < receipt.blockNumber) {
+    if (!isBytes32Hex(receipt.blockHash) || typeof receipt.blockNumber !== 'bigint' || receipt.blockNumber < 0n) {
+      return await verifyHead({ hash, status: 'mismatch', code: 'invalid_receipt' });
+    }
+    if (head.number < receipt.blockNumber) {
       try {
         head = await client.getBlock({ blockTag: 'latest' });
       } catch {
         return { hash, status: 'unavailable', code: 'rpc_unavailable' };
       }
-      if (!head?.hash || head.number === null || typeof head.timestamp !== 'bigint') {
+      if (!isValidHead(head)) {
         return { hash, status: 'unavailable', code: 'rpc_unavailable' };
+      }
+      if (head.number < receipt.blockNumber) {
+        return await verifyHead({ hash, status: 'pending', code: 'not_confirmed' });
       }
     }
     const sameBlock = receipt.blockNumber === head.number;
@@ -488,7 +508,7 @@ export async function observeBroadcastIntent(client: PublicClient, hash: Hex,
       } catch {
         return { hash, status: 'unavailable', code: 'rpc_unavailable' };
       }
-      if (!block?.hash) return { hash, status: 'unavailable', code: 'rpc_unavailable' };
+      if (!isBytes32Hex(block?.hash)) return { hash, status: 'unavailable', code: 'rpc_unavailable' };
       if (block.hash.toLowerCase() !== head.hash.toLowerCase()) return { hash, status: 'orphaned', code: 'orphaned' };
       placement = classifyReceiptPlacement(block, receipt);
     } else {

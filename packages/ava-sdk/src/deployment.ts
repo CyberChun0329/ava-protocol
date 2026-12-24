@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { decodeEventLog, decodeFunctionData, isAddress, keccak256, toHex, zeroAddress,
   type Abi, type Address, type Hex, type PublicClient } from 'viem';
 import { avaAbis, correctionsAbi } from './abi.js';
-import { verifyFoundryBroadcasts } from './deployment-verification.js';
+import { quantity, verifyFoundryBroadcasts } from './deployment-verification.js';
 import type { AvaDeployment } from './index.js';
 import type { AvaExtensionAddresses } from './extensions.js';
 import { OPTIONAL_EXTENSION_CONTRACT_NAMES, type AvaOptionalExtensionAddresses } from './optional-extensions.js';
@@ -91,6 +91,12 @@ function assertContractName(name: string): void {
   }
 }
 
+function parseChainId(value: unknown): number | undefined {
+  const parsed = quantity(value);
+  if (parsed === undefined || parsed < 1n || parsed > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
+  return Number(parsed);
+}
+
 function publicAddress(value: string): Address {
   if (typeof value !== 'string' || !isAddress(value) || value.toLowerCase() === zeroAddress) {
     throw new Error('Invalid deployment address');
@@ -130,8 +136,8 @@ export async function exportPublicDeployment({ broadcasts, artifact, authorityCo
   const sharedContractNames = new Set([...sharedNames, authorityContract]);
   const supplied: readonly FoundryBroadcast[] = Array.isArray(broadcasts) ? broadcasts : [broadcasts as FoundryBroadcast];
   if (supplied.length === 0) throw new Error('Deployment broadcasts are required');
-  const chainId = Number(supplied[0].chain);
-  if (!Number.isSafeInteger(chainId) || chainId < 1) throw new Error('Invalid deployment chain');
+  const chainId = parseChainId(supplied[0].chain);
+  if (chainId === undefined) throw new Error('Invalid deployment chain');
   const verified = verification !== undefined;
   if (verified && !verification?.client) throw new AvaReceiptError('invalid_request');
   if (verified && primaryWorkflows) primaryWorkflows = { ...primaryWorkflows };
@@ -155,7 +161,7 @@ export async function exportPublicDeployment({ broadcasts, artifact, authorityCo
   const runs = verification ? await verifyFoundryBroadcasts(snapshotRuns(), chainId, { ...verification }) : supplied;
   const shared = new Map<string, Address>();
   const prepared = runs.map(run => {
-    if (Number(run.chain) !== chainId) throw new Error('Conflicting deployment chains');
+    if (parseChainId(run.chain) !== chainId) throw new Error('Conflicting deployment chains');
     if (run.pending?.length) throw new Error('Pending deployment transactions');
     const receipts = new Map(run.receipts.map(receipt => [receipt.transactionHash.toLowerCase(), receipt]));
     const created = new Map<string, Address>();
@@ -173,7 +179,7 @@ export async function exportPublicDeployment({ broadcasts, artifact, authorityCo
       if (!receipt || (receipt.status !== 1 && receipt.status !== '1' && receipt.status !== '0x1')) {
         throw new Error('Missing or failed deployment receipt');
       }
-      if (tx.transaction.chainId !== undefined && Number(tx.transaction.chainId) !== chainId) {
+      if (tx.transaction.chainId !== undefined && parseChainId(tx.transaction.chainId) !== chainId) {
         throw new Error('Conflicting transaction chain');
       }
       if (tx.transactionType === 'CREATE' || tx.transactionType === 'CREATE2') {

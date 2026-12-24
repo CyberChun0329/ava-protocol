@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { resolve } from 'node:path';
@@ -48,16 +49,79 @@ const findingStatuses = (report: { findings: { check: string; status: string }[]
 
 const processes: ChildProcess[] = [];
 const logs: Promise<unknown>[] = [];
-const terminate = () => { for (const child of processes) child.kill('SIGTERM'); };
+let terminating = false;
+const terminate = (signal: NodeJS.Signals) => {
+  if (terminating) return;
+  terminating = true;
+  const exitCode = signal === 'SIGINT' ? 130 : 143;
+  void Promise.allSettled([...processes].reverse().map(stopChild)).finally(() => process.exit(exitCode));
+};
 process.once('SIGINT', terminate);
 process.once('SIGTERM', terminate);
+
+const stopChild = async (child: ChildProcess) => {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+  const stopped = once(child, 'exit');
+  stopped.catch(() => {});
+  child.kill('SIGTERM');
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let forceTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      stopped,
+      new Promise<void>(accept => {
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+          accept();
+        }, 3000);
+        killTimer.unref();
+      }),
+    ]);
+    if (child.exitCode === null && child.signalCode === null) {
+      await Promise.race([
+        stopped,
+        new Promise<void>(accept => {
+          forceTimer = setTimeout(accept, 1000);
+          forceTimer.unref();
+        }),
+      ]);
+    }
+  } catch {
+    // Spawn error already prevented the child from running.
+  } finally {
+    if (killTimer !== undefined) clearTimeout(killTimer);
+    if (forceTimer !== undefined) clearTimeout(forceTimer);
+  }
+};
 
 const start = (command: string, args: string[], logName: string, env: NodeJS.ProcessEnv = {}) => {
   const child = spawn(command, args, { env: { ...process.env, RAYON_NUM_THREADS: '2', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   const chunks: Buffer[] = [];
   child.stdout!.on('data', chunk => chunks.push(Buffer.from(chunk)));
   child.stderr!.on('data', chunk => chunks.push(Buffer.from(chunk)));
-  logs.push(new Promise<void>(accept => child.once('close', async () => { await writeFile(logName, Buffer.concat(chunks)); accept(); })));
+  const log = new Promise<void>((accept, reject) => {
+    let settled = false;
+    const onError = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      child.off('close', onClose);
+      reject(error);
+    };
+    const onClose = async () => {
+      if (settled) return;
+      settled = true;
+      try {
+        await writeFile(logName, Buffer.concat(chunks));
+        accept();
+      } catch (error) {
+        reject(error);
+      }
+    };
+    child.once('error', onError);
+    child.once('close', onClose);
+  });
+  log.catch(() => {});
+  logs.push(log);
   processes.push(child);
   return child;
 };
@@ -132,11 +196,26 @@ const summarizePhases = (items: TxCost[], names: string[]) => Object.fromEntries
 }));
 
 let service: Awaited<ReturnType<typeof buildAvaService>> | undefined;
+let mainSucceeded = false;
 try {
-  // Start Anvil and compile both projects before measuring installation time.
+  // Start Anvil and compile the consumer project only if pre-compiled artifacts are not already present.
   const node = start('anvil', ['--host', '127.0.0.1', '--port', String(port), '--chain-id', '31337', '--silent'], 'anvil.log');
-  const build = start('forge', ['build', '--offline', ...(ruleLifecycleMode ? [] : ['--skip', 'InstallRuleLifecycle.s.sol'])], 'compile.log');
-  const buildExit = once(build, 'exit');
+  const expectedAppArtifacts = [
+    'out/WorkOrder.sol/WorkOrderLedger.json',
+    'out/WorkOrder.sol/WorkOrderModule.json',
+    'out/InstallWorkOrder.s.sol/InstallWorkOrder.json',
+    ...(ruleLifecycleMode
+      ? [
+          'out/InstallRuleLifecycle.s.sol/InstallRuleLifecycle.json',
+          'out/InstallRuleLifecycle.s.sol/RetiredWorkOrderModule.json',
+        ]
+      : []),
+  ];
+  const needsAppBuild = expectedAppArtifacts.some(path => !existsSync(path));
+  const buildExit = needsAppBuild
+    ? once(start('forge', ['build', '--offline', ...(ruleLifecycleMode ? [] : ['--skip', 'InstallRuleLifecycle.s.sol'])], 'compile.log'), 'exit')
+    : Promise.resolve([0]);
+  buildExit.catch(() => {});
   let ready = false;
   for (let i = 0; i < 150; i++) {
     try { ready = await client.getChainId() === 31337; if (ready) break; } catch {}
@@ -776,13 +855,31 @@ try {
     }));
   }
   console.log(`WorkOrder checks passed. Evidence saved to ${resolve(ruleLifecycleMode ? 'lifecycle-evidence.json' : 'evidence.json')}`);
+  mainSucceeded = true;
 } finally {
-  if (service) await service.app.close();
-  for (const child of processes.reverse()) {
-    if (child.exitCode !== null || child.signalCode !== null) continue;
-    const stopped = once(child, 'exit'); child.kill('SIGTERM'); await stopped;
+  let closeError: unknown;
+  let hasCloseError = false;
+  let logError: unknown;
+  let hasLogError = false;
+  try {
+    if (service) await service.app.close();
+  } catch (error) {
+    closeError = error;
+    hasCloseError = true;
+  } finally {
+    for (const child of processes.reverse()) await stopChild(child);
+    for (const result of await Promise.allSettled(logs)) {
+      if (result.status === 'rejected') {
+        logError = result.reason;
+        hasLogError = true;
+        break;
+      }
+    }
+    process.off('SIGINT', terminate);
+    process.off('SIGTERM', terminate);
   }
-  await Promise.all(logs);
-  process.off('SIGINT', terminate);
-  process.off('SIGTERM', terminate);
+  if (mainSucceeded) {
+    if (hasCloseError) throw closeError;
+    if (hasLogError) throw logError;
+  }
 }

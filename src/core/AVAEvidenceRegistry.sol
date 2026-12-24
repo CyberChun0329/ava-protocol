@@ -81,6 +81,12 @@ contract AVAEvidenceRegistry {
         bytes32 defaultSubjectId;
     }
 
+    struct PolicyCache {
+        uint256[] packages;
+        address[] policies;
+        uint256 count;
+    }
+
     struct StoredEvidenceRecord {
         uint48 packageId;
         uint48 disclosurePolicyId;
@@ -118,6 +124,8 @@ contract AVAEvidenceRegistry {
     AVAIdentityRegistry public immutable IDENTITY_REGISTRY;
     AVACoreRulePackageRegistry public immutable RULE_PACKAGE_REGISTRY;
     AVADisclosurePolicyRegistry public immutable DISCLOSURE_REGISTRY;
+    uint256 private immutable INITIAL_CHAIN_ID;
+    bytes32 private immutable INITIAL_DOMAIN_SEPARATOR;
 
     mapping(uint256 => StoredEvidenceRecord) private evidenceRecords;
     mapping(uint256 => PackageScope) private packageScopes;
@@ -166,8 +174,10 @@ contract AVAEvidenceRegistry {
         AVADisclosurePolicyRegistry disclosureRegistry_
     ) {
         if (
-            address(authorityMatrix_) == address(0) || address(identityRegistry_) == address(0)
-                || address(rulePackageRegistry_) == address(0) || address(disclosureRegistry_) == address(0)
+            !AVACoreTypes.hasContractCode(address(authorityMatrix_))
+                || !AVACoreTypes.hasContractCode(address(identityRegistry_))
+                || !AVACoreTypes.hasContractCode(address(rulePackageRegistry_))
+                || !AVACoreTypes.hasContractCode(address(disclosureRegistry_))
         ) {
             revert AVACoreTypes.EmptyValue();
         }
@@ -184,10 +194,26 @@ contract AVAEvidenceRegistry {
         IDENTITY_REGISTRY = identityRegistry_;
         RULE_PACKAGE_REGISTRY = rulePackageRegistry_;
         DISCLOSURE_REGISTRY = disclosureRegistry_;
+        INITIAL_CHAIN_ID = block.chainid;
+        INITIAL_DOMAIN_SEPARATOR = _computeDomainSeparator();
     }
 
     function registerEvidence(EvidenceRegistrationInput calldata input) external returns (uint256 evidenceId) {
         return _registerEvidence(input, msg.sender);
+    }
+
+    struct RegistrationCache {
+        bytes32 appId;
+        bytes32 workflowKey;
+        uint256 packageId;
+        address app;
+        address evPolicy;
+        address discPolicy;
+        address actor;
+        bytes32 roleKey;
+        bytes32 authorityId;
+        bytes32 subjectId;
+        uint256 disclosureId;
     }
 
     /// @notice The caller registers each item under its own authority and policy checks in one transaction.
@@ -195,11 +221,18 @@ contract AVAEvidenceRegistry {
         external
         returns (uint256 firstId, uint256 secondId)
     {
-        firstId = _registerEvidence(first, msg.sender);
-        secondId = _registerEvidence(second, msg.sender);
+        RegistrationCache memory cache;
+        _validateCachedRegistration(cache, first, msg.sender);
+        firstId = _finalizeOrdinaryRegistration(first, cache.app, cache.evPolicy, cache.discPolicy, msg.sender);
+        _validateCachedRegistration(cache, second, msg.sender);
+        secondId = _finalizeOrdinaryRegistration(second, cache.app, cache.evPolicy, cache.discPolicy, msg.sender);
     }
 
     function domainSeparator() public view returns (bytes32) {
+        return block.chainid == INITIAL_CHAIN_ID ? INITIAL_DOMAIN_SEPARATOR : _computeDomainSeparator();
+    }
+
+    function _computeDomainSeparator() private view returns (bytes32) {
         return keccak256(
             abi.encode(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH, block.chainid, address(this))
         );
@@ -306,8 +339,7 @@ contract AVAEvidenceRegistry {
         );
     }
 
-    /// @notice Batch-materializes up to MAX_SIGNED_EVIDENCE_BATCH signed evidence registrations, caching repeated
-    ///         authority, subject, disclosure, and package module checks across consecutive matching items.
+    /// @notice Batch-materializes up to MAX_SIGNED_EVIDENCE_BATCH signed evidence registrations.
     function registerSignedEvidenceBatch(SignedEvidenceRegistrationItem[] calldata items)
         external
         returns (uint256[] memory evidenceIds)
@@ -316,54 +348,13 @@ contract AVAEvidenceRegistry {
         if (len == 0 || len > MAX_SIGNED_EVIDENCE_BATCH) revert AVACoreTypes.InvalidState(len);
         evidenceIds = new uint256[](len);
         bytes32 domainSep = domainSeparator();
-        bytes32 cachedAppId;
-        bytes32 cachedWorkflowKey;
-        uint256 cachedPackageId;
-        address cachedApp;
-        address cachedEvPolicy;
-        address cachedDiscPolicy;
-        address cachedSigner;
-        bytes32 cachedRoleKey;
-        bytes32 cachedAuthorityId;
-        bytes32 cachedSubjectId;
-        uint256 cachedDisclosureId;
-        for (uint256 i; i < len; ++i) {
+        RegistrationCache memory cache;
+        for (uint256 i; i < len;) {
             SignedEvidenceRegistrationItem calldata item = items[i];
             EvidenceRegistrationInput calldata input = item.input;
             address signer = item.signer;
             _requireValidSignedEnvelope(signer, item.deadline, item.nonce);
-            _requireNonEmptyRegistrationInput(input);
-            bool appChanged = input.appId != cachedAppId;
-            if (appChanged) {
-                cachedSubjectId = bytes32(0);
-                cachedDisclosureId = 0;
-            }
-            if (
-                appChanged || signer != cachedSigner || input.roleKey != cachedRoleKey
-                    || input.authorityId != cachedAuthorityId
-            ) {
-                AUTHORITY_MATRIX.requireAuthorisedSubject(
-                    signer, input.appId, input.roleKey, AVACoreTypes.ACTION_REGISTER_EVIDENCE, input.authorityId
-                );
-                cachedSigner = signer;
-                cachedRoleKey = input.roleKey;
-                cachedAuthorityId = input.authorityId;
-            }
-            if (input.subjectId != input.authorityId && input.subjectId != cachedSubjectId) {
-                IDENTITY_REGISTRY.requireActiveSubjectReference(input.subjectId, input.appId);
-                cachedSubjectId = input.subjectId;
-            }
-            if (input.disclosurePolicyId != cachedDisclosureId) {
-                DISCLOSURE_REGISTRY.requireActivePolicyReference(input.disclosurePolicyId, input.appId);
-                cachedDisclosureId = input.disclosurePolicyId;
-            }
-            if (appChanged || input.workflowKey != cachedWorkflowKey || input.packageId != cachedPackageId) {
-                (cachedApp, cachedEvPolicy, cachedDiscPolicy) =
-                    _activeOrdinaryModules(input.appId, input.workflowKey, input.packageId);
-                cachedWorkflowKey = input.workflowKey;
-                cachedPackageId = input.packageId;
-            }
-            if (appChanged) cachedAppId = input.appId;
+            _validateCachedRegistration(cache, input, signer);
             evidenceIds[i] = _completeSignedEvidenceRegistration(
                 domainSep,
                 input,
@@ -371,11 +362,65 @@ contract AVAEvidenceRegistry {
                 item.deadline,
                 item.nonce,
                 item.signature,
-                cachedApp,
-                cachedEvPolicy,
-                cachedDiscPolicy
+                cache.app,
+                cache.evPolicy,
+                cache.discPolicy
             );
+            unchecked {
+                ++i;
+            }
         }
+    }
+
+    function _validateCachedRegistration(
+        RegistrationCache memory cache,
+        EvidenceRegistrationInput calldata input,
+        address actor
+    ) private view {
+        _requireNonEmptyRegistrationInput(input);
+        bool appChanged = input.appId != cache.appId;
+        if (appChanged) {
+            cache.subjectId = bytes32(0);
+            cache.disclosureId = 0;
+        }
+        if (
+            appChanged || actor != cache.actor || input.roleKey != cache.roleKey
+                || input.authorityId != cache.authorityId
+        ) {
+            AUTHORITY_MATRIX.requireAuthorisedSubject(
+                actor, input.appId, input.roleKey, AVACoreTypes.ACTION_REGISTER_EVIDENCE, input.authorityId
+            );
+            cache.actor = actor;
+            cache.roleKey = input.roleKey;
+            cache.authorityId = input.authorityId;
+            if (cache.subjectId == bytes32(0)) cache.subjectId = input.authorityId;
+        }
+        if (input.subjectId != input.authorityId && input.subjectId != cache.subjectId) {
+            IDENTITY_REGISTRY.requireActiveSubjectReference(input.subjectId, input.appId);
+            cache.subjectId = input.subjectId;
+        }
+        if (input.disclosurePolicyId != cache.disclosureId) {
+            DISCLOSURE_REGISTRY.requireActivePolicyReference(input.disclosurePolicyId, input.appId);
+            cache.disclosureId = input.disclosurePolicyId;
+        }
+        if (appChanged || input.workflowKey != cache.workflowKey || input.packageId != cache.packageId) {
+            (cache.app, cache.evPolicy, cache.discPolicy) =
+                _activeOrdinaryModules(input.appId, input.workflowKey, input.packageId);
+            cache.workflowKey = input.workflowKey;
+            cache.packageId = input.packageId;
+        }
+        if (appChanged) cache.appId = input.appId;
+    }
+
+    function _finalizeOrdinaryRegistration(
+        EvidenceRegistrationInput calldata input,
+        address app,
+        address evPolicy,
+        address discPolicy,
+        address actor
+    ) private returns (uint256) {
+        _validateRegistrationPolicies(input, app, evPolicy, discPolicy, input.packageId, actor);
+        return _storeEvidence(input, actor);
     }
 
     function _requireValidSignedEnvelope(address signer, uint64 deadline, bytes32 nonce) private view {
@@ -413,8 +458,7 @@ contract AVAEvidenceRegistry {
         _requireRegistrationAuthority(input, actor);
         (address app, address evPolicy, address discPolicy) =
             _activeOrdinaryModules(input.appId, input.workflowKey, input.packageId);
-        _validateRegistrationPolicies(input, app, evPolicy, discPolicy, input.packageId, actor);
-        return _storeEvidence(input, actor);
+        return _finalizeOrdinaryRegistration(input, app, evPolicy, discPolicy, actor);
     }
 
     /// @notice Admits new decision support without reopening ordinary historical registration.
@@ -425,9 +469,9 @@ contract AVAEvidenceRegistry {
         bytes32 reasonHash
     ) external returns (uint256 evidenceId) {
         _requireRegistrationAuthority(input, msg.sender);
-        AUTHORITY_MATRIX.requireAuthorisedSubject(
-            msg.sender, input.appId, input.roleKey, ACTION_REGISTER_CORRECTION_EVIDENCE, input.authorityId
-        );
+        (bool allowed,) =
+            AUTHORITY_MATRIX.permissionState(input.appId, input.roleKey, ACTION_REGISTER_CORRECTION_EVIDENCE);
+        if (!allowed) revert AVACoreTypes.NotAuthorised(msg.sender, ACTION_REGISTER_CORRECTION_EVIDENCE);
         if (reasonHash == bytes32(0) || input.packageId == admissionPackageId) revert AVACoreTypes.EmptyValue();
         EvidenceRegistrationModules memory historical = _correctionModules(input, input.packageId, false);
         EvidenceRegistrationModules memory admission = _correctionModules(input, admissionPackageId, true);
@@ -468,7 +512,7 @@ contract AVAEvidenceRegistry {
         );
     }
 
-    function isCorrectionEvidence(uint256 evidenceId) public view returns (bool) {
+    function isCorrectionEvidence(uint256 evidenceId) external view returns (bool) {
         return evidenceRecords[evidenceId].isCorrection;
     }
 
@@ -479,6 +523,7 @@ contract AVAEvidenceRegistry {
         IAVACorrectionReview registry,
         uint256 caseId
     ) external returns (uint256 id) {
+        if (!AVACoreTypes.hasContractCode(address(registry))) revert AVACoreTypes.InvalidState(caseId);
         (bytes32 appId, bytes32 workflowKey, uint256 packageId) = registry.canRegisterEvidence(
             caseId, msg.sender, input.roleKey, input.authorityId
         );
@@ -486,10 +531,14 @@ contract AVAEvidenceRegistry {
             msg.sender, input.appId, input.roleKey, AVACoreTypes.ACTION_REVIEW_CORRECTION, input.authorityId
         );
         if (
-            input.appId != appId || input.workflowKey != workflowKey || input.packageId != packageId
-                || input.subjectId != input.authorityId || input.commitment == bytes32(0)
-                || input.evidenceTypeHash == bytes32(0)
+            input.appId != appId || input.workflowKey == bytes32(0) || input.workflowKey != workflowKey
+                || input.packageId != packageId || input.subjectId != input.authorityId
+                || input.commitment == bytes32(0) || input.evidenceTypeHash == bytes32(0)
         ) revert AVACoreTypes.InvalidState(caseId);
+        (bytes32 packageAppId, bytes32 packageWorkflowKey) = RULE_PACKAGE_REGISTRY.getPackageScope(input.packageId);
+        if (packageAppId != input.appId || packageWorkflowKey != input.workflowKey) {
+            revert AVACoreTypes.InvalidState(caseId);
+        }
         // The authorised canonical subject is active in this app, and equals input.subjectId above.
         DISCLOSURE_REGISTRY.requireActivePolicyReference(input.disclosurePolicyId, input.appId);
         id = _storeEvidence(input, msg.sender);
@@ -576,9 +625,6 @@ contract AVAEvidenceRegistry {
         EvidenceRegistrationModules memory modules,
         bytes32 decisionHash
     ) private view {
-        if (address(modules.authorityPolicy) == address(0)) {
-            revert AVACoreTypes.UnknownReference(modules.rulePackage.packageId);
-        }
         modules.authorityPolicy
             .validateAuthority(
                 IAVAAuthorityPolicyModule.AuthorityContext({
@@ -624,14 +670,12 @@ contract AVAEvidenceRegistry {
                 }
             }
             bytes32 subj = input.subjectId;
-            if (subj != bytes32(0)) {
-                bytes32 defaultSubj = scope.defaultSubjectId;
-                if (defaultSubj == bytes32(0)) {
-                    scope.defaultSubjectId = subj;
-                    usesDefaultSubject = true;
-                } else if (defaultSubj == subj) {
-                    usesDefaultSubject = true;
-                }
+            bytes32 defaultSubj = scope.defaultSubjectId;
+            if (defaultSubj == bytes32(0)) {
+                scope.defaultSubjectId = subj;
+                usesDefaultSubject = true;
+            } else if (defaultSubj == subj) {
+                usesDefaultSubject = true;
             }
         }
         evidenceId = nextEvidenceId++;
@@ -675,13 +719,7 @@ contract AVAEvidenceRegistry {
         view
         returns (address application, address evidencePolicy, address disclosurePolicy)
     {
-        bytes32[] memory keys = new bytes32[](3);
-        keys[0] = AVACapabilityKeys.APPLICATION;
-        keys[1] = AVACapabilityKeys.EVIDENCE_POLICY;
-        keys[2] = AVACapabilityKeys.DISCLOSURE_POLICY;
-        (, address[] memory addresses) =
-            RULE_PACKAGE_REGISTRY.getActiveVerifiedModulesCompact(appId, workflowKey, packageId, keys);
-        return (addresses[0], addresses[1], addresses[2]);
+        return RULE_PACKAGE_REGISTRY.getActiveVerifiedEvidenceModules(appId, workflowKey, packageId);
     }
 
     function _correctionModules(EvidenceRegistrationInput calldata input, uint256 packageId, bool active)
@@ -737,7 +775,9 @@ contract AVAEvidenceRegistry {
         );
         AVACoreTypes.EvidenceStatus toStatus = _statusForLifecycleKind(kind);
         if (kind == AVACoreTypes.EvidenceLifecycleKind.Supersede) {
-            _requireCompatibleReplacement(evidenceId, evidence, appId, evidenceTypeHash, subjectId, replacementEvidenceId);
+            _requireCompatibleReplacement(
+                evidenceId, evidence, appId, workflowKey, evidenceTypeHash, subjectId, replacementEvidenceId
+            );
         } else if (replacementEvidenceId != 0) {
             revert AVACoreTypes.InvalidState(replacementEvidenceId);
         }
@@ -766,10 +806,7 @@ contract AVAEvidenceRegistry {
             );
 
         lifecycleRecordId = nextLifecycleRecordId++;
-        if (
-            (evidenceId | replacementEvidenceId) > type(uint64).max
-                || (lifecycleRecordId | replacementEvidenceId) > type(uint48).max
-        ) {
+        if (evidenceId > type(uint64).max || (lifecycleRecordId | replacementEvidenceId) > type(uint48).max) {
             revert AVACoreTypes.InvalidState(evidenceId);
         }
         bytes32 evAuthorityId = evidence.authorityEqualsSubject ? subjectId : evidence.authorityId;
@@ -816,9 +853,48 @@ contract AVAEvidenceRegistry {
     }
 
     function getEvidenceReference(uint256 evidenceId) external view returns (EvidenceReference memory evidenceRef) {
-        bytes4 unknownRefSelector = AVACoreTypes.UnknownReference.selector;
         assembly ("memory-safe") {
             if iszero(1) { pop(evidenceRef) }
+        }
+        _returnEvidenceContext(evidenceId);
+    }
+
+    /// @notice Fixed-layout evidence validation context for Core policy and object validation hot paths.
+    function getEvidenceValidationContext(uint256 evidenceId)
+        external
+        view
+        returns (
+            bytes32 appId,
+            bytes32 workflowKey,
+            uint256 packageId,
+            bytes32 evidenceTypeHash,
+            bytes32 subjectId,
+            uint256 disclosurePolicyId,
+            AVACoreTypes.EvidenceStatus status,
+            bool isCorrection,
+            bool isReview
+        )
+    {
+        assembly ("memory-safe") {
+            if iszero(1) {
+                pop(appId)
+                pop(workflowKey)
+                pop(packageId)
+                pop(evidenceTypeHash)
+                pop(subjectId)
+                pop(disclosurePolicyId)
+                pop(status)
+                pop(isCorrection)
+                pop(isReview)
+            }
+        }
+        _returnEvidenceContext(evidenceId);
+    }
+
+    function _returnEvidenceContext(uint256 evidenceId) private view {
+        bytes4 unknownRefSelector = AVACoreTypes.UnknownReference.selector;
+        bool validationOnly = msg.sig == this.getEvidenceValidationContext.selector;
+        assembly ("memory-safe") {
             mstore(0x00, evidenceId)
             mstore(0x20, evidenceRecords.slot)
             let evSlot := keccak256(0x00, 0x40)
@@ -850,11 +926,30 @@ contract AVAEvidenceRegistry {
             switch and(shr(232, packed), 0xff)
             case 0 { subjectId := sload(add(evSlot, 3)) }
             default { subjectId := sload(add(scopeSlot, 4)) }
+            let out := mload(0x40)
+            if validationOnly {
+                let isCorrection := iszero(iszero(and(shr(200, packed), 0xff)))
+                let isReview := 0
+                if isCorrection {
+                    mstore(0x00, evidenceId)
+                    mstore(0x20, reviewEvidenceRegistryById.slot)
+                    isReview := iszero(iszero(sload(keccak256(0x00, 0x40))))
+                }
+                mstore(out, sload(scopeSlot))
+                mstore(add(out, 0x20), sload(add(scopeSlot, 1)))
+                mstore(add(out, 0x40), packageId)
+                mstore(add(out, 0x60), evidenceTypeHash)
+                mstore(add(out, 0x80), subjectId)
+                mstore(add(out, 0xa0), and(shr(48, packed), 0xffffffffffff))
+                mstore(add(out, 0xc0), and(shr(192, packed), 0xff))
+                mstore(add(out, 0xe0), isCorrection)
+                mstore(add(out, 0x100), isReview)
+                return(out, 0x120)
+            }
             let authorityId := subjectId
             if iszero(and(shr(208, packed), 0xff)) {
                 authorityId := sload(add(evSlot, 4))
             }
-            let out := mload(0x40)
             mstore(out, evidenceId)
             mstore(add(out, 0x20), sload(scopeSlot))
             mstore(add(out, 0x40), sload(add(scopeSlot, 1)))
@@ -925,10 +1020,8 @@ contract AVAEvidenceRegistry {
     {
         (StoredEvidenceRecord storage evidence, bytes32 appId, bytes32 workflowKey, bytes32 subjectId) =
             _usableEvidence(evidenceId, packageId);
-        if (reviewEvidenceRegistryById[evidenceId] != address(0)) revert AVACoreTypes.InvalidState(evidenceId);
-        uint256 disclosurePolicyId = evidence.disclosurePolicyId;
-        DISCLOSURE_REGISTRY.requireActivePolicyReference(disclosurePolicyId, appId);
-        return (appId, workflowKey, packageId, subjectId, disclosurePolicyId);
+        if (_isReviewEvidence(evidenceId, evidence)) revert AVACoreTypes.InvalidState(evidenceId);
+        return (appId, workflowKey, packageId, subjectId, evidence.disclosurePolicyId);
     }
 
     /// @notice Exact historical correction support, with scope, purpose and current subject checks together.
@@ -939,10 +1032,9 @@ contract AVAEvidenceRegistry {
     {
         (StoredEvidenceRecord storage evidence, bytes32 evAppId, bytes32 evWorkflowKey, bytes32 evSubjectId) =
             _usableEvidence(evidenceId, packageId);
-        if (reviewEvidenceRegistryById[evidenceId] != address(0) || evAppId != appId || evWorkflowKey != workflowKey) {
+        if (evAppId != appId || evWorkflowKey != workflowKey || _isReviewEvidence(evidenceId, evidence)) {
             revert AVACoreTypes.InvalidState(evidenceId);
         }
-        DISCLOSURE_REGISTRY.requireActivePolicyReference(evidence.disclosurePolicyId, appId);
         subjectId = evSubjectId;
         IDENTITY_REGISTRY.requireActiveSubjectReference(subjectId, appId);
     }
@@ -960,8 +1052,7 @@ contract AVAEvidenceRegistry {
         (bytes32 appId, bytes32 workflowKey, bytes32 evidenceTypeHash, bytes32 subjectId) =
             _evidenceScopeTypeAndSubject(evidenceId, evidence);
         if (
-            evidence.status != AVACoreTypes.EvidenceStatus.Active
-                || !IDENTITY_REGISTRY.getSubjectContext(subjectId).active
+            evidence.status != AVACoreTypes.EvidenceStatus.Active || !_isSubjectActive(subjectId)
         ) return false;
         return _callEvidenceUse(
             policy,
@@ -996,9 +1087,7 @@ contract AVAEvidenceRegistry {
         receiptPackageIds = new uint256[](len);
         subjectIds = new bytes32[](len);
         disclosurePolicyIds = new uint256[](len);
-        uint256[] memory cachedPackages = new uint256[](len);
-        address[] memory cachedPolicies = new address[](len);
-        uint256 cacheCount;
+        PolicyCache memory policyCache;
         uint256 lastPackageId;
         address lastPolicy;
         bytes32 lastAppId;
@@ -1007,6 +1096,10 @@ contract AVAEvidenceRegistry {
         bytes32 lastSecondTypeHash;
         bytes32 lastDefaultSubjectId;
         bytes memory callBuf = _initEvidenceUseCallBuf();
+        uint256 callData;
+        assembly ("memory-safe") {
+            callData := add(callBuf, 0x20)
+        }
         for (uint256 i; i < len;) {
             uint256 evidenceId = evidenceIds[i];
             uint256 packageId = packageIds[i];
@@ -1018,7 +1111,7 @@ contract AVAEvidenceRegistry {
                     || evidence.isCorrection
             ) revert AVACoreTypes.InvalidState(evidenceId);
             if (packageId != lastPackageId) {
-                (lastPolicy, cacheCount) = _cachedEvidencePolicy(packageId, cachedPackages, cachedPolicies, cacheCount);
+                lastPolicy = _cachedEvidencePolicy(policyCache, packageId, lastPackageId, lastPolicy, len);
                 PackageScope storage scope = packageScopes[packageId];
                 lastAppId = scope.appId;
                 lastWorkflowKey = scope.workflowKey;
@@ -1026,21 +1119,25 @@ contract AVAEvidenceRegistry {
                 lastSecondTypeHash = scope.secondEvidenceTypeHash;
                 lastDefaultSubjectId = scope.defaultSubjectId;
                 lastPackageId = packageId;
+                assembly ("memory-safe") {
+                    mstore(add(callData, 0x04), lastAppId)
+                    mstore(add(callData, 0x24), lastWorkflowKey)
+                    mstore(add(callData, 0x44), packageId)
+                }
             }
             bytes32 subjectId = evidence.usesDefaultSubject ? lastDefaultSubjectId : evidence.subjectId;
             uint8 typeSlot = evidence.defaultTypeSlot;
-            _patchAndCallEvidenceUse(
-                lastPolicy,
-                callBuf,
-                lastAppId,
-                lastWorkflowKey,
-                packageId,
-                subjectId,
-                evidenceId,
-                typeSlot == 1 ? lastDefaultTypeHash : (typeSlot == 2 ? lastSecondTypeHash : evidence.evidenceTypeHash),
-                disclosurePolicyId,
-                false
-            );
+            bytes32 evTypeHash =
+                typeSlot == 1 ? lastDefaultTypeHash : (typeSlot == 2 ? lastSecondTypeHash : evidence.evidenceTypeHash);
+            bool ok;
+            assembly ("memory-safe") {
+                mstore(add(callData, 0x104), subjectId)
+                mstore(add(callData, 0x124), evidenceId)
+                mstore(add(callData, 0x144), evTypeHash)
+                mstore(add(callData, 0x164), disclosurePolicyId)
+                ok := staticcall(gas(), lastPolicy, callData, 0x1e4, 0, 0)
+            }
+            if (!ok) _revertUnlessUnavailable(evidenceId, false);
             appIds[i] = lastAppId;
             workflowKeys[i] = lastWorkflowKey;
             receiptPackageIds[i] = packageId;
@@ -1099,9 +1196,7 @@ contract AVAEvidenceRegistry {
             mstore(0x40, add(outPtr, outSize))
             calldatacopy(outData, calldatasize(), dataBytes)
         }
-        uint256[] memory cachedPackages;
-        address[] memory cachedPolicies;
-        uint256 cacheCount;
+        PolicyCache memory policyCache;
         uint256 lastPackageId;
         address lastPolicy;
         bytes32 lastAppId;
@@ -1118,7 +1213,6 @@ contract AVAEvidenceRegistry {
         assembly ("memory-safe") {
             callData := add(callBuf, 0x20)
         }
-        bytes4 unavailSel = AVACoreTypes.EvidenceUnavailable.selector;
         for (uint256 i; i < len;) {
             // Fast-path inner assembly loop when package, active default subject, and default type are already warmed.
             if (
@@ -1128,53 +1222,32 @@ contract AVAEvidenceRegistry {
                 uint256 fastExpected =
                     lastPackageId | 0x0000010100000001000000000000000000000000000000000000000000000000;
                 assembly ("memory-safe") {
-                    switch bitmask
-                    case 0 {
-                        for {} lt(i, len) { i := add(i, 1) } {
-                            let off := shl(5, i)
-                            if iszero(eq(calldataload(add(pkgOffset, off)), lastPackageId)) { break }
-                            let evidenceId := calldataload(add(evOffset, off))
-                            mstore(0x00, evidenceId)
-                            mstore(0x20, evidenceRecords.slot)
-                            let packed := sload(keccak256(0x00, 0x40))
-                            if iszero(
-                                eq(
-                                    and(
-                                        packed,
-                                        0x0000ffffff0000ff000000000000000000000000000000000000ffffffffffff
-                                    ),
-                                    fastExpected
-                                )
-                            ) { break }
-                            mstore(add(callData, 0x124), evidenceId)
-                            mstore(add(callData, 0x164), and(shr(48, packed), 0xffffffffffff))
-                            if iszero(staticcall(gas(), lastPolicy, callData, 0x1e4, 0, 0)) { break }
-                            mstore(add(outData, off), 1)
-                        }
-                    }
-                    default {
-                        let wIdx := shr(8, i)
-                        let wPtr := add(outData, shl(5, wIdx))
-                        let curWord := mload(wPtr)
-                        for {} lt(i, len) { i := add(i, 1) } {
-                            let off := shl(5, i)
-                            if iszero(eq(calldataload(add(pkgOffset, off)), lastPackageId)) { break }
-                            let evidenceId := calldataload(add(evOffset, off))
-                            mstore(0x00, evidenceId)
-                            mstore(0x20, evidenceRecords.slot)
-                            let packed := sload(keccak256(0x00, 0x40))
-                            if iszero(
-                                eq(
-                                    and(
-                                        packed,
-                                        0x0000ffffff0000ff000000000000000000000000000000000000ffffffffffff
-                                    ),
-                                    fastExpected
-                                )
-                            ) { break }
-                            mstore(add(callData, 0x124), evidenceId)
-                            mstore(add(callData, 0x164), and(shr(48, packed), 0xffffffffffff))
-                            if iszero(staticcall(gas(), lastPolicy, callData, 0x1e4, 0, 0)) { break }
+                    let wIdx := shr(8, i)
+                    let wPtr := add(outData, shl(5, wIdx))
+                    let curWord := 0
+                    if bitmask { curWord := mload(wPtr) }
+                    for {} lt(i, len) { i := add(i, 1) } {
+                        let off := shl(5, i)
+                        if iszero(eq(calldataload(add(pkgOffset, off)), lastPackageId)) { break }
+                        let evidenceId := calldataload(add(evOffset, off))
+                        mstore(0x00, evidenceId)
+                        mstore(0x20, evidenceRecords.slot)
+                        let packed := sload(keccak256(0x00, 0x40))
+                        if iszero(
+                            eq(
+                                and(
+                                    packed,
+                                    0x0000ffffff0000ff000000000000000000000000000000000000ffffffffffff
+                                ),
+                                fastExpected
+                            )
+                        ) { break }
+                        mstore(add(callData, 0x124), evidenceId)
+                        mstore(add(callData, 0x164), and(shr(48, packed), 0xffffffffffff))
+                        if iszero(staticcall(gas(), lastPolicy, callData, 0x1e4, 0, 0)) { break }
+                        switch bitmask
+                        case 0 { mstore(add(outData, off), 1) }
+                        default {
                             let nextWIdx := shr(8, i)
                             if iszero(eq(nextWIdx, wIdx)) {
                                 mstore(wPtr, curWord)
@@ -1184,8 +1257,8 @@ contract AVAEvidenceRegistry {
                             }
                             curWord := or(curWord, shl(and(i, 255), 1))
                         }
-                        mstore(wPtr, curWord)
                     }
+                    if bitmask { mstore(wPtr, curWord) }
                 }
                 if (i >= len) break;
             }
@@ -1208,19 +1281,7 @@ contract AVAEvidenceRegistry {
             }
             // Verify each distinct package outside the catch; availability never masks identity drift.
             if (packageId != lastPackageId) {
-                if (lastPackageId == 0) {
-                    lastPolicy = _verifiedEvidencePolicy(packageId);
-                } else {
-                    if (cachedPackages.length == 0) {
-                        cachedPackages = new uint256[](len);
-                        cachedPolicies = new address[](len);
-                        cachedPackages[0] = lastPackageId;
-                        cachedPolicies[0] = lastPolicy;
-                        cacheCount = 1;
-                    }
-                    (lastPolicy, cacheCount) =
-                        _cachedEvidencePolicy(packageId, cachedPackages, cachedPolicies, cacheCount);
-                }
+                lastPolicy = _cachedEvidencePolicy(policyCache, packageId, lastPackageId, lastPolicy, len);
                 PackageScope storage scope = packageScopes[packageId];
                 lastAppId = scope.appId;
                 lastWorkflowKey = scope.workflowKey;
@@ -1250,7 +1311,7 @@ contract AVAEvidenceRegistry {
                 }
             }
             if (subjectId != lastSubjectId) {
-                lastSubjectActive = IDENTITY_REGISTRY.getSubjectContext(subjectId).active;
+                lastSubjectActive = _isSubjectActive(subjectId);
                 lastSubjectId = subjectId;
                 assembly ("memory-safe") {
                     mstore(add(callData, 0x104), subjectId)
@@ -1295,10 +1356,11 @@ contract AVAEvidenceRegistry {
                     mstore(add(callData, 0x24), lastWorkflowKey)
                 }
             }
+            bool ok;
             assembly ("memory-safe") {
                 mstore(add(callData, 0x124), evidenceId)
                 mstore(add(callData, 0x164), and(shr(48, packed), 0xffffffffffff))
-                let ok := staticcall(gas(), lastPolicy, callData, 0x1e4, 0, 0)
+                ok := staticcall(gas(), lastPolicy, callData, 0x1e4, 0, 0)
                 if ok {
                     switch bitmask
                     case 0 { mstore(add(outData, shl(5, i)), 1) }
@@ -1307,24 +1369,9 @@ contract AVAEvidenceRegistry {
                         mstore(wPtr, or(mload(wPtr), shl(and(i, 255), 1)))
                     }
                 }
-                if iszero(ok) {
-                    let rsize := returndatasize()
-                    let matched := 0
-                    if eq(rsize, 0x24) {
-                        returndatacopy(0x00, 0, 0x24)
-                        if and(
-                            eq(and(mload(0x00), shl(224, 0xffffffff)), unavailSel),
-                            eq(mload(0x04), evidenceId)
-                        ) {
-                            matched := 1
-                        }
-                    }
-                    if iszero(matched) {
-                        let ptr := mload(0x40)
-                        returndatacopy(ptr, 0, rsize)
-                        revert(ptr, rsize)
-                    }
-                }
+            }
+            if (!ok) {
+                _revertUnlessUnavailable(evidenceId, true);
             }
             unchecked {
                 ++i;
@@ -1348,74 +1395,82 @@ contract AVAEvidenceRegistry {
         }
     }
 
-    function _patchAndCallEvidenceUse(
-        address policy,
-        bytes memory callBuf,
-        bytes32 appId,
-        bytes32 workflowKey,
-        uint256 packageId,
-        bytes32 subjectId,
-        uint256 evidenceId,
-        bytes32 evidenceTypeHash,
-        uint256 disclosurePolicyId,
-        bool catchUnavailable
-    ) private view returns (bool available) {
+    function _revertUnlessUnavailable(uint256 evidenceId, bool catchUnavailable) private pure {
         bytes4 unavailSel = AVACoreTypes.EvidenceUnavailable.selector;
         assembly ("memory-safe") {
-            let data := add(callBuf, 0x20)
-            mstore(add(data, 0x04), appId)
-            mstore(add(data, 0x24), workflowKey)
-            mstore(add(data, 0x44), packageId)
-            mstore(add(data, 0x104), subjectId)
-            mstore(add(data, 0x124), evidenceId)
-            mstore(add(data, 0x144), evidenceTypeHash)
-            mstore(add(data, 0x164), disclosurePolicyId)
-            let ok := staticcall(gas(), policy, data, 0x1e4, 0, 0)
-            if ok {
-                available := 1
+            let rsize := returndatasize()
+            let matched := 0
+            if and(catchUnavailable, eq(rsize, 0x24)) {
+                returndatacopy(0x00, 0, 0x24)
+                if and(
+                    eq(and(mload(0x00), shl(224, 0xffffffff)), unavailSel),
+                    eq(mload(0x04), evidenceId)
+                ) {
+                    matched := 1
+                }
             }
-            if iszero(ok) {
+            if iszero(matched) {
+                let ptr := mload(0x40)
+                returndatacopy(ptr, 0, rsize)
+                revert(ptr, rsize)
+            }
+        }
+    }
+
+    function _isSubjectActive(bytes32 subjectId) private view returns (bool active) {
+        address registry = address(IDENTITY_REGISTRY);
+        bytes4 sel = AVAIdentityRegistry.getSubjectContext.selector;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, sel)
+            mstore(add(ptr, 0x04), subjectId)
+            if iszero(staticcall(gas(), registry, ptr, 0x24, ptr, 0xa0)) {
                 let rsize := returndatasize()
-                let matched := 0
-                if and(catchUnavailable, eq(rsize, 0x24)) {
-                    returndatacopy(0x00, 0, 0x24)
-                    if and(
-                        eq(and(mload(0x00), shl(224, 0xffffffff)), unavailSel),
-                        eq(mload(0x04), evidenceId)
-                    ) {
-                        matched := 1
-                    }
-                }
-                if iszero(matched) {
-                    let ptr := mload(0x40)
-                    returndatacopy(ptr, 0, rsize)
-                    revert(ptr, rsize)
-                }
+                returndatacopy(ptr, 0, rsize)
+                revert(ptr, rsize)
             }
+            if iszero(eq(returndatasize(), 0xa0)) { revert(0, 0) }
+            active := iszero(iszero(mload(add(ptr, 0x80))))
         }
     }
 
     function _verifiedEvidencePolicy(uint256 packageId) private view returns (address policy) {
         policy = RULE_PACKAGE_REGISTRY.getModule(packageId, AVACapabilityKeys.EVIDENCE_POLICY);
-        if (policy.code.length == 0) revert();
     }
 
     function _cachedEvidencePolicy(
+        PolicyCache memory cache,
         uint256 packageId,
-        uint256[] memory cachedPackages,
-        address[] memory cachedPolicies,
-        uint256 cacheCount
-    ) private view returns (address policy, uint256 nextCacheCount) {
-        for (uint256 j; j < cacheCount;) {
-            if (cachedPackages[j] == packageId) return (cachedPolicies[j], cacheCount);
-            unchecked {
-                ++j;
+        uint256 lastPackageId,
+        address lastPolicy,
+        uint256 len
+    ) private view returns (address policy) {
+        if (lastPackageId == 0) return _verifiedEvidencePolicy(packageId);
+        uint256[] memory cachedPackages = cache.packages;
+        address[] memory cachedPolicies = cache.policies;
+        uint256 cacheCount = cache.count;
+        if (cachedPackages.length == 0) {
+            cachedPackages = new uint256[](len);
+            cachedPolicies = new address[](len);
+            cachedPackages[0] = lastPackageId;
+            cachedPolicies[0] = lastPolicy;
+            cache.packages = cachedPackages;
+            cache.policies = cachedPolicies;
+            cacheCount = 1;
+        } else {
+            for (uint256 j; j < cacheCount;) {
+                if (cachedPackages[j] == packageId) return cachedPolicies[j];
+                unchecked {
+                    ++j;
+                }
             }
         }
         policy = _verifiedEvidencePolicy(packageId);
         cachedPackages[cacheCount] = packageId;
         cachedPolicies[cacheCount] = policy;
-        return (policy, cacheCount + 1);
+        unchecked {
+            cache.count = cacheCount + 1;
+        }
     }
 
     function _callEvidenceUse(
@@ -1428,20 +1483,28 @@ contract AVAEvidenceRegistry {
         bytes32 evidenceTypeHash,
         uint256 disclosurePolicyId,
         bool catchUnavailable
-    ) private view returns (bool) {
-        bytes memory callBuf = _initEvidenceUseCallBuf();
-        return _patchAndCallEvidenceUse(
-            policy,
-            callBuf,
-            appId,
-            workflowKey,
-            packageId,
-            subjectId,
-            evidenceId,
-            evidenceTypeHash,
-            disclosurePolicyId,
-            catchUnavailable
-        );
+    ) private view returns (bool available) {
+        bytes4 evUseSel = IAVAEvidencePolicyModule.validateEvidenceUse.selector;
+        bytes32 reqAction = ACTION_REQUIRE_USABLE_EVIDENCE;
+        uint256 activeStatus = uint256(AVACoreTypes.EvidenceStatus.Active);
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, calldatasize(), 0x1e4)
+            mstore(ptr, evUseSel)
+            mstore(add(ptr, 0x04), appId)
+            mstore(add(ptr, 0x24), workflowKey)
+            mstore(add(ptr, 0x44), packageId)
+            mstore(add(ptr, 0x64), reqAction)
+            mstore(add(ptr, 0x104), subjectId)
+            mstore(add(ptr, 0x124), evidenceId)
+            mstore(add(ptr, 0x144), evidenceTypeHash)
+            mstore(add(ptr, 0x164), disclosurePolicyId)
+            mstore(add(ptr, 0x184), activeStatus)
+            available := staticcall(gas(), policy, ptr, 0x1e4, 0, 0)
+        }
+        if (!available) {
+            _revertUnlessUnavailable(evidenceId, catchUnavailable);
+        }
     }
 
     function _usableEvidence(uint256 evidenceId, uint256 packageId)
@@ -1510,10 +1573,15 @@ contract AVAEvidenceRegistry {
         if (evidence.packageId == 0) revert AVACoreTypes.UnknownReference(evidenceId);
     }
 
+    function _isReviewEvidence(uint256 evidenceId, StoredEvidenceRecord storage evidence) private view returns (bool) {
+        return evidence.isCorrection && reviewEvidenceRegistryById[evidenceId] != address(0);
+    }
+
     function _requireCompatibleReplacement(
         uint256 evidenceId,
         StoredEvidenceRecord storage evidence,
         bytes32 evidenceAppId,
+        bytes32 evidenceWorkflowKey,
         bytes32 evidenceTypeHash,
         bytes32 evidenceSubjectId,
         uint256 replacementEvidenceId
@@ -1524,12 +1592,17 @@ contract AVAEvidenceRegistry {
             replacement.packageId == 0 || replacement.status != AVACoreTypes.EvidenceStatus.Active
                 || replacement.packageId != evidence.packageId
                 || replacement.disclosurePolicyId != evidence.disclosurePolicyId
+                || replacement.isCorrection != evidence.isCorrection || _isReviewEvidence(evidenceId, evidence)
+                || _isReviewEvidence(replacementEvidenceId, replacement)
         ) {
             revert AVACoreTypes.InvalidState(replacementEvidenceId);
         }
-        (bytes32 replAppId,, bytes32 replTypeHash, bytes32 replSubjectId) =
+        (bytes32 replAppId, bytes32 replWorkflowKey, bytes32 replTypeHash, bytes32 replSubjectId) =
             _evidenceScopeTypeAndSubject(replacementEvidenceId, replacement);
-        if (replAppId != evidenceAppId || replTypeHash != evidenceTypeHash || replSubjectId != evidenceSubjectId) {
+        if (
+            replAppId != evidenceAppId || replWorkflowKey != evidenceWorkflowKey || replTypeHash != evidenceTypeHash
+                || replSubjectId != evidenceSubjectId
+        ) {
             revert AVACoreTypes.InvalidState(replacementEvidenceId);
         }
     }

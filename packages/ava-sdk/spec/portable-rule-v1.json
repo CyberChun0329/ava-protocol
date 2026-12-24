@@ -1,0 +1,947 @@
+{
+  "schema": "ava.portable-commitment-rule.v1",
+  "familyId": "commitment-fulfillment",
+  "version": "1.0.0",
+  "description": "Canonical host-independent rule specification for commitment-fulfillment execution eligibility, temporal bounds, notice lifecycle, and joint-outcome conformance across SQLite, direct EVM, batch commitment, and external proof-settlement (K=1, K=10) tracks.",
+  "commitmentExtensions": [
+    "AVANoticeObligationExtension",
+    "AVADispatchTrackGuard",
+    "AVABatchCommitmentExtension"
+  ],
+  "ruleSpace": {
+    "syntacticConfigCount": 12,
+    "effectiveCurrentClassCount": 8,
+    "keccakDomain": "commitment.rule-config.v1",
+    "poseidonDomainAscii": "CFRC",
+    "poseidonDomainHex": "0x43465243",
+    "approvalRules": [
+      { "name": "S", "code": 0, "meaning": "Standing formation-time approval retained at execution" },
+      { "name": "L", "code": 1, "meaning": "Live authority required at execution" },
+      { "name": "U", "code": 2, "meaning": "Live uninterrupted authority (revocation epoch unchanged since selection)" }
+    ],
+    "assessmentRules": [
+      { "name": "at_selection", "code": 0, "meaning": "Origin assessment validity evaluated at selection; later narrowing triggers durable notice without blocking execution" },
+      { "name": "at_execution", "code": 1, "meaning": "Origin assessment must still be current and vested at execution" }
+    ],
+    "effectiveCurrentClasses": [
+      { "classId": "S0_at_selection", "members": ["S_at_selection_default"] },
+      { "classId": "S1_at_selection", "members": ["S_at_selection_strict_subj"] },
+      { "classId": "S0_at_execution", "members": ["S_at_execution_default"] },
+      { "classId": "S1_at_execution", "members": ["S_at_execution_strict_subj"] },
+      { "classId": "L_at_selection", "members": ["L_at_selection_default", "L_at_selection_strict_subj"] },
+      { "classId": "L_at_execution", "members": ["L_at_execution_default", "L_at_execution_strict_subj"] },
+      { "classId": "U_at_selection", "members": ["U_at_selection_default", "U_at_selection_strict_subj"] },
+      { "classId": "U_at_execution", "members": ["U_at_execution_default", "U_at_execution_strict_subj"] }
+    ],
+    "updateLaws": [
+      {
+        "id": "explicit_full_set",
+        "operation": "setActiveRule(uint8 approvalRule, uint8 assessmentRule, bool requireActiveSubjectOnS)",
+        "semantics": "Replaces all three rule configuration fields explicitly on per-app AVABatchCommitmentExtension (multi-app host adapters scope updates by appId); all three fields must be explicitly provided as valid non-null values.",
+        "preservesRequireActiveSubjectOnS": false
+      },
+      {
+        "id": "retain_flag_on_approval_switch",
+        "operation": "switchApprovalRule(uint8 newApprovalRule)",
+        "semantics": "Updates approvalRule while retaining both assessmentRule and requireActiveSubjectOnS on per-app AVABatchCommitmentExtension (multi-app host adapters scope updates by appId), preserving all 12 distinct rule configurations upon switching to S; newApprovalRule/approvalRule must be an explicit valid non-null value without conflicting aliases.",
+        "preservesRequireActiveSubjectOnS": true
+      }
+    ],
+    "configs": [
+      {
+        "id": "S_at_selection_default",
+        "approvalRule": "S",
+        "approvalCode": 0,
+        "assessmentRule": "at_selection",
+        "assessmentCode": 0,
+        "requireActiveSubjectOnS": false,
+        "effectiveCurrentClass": "S0_at_selection",
+        "keccak256Hash": "0x755f42564c717a664f8b0f567e2d86d89f51ed0ea751471d280e44cf3ffe51f0",
+        "poseidonHash": "12493533636665525684178907310280005499343386501899698613946546913497997643471"
+      },
+      {
+        "id": "S_at_selection_strict_subj",
+        "approvalRule": "S",
+        "approvalCode": 0,
+        "assessmentRule": "at_selection",
+        "assessmentCode": 0,
+        "requireActiveSubjectOnS": true,
+        "effectiveCurrentClass": "S1_at_selection",
+        "keccak256Hash": "0xd53038be4170d7d263e9b90d3e1560c8c65dafb6c3a568f7b5bdba4175e959a9",
+        "poseidonHash": "9657183859249126631951430490507251154412364263227709673342257618441710598395"
+      },
+      {
+        "id": "S_at_execution_default",
+        "approvalRule": "S",
+        "approvalCode": 0,
+        "assessmentRule": "at_execution",
+        "assessmentCode": 1,
+        "requireActiveSubjectOnS": false,
+        "effectiveCurrentClass": "S0_at_execution",
+        "keccak256Hash": "0x8446ee2a45fe4f0fd7e49235a9c38455ff68396f97ea57d9a610d585e4bd66a7",
+        "poseidonHash": "18161317428292237699615283261543045456395114881722616668085226318421827858328"
+      },
+      {
+        "id": "S_at_execution_strict_subj",
+        "approvalRule": "S",
+        "approvalCode": 0,
+        "assessmentRule": "at_execution",
+        "assessmentCode": 1,
+        "requireActiveSubjectOnS": true,
+        "effectiveCurrentClass": "S1_at_execution",
+        "keccak256Hash": "0x9d9d523bc7e9c3d926a65cc2d1dd1dda26bbf3a2d5a76a33cb90373fcedaa2e7",
+        "poseidonHash": "12186438172357487046202894761308992140843717669327721551098341242456244833907"
+      },
+      {
+        "id": "L_at_selection_default",
+        "approvalRule": "L",
+        "approvalCode": 1,
+        "assessmentRule": "at_selection",
+        "assessmentCode": 0,
+        "requireActiveSubjectOnS": false,
+        "effectiveCurrentClass": "L_at_selection",
+        "keccak256Hash": "0xf2629744ee20f5e6f19e9a5b17cf39550f1d31e541d3c3fb4004e15bfd74fa93",
+        "poseidonHash": "11197277447291499656289123021081927295605421280043368684615492213713722521976"
+      },
+      {
+        "id": "L_at_selection_strict_subj",
+        "approvalRule": "L",
+        "approvalCode": 1,
+        "assessmentRule": "at_selection",
+        "assessmentCode": 0,
+        "requireActiveSubjectOnS": true,
+        "effectiveCurrentClass": "L_at_selection",
+        "keccak256Hash": "0x1eaa8d8b5bbb53a1ee3c226a5efd0a5bf39a5f8d488cd28fa64b68f76f573ddc",
+        "poseidonHash": "4743965291691261187656766003496520126560932957966812455909404965568203297498"
+      },
+      {
+        "id": "L_at_execution_default",
+        "approvalRule": "L",
+        "approvalCode": 1,
+        "assessmentRule": "at_execution",
+        "assessmentCode": 1,
+        "requireActiveSubjectOnS": false,
+        "effectiveCurrentClass": "L_at_execution",
+        "keccak256Hash": "0xffb09e689b13d8e279d39e1180fd9f2023fac692e774adf64b4af3f7fae18147",
+        "poseidonHash": "1286723610685151865755532213543527408774346100168026250373818021318545350584"
+      },
+      {
+        "id": "L_at_execution_strict_subj",
+        "approvalRule": "L",
+        "approvalCode": 1,
+        "assessmentRule": "at_execution",
+        "assessmentCode": 1,
+        "requireActiveSubjectOnS": true,
+        "effectiveCurrentClass": "L_at_execution",
+        "keccak256Hash": "0xa1d8a55550a6e5f7f231d647444d30cc3840469c85071403d41472e65e6b09e1",
+        "poseidonHash": "14100703034687055207268875223655744025351039382793781113959160458847545164322"
+      },
+      {
+        "id": "U_at_selection_default",
+        "approvalRule": "U",
+        "approvalCode": 2,
+        "assessmentRule": "at_selection",
+        "assessmentCode": 0,
+        "requireActiveSubjectOnS": false,
+        "effectiveCurrentClass": "U_at_selection",
+        "keccak256Hash": "0x5035a246db0fb286e31d6b303a293b80b2b9e9589218f6f9f277c28290d30ff5",
+        "poseidonHash": "18076985105983177949881445640225199575610171351115744906197536435079043789485"
+      },
+      {
+        "id": "U_at_selection_strict_subj",
+        "approvalRule": "U",
+        "approvalCode": 2,
+        "assessmentRule": "at_selection",
+        "assessmentCode": 0,
+        "requireActiveSubjectOnS": true,
+        "effectiveCurrentClass": "U_at_selection",
+        "keccak256Hash": "0xb34d169ce5763a898c7fd5ab1af8ab09449dde806ddc844772d35b92ebeb0f36",
+        "poseidonHash": "14338330646944474890113422617088808200732427813407062092514817909534386495667"
+      },
+      {
+        "id": "U_at_execution_default",
+        "approvalRule": "U",
+        "approvalCode": 2,
+        "assessmentRule": "at_execution",
+        "assessmentCode": 1,
+        "requireActiveSubjectOnS": false,
+        "effectiveCurrentClass": "U_at_execution",
+        "keccak256Hash": "0xe63808ad414a542efcb620b3717bd38d94eb82f6caeb2e06c00d6e1874356903",
+        "poseidonHash": "10678338667748271160122700581766573105151136287753116818289725450023409390458"
+      },
+      {
+        "id": "U_at_execution_strict_subj",
+        "approvalRule": "U",
+        "approvalCode": 2,
+        "assessmentRule": "at_execution",
+        "assessmentCode": 1,
+        "requireActiveSubjectOnS": true,
+        "effectiveCurrentClass": "U_at_execution",
+        "keccak256Hash": "0x0881461b1af4c55abde54bea9f2265098660d10b491f8ae5b338fb920e70c7d0",
+        "poseidonHash": "5443975582141513788044320594366326033177744146497270436603053634130675922997"
+      }
+    ]
+  },
+  "factModel": {
+    "layers": [
+      {
+        "name": "occurrence",
+        "description": "Durable identity of the obligation, case scope, enclosing scope, and origin assessment occurrence.",
+        "fields": [
+          "obligationId",
+          "caseScope",
+          "enclosingScope",
+          "originStateId",
+          "originTransitionId",
+          "orderExists"
+        ]
+      },
+      {
+        "name": "formation",
+        "description": "Selection-time immutable facts anchored when the commitment order was formed.",
+        "fields": [
+          "actor",
+          "roleKey",
+          "actionKey",
+          "expectedSubjectId",
+          "revocationEpochAtSelection",
+          "selectedAt",
+          "dueTick",
+          "mode",
+          "termsHash",
+          "effectHash",
+          "authAtSelection",
+          "assessmentValidAtSelection",
+          "formationValid"
+        ]
+      },
+      {
+        "name": "liveControl",
+        "description": "Mutable live control checks evaluated at execution time.",
+        "fields": [
+          "consumed",
+          "cancelled",
+          "premature",
+          "expired",
+          "stayBlocked",
+          "assessmentCurrent"
+        ]
+      },
+      {
+        "name": "pathContinuity",
+        "description": "Subject binding, subject lifecycle activity, and authority continuity since selection.",
+        "fields": [
+          "subjectMismatch",
+          "subjectInactive",
+          "authCurrent",
+          "authUnbroken"
+        ]
+      },
+      {
+        "name": "dependenciesAndResources",
+        "description": "Single-dispatch consumption exclusivity, batch container presence, and notice obligation state.",
+        "fields": [
+          "emptyBatch",
+          "noticeExists",
+          "noticeTriggeredAt",
+          "noticeDueAt",
+          "noticeDeliveredAt",
+          "noticeClosed"
+        ]
+      },
+      {
+        "name": "effectAndEpistemic",
+        "description": "Operational uncertainty about external effect occurrence or live control-point availability.",
+        "fields": [
+          "effectUnknown",
+          "insufficientInfo"
+        ]
+      }
+    ]
+  },
+  "timeDomain": {
+    "type": "finite_positive_integer_ticks_or_seconds",
+    "invariants": [
+      "selectedAt > 0",
+      "dueTick > 0",
+      "selectedAt <= dueTick"
+    ],
+    "executionInterval": {
+      "inclusiveLower": "selectedAt",
+      "inclusiveUpper": "dueTick",
+      "prematureCondition": "now < selectedAt",
+      "expiredCondition": "now > dueTick"
+    },
+    "windowContract": {
+      "inclusiveWindow": "[validAfter, validBefore]",
+      "validWindowCondition": "selectedAt > 0 && dueTick > 0 && selectedAt <= validAfter && validAfter <= validBefore && validBefore <= dueTick",
+      "liveSubmissionCondition": "validAfter <= now && now <= validBefore"
+    },
+    "zeroDeadlinePolicy": "strictly_refused_outside_portable_domain",
+    "zeroDeadlineRefusalNote": "With positive clock now > 0, dueTick == 0 triggers EXPIRED (5) at highest priority and INVALID_FORMATION (12) because dueTick > 0 and selectedAt <= dueTick fail; at non-positive clock it triggers INVALID_FORMATION (12).",
+    "formationIngressRequirement": "selectedAt > 0 && dueTick > 0 && selectedAt <= dueTick"
+  },
+  "batchInvariants": {
+    "uniqueEnabledObligationIds": true,
+    "jointFeasibilityRequiresIndividualLawfulnessAndNoConflicts": true,
+    "conflictReasons": [
+      "duplicate_obligation_in_batch",
+      "dispatch_track_conflict"
+    ]
+  },
+  "dualTrackOwnership": {
+    "mode": "fixed_track_with_formal_handoff",
+    "coordinatorEnforcementScope": "advisory_coordinator_registry_plus_effect_site_finality",
+    "onChainEnforcement": "AVADispatchTrackGuard.consumeForTrack + handoffEpoch EIP-712 binding",
+    "enforcementScopeNote": "AVADispatchTrackGuard enforces single-dispatch multi-track ownership, monotonic handoffEpoch binding, and append-only corrigible production records on-chain across AVABatchCommitmentExtension and peer registered track contracts.",
+    "tracks": {
+      "none": 0,
+      "direct": 1,
+      "batch_commitment": 2,
+      "proof_settlement": 3
+    },
+    "handoffRequiresExplicitRelease": true,
+    "handoffMonotonicEpoch": true,
+    "productionFinalityBlocksAllTracks": true,
+    "appendOnlyProducedCorrections": true
+  },
+  "amendmentPolicySubset": {
+    "settledBatchesImmutable": true,
+    "unfulfilledOrdersGovernedByLiveRule": true,
+    "backendPolicies": {
+      "batchCommitment": "live_governed",
+      "proofSettlement": "require_current_config_match",
+      "sqliteReference": [
+        "live_governed",
+        "require_current_config_match",
+        "require_unbroken_config_epoch"
+      ]
+    },
+    "deferredToV2": [
+      "per_component_grandfathering",
+      "on_chain_rule_epoch"
+    ]
+  },
+  "serviceGuaranteeScope": {
+    "enforced": [
+      "rule_legality",
+      "crash_and_reconciliation_recoverability",
+      "truthful_late_breach_recording"
+    ],
+    "excluded": [
+      "exogenous_keeper_latency_sla",
+      "external_rpc_uptime_or_latency_sla"
+    ],
+    "summary": "AVA enforces rule legality, recoverability, and truthful late-breach recording; exogenous keeper and RPC latency SLAs remain outside protocol guarantees."
+  },
+  "ruleUpdatePolicies": {
+    "live_governed": {
+      "description": "Commits under current live rules regardless of intervening config changes (allows A -> B and A -> B -> A)."
+    },
+    "require_current_config_match": {
+      "description": "Requires live ruleConfigHash to match prepared ruleConfigHash (refuses A -> B, allows A -> B -> A)."
+    },
+    "require_unbroken_config_epoch": {
+      "description": "Requires both live ruleConfigHash and monotonic ruleEpoch to remain unchanged since preparation (refuses both A -> B and A -> B -> A)."
+    }
+  },
+  "conformanceTiers": [
+    {
+      "tier": "C1",
+      "name": "RuleTableAndConfigHashEquivalence",
+      "description": "Exhaustive 49,152 core / 196,608 full decision-table parity and all 12 Keccak/Poseidon RuleConfig hashes."
+    },
+    {
+      "tier": "C2",
+      "name": "TemporalBoundsWindowAndFormationIngress",
+      "description": "Finite positive temporal bounds (selectedAt > 0 && dueTick > 0 && selectedAt <= dueTick), validity window containment, and formation ingress enforcement."
+    },
+    {
+      "tier": "C3",
+      "name": "LiveControlContinuityAndCrossProcessReestablishment",
+      "description": "Live control-point enforcement across independent OS processes, fail-closed unknown/unreestablishable states, dual-state preservation, and declared rule update policies."
+    },
+    {
+      "tier": "C4",
+      "name": "DurableFourFactNoticeLifecycle",
+      "description": "Four-fact notice tracking (triggered, outstanding, deliveryConfirmed, deliveryRecorded), crash recovery from immutable kernel/DB history, fail-closed notice reads, late delivery timestamp preservation, and multi-notice isolation."
+    },
+    {
+      "tier": "C5",
+      "name": "BatchJointFeasibilityDualTrackAndStrictJointOutcome",
+      "description": "Batch duplicate-obligation detection, single-dispatch dual-track ownership (fixed_track_with_formal_handoff), and strict joint-outcome conformance including protected challenge/remedy routes."
+    }
+  ],
+  "decisionTable": {
+    "priorityOrder": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    "defaultCode": 0,
+    "defaultName": "PERMITTED",
+    "omittedFactPolicy": "fail_closed_insufficient_info",
+    "omittedFactRules": {
+      "requiredExternalObservations": "Every active guard in codes 1..13 must be explicitly supplied (or derived from valid positive integer timestamps selectedAt/dueTick + now for codes 4 and 5). Omitting or malforming any active required observation — including effectUnknown (13) — triggers INSUFFICIENT_INFO (14) while preserving priorityOrder (1..15) so higher-priority refusals remain primary with 14 in allTriggeredCodes.",
+      "insufficientInfo": "Derived completeness rollup plus optional caller epistemic override; automatically set to true whenever any active required observation is omitted or any supplied input is malformed, and callers may pass insufficientInfo: true to signal an unmodeled host or RPC read failure.",
+      "emptyBatch": "Optional batch-container flag relevant only when evaluating a batch container (derived locally from activeCount === 0); omitted single-order calls treat it as false, while non-boolean values still fail closed with INSUFFICIENT_INFO (14)."
+    },
+    "entries": [
+      {
+        "code": 1,
+        "name": "NO_ORDER",
+        "category": "core_institutional",
+        "factKey": "orderExists",
+        "triggerWhen": false,
+        "guard": "always",
+        "inputRequirement": "required_always"
+      },
+      {
+        "code": 2,
+        "name": "CONSUMED",
+        "category": "core_institutional",
+        "factKey": "consumed",
+        "triggerWhen": true,
+        "guard": "always",
+        "inputRequirement": "required_always"
+      },
+      {
+        "code": 3,
+        "name": "CANCELLED",
+        "category": "core_institutional",
+        "factKey": "cancelled",
+        "triggerWhen": true,
+        "guard": "always",
+        "inputRequirement": "required_always"
+      },
+      {
+        "code": 4,
+        "name": "PREMATURE",
+        "category": "core_institutional",
+        "factKey": "premature",
+        "triggerWhen": true,
+        "guard": "always",
+        "inputRequirement": "required_or_derived_from_timing"
+      },
+      {
+        "code": 5,
+        "name": "EXPIRED",
+        "category": "core_institutional",
+        "factKey": "expired",
+        "triggerWhen": true,
+        "guard": "always",
+        "inputRequirement": "required_or_derived_from_timing"
+      },
+      {
+        "code": 6,
+        "name": "STAY_ACTIVE",
+        "category": "core_institutional",
+        "factKey": "stayBlocked",
+        "triggerWhen": true,
+        "guard": "always",
+        "inputRequirement": "required_always"
+      },
+      {
+        "code": 7,
+        "name": "SUBJECT_MISMATCH",
+        "category": "core_institutional",
+        "factKey": "subjectMismatch",
+        "triggerWhen": true,
+        "guard": "approvalRule != 'S' || requireActiveSubjectOnS",
+        "inputRequirement": "required_when_guard_active"
+      },
+      {
+        "code": 8,
+        "name": "SUBJECT_INACTIVE",
+        "category": "core_institutional",
+        "factKey": "subjectInactive",
+        "triggerWhen": true,
+        "guard": "approvalRule != 'S' || requireActiveSubjectOnS",
+        "inputRequirement": "required_when_guard_active"
+      },
+      {
+        "code": 9,
+        "name": "AUTHORITY_REVOKED",
+        "category": "core_institutional",
+        "factKey": "authCurrent",
+        "triggerWhen": false,
+        "guard": "approvalRule != 'S'",
+        "inputRequirement": "required_when_guard_active"
+      },
+      {
+        "code": 10,
+        "name": "AUTHORITY_INTERRUPTED",
+        "category": "core_institutional",
+        "factKey": "authUnbroken",
+        "triggerWhen": false,
+        "guard": "approvalRule == 'U' && authCurrent",
+        "inputRequirement": "required_when_guard_active"
+      },
+      {
+        "code": 11,
+        "name": "ASSESSMENT_INVALID",
+        "category": "core_institutional",
+        "factKey": "assessmentCurrent",
+        "triggerWhen": false,
+        "guard": "assessmentRule == 'at_execution'",
+        "inputRequirement": "required_when_guard_active"
+      },
+      {
+        "code": 12,
+        "name": "INVALID_FORMATION",
+        "category": "core_institutional",
+        "factKey": "formationValid",
+        "triggerWhen": false,
+        "guard": "always",
+        "inputRequirement": "required_always"
+      },
+      {
+        "code": 13,
+        "name": "EFFECT_UNKNOWN",
+        "category": "operational_epistemic",
+        "factKey": "effectUnknown",
+        "triggerWhen": true,
+        "guard": "always",
+        "inputRequirement": "required_always"
+      },
+      {
+        "code": 14,
+        "name": "INSUFFICIENT_INFO",
+        "category": "operational_epistemic",
+        "factKey": "insufficientInfo",
+        "triggerWhen": true,
+        "guard": "always",
+        "inputRequirement": "derived_or_caller_override"
+      },
+      {
+        "code": 15,
+        "name": "EMPTY_BATCH",
+        "category": "batch_container",
+        "factKey": "emptyBatch",
+        "triggerWhen": true,
+        "guard": "always",
+        "inputRequirement": "optional_batch_container"
+      }
+    ]
+  },
+  "noticeLifecycle": {
+    "states": ["absent", "owed", "closed", "voided", "unknown"],
+    "derivationStatuses": [
+      "not_triggered",
+      "triggered",
+      "unknown"
+    ],
+    "derivationStatusCodes": {
+      "NOT_TRIGGERED": 0,
+      "TRIGGERED": 1,
+      "UNKNOWN": 2
+    },
+    "lifecycleStatuses": [
+      "absent",
+      "insufficient_info",
+      "delivery_outcome_unknown",
+      "pending",
+      "delivery_confirmed_unrecorded",
+      "closed",
+      "voided"
+    ],
+    "nextActions": [
+      "none",
+      "retry_read",
+      "investigate_unknown_outcome",
+      "deliver_or_defer",
+      "deliver_now",
+      "deliver_late",
+      "reconcile_closure"
+    ],
+    "fourFactModel": [
+      "noticeTriggered",
+      "noticeOutstanding",
+      "deliveryConfirmed",
+      "deliveryRecorded"
+    ],
+    "originalRecordImmutable": true,
+    "appendOnlyCorrections": true,
+    "retainsOriginalDueAtAfterClosure": true,
+    "preservesLateDeliveryTimestamp": true,
+    "separatesActualDeliveredAtAndClosedAt": true,
+    "failClosedOnReadError": true,
+    "stateOnInsufficientInfo": "unknown",
+    "windowHistoryOrdering": "Causal effectiveFromTransitionId ordering via AVANoticeObligationExtension.noticeWindowForTransition(transitionId) is authoritative for occurrence lookup; noticeWindowAt(timestamp) is an informational timestamp view that may omit coalesced zero-transition revisions, and NoticeWindowConfigured events provide full configuration audit history.",
+    "automaticNoticeScope": "AVABatchCommitmentExtension records BatchSettled.noticeMask / leaf.noticeDue as a non-current assessment / notice-review candidate and attempts inline per-origin materialization via AVANoticeObligationExtension.tryMaterializeNoticesForOrigin for up to MAX_AUTO_NOTICE_ORIGINS (16) distinct origins when address(NOTICE_EXTENSION) != address(0) and NOTICE_EXTENSION.producers(address(batchExt)) == true, emitting BatchNoticeMaterializationDeferred for additional origins. AVANoticeObligationExtension traverses the origin state's own per-state transition chain (up to 64 single-state hops, immune to unrelated apps/states) and returns DERIVATION_UNKNOWN (2) whenever a Kernel read fails or returns malformed data, the origin left Vested@originTransitionId without narrowing, or the chain exceeded 64 hops. Hosts must verify the durable AVANoticeObligationExtension ledger and handle deferred origins, unconfigured producers or notice windows, and DERIVATION_UNKNOWN escalation.",
+    "atTickSemanticsNote": "atTick is the query/evaluation point used for pending delivery canDefer/dueNow/deliveryOverdue evaluation (allowing historical replay of authoritative records); validating future unrecorded delivery claims (actualDeliveredAt > atTick) is a host responsibility.",
+    "epistemicFailClosedNote": "validBounds is computed over raw non-sentinel timestamps independently of fail-closed output masking: non-object records, missing exists, missing dueAt on an existing record, unrecognized derivationStatus, non-boolean flags, negative/invalid atTick or latestCorrectionId, non-integer/unsafe/negative timestamps, conflicting actualDeliveredAt vs deliveredAt aliases, or causal-order violations yield validBounds = false even when paired with readFailed, unverified derivation, or closureAliasConflict. Every call requires an explicit boolean exists observation (separating verified absence exists=false from incomplete {}), and every existing record (exists=true) requires explicit boolean voided, an explicit closure status (closed or deliveryRecorded), and an explicit dueAt (distinguishing an omitted deadline from an explicitly supplied dueAt=0). When insufficientInfo is true (non-object record, readFailed, missing exists, missing voided/closure/dueAt on an existing record, unrecognized derivationStatus, derivationUnverified / UNKNOWN, missing trigger on open/voided notice, !exists with confirmed/recorded/voided state or latestCorrectionId > 0, voided combined with confirmed/recorded delivery, closureAliasConflict, contradictory open state with positive closedAt or unconfirmed positive actualDeliveredAt, invalid/negative timestamps, latestCorrectionId, or atTick, conflicting delivery timestamp aliases on an existing notice, or corrupted closed/voided record with !validBounds), disclosed outputs fail closed (state='unknown', status='insufficient_info', nextAction='retry_read', obligation/closure/voided booleans false, actualDeliveredAt/deliveredAt=0, closedAt=null) while preserving effectUnknown and keeping triggeredAt/dueAt as non-authoritative hints. For a confirmed voided notice (exists && voided && !insufficientInfo && !effectUnknown), effective triggeredAt/dueAt (which may already reflect earlier AmendDetails corrections) and latestCorrectionId are preserved while deliveryOwed=closureOwed=owed=canDefer=dueNow=overdue=closed=false, state='voided', status='voided', and nextAction='none'. When confirmed voided is paired with effectUnknown=true (and !deliveryRecorded), owed=deliveryOwed=closureOwed=false while state='unknown', status='delivery_outcome_unknown', and nextAction='investigate_unknown_outcome' (keeping investigation separate from delivery). When !exists && !insufficientInfo, timestamps zero to 0 / closedAt=null; if effectUnknown && !deliveryRecorded, state='unknown', status='delivery_outcome_unknown', nextAction='investigate_unknown_outcome'.",
+    "bounds": "triggeredAt > 0 && dueAt >= triggeredAt",
+    "derivedPredicates": {
+      "closureAliasConflict": "deliveryRecorded !== undefined && closed !== undefined && Boolean(deliveryRecorded) !== Boolean(closed)",
+      "validBounds": "!missingExistsObservation && !missingDueObservation && !hasInvalidTimestampInput && !unrecognizedDerivationStatus && !invalidBooleanFlag && !hasInvalidLatestCorr && !hasInvalidAtTick && (!exists || (triggeredAt > 0 && dueAt >= triggeredAt && (rawActualDeliveredAt === null || rawActualDeliveredAt >= 0) && (rawDeliveredAt === null || rawDeliveredAt >= 0) && !conflictingDeliveryTimestamp && (rawPosActualDeliveredAt === 0 || rawPosActualDeliveredAt >= triggeredAt) && (rawClosedAt === null || rawClosedAt >= 0) && (rawPosClosedAt === null || (rawPosClosedAt >= triggeredAt && (rawPosActualDeliveredAt === 0 || rawPosActualDeliveredAt <= rawPosClosedAt)))))",
+      "deliveryOwed": "exists && !voided && !deliveryRecorded && !deliveryConfirmed && !effectUnknown && !insufficientInfo",
+      "closureOwed": "exists && !voided && !deliveryRecorded && !insufficientInfo",
+      "owed": "exists && !voided && !deliveryRecorded && !insufficientInfo",
+      "canDefer": "deliveryOwed && validBounds && atTick < dueAt",
+      "dueNow": "deliveryOwed && validBounds && atTick === dueAt",
+      "deliveryOverdue": "deliveryOwed && validBounds && atTick > dueAt",
+      "overdue": "deliveryOwed && validBounds && atTick > dueAt",
+      "onTimeDelivery": "exists && !voided && !insufficientInfo && !effectUnknown && validBounds && (deliveryConfirmed || deliveryRecorded) && actualDeliveredAt > 0 && actualDeliveredAt <= dueAt",
+      "authoritativeClosureOnTime": "exists && !voided && !insufficientInfo && !effectUnknown && validBounds && deliveryRecorded && actualDeliveredAt > 0 && actualDeliveredAt <= dueAt"
+    },
+    "survivalGuarantees": [
+      "survives_permitted_execution_under_at_selection",
+      "survives_refused_execution_under_at_execution_or_stay_active",
+      "survives_zero_fulfillment_submission",
+      "survives_crash_immediately_after_kernel_narrowing",
+      "survives_crash_between_recipient_delivery_and_authoritative_closure"
+    ]
+  },
+  "hostBindingMatrix": {
+    "sqlite": {
+      "encoding": "Relational SQLite tables (rule_config, allocation_order, stay_record, notice, production_mirror)",
+      "clockModel": "Discrete positive logical tick counter (host clock)",
+      "noticeLedger": "Relational SQLite notice and delivery-log tables with triggered_at, due, status, delivered_at, and host delivery receipt persistence",
+      "failureProjection": "Direct refusalCode (0..15) plus dual-state liveStayBlocked & effectUnknown flags and stale-write commit guards",
+      "escapeHatches": [
+        "Cross-object shared budget limits beyond single-obligation consumption",
+        "Global multi-obligation priority ranking across unrelated commitments"
+      ]
+    },
+    "direct-evm": {
+      "encoding": "External host EVM adapter storage + AVA Core registries (AVAAuthorityMatrix, AVAIdentityRegistry, AVAGovernanceKernel)",
+      "clockModel": "EVM block.timestamp (uint64 seconds)",
+      "noticeLedger": "Durable 1-slot AVANoticeObligationExtension.notices mapping with append-only corrections paired with host review metadata",
+      "failureProjection": "Typed custom errors mapped 1-to-1 from AVACommitmentRuleLib.RefusalCode",
+      "escapeHatches": [
+        "Cross-object shared budget limits beyond single-obligation consumption",
+        "Global multi-obligation priority ranking across unrelated commitments"
+      ]
+    },
+    "batch-commitment": {
+      "encoding": "EIP-712 signed AVAB calldata (312B/record) verified live on-chain by AVABatchCommitmentExtension against AVADispatchTrackGuard, AVANoticeObligationExtension, and AVA Core; Keccak256 ruleConfigHash from AVACommitmentRuleLib",
+      "clockModel": "EVM block.timestamp (uint40/uint64 seconds) checked directly against [selectedAt, dueTick]",
+      "noticeLedger": "On-chain BatchSettled.noticeMask candidate bit per slot paired with durable 1-slot AVANoticeObligationExtension.notices (inline per-origin materialization capped at MAX_AUTO_NOTICE_ORIGINS=16 with BatchNoticeMaterializationDeferred overflow events; per-state transition chain traversal up to 64 single-state hops)",
+      "failureProjection": "RuleViolation(firstFailingEnabledSlot, reasonCode) from AVABatchCommitmentExtension (optional off-chain host diagnostic classification)",
+      "escapeHatches": [
+        "Cross-object shared budget limits beyond single-obligation consumption",
+        "Global multi-obligation priority ranking across unrelated commitments"
+      ]
+    },
+    "proof-settlement-k1": {
+      "encoding": "Groth16 K=1 proof over Poseidon formationDigest + CFRC ruleConfigHash + live on-chain control-point signal packing",
+      "clockModel": "Decoupled inclusive validity window [validAfter, validBefore] proved inside [selectedAt, dueTick] and checked on-chain against block.timestamp",
+      "noticeLedger": "On-chain single-settlement noticeDue flag paired with durable 1-slot AVANoticeObligationExtension.notices",
+      "failureProjection": "InvalidProof() / InvalidTimeWindow() disambiguated by off-chain host diagnostic classification",
+      "escapeHatches": [
+        "Cross-object shared budget limits beyond single-obligation consumption",
+        "Global multi-obligation priority ranking across unrelated commitments"
+      ]
+    },
+    "proof-settlement-k10": {
+      "encoding": "Groth16 K=10 batch proof over Poseidon batchFormationRoot + CFRC ruleConfigHash + 222-bit liveControlPacked on-chain",
+      "clockModel": "Decoupled inclusive batch validity window [validAfter, validBefore] proved inside every enabled slot's [selectedAt, dueTick] and checked on-chain against block.timestamp",
+      "noticeLedger": "On-chain batch-settlement noticeMask bit per slot paired with durable 1-slot AVANoticeObligationExtension.notices",
+      "failureProjection": "InvalidProof() / InvalidTimeWindow() disambiguated by off-chain host diagnostic classification with whole-batch vs split-mandate reporting",
+      "escapeHatches": [
+        "Cross-object shared budget limits beyond single-obligation consumption",
+        "Global multi-obligation priority ranking across unrelated commitments",
+        "Automatic whole-batch splitting on mixed lawful/refused batches requires an explicit split mandate"
+      ]
+    }
+  },
+  "referenceVectors": {
+    "minimalIdentificationProbes": [
+      {
+        "id": "probe_1_subject_inactive",
+        "facts": {
+          "orderExists": true,
+          "consumed": false,
+          "cancelled": false,
+          "premature": false,
+          "expired": false,
+          "stayBlocked": false,
+          "subjectMismatch": false,
+          "subjectInactive": true,
+          "authCurrent": true,
+          "authUnbroken": true,
+          "assessmentCurrent": true,
+          "formationValid": true,
+          "effectUnknown": false,
+          "insufficientInfo": false,
+          "emptyBatch": false
+        },
+        "expectedByEffectiveClass": {
+          "S0_at_selection": 0,
+          "S0_at_execution": 0,
+          "S1_at_selection": 8,
+          "S1_at_execution": 8,
+          "L_at_selection": 8,
+          "L_at_execution": 8,
+          "U_at_selection": 8,
+          "U_at_execution": 8
+        }
+      },
+      {
+        "id": "probe_2_authority_revoked",
+        "facts": {
+          "orderExists": true,
+          "consumed": false,
+          "cancelled": false,
+          "premature": false,
+          "expired": false,
+          "stayBlocked": false,
+          "subjectMismatch": false,
+          "subjectInactive": false,
+          "authCurrent": false,
+          "authUnbroken": false,
+          "assessmentCurrent": true,
+          "formationValid": true,
+          "effectUnknown": false,
+          "insufficientInfo": false,
+          "emptyBatch": false
+        },
+        "expectedByEffectiveClass": {
+          "S0_at_selection": 0,
+          "S0_at_execution": 0,
+          "S1_at_selection": 0,
+          "S1_at_execution": 0,
+          "L_at_selection": 9,
+          "L_at_execution": 9,
+          "U_at_selection": 9,
+          "U_at_execution": 9
+        }
+      },
+      {
+        "id": "probe_3_authority_interrupted",
+        "facts": {
+          "orderExists": true,
+          "consumed": false,
+          "cancelled": false,
+          "premature": false,
+          "expired": false,
+          "stayBlocked": false,
+          "subjectMismatch": false,
+          "subjectInactive": false,
+          "authCurrent": true,
+          "authUnbroken": false,
+          "assessmentCurrent": true,
+          "formationValid": true,
+          "effectUnknown": false,
+          "insufficientInfo": false,
+          "emptyBatch": false
+        },
+        "expectedByEffectiveClass": {
+          "S0_at_selection": 0,
+          "S0_at_execution": 0,
+          "S1_at_selection": 0,
+          "S1_at_execution": 0,
+          "L_at_selection": 0,
+          "L_at_execution": 0,
+          "U_at_selection": 10,
+          "U_at_execution": 10
+        }
+      },
+      {
+        "id": "probe_4_assessment_narrowed",
+        "facts": {
+          "orderExists": true,
+          "consumed": false,
+          "cancelled": false,
+          "premature": false,
+          "expired": false,
+          "stayBlocked": false,
+          "subjectMismatch": false,
+          "subjectInactive": false,
+          "authCurrent": true,
+          "authUnbroken": true,
+          "assessmentCurrent": false,
+          "formationValid": true,
+          "effectUnknown": false,
+          "insufficientInfo": false,
+          "emptyBatch": false
+        },
+        "expectedByEffectiveClass": {
+          "S0_at_selection": 0,
+          "S0_at_execution": 11,
+          "S1_at_selection": 0,
+          "S1_at_execution": 11,
+          "L_at_selection": 0,
+          "L_at_execution": 11,
+          "U_at_selection": 0,
+          "U_at_execution": 11
+        }
+      }
+    ],
+    "continuationSwitchToSProbes": [
+      {
+        "id": "switch_L_default_to_S",
+        "initialConfig": { "approvalRule": "L", "assessmentRule": "at_selection", "requireActiveSubjectOnS": false },
+        "operation": "retain_flag_on_approval_switch",
+        "targetApprovalRule": "S",
+        "resultingConfig": { "approvalRule": "S", "assessmentRule": "at_selection", "requireActiveSubjectOnS": false },
+        "probeId": "probe_1_subject_inactive",
+        "expectedCode": 0
+      },
+      {
+        "id": "switch_L_strict_to_S",
+        "initialConfig": { "approvalRule": "L", "assessmentRule": "at_selection", "requireActiveSubjectOnS": true },
+        "operation": "retain_flag_on_approval_switch",
+        "targetApprovalRule": "S",
+        "resultingConfig": { "approvalRule": "S", "assessmentRule": "at_selection", "requireActiveSubjectOnS": true },
+        "probeId": "probe_1_subject_inactive",
+        "expectedCode": 8
+      },
+      {
+        "id": "switch_U_default_to_S",
+        "initialConfig": { "approvalRule": "U", "assessmentRule": "at_execution", "requireActiveSubjectOnS": false },
+        "operation": "retain_flag_on_approval_switch",
+        "targetApprovalRule": "S",
+        "resultingConfig": { "approvalRule": "S", "assessmentRule": "at_execution", "requireActiveSubjectOnS": false },
+        "probeId": "probe_1_subject_inactive",
+        "expectedCode": 0
+      },
+      {
+        "id": "switch_U_strict_to_S",
+        "initialConfig": { "approvalRule": "U", "assessmentRule": "at_execution", "requireActiveSubjectOnS": true },
+        "operation": "retain_flag_on_approval_switch",
+        "targetApprovalRule": "S",
+        "resultingConfig": { "approvalRule": "S", "assessmentRule": "at_execution", "requireActiveSubjectOnS": true },
+        "probeId": "probe_1_subject_inactive",
+        "expectedCode": 8
+      }
+    ],
+    "timeBoundaryVectors": [
+      {
+        "id": "straddling_window_4_11_vs_service_5_10_at_6",
+        "selectedAt": 5,
+        "dueTick": 10,
+        "validAfter": 4,
+        "validBefore": 11,
+        "now": 6,
+        "expectedPointPermitted": true,
+        "expectedPointCode": 0,
+        "expectedWindowAdmissible": false,
+        "expectedWindowCode": 4
+      },
+      {
+        "id": "shrunk_window_5_10_vs_service_5_10_at_6",
+        "selectedAt": 5,
+        "dueTick": 10,
+        "validAfter": 5,
+        "validBefore": 10,
+        "now": 6,
+        "expectedPointPermitted": true,
+        "expectedPointCode": 0,
+        "expectedWindowAdmissible": true,
+        "expectedWindowCode": 0
+      },
+      {
+        "id": "zero_deadline_refused_positive_clock",
+        "selectedAt": 5,
+        "dueTick": 0,
+        "validAfter": 5,
+        "validBefore": 6,
+        "now": 6,
+        "expectedPointPermitted": false,
+        "expectedPointCode": 5,
+        "expectedPointAllTriggeredCodes": [5, 12],
+        "expectedWindowAdmissible": false,
+        "expectedWindowCode": 5
+      },
+      {
+        "id": "zero_bounds_refused_invalid_formation",
+        "selectedAt": 0,
+        "dueTick": 0,
+        "validAfter": 0,
+        "validBefore": 0,
+        "now": 0,
+        "expectedPointPermitted": false,
+        "expectedPointCode": 12,
+        "expectedPointAllTriggeredCodes": [12],
+        "expectedWindowAdmissible": false,
+        "expectedWindowCode": 12
+      }
+    ],
+    "delayedStaleWriteVectors": [
+      {
+        "id": "same_config_new_notice_required_while_permitted",
+        "preparedRuleConfig": { "approvalRule": "S", "assessmentRule": "at_selection", "requireActiveSubjectOnS": false },
+        "liveRuleConfig": { "approvalRule": "S", "assessmentRule": "at_selection", "requireActiveSubjectOnS": false },
+        "preparedNoticeDue": false,
+        "liveNoticeDue": true,
+        "livePermitted": true,
+        "expectedRuleConfigChanged": false,
+        "expectedRequiredWriteChanged": true,
+        "expectedStaleCommitRejected": true
+      },
+      {
+        "id": "changed_rule_config_while_permitted",
+        "preparedRuleConfig": { "approvalRule": "S", "assessmentRule": "at_selection", "requireActiveSubjectOnS": false },
+        "liveRuleConfig": { "approvalRule": "L", "assessmentRule": "at_selection", "requireActiveSubjectOnS": false },
+        "preparedNoticeDue": false,
+        "liveNoticeDue": false,
+        "livePermitted": true,
+        "expectedRuleConfigChanged": true,
+        "expectedRequiredWriteChanged": false,
+        "expectedStaleCommitRejected": true
+      }
+    ],
+    "noticeLifecycleVectors": [
+      {
+        "id": "triggered_at_1_due_3_at_handoff_3_cannot_defer",
+        "exists": true,
+        "closed": false,
+        "triggeredAt": 1,
+        "dueAt": 3,
+        "deliveredAt": 0,
+        "atTick": 3,
+        "expectedOwed": true,
+        "expectedCanDefer": false
+      },
+      {
+        "id": "triggered_at_2_due_4_at_handoff_3_can_defer",
+        "exists": true,
+        "closed": false,
+        "triggeredAt": 2,
+        "dueAt": 4,
+        "deliveredAt": 0,
+        "atTick": 3,
+        "expectedOwed": true,
+        "expectedCanDefer": true
+      },
+      {
+        "id": "delivered_at_3_due_4_permanently_closed_retains_due",
+        "exists": true,
+        "closed": true,
+        "triggeredAt": 2,
+        "dueAt": 4,
+        "deliveredAt": 3,
+        "atTick": 3,
+        "expectedOwed": false,
+        "expectedCanDefer": false,
+        "expectedDueAtRetained": 4,
+        "expectedOnTime": true
+      }
+    ],
+    "dualStateVectors": [
+      {
+        "id": "stay_active_and_effect_unknown_both_preserved",
+        "ruleConfig": { "approvalRule": "S", "assessmentRule": "at_selection", "requireActiveSubjectOnS": false },
+        "facts": {
+          "orderExists": true,
+          "consumed": false,
+          "cancelled": false,
+          "premature": false,
+          "expired": false,
+          "stayBlocked": true,
+          "subjectMismatch": false,
+          "subjectInactive": false,
+          "authCurrent": true,
+          "authUnbroken": true,
+          "assessmentCurrent": true,
+          "formationValid": true,
+          "effectUnknown": true,
+          "insufficientInfo": false,
+          "emptyBatch": false
+        },
+        "expectedPrimaryCode": 6,
+        "expectedAllTriggeredCodes": [6, 13],
+        "expectedLiveStayBlocked": true,
+        "expectedEffectUnknown": true
+      }
+    ]
+  }
+}

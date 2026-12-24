@@ -7,7 +7,7 @@ import {AVACoreTypes} from "../../core/AVACoreTypes.sol";
 import {AVAEventTime} from "../../core/AVAEventTime.sol";
 import {AVAIdentityRegistry} from "../../core/AVAIdentityRegistry.sol";
 import {IAVAAuthorityPolicyModule} from "../../core/interfaces/IAVACoreRuleModules.sol";
-import {IRuleModuleIdentity, RuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
+import {RuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
 import {IAVADelegationPolicy} from "../delegation/IAVADelegationPolicy.sol";
 
 /// @notice Requires a lease in addition to live Core authority for covered workflows and scoped delegation.
@@ -47,8 +47,9 @@ contract AVALeasePolicy is IAVAAuthorityPolicyModule, IAVADelegationPolicy, Rule
     }
 
     struct StoredLeaseRecord {
+        // Packed writes in grantLease depend on this slot/bit layout.
         bytes32 subjectId;
-        // Hot packed slot (29B): 8 + 8 + 8 + 4 + 1
+        // Packed lease bounds and status.
         uint64 leasedAfter;
         uint64 leasedUntil;
         uint64 subjectEpoch;
@@ -183,7 +184,7 @@ contract AVALeasePolicy is IAVAAuthorityPolicyModule, IAVADelegationPolicy, Rule
         if (input.leasedUntil <= block.timestamp || uint256(input.leasedUntil) <= uint256(input.leasedAfter) + 1) {
             revert InvalidLeaseWindow(input.leasedAfter, input.leasedUntil, block.timestamp);
         }
-        if (input.maxRenewals > 0 && input.maxRenewalExtension == 0) {
+        if ((input.maxRenewals == 0) != (input.maxRenewalExtension == 0)) {
             revert InvalidRenewalBound(input.maxRenewals, input.maxRenewalExtension);
         }
 
@@ -204,13 +205,15 @@ contract AVALeasePolicy is IAVAAuthorityPolicyModule, IAVADelegationPolicy, Rule
         leaseId = nextLeaseId++;
         StoredLeaseRecord storage lease = leases[leaseId];
         lease.subjectId = input.subjectId;
-        lease.leasedAfter = input.leasedAfter;
-        lease.leasedUntil = input.leasedUntil;
-        if (epoch != 0) lease.subjectEpoch = epoch;
-        lease.roleScopeId = roleScopeId;
-        if (input.maxRenewals != 0 || input.maxRenewalExtension != 0) {
-            lease.maxRenewalExtension = input.maxRenewalExtension;
-            lease.maxRenewals = input.maxRenewals;
+        uint256 slot1 = uint256(input.leasedAfter) | (uint256(input.leasedUntil) << 64) | (uint256(epoch) << 128)
+            | (uint256(roleScopeId) << 192);
+        uint256 slot2 = input.maxRenewals != 0
+            ? uint256(input.maxRenewalExtension) | (uint256(input.maxRenewals) << 64)
+            : 0;
+        assembly ("memory-safe") {
+            let s := lease.slot
+            sstore(add(s, 1), slot1)
+            if slot2 { sstore(add(s, 2), slot2) }
         }
         activeLeaseIdByScope[scopeKey] = leaseId;
 
@@ -345,7 +348,7 @@ contract AVALeasePolicy is IAVAAuthorityPolicyModule, IAVADelegationPolicy, Rule
         uint256 leaseId = activeLeaseIdByScope[_scopeKey(appId, workflowKey, roleKey, subjectId)];
         if (leaseId == 0) return false;
         StoredLeaseRecord storage lease = leases[leaseId];
-        if (lease.roleScopeId == 0 || lease.revoked || lease.subjectEpoch != subjectLeaseEpoch[appId][subjectId]) {
+        if (lease.revoked || lease.subjectEpoch != subjectLeaseEpoch[appId][subjectId]) {
             return false;
         }
         return _isWithinStrictWindow(lease.leasedAfter, lease.leasedUntil);
@@ -447,19 +450,6 @@ contract AVALeasePolicy is IAVAAuthorityPolicyModule, IAVADelegationPolicy, Rule
     function _requireLease(uint256 leaseId) private view returns (StoredLeaseRecord storage lease) {
         lease = leases[leaseId];
         if (lease.roleScopeId == 0) revert LeaseNotFound(leaseId);
-    }
-
-    function _pinOptionalIdentity(address module) private view returns (bytes32 identity) {
-        if (module == address(0)) return bytes32(0);
-        if (!AVACoreTypes.hasContractCode(module)) revert AVACoreTypes.EmptyValue();
-        identity = IRuleModuleIdentity(module).moduleIdentityHash();
-        if (identity == bytes32(0)) revert AVACoreTypes.InvalidState(0);
-    }
-
-    function _requirePinnedIdentity(address module, bytes32 expectedIdentity, uint256 refId) private view {
-        if (IRuleModuleIdentity(module).moduleIdentityHash() != expectedIdentity) {
-            revert AVACoreTypes.InvalidState(refId);
-        }
     }
 
     function _requireLeaseManager(bytes32 appId, address caller) private view {

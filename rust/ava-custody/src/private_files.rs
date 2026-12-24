@@ -12,7 +12,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
 use std::path::{Component, Path, PathBuf};
 use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, Zeroizing};
+#[cfg(test)]
+use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 pub const RECEIPT_FIELDS: [&str; 7] = [
     "appId",
@@ -26,29 +28,21 @@ pub const RECEIPT_FIELDS: [&str; 7] = [
 
 /// RAII wrapper around a POSIX file descriptor.
 #[derive(Debug)]
-pub struct OwnedFd {
-    fd: RawFd,
-}
+pub struct OwnedFd(std::os::fd::OwnedFd);
 
 impl OwnedFd {
-    pub fn from_raw(fd: RawFd) -> Self {
+    /// Wrap a freshly opened, exclusively owned file descriptor.
+    ///
+    /// # Safety
+    /// `fd` must be a valid, open file descriptor owned exclusively by the caller.
+    unsafe fn from_raw(fd: RawFd) -> Self {
         debug_assert!(fd >= 0);
-        Self { fd }
+        // SAFETY: Caller guarantees `fd` is a valid, exclusively owned file descriptor.
+        Self(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) })
     }
 
     pub fn as_raw_fd(&self) -> RawFd {
-        self.fd
-    }
-}
-
-impl Drop for OwnedFd {
-    fn drop(&mut self) {
-        if self.fd >= 0 {
-            unsafe {
-                libc::close(self.fd);
-            }
-            self.fd = -1;
-        }
+        std::os::fd::AsRawFd::as_raw_fd(&self.0)
     }
 }
 
@@ -263,6 +257,10 @@ pub fn entry_exists_at(dir_fd: RawFd, name: &OsStr) -> io::Result<bool> {
 }
 
 pub fn fchmod(fd: RawFd, mode: u32) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(res) = test_hooks::check_fchmod(fd, mode) {
+        return res;
+    }
     retry_eintr(|| unsafe { libc::fchmod(fd, mode as libc::mode_t) as isize })?;
     Ok(())
 }
@@ -283,7 +281,8 @@ pub fn open_dir_path(path: &Path, nofollow: bool) -> io::Result<OwnedFd> {
         flags |= libc::O_NOFOLLOW;
     }
     let fd = retry_eintr(|| unsafe { libc::open(c_path.as_ptr(), flags) as isize })?;
-    Ok(OwnedFd::from_raw(fd as RawFd))
+    // SAFETY: `libc::open` succeeded and returned a freshly opened descriptor owned by this process.
+    Ok(unsafe { OwnedFd::from_raw(fd as RawFd) })
 }
 
 pub fn openat_dir(dir_fd: RawFd, name: &OsStr, nofollow: bool) -> io::Result<OwnedFd> {
@@ -298,15 +297,28 @@ pub fn openat_dir(dir_fd: RawFd, name: &OsStr, nofollow: bool) -> io::Result<Own
     if nofollow {
         flags |= libc::O_NOFOLLOW;
     }
-    let fd = retry_eintr(|| unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags) as isize })?;
-    Ok(OwnedFd::from_raw(fd as RawFd))
+    match retry_eintr(|| unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags) as isize }) {
+        // SAFETY: `libc::openat` succeeded and returned a freshly opened descriptor owned by this process.
+        Ok(fd) => Ok(unsafe { OwnedFd::from_raw(fd as RawFd) }),
+        Err(err) if nofollow && err.raw_os_error() == Some(libc::ENOTDIR) => {
+            // macOS reports ENOTDIR rather than ELOOP for O_DIRECTORY | O_NOFOLLOW on a symlink.
+            if let Ok(info) = fstatat_nofollow(dir_fd, name) {
+                if (info.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                }
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub fn openat_file_ro(dir_fd: RawFd, name: &OsStr) -> io::Result<OwnedFd> {
     let c_name = StackCStr::new(name)?;
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     let fd = retry_eintr(|| unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags) as isize })?;
-    Ok(OwnedFd::from_raw(fd as RawFd))
+    // SAFETY: `libc::openat` succeeded and returned a freshly opened descriptor owned by this process.
+    Ok(unsafe { OwnedFd::from_raw(fd as RawFd) })
 }
 
 pub fn openat_file_excl(dir_fd: RawFd, name: &OsStr, mode: u32) -> io::Result<OwnedFd> {
@@ -315,7 +327,8 @@ pub fn openat_file_excl(dir_fd: RawFd, name: &OsStr, mode: u32) -> io::Result<Ow
     let fd = retry_eintr(|| unsafe {
         libc::openat(dir_fd, c_name.as_ptr(), flags, mode as libc::c_uint) as isize
     })?;
-    Ok(OwnedFd::from_raw(fd as RawFd))
+    // SAFETY: `libc::openat` succeeded and returned a freshly opened descriptor owned by this process.
+    Ok(unsafe { OwnedFd::from_raw(fd as RawFd) })
 }
 
 pub fn mkdirat(dir_fd: RawFd, name: &OsStr, mode: u32) -> io::Result<()> {
@@ -395,6 +408,13 @@ pub fn renameat_excl(
     Ok(())
 }
 
+pub(crate) fn read_fd_once(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    let to_read = buf.len().min(0x7fff_f000);
+    let n =
+        retry_eintr(|| unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, to_read) })?;
+    Ok(n as usize)
+}
+
 pub(crate) fn read_all_into_bounded(
     fd: RawFd,
     max_bytes: usize,
@@ -411,19 +431,11 @@ pub(crate) fn read_all_into_bounded(
             let next_len = out.len().saturating_mul(2).max(4096).min(target);
             out.resize(next_len, 0);
         }
-        let to_read = (out.len() - pos).min(0x7fff_f000);
-        let n = unsafe { libc::read(fd, out.as_mut_ptr().add(pos) as *mut libc::c_void, to_read) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
+        let n = read_fd_once(fd, &mut out[pos..])?;
         if n == 0 {
             break;
         }
-        pos += n as usize;
+        pos += n;
     }
     out.truncate(pos);
     Ok(())
@@ -445,7 +457,8 @@ pub fn read_all_bounded(fd: RawFd, max_bytes: usize) -> io::Result<Vec<u8>> {
 
 pub fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
     while !data.is_empty() {
-        let n = unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
+        let to_write = data.len().min(0x7fff_f000);
+        let n = unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, to_write) };
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -643,6 +656,49 @@ pub fn absolute_no_dotdot(path: &Path) -> Result<PathBuf, PrivateFileError> {
     Ok(normalized)
 }
 
+/// Create `name` under `parent_fd` with mode `0o700` if absent, open it without following
+/// symlinks, strip any inherited permission bits (such as `S_ISGID`) via `fchmod(0o700)` before
+/// `fsync(parent_fd)`, and roll back the newly created directory on `openat_dir`/`fchmod`/`fstat`/
+/// `fsync(parent_fd)` failure.
+pub(crate) fn ensure_dir_0700_at(parent_fd: RawFd, name: &OsStr) -> io::Result<OwnedFd> {
+    let created = match mkdirat(parent_fd, name, 0o700) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e),
+    };
+    let mut created_identity: Option<(libc::dev_t, libc::ino_t)> = None;
+    let next = match (|| -> io::Result<OwnedFd> {
+        let child = openat_dir(parent_fd, name, true)?;
+        if created {
+            let info = fstat(child.as_raw_fd())?;
+            created_identity = Some((info.st_dev, info.st_ino));
+            fchmod(child.as_raw_fd(), 0o700)?;
+        }
+        Ok(child)
+    })() {
+        Ok(fd) => fd,
+        Err(e) => {
+            if created {
+                if let Some((dev, ino)) = created_identity {
+                    unlink_if_same_dir_at(parent_fd, name, dev, ino, true);
+                } else {
+                    let _ = unlinkat(parent_fd, name, true);
+                    let _ = fsync(parent_fd);
+                }
+            }
+            return Err(e);
+        }
+    };
+    if let Some((dev, ino)) = created_identity {
+        if let Err(e) = fsync(parent_fd) {
+            drop(next);
+            unlink_if_same_dir_at(parent_fd, name, dev, ino, true);
+            return Err(e);
+        }
+    }
+    Ok(next)
+}
+
 /// Open every component of an already-normalized absolute path (no `..`, not `/`) from `/`
 /// without following symlinks.
 pub(crate) fn open_anchored_abs_dir_fd(
@@ -663,16 +719,11 @@ pub(crate) fn open_anchored_abs_dir_fd(
             }
             Component::Normal(part) => {
                 saw_normal = true;
-                if create_leaf && parts.peek().is_none() {
-                    match mkdirat(fd.as_raw_fd(), part, 0o700) {
-                        Ok(()) => {
-                            fsync(fd.as_raw_fd()).map_err(PrivateFileError::from_io)?;
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                        Err(e) => return Err(PrivateFileError::from_io(e)),
-                    }
-                }
-                fd = openat_dir(fd.as_raw_fd(), part, true).map_err(PrivateFileError::from_io)?;
+                fd = if create_leaf && parts.peek().is_none() {
+                    ensure_dir_0700_at(fd.as_raw_fd(), part).map_err(PrivateFileError::from_io)?
+                } else {
+                    openat_dir(fd.as_raw_fd(), part, true).map_err(PrivateFileError::from_io)?
+                };
             }
         }
     }
@@ -822,22 +873,78 @@ fn write_and_sync_file_at(
     fd: OwnedFd,
     data: &[u8],
     fsync_on_unlink: bool,
-) -> io::Result<()> {
-    let res = (|| -> io::Result<()> {
+) -> io::Result<(libc::dev_t, libc::ino_t)> {
+    let mut identity: Option<(libc::dev_t, libc::ino_t)> = None;
+    let res = (|| -> io::Result<(libc::dev_t, libc::ino_t)> {
+        let info = fstat(fd.as_raw_fd())?;
+        let id = (info.st_dev, info.st_ino);
+        identity = Some(id);
         fchmod(fd.as_raw_fd(), 0o600)?;
         write_all_fd(fd.as_raw_fd(), data)?;
         fsync(fd.as_raw_fd())?;
-        Ok(())
+        Ok(id)
     })();
     drop(fd);
-    if let Err(e) = res {
-        let _ = unlinkat(dir_fd, name, false);
-        if fsync_on_unlink {
-            let _ = fsync(dir_fd);
+    match res {
+        Ok(id) => Ok(id),
+        Err(e) => {
+            if let Some((dev, ino)) = identity {
+                unlink_if_same_reg_at(dir_fd, name, dev, ino, fsync_on_unlink);
+            } else {
+                let _ = unlinkat(dir_fd, name, false);
+                if fsync_on_unlink {
+                    let _ = fsync(dir_fd);
+                }
+            }
+            Err(e)
         }
-        return Err(e);
     }
-    Ok(())
+}
+
+fn unlink_if_same_entry_at(
+    dir_fd: RawFd,
+    name: &OsStr,
+    is_dir: bool,
+    dev: libc::dev_t,
+    ino: libc::ino_t,
+    fsync_on_unlink: bool,
+) {
+    let expected_type = if is_dir { libc::S_IFDIR } else { libc::S_IFREG };
+    if let Ok(info) = fstatat_nofollow(dir_fd, name) {
+        if (info.st_mode & libc::S_IFMT) == expected_type
+            && info.st_dev == dev
+            && info.st_ino == ino
+        {
+            let _ = unlinkat(dir_fd, name, is_dir);
+            if fsync_on_unlink {
+                let _ = fsync(dir_fd);
+            }
+        }
+    }
+}
+
+/// Remove `name` under `dir_fd` only if `fstatat(AT_SYMLINK_NOFOLLOW)` confirms it is still
+/// the same regular file (`S_IFREG`, matching `(st_dev, st_ino)`).
+pub(crate) fn unlink_if_same_reg_at(
+    dir_fd: RawFd,
+    name: &OsStr,
+    dev: libc::dev_t,
+    ino: libc::ino_t,
+    fsync_on_unlink: bool,
+) {
+    unlink_if_same_entry_at(dir_fd, name, false, dev, ino, fsync_on_unlink);
+}
+
+/// Remove `name` under `dir_fd` only if `fstatat(AT_SYMLINK_NOFOLLOW)` confirms it is still
+/// the same directory (`S_IFDIR`, matching `(st_dev, st_ino)`).
+pub(crate) fn unlink_if_same_dir_at(
+    dir_fd: RawFd,
+    name: &OsStr,
+    dev: libc::dev_t,
+    ino: libc::ino_t,
+    fsync_on_unlink: bool,
+) {
+    unlink_if_same_entry_at(dir_fd, name, true, dev, ino, fsync_on_unlink);
 }
 
 /// Create a new regular file through `dir_fd`, set mode `0o600`, and sync it.
@@ -850,12 +957,14 @@ pub fn write_private_at(
 ) -> Result<(), PrivateFileError> {
     let fd = openat_file_excl(dir_fd, name, 0o600).map_err(PrivateFileError::from_io)?;
     write_and_sync_file_at(dir_fd, name, fd, data, fsync_on_unlink)
+        .map(|_| ())
         .map_err(PrivateFileError::from_io)
 }
 
 /// Write `data` to a randomly named temporary file with mode `0o600` and sync it.
 /// Publish it to an unused `target_name` via `renameat_excl`, then sync `dir_fd`.
-/// On failure, try to remove the temporary file or the published target.
+/// On failure, try to remove the temporary file or the published target (only if its
+/// `(st_dev, st_ino)` still matches the file we published).
 pub fn publish_private_file_excl_at(
     dir_fd: RawFd,
     temp_prefix: &str,
@@ -868,14 +977,11 @@ pub fn publish_private_file_excl_at(
 
     let file_fd =
         openat_file_excl(dir_fd, temp_os, 0o600).map_err(|_| AtomicPublishError::OpenTemp)?;
-    write_and_sync_file_at(dir_fd, temp_os, file_fd, data, fsync_on_unlink)
+    let (dev, ino) = write_and_sync_file_at(dir_fd, temp_os, file_fd, data, fsync_on_unlink)
         .map_err(|_| AtomicPublishError::WriteTemp)?;
 
     if let Err(err) = renameat_excl(dir_fd, temp_os, dir_fd, target_name) {
-        let _ = unlinkat(dir_fd, temp_os, false);
-        if fsync_on_unlink {
-            let _ = fsync(dir_fd);
-        }
+        unlink_if_same_reg_at(dir_fd, temp_os, dev, ino, fsync_on_unlink);
         return Err(if err.kind() == io::ErrorKind::AlreadyExists {
             AtomicPublishError::AlreadyExists
         } else {
@@ -884,10 +990,7 @@ pub fn publish_private_file_excl_at(
     }
 
     if fsync(dir_fd).is_err() {
-        let _ = unlinkat(dir_fd, target_name, false);
-        if fsync_on_unlink {
-            let _ = fsync(dir_fd);
-        }
+        unlink_if_same_reg_at(dir_fd, target_name, dev, ino, fsync_on_unlink);
         return Err(AtomicPublishError::SyncDir);
     }
     Ok(())
@@ -1062,8 +1165,15 @@ pub fn b64_decode(
     Ok(decoded)
 }
 
+pub(crate) fn b64_decode_slice(bytes: &[u8], out: &mut [u8]) -> Result<usize, PrivateFileError> {
+    B64_STANDARD
+        .decode_slice(bytes, out)
+        .map_err(|_| PrivateFileError::InvalidPath("Invalid base64"))
+}
+
 /// Decode canonical RFC 4648 standard base64 into a zeroizing buffer.
 /// This also scrubs any plaintext decoded before an error.
+#[cfg(test)]
 pub(crate) fn b64_decode_zeroizing(
     value: &str,
     expected: Option<usize>,
@@ -1117,17 +1227,46 @@ pub fn sha256_hex_0x(data: &[u8]) -> String {
     hex_encode_0x(&sha256(data))
 }
 
+pub(crate) fn sha256_hex_0x_buf(data: &[u8]) -> [u8; 66] {
+    let mut out = [0u8; 66];
+    out[0] = b'0';
+    out[1] = b'x';
+    write_hex_bytes(&sha256(data), &mut out[2..]);
+    out
+}
+
+#[inline]
+fn scrub_sha256(hasher: &mut Sha256) {
+    sha2::Digest::reset(hasher);
+    let mut discard = Zeroizing::new([0u8; 32]);
+    hasher.finalize_into_reset((&mut *discard).into());
+    std::hint::black_box(&*discard);
+    std::hint::black_box(&hasher);
+}
+
+/// Compute lowercase hex SHA-256 while scrubbing the internal compression state and block buffer.
+pub(crate) fn sha256_hex_scrubbed(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let mut digest = Zeroizing::new([0u8; 32]);
+    hasher.finalize_into_reset((&mut *digest).into());
+    scrub_sha256(&mut hasher);
+    hex_encode(digest.as_slice())
+}
+
 /// RFC 2104 HMAC-SHA-256 over separate input slices and an optional trailer.
 ///
 /// Reuse one 64-byte zeroizing key block for both pads. XOR it with `0x36` for `ipad`,
-/// then with `0x36 ^ 0x5c` for `opad`. The pads and digests are zeroized without heap allocation.
+/// then with `0x36 ^ 0x5c` for `opad`. The pads, digests, and SHA-256 compression states
+/// are zeroized without heap allocation.
 pub(crate) fn hmac_sha256(key: &[u8], parts: &[&[u8]], trailer: &[u8]) -> Zeroizing<[u8; 32]> {
     const BLOCK_LEN: usize = 64;
     let mut pad = Zeroizing::new([0u8; BLOCK_LEN]);
     if key.len() > BLOCK_LEN {
         let mut key_hasher = Sha256::new();
         key_hasher.update(key);
-        key_hasher.finalize_into((&mut pad[..32]).into());
+        key_hasher.finalize_into_reset((&mut pad[..32]).into());
+        scrub_sha256(&mut key_hasher);
     } else {
         pad[..key.len()].copy_from_slice(key);
     }
@@ -1144,7 +1283,8 @@ pub(crate) fn hmac_sha256(key: &[u8], parts: &[&[u8]], trailer: &[u8]) -> Zeroiz
         inner.update(trailer);
     }
     let mut inner_digest = Zeroizing::new([0u8; 32]);
-    inner.finalize_into((&mut *inner_digest).into());
+    inner.finalize_into_reset((&mut *inner_digest).into());
+    scrub_sha256(&mut inner);
 
     for b in pad.iter_mut() {
         *b ^= 0x36 ^ 0x5c;
@@ -1153,13 +1293,18 @@ pub(crate) fn hmac_sha256(key: &[u8], parts: &[&[u8]], trailer: &[u8]) -> Zeroiz
     outer.update(pad.as_slice());
     outer.update(inner_digest.as_slice());
     let mut out = Zeroizing::new([0u8; 32]);
-    outer.finalize_into((&mut *out).into());
+    outer.finalize_into_reset((&mut *out).into());
+    scrub_sha256(&mut outer);
     out
+}
+
+pub(crate) fn fill_random(buf: &mut [u8]) -> Result<(), PrivateFileError> {
+    getrandom::getrandom(buf).map_err(|_| PrivateFileError::Io(io::ErrorKind::Other))
 }
 
 pub fn random_bytes<const N: usize>() -> Result<[u8; N], PrivateFileError> {
     let mut buf = [0u8; N];
-    getrandom::getrandom(&mut buf).map_err(|_| PrivateFileError::Io(io::ErrorKind::Other))?;
+    fill_random(&mut buf)?;
     Ok(buf)
 }
 
@@ -1187,16 +1332,23 @@ pub(crate) mod test_hooks {
     use std::io;
     use std::os::unix::io::RawFd;
 
+    type FchmodHook = Box<dyn FnMut(RawFd, u32) -> Option<io::Result<()>>>;
     type FsyncHook = Box<dyn FnMut(RawFd) -> Option<io::Result<()>>>;
     type RenameHook = Box<dyn FnMut(&str, &str) -> Option<io::Result<()>>>;
     type OpenDirAtHook = Box<dyn FnMut(&str) -> Option<io::Result<()>>>;
     type ReaddirHook = Box<dyn FnMut(RawFd, &mut Vec<String>)>;
 
     thread_local! {
+        static FCHMOD_HOOK: RefCell<Option<FchmodHook>> = RefCell::new(None);
         static FSYNC_HOOK: RefCell<Option<FsyncHook>> = RefCell::new(None);
         static RENAME_HOOK: RefCell<Option<RenameHook>> = RefCell::new(None);
         static OPEN_DIR_AT_HOOK: RefCell<Option<OpenDirAtHook>> = RefCell::new(None);
         static READDIR_HOOK: RefCell<Option<ReaddirHook>> = RefCell::new(None);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_fchmod_hook(hook: Option<FchmodHook>) {
+        FCHMOD_HOOK.with(|cell| *cell.borrow_mut() = hook);
     }
 
     #[allow(dead_code)]
@@ -1221,10 +1373,21 @@ pub(crate) mod test_hooks {
 
     #[allow(dead_code)]
     pub fn clear_all() {
+        set_fchmod_hook(None);
         set_fsync_hook(None);
         set_rename_hook(None);
         set_open_dir_at_hook(None);
         set_readdir_hook(None);
+    }
+
+    pub(crate) fn check_fchmod(fd: RawFd, mode: u32) -> Option<io::Result<()>> {
+        FCHMOD_HOOK.with(|cell| {
+            if let Some(ref mut f) = *cell.borrow_mut() {
+                f(fd, mode)
+            } else {
+                None
+            }
+        })
     }
 
     pub(crate) fn check_fsync(fd: RawFd) -> Option<io::Result<()>> {
@@ -1354,5 +1517,12 @@ mod tests {
         assert_eq!(long.as_os_str(), OsStr::new(long.as_str()));
         let long_rest = long.as_str().strip_prefix(long_prefix.as_str()).unwrap();
         assert!(is_lower_hex_len(long_rest, 32));
+    }
+
+    #[test]
+    fn sha256_hex_scrubbed_matches_sha256_hex() {
+        for input in [b"".as_slice(), &[0x42u8; 32], &[0xa5u8; 64], &[0x7fu8; 131]] {
+            assert_eq!(sha256_hex_scrubbed(input), sha256_hex(input));
+        }
     }
 }

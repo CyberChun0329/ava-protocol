@@ -41,6 +41,8 @@ For a single response, an application can approve a request directly without ins
 
 ### Authority after approval
 
+For the optional batch path, see [which conditions survive approval](commitment-fulfillment.md). The following checks apply to the standard request path.
+
 New approvals require current authority. Requests retain the original authority ID and its role. A replacement subject receives a different ID, even for the same account and role.
 
 | Operation | Checks at that point |

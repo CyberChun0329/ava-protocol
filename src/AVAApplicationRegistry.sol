@@ -68,19 +68,22 @@ contract AVAApplicationRegistry {
     }
 
     function acceptAdmin() external {
-        if (msg.sender != pendingAdmin) revert AVACoreTypes.NotAdmin(msg.sender);
+        address pending = pendingAdmin;
+        if (pending == address(0) || msg.sender != pending) revert AVACoreTypes.NotAdmin(msg.sender);
         address previousAdmin = ADMIN;
-        ADMIN = msg.sender;
+        ADMIN = pending;
         delete pendingAdmin;
         // Pending app handovers must be proposed again under the new root administration.
         ++adminVersion;
-        emit AdminTransferred(previousAdmin, msg.sender);
+        emit AdminTransferred(previousAdmin, pending);
     }
 
     function cancelAdminTransfer() external onlyAdmin {
         address cancelled = pendingAdmin;
         delete pendingAdmin;
-        emit AdminTransferCancelled(ADMIN, cancelled);
+        if (cancelled != address(0)) {
+            emit AdminTransferCancelled(ADMIN, cancelled);
+        }
     }
 
     function proposeApplicationAdmin(bytes32 appId, address proposedAdmin) external {
@@ -109,7 +112,9 @@ contract AVAApplicationRegistry {
         _requireApplicationAdmin(msg.sender, appId);
         address cancelled = pendingApplicationAdmin[appId];
         _clearPendingApplicationAdmin(appId);
-        emit ApplicationAdminTransferCancelled(appId, cancelled, msg.sender);
+        if (cancelled != address(0)) {
+            emit ApplicationAdminTransferCancelled(appId, cancelled, msg.sender);
+        }
     }
 
     /// @notice Revokes delegated management only; business-role revocation is explicit in the identity/matrix registries.
@@ -119,7 +124,9 @@ contract AVAApplicationRegistry {
         address cancelled = pendingApplicationAdmin[appId];
         delete applicationAdmin[appId];
         _clearPendingApplicationAdmin(appId);
-        emit ApplicationAdminTransferCancelled(appId, cancelled, msg.sender);
+        if (cancelled != address(0)) {
+            emit ApplicationAdminTransferCancelled(appId, cancelled, msg.sender);
+        }
         emit ApplicationAdminChanged(appId, previousAdmin, address(0), msg.sender);
     }
 

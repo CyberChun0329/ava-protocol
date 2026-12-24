@@ -19,7 +19,7 @@ export function providerFailure(error: unknown, signal?: AbortSignal,
   const name = signal?.aborted ? (signal.reason instanceof Error ? signal.reason.name : '')
     : error instanceof Error ? error.name : '';
   const code = name === 'TimeoutError' || name === 'APIConnectionTimeoutError' ? 'timeout'
-    : signal?.aborted || name === 'AbortError' || name === 'APIUserAbortError' ? 'cancelled'
+    : signal?.aborted ? 'cancelled'
       : error instanceof AvaAgentError ? error.code : error instanceof SyntaxError ? 'invalid_response' : 'transport_error';
   return new AvaAgentError(code, message);
 }

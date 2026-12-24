@@ -25,7 +25,8 @@ test('local System One preserves engine identity and maps the current options wi
   assert.equal(provider.id, 'local-quantized-engine');
   assert.equal(provider.model, 'synthetic-quantized-checkpoint');
   assert.deepEqual(await provider.choose(question, controller.signal), {
-    kind: 'choice', choice: '0x01', confidence: 0.97, servedModel: 'synthetic-engine-model',
+    kind: 'choice', choice: '0x01', confidence: 0.97,
+    probabilities: { '0x01': 0.97, '0x02': 0.03 }, servedModel: 'synthetic-engine-model',
   });
 });
 
@@ -69,4 +70,22 @@ test('local System One exposes sanitised identity and transport error codes', as
   await assert.rejects(failed.choose(question), { code: 'transport_error', message: 'Local System One provider failed' });
   const controller = new AbortController(); controller.abort('private');
   await assert.rejects(failed.choose(question, controller.signal), { code: 'cancelled', message: 'Local System One provider failed' });
+});
+
+test('local System One rejects inherited model properties and non-plain response objects', async () => {
+  const answers = { ava_option: { type: 'choice', choice: '0x01', confidence: 0.9 } };
+  const inherited = Object.assign(Object.create({ model: 'expected' }), { answers });
+  class ResponseEnvelope {
+    model = 'expected';
+    answers = answers;
+  }
+  for (const response of [inherited, new ResponseEnvelope()]) {
+    const provider = localSystemOneChoices({
+      id: 'local',
+      model: 'model',
+      servedModel: 'expected',
+      systemOne: async () => response,
+    });
+    await assert.rejects(provider.choose(question), { code: 'invalid_response', message: 'Local System One provider failed' });
+  }
 });

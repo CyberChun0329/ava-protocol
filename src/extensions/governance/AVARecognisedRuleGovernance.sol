@@ -214,6 +214,10 @@ contract AVARecognisedRuleGovernance is IAVARuleGovernance, RuleModuleIdentity {
         AVACoreRulePackageRegistry registry = AVACoreRulePackageRegistry(RULE_PACKAGE_REGISTRY);
         AVAGovernanceKernel.RecognisedStateReference memory source =
             GOVERNANCE_KERNEL.getRecognisedStateReference(input.sourceStateId);
+        if (
+            source.appId != proposed.appId || source.workflowKey != GOVERNANCE_WORKFLOW_KEY
+                || proposalIdBySourceState[source.id] != 0
+        ) revert AVACoreTypes.InvalidState(source.id);
         (
             AVACoreRulePackageRegistry.VerifiedPackageContext memory govPkg,
             address authorityPolicy,
@@ -221,11 +225,8 @@ contract AVARecognisedRuleGovernance is IAVARuleGovernance, RuleModuleIdentity {
         ) = _requireSource(source, input.expectedSourceTransitionId, 0, address(0));
         (uint256 activeGovPackageId, uint256 activeTargetPackageId) =
             _requireSealedPair(proposed.appId, proposed.workflowKey, source.packageId, ruleRevision);
+        if (activeGovPackageId != source.packageId) revert AVACoreTypes.InvalidState(source.id);
         _requireRevisionContinuation(proposed.workflowKey, bindings);
-        if (
-            source.appId != proposed.appId || source.workflowKey != GOVERNANCE_WORKFLOW_KEY
-                || activeGovPackageId != source.packageId || proposalIdBySourceState[source.id] != 0
-        ) revert AVACoreTypes.InvalidState(source.id);
         AVACoreRulePackageRegistry.VerifiedPackageContext memory previous = input.expectedTargetPackageId
             == source.packageId
             ? govPkg
@@ -241,8 +242,7 @@ contract AVARecognisedRuleGovernance is IAVARuleGovernance, RuleModuleIdentity {
             GOVERNANCE_KERNEL.getGovernedObjectCommitmentReference(source.governedObjectId);
         if (
             object.objectTypeKey != RULE_REVISION_OBJECT || objectCommitment != proposalHash
-                || metadataHash != proposalHash || object.packageId != source.packageId
-                || object.subjectId != source.subjectId
+                || metadataHash != proposalHash
         ) revert AVACoreTypes.InvalidState(object.id);
         AUTHORITY_MATRIX.requireAuthorisedSubject(
             msg.sender, source.appId, proposerRoleKey, ACTION_PROPOSE_RULE_REVISION, proposerAuthorityId
@@ -324,7 +324,6 @@ contract AVARecognisedRuleGovernance is IAVARuleGovernance, RuleModuleIdentity {
         ) = _loadGoverningModules(govPackageId);
         (uint256 activeGovPackageId, uint256 activeTargetPackageId) =
             _requireSealedPair(appId, targetWorkflowKey, govPackageId, ruleRevision);
-        _requireRevisionContinuation(targetWorkflowKey, bindings);
         uint256 expectedTargetPackageId = proposal.expectedTargetPackageId;
         bytes32 revisionCommitment = proposal.revisionCommitment;
         if (
@@ -420,11 +419,15 @@ contract AVARecognisedRuleGovernance is IAVARuleGovernance, RuleModuleIdentity {
         AVACoreRulePackageRegistry.ModuleBinding[] calldata bindings
     ) private view {
         if (workflowKey != GOVERNANCE_WORKFLOW_KEY) return;
-        for (uint256 i; i < bindings.length; ++i) {
+        uint256 len = bindings.length;
+        for (uint256 i; i < len;) {
             if (
                 bindings[i].capabilityKey == AVACapabilityKeys.RULE_REVISION
                     && address(bindings[i].module) != address(0)
             ) return;
+            unchecked {
+                ++i;
+            }
         }
         revert AVACoreTypes.InvalidState(0);
     }
@@ -446,10 +449,31 @@ contract AVARecognisedRuleGovernance is IAVARuleGovernance, RuleModuleIdentity {
 
     function _requireCorrectionBindings(uint256 packageId) private view {
         address requester = GOVERNANCE_KERNEL.sourceBoundTransitionRequesterByPackage(packageId);
-        if (requester == address(0) || requester != address(GOVERNANCE_KERNEL.transitionGuardByPackage(packageId))) {
+        if (requester == address(0)) revert AVACoreTypes.InvalidState(packageId);
+        address guard = address(GOVERNANCE_KERNEL.transitionGuardByPackage(packageId));
+        if (guard != requester && !_wrapsTransitionGuard(packageId, guard, requester)) {
             revert AVACoreTypes.InvalidState(packageId);
         }
         GOVERNANCE_KERNEL.requireStablePackageBindings(packageId);
+    }
+
+    function _wrapsTransitionGuard(uint256 packageId, address guard, address requester) private view returns (bool) {
+        if (guard == address(0)) return false;
+        bytes32 expectedReqIdentity = GOVERNANCE_KERNEL.sourceBoundTransitionRequesterIdentityByPackage(packageId);
+        if (expectedReqIdentity == bytes32(0)) return false;
+        bytes4 innerGuardSel = bytes4(keccak256("INNER_TRANSITION_GUARD()"));
+        bytes4 innerIdentitySel = bytes4(keccak256("INNER_TRANSITION_GUARD_IDENTITY()"));
+        bool wrapped;
+        assembly ("memory-safe") {
+            mstore(0x00, innerGuardSel)
+            let ok := staticcall(gas(), guard, 0x00, 0x04, 0x00, 0x20)
+            if and(and(ok, eq(returndatasize(), 0x20)), eq(mload(0x00), requester)) {
+                mstore(0x00, innerIdentitySel)
+                let ok2 := staticcall(gas(), guard, 0x00, 0x04, 0x00, 0x20)
+                wrapped := and(and(ok2, eq(returndatasize(), 0x20)), eq(mload(0x00), expectedReqIdentity))
+            }
+        }
+        return wrapped;
     }
 
     function validateRuleRevision(bytes32 commitment) external view {
@@ -533,7 +557,6 @@ contract AVARecognisedRuleGovernance is IAVARuleGovernance, RuleModuleIdentity {
         StoredRatificationRecord storage r = ratifications[id];
         if (r.proposalId == 0) revert AVACoreTypes.UnknownReference(id);
         StoredProposalRecord storage p = proposals[r.proposalId];
-        if (p.replacementPackageId == 0) revert AVACoreTypes.UnknownReference(id);
         return ActivationRecord({
             id: id,
             proposalId: r.proposalId,
@@ -600,17 +623,9 @@ contract AVARecognisedRuleGovernance is IAVARuleGovernance, RuleModuleIdentity {
             (pkg, authorityPolicy, ruleRevision, evPolicy) = _loadGoverningModules(source.packageId);
         }
         // Callers check the source subject through proposer authority or, for a different subject, an explicit account match.
-        _requireUsableEvidence(evPolicy, source.evidenceReceiptId, source.packageId);
-    }
-
-    function _requireUsableEvidence(address evidencePolicy, uint256 evidenceId, uint256 packageId) private view {
-        AVAEvidenceUseHelper.EvidenceRef memory ref =
-            AVAEvidenceUseHelper.fetchEvidenceReference(EVIDENCE_REGISTRY, evidenceId, false);
-        if (
-            ref.packageId != packageId || ref.status != AVACoreTypes.EvidenceStatus.Active
-                || EVIDENCE_REGISTRY.isCorrectionEvidence(evidenceId)
-        ) revert AVACoreTypes.InvalidState(evidenceId);
-        AVAEvidenceUseHelper.validateActiveEvidenceUse(evidencePolicy, evidenceId, ref);
+        AVAEvidenceUseHelper.fetchAndValidateActiveEvidence(
+            EVIDENCE_REGISTRY, evPolicy, source.appId, source.workflowKey, source.packageId, source.evidenceReceiptId, false
+        );
     }
 
     function _requireProposer(bytes32 subjectId, bytes32 appId, address proposer) private view {

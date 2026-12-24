@@ -258,3 +258,39 @@ test('range reads reject incorrect block hashes and reorgs and fall back when th
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('AvaQuery rejects malformed head heights and malformed finality blocks', async () => {
+  const dir = await mkdtemp(resolve('.tmp/range-sync-malformed-'));
+  const sources = { app: { address: appAddress, abi: appAbi } };
+  const genesis = { number: 0n, hash: blockHash(0n), parentHash: zeroHash, logsBloom: ZERO_BLOOM, timestamp: 1000n };
+  let mode: 'neg-head' | 'undef-finality' | 'bad-finality-hash' | 'array-finality-hash' = 'neg-head';
+  const malformedClient = {
+    getChainId: async () => 31337,
+    getBlockNumber: async () => (mode === 'neg-head' ? -1n : 5n),
+    getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) => {
+      if (args.blockTag === 'finalized') {
+        if (mode === 'undef-finality') return { number: undefined, hash: blockHash(3n), parentHash: blockHash(2n) };
+        if (mode === 'array-finality-hash') return { number: 3n, hash: [blockHash(3n)], parentHash: blockHash(2n) };
+        return { number: 3n, hash: '0x1234', parentHash: blockHash(2n) };
+      }
+      return genesis;
+    },
+    getLogs: async () => [],
+  } as unknown as ConstructorParameters<typeof AvaQuery>[0]['client'];
+  const query = new AvaQuery({
+    client: malformedClient, databasePath: join(dir, 'malformed.sqlite'), sources, finalityTag: 'finalized',
+  });
+  try {
+    await assert.rejects(query.sync(), /inconsistent RPC block height/);
+    mode = 'undef-finality';
+    await assert.rejects(query.sync(), /finalized finality block unavailable/);
+    mode = 'bad-finality-hash';
+    await assert.rejects(query.sync(), /finalized finality block unavailable/);
+    mode = 'array-finality-hash';
+    await assert.rejects(query.sync(), /finalized finality block unavailable/);
+    assert.equal(query.health().indexedBlock, undefined);
+  } finally {
+    query.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

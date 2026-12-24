@@ -13,6 +13,7 @@ import {AVAEvidenceRegistry} from "../../core/AVAEvidenceRegistry.sol";
 import {AVARecognitionDependencies} from "../../core/AVARecognitionDependencies.sol";
 import {IAVAExtensionPolicyModule} from "../shared/IAVAExtensionPolicyModule.sol";
 import {AVAEvidenceUseHelper} from "../shared/AVAEvidenceUseHelper.sol";
+import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
 import {IAVADecisionExecutionPolicy, IAVADecisionRegistry} from "../decisions/IAVADecisionRegistry.sol";
 import {IAVAResolvedDecisionRegistry} from "../decisions/IAVAResolvedDecisionRegistry.sol";
 import {IAVARequestPolicy} from "../../core/interfaces/IAVARequestPolicy.sol";
@@ -59,7 +60,6 @@ contract AVARequestSupport {
     AVAWorkflowPolicyRouter private immutable POLICY_ROUTER;
     AVARecognitionDependencies private immutable DEPENDENCIES;
     bytes32 private constant REQUEST_DOMAIN = keccak256("ava.request-allocation.commitment.v1");
-    bytes32 private constant SCOPE_DOMAIN = keccak256("ava.recognition-scope.v1");
     uint256 private constant WIT_USE_CTX = 1 << 128;
     uint256 private constant WIT_USE_W0 = 1 << 129;
     uint256 private constant WIT_BUR_CTX = 1 << 130;
@@ -129,10 +129,11 @@ contract AVARequestSupport {
         bytes32 appId,
         bytes32 workflowKey,
         uint256 packageId,
-        uint256 evidenceId
+        uint256 evidenceId,
+        bool allowCorrection
     ) private view returns (bytes32 evSubjectId, uint256 evDisclosureId) {
         return AVAEvidenceUseHelper.fetchAndValidateActiveEvidence(
-            EVIDENCE_REGISTRY, evPolicy, appId, workflowKey, packageId, evidenceId
+            EVIDENCE_REGISTRY, evPolicy, appId, workflowKey, packageId, evidenceId, allowCorrection
         );
     }
 
@@ -141,11 +142,9 @@ contract AVARequestSupport {
         address evPolicy,
         uint256 evidenceId
     ) private view returns (bytes32 evSubjectId, uint256 evDisclosureId) {
-        (evSubjectId, evDisclosureId) =
-            _fetchAndValidateEvidence(evPolicy, context.appId, context.workflowKey, context.packageId, evidenceId);
-        if (EVIDENCE_REGISTRY.reviewEvidenceRegistryById(evidenceId) != address(0)) {
-            revert AVACoreTypes.InvalidState(evidenceId);
-        }
+        (evSubjectId, evDisclosureId) = _fetchAndValidateEvidence(
+            evPolicy, context.appId, context.workflowKey, context.packageId, evidenceId, true
+        );
         IDENTITY_REGISTRY.requireActiveSubjectReference(evSubjectId, context.appId);
     }
 
@@ -164,8 +163,7 @@ contract AVARequestSupport {
         if (input.outcome == 5) {
             if (
                 input.evidenceId != 0
-                    || (IDENTITY_REGISTRY.getSubjectContext(target.challengerSubjectId).active
-                        && EVIDENCE_REGISTRY.isEvidenceAvailableForPackage(target.filingEvidenceId, target.packageId))
+                    || EVIDENCE_REGISTRY.isEvidenceAvailableForPackage(target.filingEvidenceId, target.packageId)
             ) {
                 revert AVACoreTypes.InvalidState(input.challengeId);
             }
@@ -177,7 +175,9 @@ contract AVARequestSupport {
             (, disclosureId) = _activeCorrectionEvidence(context, mods[3], input.evidenceId);
         }
         _validateRemedy(target, input.outcome, input.asset, input.recipient, input.amount, input.challengeId);
-        if (input.outcome == 2) {
+        if (input.outcome == 1) {
+            if (target.withdrawalId != 0) revert AVACoreTypes.InvalidState(input.challengeId);
+        } else if (input.outcome == 2) {
             if (target.kind != 0 || target.consumed || target.withdrawalId != 0) {
                 revert AVACoreTypes.InvalidState(input.challengeId);
             }
@@ -185,7 +185,7 @@ contract AVARequestSupport {
             if (!target.consumed) revert AVACoreTypes.InvalidState(input.challengeId);
         } else if (input.outcome == 6) {
             if (target.withdrawalId == 0) revert AVACoreTypes.InvalidState(input.challengeId);
-        } else if (input.outcome != 5 && input.outcome != 1 && input.outcome != 4) {
+        } else if (input.outcome != 5 && input.outcome != 4) {
             revert AVACoreTypes.InvalidState(input.challengeId);
         }
         CorrectionScope memory scope = _buildCorrectionScope(
@@ -245,6 +245,7 @@ contract AVARequestSupport {
             revert AVACoreTypes.InvalidState(review.originCaseId);
         }
         if (review.outcome == IAVACorrectionReview.Outcome.Affirmed) {
+            if (target.withdrawalId != 0) revert AVACoreTypes.InvalidState(review.originCaseId);
             outcome = 1;
         } else if (review.outcome == IAVACorrectionReview.Outcome.Withdrawn) {
             if (target.kind != 0 || target.consumed || target.withdrawalId != 0) {
@@ -266,7 +267,7 @@ contract AVARequestSupport {
     }
 
     function _validateRemedy(
-        IAVARequestCorrectionTarget.Target memory target,
+        IAVARequestCorrectionTarget.Target calldata target,
         uint8 outcome,
         address asset,
         address recipient,
@@ -289,67 +290,34 @@ contract AVARequestSupport {
         uint256 primaryTransitionId,
         IAVARequestPolicy.WitnessInput[] calldata input
     ) external returns (bytes32) {
-        IAVARequestPolicy.RequestContext memory ctx = context;
-        if (ctx.exactCommitment) {
-            _requireBindGuards(ctx, primaryTransitionId);
-            if (input.length != 0) revert AVACoreTypes.InvalidState(ctx.requestId);
-            return _exactWitnessHash(ctx, primaryTransitionId);
-        }
-        return _storeScopedWitnesses(ctx, input);
+        primaryTransitionId;
+        return _storeScopedWitnesses(context, input);
     }
 
     function bindAndValidate(
         IAVARequestPolicy.RequestContext calldata context,
         IAVARequestPolicy.WitnessInput[] calldata input
     ) external returns (bytes32 witnessHash) {
-        IAVARequestPolicy.RequestContext memory ctx = context;
-        if (ctx.exactCommitment) revert AVACoreTypes.InvalidState(ctx.requestId);
-        witnessHash = _storeScopedWitnesses(ctx, input);
-        _validateSupportContext(ctx.requestId, ctx, ctx.primaryRecognisedStateId /* unused: exactCommitment == false */);
+        witnessHash = _storeScopedWitnesses(context, input);
+        _validateSupportContext(
+            context.requestId, context, context.primaryRecognisedStateId /* unused: exactCommitment == false */
+        );
     }
 
-    function _requireBindGuards(IAVARequestPolicy.RequestContext memory context, uint256 extraId) private view {
+    function _requireBindGuards(IAVARequestPolicy.RequestContext calldata context) private view {
         _requireOwner(context.requestId);
         if (
-            context.requestAllocation != REQUEST_ALLOCATION || context.requestId == 0
+            context.exactCommitment || context.requestAllocation != REQUEST_ALLOCATION || context.requestId == 0
                 || context.executor == address(0) || witnesses[context.requestId].length != 0
-                || (context.packageId | context.primaryRecognisedStateId | extraId) > type(uint64).max
+                || (context.packageId | context.primaryRecognisedStateId) > type(uint64).max
         ) revert AVACoreTypes.InvalidState(context.requestId);
     }
 
-    function _exactWitnessHash(IAVARequestPolicy.RequestContext memory context, uint256 primaryTransitionId)
-        private
-        view
-        returns (bytes32 h)
-    {
-        address alloc = REQUEST_ALLOCATION;
-        uint256 requestId = context.requestId;
-        bytes32 commitment = context.commitment;
-        uint256 primaryStateId = context.primaryRecognisedStateId;
-        bytes32 responseClass = context.responseClass;
-        bytes32 burdenHash = context.burdenHash;
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, chainid())
-            mstore(add(ptr, 0x20), alloc)
-            mstore(add(ptr, 0x40), requestId)
-            mstore(add(ptr, 0x60), commitment)
-            mstore(add(ptr, 0x80), 0xa0)
-            mstore(add(ptr, 0xa0), 1)
-            mstore(add(ptr, 0xc0), primaryStateId)
-            mstore(add(ptr, 0xe0), primaryTransitionId)
-            mstore(add(ptr, 0x100), commitment)
-            mstore(add(ptr, 0x120), responseClass)
-            mstore(add(ptr, 0x140), burdenHash)
-            h := keccak256(ptr, 0x160)
-        }
-    }
-
     function _storeScopedWitnesses(
-        IAVARequestPolicy.RequestContext memory context,
+        IAVARequestPolicy.RequestContext calldata context,
         IAVARequestPolicy.WitnessInput[] calldata input
     ) private returns (bytes32 witnessHash) {
-        _requireBindGuards(context, context.packageId);
+        _requireBindGuards(context);
         uint256 len = input.length;
         if (len == 0 || len > 16) revert AVACoreTypes.EmptyValue();
         StoredWitnessInput[] storage storedWitnesses = witnesses[context.requestId];
@@ -484,16 +452,17 @@ contract AVARequestSupport {
         uint256 len = input.length;
         if (len == 0) {
             (IAVARequestPolicy.RequestContext memory context, uint256 exactTransitionId) = _contextWithTransition(id);
-            (uint256 stateWord,,) = GOVERNANCE_KERNEL.fetchSourceStateTuple(context.primaryRecognisedStateId);
+            (uint256 stateWord, bytes32 appId,) =
+                GOVERNANCE_KERNEL.fetchSourceStateTuple(context.primaryRecognisedStateId);
             return ((stateWord >> 80) & 0xffffffffff) != exactTransitionId
-                || DEPENDENCIES.dependenciesChanged(stateWord & 0xffffffffff);
+                || !DEPENDENCIES.dependenciesCurrentForVerifiedObject(stateWord & 0xffffffffff, appId);
         }
         for (uint256 i; i < len;) {
             uint256 packed = input[i].packedIds;
-            (uint256 stateWord,,) = GOVERNANCE_KERNEL.fetchSourceStateTuple(uint64(packed));
+            (uint256 stateWord, bytes32 appId,) = GOVERNANCE_KERNEL.fetchSourceStateTuple(uint64(packed));
             if (
                 ((stateWord >> 80) & 0xffffffffff) != uint64(packed >> 64)
-                    || DEPENDENCIES.dependenciesChanged(stateWord & 0xffffffffff)
+                    || !DEPENDENCIES.dependenciesCurrentForVerifiedObject(stateWord & 0xffffffffff, appId)
             ) return true;
             unchecked {
                 ++i;
@@ -525,7 +494,6 @@ contract AVARequestSupport {
         uint256 length = context.exactCommitment ? 1 : input.length;
         resolved = new IAVARequestPolicy.Witness[](length);
         uint256[] memory dependencyObjects;
-        uint256[] memory expectedDisclosures = new uint256[](length);
         if (length > 1) {
             dependencyObjects = new uint256[](length);
         }
@@ -589,13 +557,6 @@ contract AVARequestSupport {
                 bytes32 objectCommitment,
                 bytes32 metadataHash
             ) = GOVERNANCE_KERNEL.getGovernedObjectCommitmentReference(state.governedObjectId);
-            if (
-                objectRecord.appId != state.appId || objectRecord.workflowKey != state.workflowKey
-                    || objectRecord.packageId != state.packageId || objectRecord.subjectId != state.subjectId
-                    || objectRecord.evidenceReceiptId != state.evidenceReceiptId
-                    || objectRecord.disclosurePolicyId != state.disclosurePolicyId
-            ) revert AVACoreTypes.InvalidState(state.governedObjectId);
-            expectedDisclosures[i] = state.disclosurePolicyId;
             if (length > 1) {
                 dependencyObjects[i] = state.governedObjectId;
             }
@@ -605,7 +566,8 @@ contract AVARequestSupport {
                 }
             } else if (
                 item.scope.claimHash == bytes32(0) || item.scope.useHash == bytes32(0)
-                    || item.scope.burdenHash == bytes32(0) || metadataHash != _scopeHash(item.scope)
+                    || item.scope.burdenHash == bytes32(0)
+                    || metadataHash != AVAExtensionHelpers.recognitionScopeHash(item.scope)
             ) {
                 revert AVACoreTypes.InvalidState(state.id);
             }
@@ -637,27 +599,22 @@ contract AVARequestSupport {
         }
         if (allSamePackage && receivingEvPolicy != address(0) && length <= 6) {
             for (uint256 i; i < length;) {
-                uint256 evId = resolved[i].evidenceReceiptId;
-                (bytes32 evSubj, uint256 evDisc) = _fetchAndValidateEvidence(
-                    receivingEvPolicy, context.appId, context.workflowKey, context.packageId, evId
+                _fetchAndValidateEvidence(
+                    receivingEvPolicy,
+                    context.appId,
+                    context.workflowKey,
+                    context.packageId,
+                    resolved[i].evidenceReceiptId,
+                    false
                 );
-                if (
-                    evSubj != resolved[i].subjectId || evDisc != expectedDisclosures[i]
-                        || EVIDENCE_REGISTRY.isCorrectionEvidence(evId)
-                ) revert AVACoreTypes.InvalidState(evId);
                 unchecked {
                     ++i;
                 }
             }
         } else if (length == 1) {
-            (bytes32 evAppId, bytes32 evWorkflowKey,, bytes32 evSubjectId, uint256 evDisclosureId) =
-                EVIDENCE_REGISTRY.requireUsableEvidenceReferenceForPackage(
-                    resolved[0].evidenceReceiptId, resolved[0].packageId
-                );
-            if (
-                evAppId != context.appId || evWorkflowKey != context.workflowKey
-                    || evSubjectId != resolved[0].subjectId || evDisclosureId != expectedDisclosures[0]
-            ) revert AVACoreTypes.InvalidState(resolved[0].evidenceReceiptId);
+            EVIDENCE_REGISTRY.requireUsableEvidenceReferenceForPackage(
+                resolved[0].evidenceReceiptId, resolved[0].packageId
+            );
         } else {
             uint256[] memory evidenceIds = new uint256[](length);
             uint256[] memory evidencePackageIds = new uint256[](length);
@@ -668,22 +625,7 @@ contract AVARequestSupport {
                     ++i;
                 }
             }
-            (
-                bytes32[] memory appIds,
-                bytes32[] memory workflowKeys,
-                ,
-                bytes32[] memory subjectIds,
-                uint256[] memory disclosureIds
-            ) = EVIDENCE_REGISTRY.requireUsableEvidenceReferencesForPackages(evidenceIds, evidencePackageIds);
-            for (uint256 i; i < length;) {
-                if (
-                    appIds[i] != context.appId || workflowKeys[i] != context.workflowKey
-                        || subjectIds[i] != resolved[i].subjectId || disclosureIds[i] != expectedDisclosures[i]
-                ) revert AVACoreTypes.InvalidState(evidenceIds[i]);
-                unchecked {
-                    ++i;
-                }
-            }
+            EVIDENCE_REGISTRY.requireUsableEvidenceReferencesForPackages(evidenceIds, evidencePackageIds);
         }
         if (!primaryFound) revert AVACoreTypes.InvalidState(id);
     }
@@ -764,7 +706,11 @@ contract AVARequestSupport {
         (IAVARequestPolicy.Witness[] memory resolved, uint256 primaryIndex) =
             _resolveWitnesses(id, context, exactTransitionId, modules[3]);
         IAVARequestPolicy policy = IAVARequestPolicy(modules[2]);
-        (address directRegistry, bool combined) = _decisionValidationMode(modules[2], knownRegistry);
+        address directRegistry;
+        bool combined;
+        if (!context.exactCommitment) {
+            (directRegistry, combined) = _decisionValidationMode(modules[2], knownRegistry);
+        }
         if (directRegistry == address(0) && !combined) {
             policy.validateResponseSupport(context, resolved);
         }
@@ -1258,20 +1204,5 @@ contract AVARequestSupport {
             commitment: commitment,
             exactCommitment: witnesses[id].length == 0
         });
-    }
-
-    function _scopeHash(IAVARequestPolicy.RecognitionScope memory scope) private pure returns (bytes32 h) {
-        bytes32 domain = SCOPE_DOMAIN;
-        bytes32 claimHash = scope.claimHash;
-        bytes32 useHash = scope.useHash;
-        bytes32 burdenHash = scope.burdenHash;
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, domain)
-            mstore(add(ptr, 0x20), claimHash)
-            mstore(add(ptr, 0x40), useHash)
-            mstore(add(ptr, 0x60), burdenHash)
-            h := keccak256(ptr, 0x80)
-        }
     }
 }

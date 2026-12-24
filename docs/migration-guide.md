@@ -11,6 +11,28 @@ Choose the smallest change that meets the need.
 
 Core contracts have no implementation upgrade switch. Administrators still control permissions and operational access. Before a change, identify who will be able to finish a request, admit a challenge and conduct an independent review after it.
 
+## Upgrade from 0.1.0 to 0.2.0
+
+If you build from source, move the previous archives out of `.local/sdk-artifacts/` before running `npm run pack:sdk`. The packer preserves files whose names do not belong to the new version.
+
+Start with the [matching archives](../README.md#install-the-packages). Keep the previous lockfile, archives, deployment declaration and chain checkpoints for outstanding work. Choose the change you need.
+
+| Goal | What to change | What to check |
+| --- | --- | --- |
+| Evaluate the commitment decision table offline | Install the matching SDK and import `@ava-protocol/sdk/portable-rules`. | Run the [role-change example](../packages/ava-sdk/README.md#try-a-rule-without-a-chain) and pin the `@ava-protocol/sdk/portable-rules/spec.json` digest recorded in the [SDK README](../packages/ava-sdk/README.md#connect-the-evaluation-to-an-application). |
+| Read revocations since approval | Use a Core installation whose `AVAAuthorityMatrix` exposes `permissionState` (and `revocationEpochOf` if callers query epochs directly). | An older matrix (such as v0.1.0) cannot supply an epoch. Treat a failed read as unknown. Never substitute zero. |
+| Settle a batch and track notices | Deploy `AVADispatchTrackGuard`, `AVABatchCommitmentExtension`, and optionally `AVANoticeObligationExtension` against the matching 0.2.0 Core release. | Follow the [batch setup](commitment-fulfillment.md#settle-a-batch) and [notice lifecycle guide](commitment-fulfillment.md#does-anyone-still-need-notice), and use the matching SDK ABI exports in the [SDK README](../packages/ava-sdk/README.md#connect-the-evaluation-to-an-application). |
+
+An SDK update leaves deployed bytecode unchanged. The supported release combination pairs the 0.2.0 extensions with the matching 0.2.0 Core contracts (arbitrary mixed-version deployments are not supported). Before migrating a kernel, scope capability checks to the extensions you actually install rather than migrating solely because an optional, unused view is absent:
+
+- **Missing Core capabilities:**
+  - `AVABatchCommitmentExtension` requires `AVAAuthorityMatrix.permissionState` (which supplies the permission epoch directly; a separate `revocationEpochOf` call is not a batch prerequisite), `AVAGovernanceKernel.fetchSourceStateTuple`, `AVACoreRulePackageRegistry.hasVerifiedPackageDrift`, and matching application and authority bindings.
+  - Optional `AVANoticeObligationExtension` requires the matching authority binding on `AVAGovernanceKernel`, plus `AVAGovernanceKernel.getRecognisedStateReference` and `AVAGovernanceKernel.getRecognisedStateTransitionLink`.
+  - If your deployment lacks a Core view required by the extensions you install, follow [Move to a new kernel](#move-to-a-new-kernel). Because a revocation epoch belongs to one matrix and permission tuple, finish existing obligations under their original deployment and preserve their historical payloads, signatures, receipts, and proofs.
+- **Guard-only mismatch on a compatible Core:** `AVABatchCommitmentExtension` also checks `AVADispatchTrackGuard.effectiveProducedRecord` and matching application and authority bindings. If Core exposes the views required by the extensions you install and only an existing `AVADispatchTrackGuard` lacks `effectiveProducedRecord`, deploy a new `AVADispatchTrackGuard` against the existing `AVAAuthorityMatrix` and bind new `AVABatchCommitmentExtension` (and optional `AVANoticeObligationExtension` supporting `effectiveNotice`, 11-value `getNoticeState` with `voided` and `latestCorrectionId`, and `recordNoticeCorrection`) instances to that Guard. Because a new Guard starts with separate `dispatchStates`, `handoffEpoch`, and `effectiveProducedRecord` state, keep existing obligations on their original Guard or enforce a cutover that prevents duplicate execution across deployments, preserving original signatures, receipts, and correction history.
+
+Public 0.1.0 did not ship the optional batch-commitment or notice-obligation extensions. For any earlier experimental deployment with a different ABI, wire encoding, EIP-712 domain, or tuple layout, continue auditing those records with their original contract ABI and schema rather than replaying or reinterpreting them against 0.2.0 contracts.
+
 ## Revise a rule package
 
 ### Seal the workflows
@@ -38,9 +60,18 @@ registry.sealGovernance(WorkOrder.APP, WorkOrder.WORKFLOW, target, controller);
 
 A revision can close intake while leaving existing work serviceable. Run the [WorkOrder lifecycle example](../examples/independent-app/README.md#compare-configurations). For contested changes see [rule governance tests](../test/RuleGovernance.t.sol) and [revision under correction](../test/patterns/RuleRevisionUnderCorrectionPattern.t.sol).
 
+### Keep batch items open to review
+
+A pending WorkOrder approval and a settled batch item follow different paths. The [batch extension](../src/extensions/commitment/AVABatchCommitmentExtension.sol) binds its package and disclosure policy once. Activating a successor prevents new settlements under the old binding. It also blocks `materializeLeaf` because registering evidence and a governed object requires the active package. An open challenge window alone cannot keep that route available.
+
+Before activation, stop new batches and account for outstanding signatures. Keep the original package, disclosure policy and bridge permissions available for as long as items may need review. Wait for the applicable windows to close or materialise the items that still need that route and verify that review can continue. A zero window sets no expiry in this contract. Plan explicitly for those items. Configure a separate batch instance for the successor and preserve the original receipts, proofs and dispatch history.
+
 ## Move to a new kernel
 
-The [request index](../src/extensions/requests/AVARequestAllocation.sol) packs four request IDs per slot. Existing installations can keep their current contracts. To use the new layout, deploy a fresh request contract and wire its dependencies to the new address. Keep pending work and history at the original address. The external `requestIdByRecognisedState(uint256)` getter is unchanged. Solidity integrations that accessed the old mapping directly must call the getter instead.
+Core contracts and standard extensions are non-upgradeable; adopting a different contract bytecode or storage layout requires deploying fresh contracts and keeping pending work and history at the original addresses.
+
+- [`AVARequestAllocation`](../src/extensions/requests/AVARequestAllocation.sol) packs four 64-bit request IDs per storage slot and exposes lookups through the external `requestIdByRecognisedState(uint256)` getter.
+- [`AVAAuthorityMatrix`](../src/core/AVAAuthorityMatrix.sol) stores permission and revocation history together. See the [cost of revoking and restoring a permission](performance-benchmarks.md).
 
 ### Establish the new installation
 
@@ -94,7 +125,7 @@ node packages/ava-service/dist/custody-operator.js activate activate.json --stop
 node packages/ava-service/dist/custody-operator.js inspect inspect.json
 ```
 
-### Vault v2 (CMT-4) Rollout Order
+### Vault v2 key-committing rollout order
 
 1. Upgrade readers, transfer recipients, backup tools and export consumers first. Check archived v1 records on the new readers.
 2. Upgrade writers, including any `AVA_CUSTODY_BIN` or `custodyBin` override. [`LocalMaterialCustody`](../packages/ava-service/src/custody.ts) checks `writeVaultVersion === 2` during configuration verification and before staging new material. Vault v2 adds a key commitment and derives the encryption key.

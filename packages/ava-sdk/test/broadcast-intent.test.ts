@@ -145,3 +145,145 @@ test('the observation freezes the request before RPC yields and rejects malforme
   assert.deepEqual(await observeBroadcastIntent(client, hash, { ...expected, confirmations: 0 }),
     { status: 'mismatch', code: 'invalid_request', hash });
 });
+
+test('malformed RPC transactions, receipts, and logs classify as terminal mismatch codes instead of rpc_unavailable', async () => {
+  const abi = parseAbi(['event Paid(uint256 indexed id)']);
+  const event = { emitter, abi, eventName: 'Paid' };
+  const validLog = {
+    address: emitter,
+    topics: encodeEventTopics({ abi, eventName: 'Paid', args: { id: 7n } }),
+    data: '0x',
+    blockNumber: 42n,
+    blockHash,
+    transactionHash: hash,
+    transactionIndex: 0,
+    logIndex: 5,
+    removed: false,
+  };
+
+  // Malformed transaction fields classify as intent_mismatch.
+  for (const mutateTx of [
+    (tx: Record<string, unknown>) => { tx.hash = undefined; },
+    (tx: Record<string, unknown>) => { tx.from = null; },
+    (tx: Record<string, unknown>) => { tx.to = 123; },
+  ]) {
+    const { client, state } = rpc();
+    mutateTx(state.tx as unknown as Record<string, unknown>);
+    assert.deepEqual(await observeBroadcastIntent(client, hash, expected), { status: 'mismatch', code: 'intent_mismatch', hash });
+  }
+
+  // Malformed receipt identity fields classify as receipt_mismatch.
+  for (const mutateReceipt of [
+    (r: Record<string, unknown>) => { r.transactionHash = undefined; },
+    (r: Record<string, unknown>) => { r.from = null; },
+    (r: Record<string, unknown>) => { r.blockHash = undefined; },
+    (r: Record<string, unknown>) => { r.to = 123; },
+  ]) {
+    const { client, state } = rpc();
+    mutateReceipt(state.receipt as unknown as Record<string, unknown>);
+    assert.deepEqual(await observeBroadcastIntent(client, hash, expected), { status: 'mismatch', code: 'receipt_mismatch', hash });
+  }
+
+  // Malformed receipt.logs or log entries classify as invalid_receipt when scanning events.
+  for (const badLogs of [
+    null,
+    'not-an-array',
+    [null],
+    [{ ...validLog, address: undefined }],
+    [{ ...validLog, topics: null }],
+    [{ ...validLog, topics: [123] }],
+  ]) {
+    const { client, state } = rpc();
+    (state.receipt as unknown as { logs: unknown }).logs = badLogs;
+    assert.deepEqual(
+      await observeBroadcastIntent(client, hash, { ...expected, event }),
+      { status: 'mismatch', code: 'invalid_receipt', hash },
+    );
+  }
+
+  // Paired malformed blockNumber or non-bytes32 blockHash on both tx and receipt classifies as terminal invalid_receipt.
+  for (const mutateBoth of [
+    (tx: Record<string, unknown>, r: Record<string, unknown>) => { tx.blockNumber = '0x2a'; r.blockNumber = '0x2a'; },
+    (tx: Record<string, unknown>, r: Record<string, unknown>) => { tx.blockNumber = -1n; r.blockNumber = -1n; },
+    (tx: Record<string, unknown>, r: Record<string, unknown>) => { tx.blockNumber = null; r.blockNumber = null; },
+    (tx: Record<string, unknown>, r: Record<string, unknown>) => { tx.blockHash = '0x1234'; r.blockHash = '0x1234'; },
+  ]) {
+    const { client, state } = rpc();
+    mutateBoth(state.tx as unknown as Record<string, unknown>, state.receipt as unknown as Record<string, unknown>);
+    assert.deepEqual(
+      await observeBroadcastIntent(client, hash, expected),
+      { status: 'mismatch', code: 'invalid_receipt', hash },
+    );
+  }
+});
+
+test('observeBroadcastIntent rejects malformed head fields and avoids fetching blocks ahead of a lagging head', async () => {
+  for (const [label, badHead] of [
+    ['missing head number', { number: undefined, hash: headHash, timestamp: 101n, transactions: [] }],
+    ['negative head number', { number: -1n, hash: headHash, timestamp: 101n, transactions: [] }],
+    ['malformed head hash', { number: 43n, hash: '0x1234', timestamp: 101n, transactions: [] }],
+  ] as const) {
+    const requestedHeights: unknown[] = [];
+    const client = {
+      getChainId: async () => 31337,
+      getTransaction: async () => ({ hash, from: actor, to: target, value: 7n, input: '0x1122', chainId: 31337,
+        blockNumber: 42n, blockHash, transactionIndex: 0 }),
+      getTransactionReceipt: async () => ({ transactionHash: hash, from: actor, to: target, blockNumber: 42n,
+        blockHash, transactionIndex: 0, status: 'success', logs: [] }),
+      getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint }) => {
+        if (blockTag === 'latest') return badHead;
+        requestedHeights.push(blockNumber);
+        return { number: 42n, hash: blockHash, timestamp: 100n, transactions: [hash] };
+      },
+    } as unknown as PublicClient;
+    assert.deepEqual(
+      await observeBroadcastIntent(client, hash, expected),
+      { status: 'unavailable', code: 'rpc_unavailable', hash },
+      label,
+    );
+    assert.equal(requestedHeights.includes(undefined), false, `${label}: must not request undefined blockNumber`);
+  }
+
+  // Lagging head still behind receipt.blockNumber after retry yields pending/not_confirmed without fetching block 42.
+  const fetchedHeights: unknown[] = [];
+  let latestCalls = 0;
+  const laggingClient = {
+    getChainId: async () => 31337,
+    getTransaction: async () => ({ hash, from: actor, to: target, value: 7n, input: '0x1122', chainId: 31337,
+      blockNumber: 42n, blockHash, transactionIndex: 0 }),
+    getTransactionReceipt: async () => ({ transactionHash: hash, from: actor, to: target, blockNumber: 42n,
+      blockHash, transactionIndex: 0, status: 'success', logs: [] }),
+    getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint }) => {
+      if (blockTag === 'latest') {
+        latestCalls += 1;
+        return { number: 41n, hash: headHash, timestamp: 99n, transactions: [] };
+      }
+      fetchedHeights.push(blockNumber);
+      return { number: 41n, hash: headHash, timestamp: 99n, transactions: [] };
+    },
+  } as unknown as PublicClient;
+  assert.deepEqual(
+    await observeBroadcastIntent(laggingClient, hash, expected),
+    { status: 'pending', code: 'not_confirmed', hash },
+  );
+  assert.equal(latestCalls, 2);
+  assert.deepEqual(fetchedHeights, [41n]);
+
+  // Head re-verification rejects a block with mismatched number as rpc_unavailable.
+  const wrongRecheckClient = {
+    getChainId: async () => 31337,
+    getTransaction: async () => ({ hash, from: actor, to: target, value: 7n, input: '0x1122', chainId: 31337,
+      blockNumber: 42n, blockHash, transactionIndex: 0 }),
+    getTransactionReceipt: async () => ({ transactionHash: hash, from: actor, to: target, blockNumber: 42n,
+      blockHash, transactionIndex: 0, status: 'success', logs: [] }),
+    getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint }) => {
+      if (blockTag === 'latest') return { number: 43n, hash: headHash, timestamp: 101n, transactions: [] };
+      if (blockNumber === 42n) return { number: 42n, hash: blockHash, timestamp: 100n, transactions: [hash] };
+      return { number: 42n, hash: headHash, timestamp: 101n, transactions: [] };
+    },
+  } as unknown as PublicClient;
+  assert.deepEqual(
+    await observeBroadcastIntent(wrongRecheckClient, hash, expected),
+    { status: 'unavailable', code: 'rpc_unavailable', hash },
+  );
+});

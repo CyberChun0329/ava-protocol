@@ -23,8 +23,10 @@ import {
   adviceSnapshotHash,
   digestForVersion,
   jsonDigest,
+  validateAndNormalizeAdvice,
 } from './history.js';
 import {
+  BYTES32_HEX,
   VALID_PROVIDER_ABSTENTION_REASONS,
   assertValidOptionalMeta,
   computeTopMargin,
@@ -37,13 +39,15 @@ import {
   isDecisionProvider,
   isNonEmptyString,
   isNonZeroBytes32,
+  isObject,
   isPlainObject,
   isValidConfidence,
+  normalizeCommittedDecisionInput,
   raceWithAbort,
   runWithAgentTelemetry,
   runWithTimeout,
-  validatePartsForSupport,
-  validateProbabilityMap,
+  skipReasonForProvider,
+  validateChoiceAndProbabilities,
   validateSystemInstructions,
   validateTimeoutMs,
 } from './decisions-common.js';
@@ -144,8 +148,16 @@ export class AvaDecisionAgent {
   private readonly actor: AgentActor;
   private readonly onEvent?: (event: import('./types.js').AgentTelemetryEvent) => void;
   constructor(private readonly extensions: AvaExtensions, actor: AgentActor, options: AgentOptions = {}) {
-    if (!isAddress(actor.account) || actor.account === zeroAddress) configError('Invalid agent account');
-    this.actor = { ...actor };
+    if (!isObject(actor)) configError('Invalid agent actor');
+    const { account, roleKey, authorityId } = actor;
+    if (typeof account !== 'string' || !isAddress(account) || account === zeroAddress) {
+      configError('Invalid agent account');
+    }
+    if (typeof roleKey !== 'string' || !BYTES32_HEX.test(roleKey)
+      || typeof authorityId !== 'string' || !BYTES32_HEX.test(authorityId)) {
+      configError('Invalid agent actor');
+    }
+    this.actor = { account, roleKey, authorityId };
     this.onEvent = options?.onEvent;
   }
 
@@ -159,7 +171,10 @@ export class AvaDecisionAgent {
           active(signal);
           const contract = this.extensions.decisions(client);
           const batchOptions = this.extensions.sdk.batchOptions;
-          const [record, options] = Boolean(batchOptions || client.chain?.contracts?.multicall3?.address)
+          const canBatchReads = batchOptions?.multicallAddress !== undefined
+            || batchOptions?.deployless === true
+            || client.chain?.contracts?.multicall3?.address !== undefined;
+          const [record, options] = canBatchReads
             ? (await readContractsCanonical(client, [
                 { address: contract.address, abi: decisionsAbi, functionName: 'getRequest', args: [requestId] },
                 {
@@ -239,12 +254,18 @@ export class AvaDecisionAgent {
       let validatedDecisionParts: readonly import('./types.js').DecisionInputPart[] | undefined;
       let committedMaterial: DecisionInput;
       if (decisionMode) {
-        validatedDecisionParts = validatePartsForSupport(providerId, material as DecisionInput, provider.capabilities ?? {}, validatedSystemInstructions);
-        committedMaterial = typeof material === 'string'
-          ? material
-          : Array.isArray(material)
-            ? validatedDecisionParts
-            : (validatedDecisionParts[0]! as import('./types.js').DecisionInputJsonPart);
+        committedMaterial = normalizeCommittedDecisionInput(material as DecisionInput);
+        validatedDecisionParts = typeof committedMaterial === 'string'
+          ? [{ type: 'text', text: committedMaterial }]
+          : Array.isArray(committedMaterial)
+            ? committedMaterial
+            : [committedMaterial as import('./types.js').DecisionInputJsonPart];
+        const skipReason = skipReasonForProvider(provider, validatedDecisionParts, validatedSystemInstructions, 1);
+        if (skipReason !== undefined) {
+          configError(skipReason === 'batch_limit_exceeded'
+            ? `${providerId} provider cannot evaluate this decision batch size`
+            : `${providerId} provider does not support the supplied input modalities or systemInstructions`);
+        }
       } else {
         if (validatedSystemInstructions !== undefined) {
           configError('ChoiceProvider does not support systemInstructions; pass a DecisionProvider');
@@ -354,21 +375,17 @@ export class AvaDecisionAgent {
       if (decisionMode) {
         if (answer.kind === 'choice') probabilities = answer.probabilities;
       } else {
-        if (!answer || (answer.kind !== 'choice' && answer.kind !== 'abstain')) invalidResponse('Invalid provider answer');
+        if (!isPlainObject(answer) || (answer.kind !== 'choice' && answer.kind !== 'abstain')) invalidResponse('Invalid provider answer');
         const allowedKeys = new Set<string>(snapshot.options.map(option => option.key));
         if (answer.kind === 'choice') {
-          if (!allowedKeys.has(answer.choice)
-            || (answer.confidence !== undefined && !isValidConfidence(answer.confidence))) {
+          if (answer.confidence !== undefined && !isValidConfidence(answer.confidence)) {
             invalidResponse('Invalid provider choice or confidence');
           }
-          if (answer.probabilities !== undefined) {
-            probabilities = validateProbabilityMap(
-              answer.probabilities,
-              'invalid_response',
-              `${providerId} provider returned invalid probability map`,
-              allowedKeys,
-            );
-          }
+          ({ probabilities } = validateChoiceAndProbabilities(answer.choice, answer.probabilities, allowedKeys, {
+            invalidChoiceMessage: 'Invalid provider choice or confidence',
+            invalidProbabilitiesMessage: `${providerId} provider returned invalid probability map`,
+            contradictoryMessage: `${providerId} provider returned contradictory choice and probabilities`,
+          }));
         }
         assertValidOptionalMeta(answer as unknown as Record<string, unknown>, 'invalid_response', 'Invalid provider metadata');
         if (answer.kind === 'abstain' && answer.reason !== undefined
@@ -376,7 +393,7 @@ export class AvaDecisionAgent {
           invalidResponse('Invalid provider abstention reason');
         }
       }
-      const margin = answer.kind === 'choice' ? computeTopMargin(probabilities) : undefined;
+      const margin = answer.kind === 'choice' ? computeTopMargin(probabilities, snapshot.options.length) : undefined;
       const abstentionReason = answer.kind === 'abstain' ? answer.reason ?? 'provider_abstained'
         : minimumConfidence !== undefined && answer.confidence === undefined ? 'missing_confidence'
           : minimumConfidence !== undefined && answer.confidence! < minimumConfidence ? 'low_confidence'
@@ -428,31 +445,49 @@ export class AvaDecisionAgent {
     options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
   ): Promise<AvaCall> {
     if (options !== undefined && !isPlainObject(options)) configError('Invalid buildCommand options');
+    if (typeof executionRequestId !== 'bigint') configError('Invalid executionRequestId');
     const signal = options?.signal;
     const validatedTimeout = validateTimeoutMs(options?.timeoutMs);
     active(signal);
-    if (advice.status !== 'recommended') invalidAdvice('Agent advice has no actionable choice');
+    if (!isPlainObject(advice)) invalidAdvice('Invalid agent advice');
+    if (advice.status === 'unavailable' || advice.status === 'abstained') {
+      invalidAdvice('Agent advice has no actionable choice');
+    }
+    let validated: DecisionAdvice;
+    try {
+      validated = validateAndNormalizeAdvice(advice, {
+        coerceStrings: false,
+        allowUnavailable: false,
+        requireSnapshotHash: false,
+      });
+    } catch (error) {
+      if (error instanceof AvaAgentError && error.code === 'invalid_advice') {
+        if (error.message === 'Advice receipt does not match snapshot'
+          || error.message === 'Advice snapshotHash mismatch'
+          || error.message === 'Advice reasonHash mismatch') {
+          invalidAdvice('Stale or modified agent advice');
+        }
+      }
+      throw error;
+    }
+    if (validated.status !== 'recommended') invalidAdvice('Agent advice has no actionable choice');
+    const { requestId, contextHash } = validated.snapshot;
+    const { choice } = validated.receipt;
+    const { reasonHash } = validated;
     const current = await runWithTimeout(
       signal,
       validatedTimeout,
-      (effectiveSignal) => this.snapshot(client, advice.snapshot.requestId, effectiveSignal),
+      (effectiveSignal) => this.snapshot(client, requestId, effectiveSignal),
       'Agent command snapshot failed',
     );
     active(signal);
-    // The actor's current request, options, optional snapshotHash, and receipt digest must still match.
-    if (current.contextHash !== advice.snapshot.contextHash || advice.receipt.contextHash !== current.contextHash
-        || advice.receipt.status !== advice.status
-        || (advice.receipt.snapshotHash !== undefined
-          && advice.receipt.snapshotHash !== adviceSnapshotHash(advice.snapshot, advice.receipt.version))
-        || adviceReceiptHash(advice.receipt) !== advice.reasonHash) {
-      invalidAdvice('Stale or modified agent advice');
-    }
-    const option = current.options.find(item => item.key === advice.receipt.choice);
+    if (current.contextHash !== contextHash) invalidAdvice('Stale or modified agent advice');
+    const option = current.options.find(item => item.key === choice);
     if (!option) invalidAdvice('Agent choice is not currently admissible');
     if (option.kind === DecisionKind.Substantive ? executionRequestId <= 0n : executionRequestId !== 0n) {
       invalidAdvice('Execution request does not match decision kind');
     }
     return this.extensions.chooseDecision(current.requestId, option.key, executionRequestId,
-      current.lastDecisionId, this.actor, advice.reasonHash);
+      current.lastDecisionId, this.actor, reasonHash);
   }
 }

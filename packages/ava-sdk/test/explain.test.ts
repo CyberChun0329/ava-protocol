@@ -15,6 +15,7 @@ import {
   zeroHash,
   type Address,
   type Hex,
+  type PublicClient,
 } from 'viem';
 import { CanonicalSnapshotChanged } from '../src/read-point.js';
 import {
@@ -77,6 +78,7 @@ const mockAbi = parseAbi([
   'struct Subject { bytes32 subjectId; bytes32 appId; bytes32 roleKey; address account; string uri; bool active; uint64 assignedAt; uint64 deactivatedAt; }',
   'struct RulePackage { uint256 packageId; bytes32 appId; bytes32 workflowKey; bytes32 modulesHash; bytes32 modulesIdentityHash; bytes32 modulesIdentityFingerprint; uint64 version; bytes32 compatibilityKey; string uri; bytes32 authorityId; address registeredBy; bool active; }',
   'function DEPENDENCIES() view returns (address)',
+  'function GOVERNANCE_KERNEL() view returns (address)',
   'function CORRECTIONS() view returns (address)',
   'function EXECUTION() view returns (address)',
   'function isSplit(uint256 requestId) view returns (bool)',
@@ -95,6 +97,10 @@ const mockAbi = parseAbi([
   'function isMandateActive(uint) view returns (bool)',
   'function getRulePackageById(uint256 packageId) view returns (RulePackage)',
   'function getActivePackageId(bytes32 appId, bytes32 workflowKey) view returns (uint256)',
+  'function getChallenge(uint256 id) view returns ((uint256 id, bytes32 appId, bytes32 workflowKey, uint256 packageId, uint256 targetPackageId, uint256 governedObjectId, uint256 challengeRecognisedStateId, uint256 challengedRecognisedStateId, bytes32 challengerSubjectId, uint256 evidenceReceiptId, uint256 responseEvidenceReceiptId, uint8 reasonCode, uint256 challengeStateId, uint256 filedTransitionId, uint256 resolvedTransitionId, uint256 supersededByChallengeId, uint8 status, uint8 outcome, uint256 bondAmount, address filedBy, uint64 filedAt, uint256 decisionEvidenceReceiptId))',
+  'function correctionReviewCaseIdByChallenge(uint256 challengeId) view returns (uint256)',
+  'function getCase(uint256 id) view returns ((uint256 id, address origin, (uint8 kind, bytes32 appId, bytes32 workflowKey, uint256 packageId, uint256 targetPackageId, uint256 sourceStateId, uint256 originCaseId, uint256 targetId, uint256 originalTargetVersion, uint256 filingEvidenceId, bytes32 challengerSubjectId, address originalActor, address challenger, address affectedActor) input, uint64 acceptedAt, uint256 reviewId))',
+  'function findingIdByCase(uint256 caseId) view returns (uint256)',
 ]);
 
 function makeMockClient(onCall: (to: Address, fnName: string, args: readonly unknown[]) => unknown) {
@@ -734,6 +740,7 @@ test('review history supplies the disposition without activeDisposition and prop
   const rootRevertClient = createPublicClient({
     transport: custom({
       async request({ method, params }) {
+        if (method === 'eth_chainId') return '0x7a69';
         if (method === 'eth_getBlockByNumber' || method === 'eth_getBlockByHash') {
           return { number: '0x64', hash: BLOCK_HASH, parentHash: zeroHash, timestamp: '0x65f00000', transactions: [] };
         }
@@ -762,6 +769,7 @@ test('review history supplies the disposition without activeDisposition and prop
   const mandateOutageClient = createPublicClient({
     transport: custom({
       async request({ method, params }) {
+        if (method === 'eth_chainId') return '0x7a69';
         if (method === 'eth_getBlockByNumber' || method === 'eth_getBlockByHash') {
           return { number: '0x64', hash: BLOCK_HASH, parentHash: zeroHash, timestamp: '0x65f00000', transactions: [] };
         }
@@ -1208,6 +1216,7 @@ function makeMulticallWaveClient(onCall: (to: Address, fnName: string, args: rea
 function noDependenciesClient(approved: boolean) {
   return makeMulticallWaveClient((_to, fn, args) => {
     if (fn === 'DEPENDENCIES') return DEPS_ADDR;
+    if (fn === 'GOVERNANCE_KERNEL') return ADDRESSES.kernel;
     if (fn === 'CORRECTIONS') return CORR_ADDR;
     if (fn === 'EXECUTION') return EXEC_ADDR;
     if (fn === 'isSplit') return false;
@@ -1867,6 +1876,7 @@ test('a pinned read skips the initial block lookup but still detects a reorg aft
       cacheTime: 0,
       transport: custom({
         async request({ method, params }) {
+          if (method === 'eth_chainId') return '0x7a69';
           if (method === 'eth_getBlockByHash') {
             blockByHashCalls += 1;
             return { number: '0x64', hash: BLOCK_HASH, parentHash: zeroHash, timestamp: '0x65f00000', transactions: [] };
@@ -1955,7 +1965,7 @@ test('a pinned request read distinguishes a changed snapshot from an RPC failure
   const sdkDirect = new AvaSdk({ chainId: 31337, addresses: ADDRESSES });
   const sdkMulticall = new AvaSdk({ chainId: 31337, addresses: ADDRESSES }, { multicallAddress: MULTICALL3_ADDR });
   const pinnedPoint = { blockHash: BLOCK_HASH, requireCanonical: true as const };
-  const reorgedHash = keccak256(stringToHex('ava.explain.block.100.reorged.p2-1'));
+  const reorgedHash = keccak256(stringToHex('ava.explain.block.100.reorged'));
 
   const makeFailureClient = (scenario: {
     readonly ethCallMode: 'rpc-block-not-found' | 'root-revert';
@@ -1968,6 +1978,7 @@ test('a pinned request read distinguishes a changed snapshot from an RPC failure
       cacheTime: 0,
       transport: custom({
         async request({ method, params }) {
+          if (method === 'eth_chainId') return '0x7a69';
           if (method === 'eth_getBlockByHash') {
             blockByHashCalls += 1;
             return { number: '0x64', hash: BLOCK_HASH, parentHash: zeroHash, timestamp: '0x65f00000', transactions: [] };
@@ -2077,6 +2088,21 @@ test('a pinned request read distinguishes a changed snapshot from an RPC failure
       (err: unknown) => err instanceof ExplainTargetNotFoundError && err.kind === 'request' && err.id === 999n,
     );
     assert.deepEqual(genuine404.stats(), { blockByHashCalls: 0, blockByNumberCalls: 1 });
+
+    // The latest-block (unpinned) path also classifies mid-read RPC reorgs as CanonicalSnapshotChanged.
+    const latestReorgRpc = makeFailureClient({ ethCallMode: 'rpc-block-not-found', postBlockMode: 'reorged' });
+    await assert.rejects(
+      () => explainRequestOnChain(latestReorgRpc.client, sdk, 1n),
+      (err: unknown) => err instanceof CanonicalSnapshotChanged && !(err instanceof ExplainTargetNotFoundError),
+    );
+    assert.deepEqual(latestReorgRpc.stats(), { blockByHashCalls: 0, blockByNumberCalls: 2 });
+
+    const latestCanonicalRpc = makeFailureClient({ ethCallMode: 'rpc-block-not-found', postBlockMode: 'canonical' });
+    await assert.rejects(
+      () => explainRequestOnChain(latestCanonicalRpc.client, sdk, 1n),
+      (err: unknown) => err instanceof Error && !(err instanceof ExplainTargetNotFoundError) && !(err instanceof CanonicalSnapshotChanged),
+    );
+    assert.deepEqual(latestCanonicalRpc.stats(), { blockByHashCalls: 0, blockByNumberCalls: 2 });
 
     // The latest-block path must also verify the root lookup against the canonical height.
     const latestReorg = makeFailureClient({ ethCallMode: 'root-revert', postBlockMode: 'reorged' });
@@ -2188,6 +2214,7 @@ test('explainRequestOnChain overlaps and drains independent challenge and supple
           async request({ method, params }) {
             inFlightRpcCount += 1;
             try {
+              if (method === 'eth_chainId') return '0x7a69';
               if (method === 'eth_getBlockByNumber' || method === 'eth_getBlockByHash') {
                 return { number: '0x64', hash: BLOCK_HASH, parentHash: zeroHash, timestamp: '0x65f00000', transactions: [] };
               }
@@ -2379,4 +2406,719 @@ test('readContractsCanonical fallback drains all sibling readSingle RPCs and pre
   } finally {
     process.off('unhandledRejection', onUnhandled);
   }
+});
+
+test('explain regressions: verifies chainId, matches extensions deployment, and avoids boundary truncation false-positives', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses: ADDRESSES });
+  const pinnedPoint = { blockHash: BLOCK_HASH, requireCanonical: true as const };
+
+  // 1. Mismatched options.extensions deployment fails before issuing any RPC.
+  let rpcCount = 0;
+  const zeroRpcClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      async request() {
+        rpcCount += 1;
+        throw new Error('Unexpected RPC on mismatched extensions');
+      },
+    }, { retryCount: 0 }),
+  });
+  const delegationAddr = '0x0000000000000000000000000000000000000013' as Address;
+  const wrongChainExt = new AvaExtensions(new AvaSdk({ chainId: 1, addresses: ADDRESSES }), { delegation: delegationAddr });
+  const wrongKernelExt = new AvaExtensions(
+    new AvaSdk({ chainId: 31337, addresses: { ...ADDRESSES, kernel: '0x00000000000000000000000000000000000000ff' } }),
+    { delegation: delegationAddr },
+  );
+  await assert.rejects(
+    () => explainRequestOnChain(zeroRpcClient, sdk, 1n, { extensions: wrongChainExt }),
+    /extensions deployment does not match/i,
+  );
+  await assert.rejects(
+    () => explainRequestOnChain(zeroRpcClient, sdk, 1n, { extensions: wrongKernelExt }),
+    /extensions deployment does not match/i,
+  );
+  assert.equal(rpcCount, 0);
+
+  // 2. Wrong eth_chainId is rejected with AvaReadError by both explainRequestOnChain and buildUpstreamDependencyTrace.
+  const wrongChainClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      async request({ method, params }) {
+        if (method === 'eth_chainId') return '0x1';
+        if (method === 'eth_getBlockByNumber' || method === 'eth_getBlockByHash') {
+          return { number: '0x64', hash: BLOCK_HASH, parentHash: zeroHash, timestamp: '0x65f00000', transactions: [] };
+        }
+        if (method === 'eth_call') {
+          const [callObj] = params as [{ to: Address; data: Hex }];
+          const decoded = decodeFunctionData({ abi: mockAbi, data: callObj.data });
+          if (decoded.functionName === 'DEPENDENCIES') return encodeFunctionResult({ abi: mockAbi, functionName: 'DEPENDENCIES', result: DEPS_ADDR });
+          if (decoded.functionName === 'CORRECTIONS') return encodeFunctionResult({ abi: mockAbi, functionName: 'CORRECTIONS', result: CORR_ADDR });
+          if (decoded.functionName === 'EXECUTION') return encodeFunctionResult({ abi: mockAbi, functionName: 'EXECUTION', result: EXEC_ADDR });
+          if (decoded.functionName === 'getDependencies') return encodeFunctionResult({ abi: mockAbi, functionName: 'getDependencies', result: [] });
+          if (decoded.functionName === 'getSupportWitness') return encodeFunctionResult({ abi: mockAbi, functionName: 'getSupportWitness', result: [] });
+          if (decoded.functionName === 'getRequest') {
+            throw Object.assign(new Error('execution reverted'), { code: 3, data: '0x08c379a0' });
+          }
+          return encodeFunctionResult({ abi: mockAbi, functionName: decoded.functionName as never, result: 0n as never });
+        }
+        throw new Error(`Unexpected method: ${method}`);
+      },
+    }, { retryCount: 0 }),
+  });
+  await assert.rejects(
+    () => buildUpstreamDependencyTrace(wrongChainClient, sdk, [1n], { point: pinnedPoint, dependenciesAddress: DEPS_ADDR }),
+    (err: unknown) => err instanceof AvaReadError,
+  );
+  await assert.rejects(
+    () => explainRequestOnChain(wrongChainClient, sdk, 1n, { point: pinnedPoint, pinnedBlockNumber: 100n }),
+    (err: unknown) => err instanceof AvaReadError && !(err instanceof ExplainTargetNotFoundError),
+  );
+
+  // 3. Boundary depth check must ignore zero/invalid or already-visited dependency edges instead of false-flagging truncated=true.
+  const boundaryClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      async request({ method, params }) {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getBlockByNumber' || method === 'eth_getBlockByHash') {
+          return { number: '0x64', hash: BLOCK_HASH, parentHash: zeroHash, timestamp: '0x65f00000', transactions: [] };
+        }
+        if (method === 'eth_call') {
+          const [callObj] = params as [{ to: Address; data: Hex }];
+          const decoded = decodeFunctionData({ abi: mockAbi, data: callObj.data });
+          if (decoded.functionName === 'getDependencies') {
+            const objId = decoded.args![0] as bigint;
+            if (objId === 2n) {
+              return encodeFunctionResult({
+                abi: mockAbi,
+                functionName: 'getDependencies',
+                result: [{ recognisedStateId: 10n, transitionId: 1n }],
+              });
+            }
+            if (objId === 1n) {
+              // Boundary node at maxDepth=1 only returns zero/invalid placeholder entries.
+              return encodeFunctionResult({
+                abi: mockAbi,
+                functionName: 'getDependencies',
+                result: [{ recognisedStateId: 0n, transitionId: 0n }],
+              });
+            }
+            return encodeFunctionResult({ abi: mockAbi, functionName: 'getDependencies', result: [] });
+          }
+          if (decoded.functionName === 'getRecognisedState') {
+            return encodeFunctionResult({
+              abi: mockAbi,
+              functionName: 'getRecognisedState',
+              result: makeState(10n, 1n, { lastTransitionId: 1n, evidenceReceiptId: 1n }),
+            });
+          }
+          if (decoded.functionName === 'dependenciesCurrentBatch') {
+            return encodeFunctionResult({ abi: mockAbi, functionName: 'dependenciesCurrentBatch', result: [true] });
+          }
+          if (decoded.functionName === 'getEvidenceReference') {
+            return encodeFunctionResult({
+              abi: mockAbi,
+              functionName: 'getEvidenceReference',
+              result: {
+                id: 1n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, commitment: COMMITMENT_A,
+                evidenceTypeHash: zeroHash, subjectId: AUTH_CREATOR, disclosurePolicyId: 1n,
+                authorityId: AUTH_CREATOR, status: 1, lastLifecycleRecordId: 0n, replacementEvidenceId: 0n,
+              },
+            });
+          }
+          if (decoded.functionName === 'areEvidenceAvailableForPackages') {
+            return encodeFunctionResult({ abi: mockAbi, functionName: 'areEvidenceAvailableForPackages', result: [true] });
+          }
+          throw new Error(`Unexpected call: ${decoded.functionName}`);
+        }
+        throw new Error(`Unexpected method: ${method}`);
+      },
+    }, { retryCount: 0 }),
+  });
+  const trace = await buildUpstreamDependencyTrace(boundaryClient, sdk, [2n], {
+    point: pinnedPoint,
+    dependenciesAddress: DEPS_ADDR,
+    maxDepth: 1,
+  });
+  assert.equal(trace.nodes.length, 1);
+  assert.equal(trace.truncated, false);
+});
+
+test('explainRequestOnChain passes { includeTransitions: false } to resolveStateHistory only for upstream states', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses: ADDRESSES });
+  const effectHash = keccak256(stringToHex('ava.explain.effect.history-opts'));
+  const client = makeMockClient((_to, fn, args) => {
+    if (fn === 'DEPENDENCIES') return DEPS_ADDR;
+    if (fn === 'CORRECTIONS') return CORR_ADDR;
+    if (fn === 'EXECUTION') return EXEC_ADDR;
+    if (fn === 'isSplit') return false;
+    if (fn === 'decisionRequestIdByExecution') return 0n;
+    if (fn === 'lastResolutionIdByRequest') return 0n;
+    if (fn === 'getRequest') {
+      return {
+        id: 1n,
+        input: {
+          recognisedStateId: 2n,
+          executor: EXECUTOR_ADDR,
+          responseClass: zeroHash,
+          parametersHash: zeroHash,
+          burdenHash: zeroHash,
+          validUntil: 9999999999n,
+        },
+        recognisedStateTransitionId: 20n,
+        supersedesRequestId: 0n,
+        appId: APP_ID,
+        workflowKey: WF_KEY,
+        packageId: 1n,
+        subjectId: AUTH_CREATOR,
+        evidenceReceiptId: 2n,
+        creator: CREATOR_ADDR,
+        creatorRoleKey: ROLE_CREATOR,
+        creatorAuthorityId: AUTH_CREATOR,
+        allocator: ALLOCATOR_ADDR,
+        allocatorRoleKey: ROLE_ALLOCATOR,
+        allocatorAuthorityId: AUTH_ALLOCATOR,
+        triggeredBy: ALLOCATOR_ADDR,
+        cancelled: false,
+        consumed: true,
+        completed: true,
+        effectHash,
+        createdAt: 100n,
+        approvedAt: 110n,
+        consumedAt: 120n,
+        completedAt: 120n,
+      };
+    }
+    if (fn === 'getSupportWitness') return [];
+    if (fn === 'getSubject') {
+      return {
+        subjectId: args[0] as Hex,
+        appId: APP_ID,
+        roleKey: ROLE_CREATOR,
+        account: CREATOR_ADDR,
+        uri: 'ava://actor',
+        active: true,
+        assignedAt: 50n,
+        deactivatedAt: 0n,
+      };
+    }
+    if (fn === 'getRecognisedState') {
+      const id = args[0] as bigint;
+      return id === 2n
+        ? makeState(2n, 2n, { lastTransitionId: 20n, evidenceReceiptId: 2n })
+        : makeState(1n, 1n, { lastTransitionId: 10n, evidenceReceiptId: 1n });
+    }
+    if (fn === 'getDependencies') {
+      return (args[0] as bigint) === 2n ? [{ recognisedStateId: 1n, transitionId: 10n }] : [];
+    }
+    if (fn === 'dependenciesCurrentBatch') return (args[0] as readonly bigint[]).map(() => true);
+    if (fn === 'getEvidenceReference') {
+      const id = args[0] as bigint;
+      return {
+        id,
+        appId: APP_ID,
+        workflowKey: WF_KEY,
+        packageId: 1n,
+        commitment: id === 1n ? COMMITMENT_A : COMMITMENT_B,
+        evidenceTypeHash: zeroHash,
+        subjectId: AUTH_CREATOR,
+        disclosurePolicyId: 1n,
+        authorityId: AUTH_CREATOR,
+        status: 1,
+        lastLifecycleRecordId: 0n,
+        replacementEvidenceId: 0n,
+      };
+    }
+    if (fn === 'areEvidenceAvailableForPackages') return (args[0] as readonly bigint[]).map(() => true);
+    if (fn === 'getRecognisedStateTransition') {
+      const id = args[0] as bigint;
+      return {
+        id,
+        recognisedStateId: 2n,
+        governedObjectId: 2n,
+        appId: APP_ID,
+        workflowKey: WF_KEY,
+        packageId: 1n,
+        decisionPackageId: 1n,
+        sourceRecordId: 0n,
+        fromStatus: RecognitionStatus.Challengeable,
+        toStatus: RecognitionStatus.Vested,
+        kind: 2,
+        evidenceReceiptId: 2n,
+        decisionEvidenceReceiptId: 0n,
+        authorityId: AUTH_CREATOR,
+        reasonHash: zeroHash,
+        reasonURI: 'ava://vest',
+        createdBy: CREATOR_ADDR,
+        createdAt: 95n,
+      };
+    }
+    if (fn === 'getRulePackageById') {
+      return {
+        packageId: args[0] as bigint,
+        appId: APP_ID,
+        workflowKey: WF_KEY,
+        modulesHash: zeroHash,
+        modulesIdentityHash: zeroHash,
+        modulesIdentityFingerprint: zeroHash,
+        version: 1n,
+        compatibilityKey: zeroHash,
+        uri: 'ava://pkg/1',
+        authorityId: AUTH_CREATOR,
+        registeredBy: CREATOR_ADDR,
+        active: true,
+      };
+    }
+    if (fn === 'getActivePackageId') return 1n;
+    throw new Error(`Unhandled fn: ${fn}`);
+  });
+
+  const calls: Array<{ stateIds: readonly bigint[]; options: { readonly includeTransitions?: boolean } | undefined }> = [];
+  const explanation = await explainRequestOnChain(client, sdk, 1n, {
+    supplemental: {
+      resolveStateHistory(stateIds, options) {
+        calls.push({ stateIds: [...stateIds], options });
+        return {
+          transitionIdsByStateId: options?.includeTransitions === false ? undefined : new Map([[2n, [20n]]]),
+          coreChallengeIds: [],
+        };
+      },
+    },
+  });
+
+  assert.equal(explanation.recognisedStates[0]!.stateId, '2');
+  assert.equal(explanation.upstreamDependencies[0]!.recognisedStateId, '1');
+  assert.deepEqual(calls, [
+    { stateIds: [2n], options: undefined },
+    { stateIds: [1n], options: { includeTransitions: false } },
+  ]);
+});
+
+test('explainRequestOnChain guards allocator mandates when unapproved, validates mandate app/principal scope, and classifies sync getChainId throws', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses: ADDRESSES }, { multicallAddress: MULTICALL3_ADDR });
+  const extensions = new AvaExtensions(sdk, { delegation: '0x0000000000000000000000000000000000000013' });
+
+  // 1. Unapproved request (allocator === zeroAddress) must NOT issue getMandate / isMandateActive for allocatorMandateId.
+  {
+    const { client, waveCalls } = noDependenciesClient(false);
+    const exp = await explainRequestOnChain(client, sdk, 1n, {
+      extensions,
+      supplemental: { resolveDelegationMandates: () => ({ creatorMandateId: 1n, allocatorMandateId: 2n }) },
+    });
+    assert.equal(exp.authorityChain.length, 1);
+    assert.equal(exp.authorityChain[0]!.delegation?.mandateId, '1');
+    const reads = waveCalls.flat();
+    for (const fn of ['getMandate', 'isMandateActive']) {
+      assert.deepEqual(reads.filter(call => call.fn === fn).map(c => c.args[0]), [1n]);
+    }
+  }
+
+  // 2. Mismatched appId, workflowKey, roleKey, principalSubjectId, or principalAccount omits delegation and appends a limitation note.
+  const otherAppId = keccak256(stringToHex('ava.explain.other-app'));
+  const otherWfKey = keccak256(stringToHex('ava.explain.other-wf'));
+  const otherRoleKey = keccak256(stringToHex('ava.explain.other-role'));
+  const otherAuthId = keccak256(stringToHex('ava.explain.other-auth'));
+  const otherAddr = '0x0000000000000000000000000000000000009999' as Address;
+  for (const [label, override] of [
+    ['appId', { appId: otherAppId, workflowKey: WF_KEY, roleKey: ROLE_CREATOR, subjectId: AUTH_CREATOR, account: CREATOR_ADDR }],
+    ['workflowKey', { appId: APP_ID, workflowKey: otherWfKey, roleKey: ROLE_CREATOR, subjectId: AUTH_CREATOR, account: CREATOR_ADDR }],
+    ['roleKey', { appId: APP_ID, workflowKey: WF_KEY, roleKey: otherRoleKey, subjectId: AUTH_CREATOR, account: CREATOR_ADDR }],
+    ['principalSubjectId', { appId: APP_ID, workflowKey: WF_KEY, roleKey: ROLE_CREATOR, subjectId: otherAuthId, account: CREATOR_ADDR }],
+    ['principalAccount', { appId: APP_ID, workflowKey: WF_KEY, roleKey: ROLE_CREATOR, subjectId: AUTH_CREATOR, account: otherAddr }],
+  ] as const) {
+    const { client } = makeMulticallWaveClient((_to, fn, args) => {
+      if (fn === 'DEPENDENCIES') return DEPS_ADDR;
+      if (fn === 'CORRECTIONS') return CORR_ADDR;
+      if (fn === 'EXECUTION') return EXEC_ADDR;
+      if (fn === 'isSplit') return false;
+      if (fn === 'decisionRequestIdByExecution') return 0n;
+      if (fn === 'lastResolutionIdByRequest') return 0n;
+      if (fn === 'getSupportWitness') return [];
+      if (fn === 'getDependencies') return [];
+      if (fn === 'dependenciesCurrentBatch') return (args[0] as readonly bigint[]).map(() => true);
+      if (fn === 'areEvidenceAvailableForPackages') return (args[0] as readonly bigint[]).map(() => true);
+      if (fn === 'getRequest') {
+        return {
+          id: 1n,
+          input: { recognisedStateId: 1n, executor: EXECUTOR_ADDR, responseClass: zeroHash, parametersHash: zeroHash, burdenHash: zeroHash, validUntil: 999999n },
+          recognisedStateTransitionId: 10n, supersedesRequestId: 0n, appId: APP_ID, workflowKey: WF_KEY,
+          packageId: 1n, subjectId: AUTH_CREATOR, evidenceReceiptId: 1n,
+          creator: CREATOR_ADDR, creatorRoleKey: ROLE_CREATOR, creatorAuthorityId: AUTH_CREATOR,
+          allocator: ALLOCATOR_ADDR, allocatorRoleKey: ROLE_ALLOCATOR, allocatorAuthorityId: AUTH_ALLOCATOR,
+          triggeredBy: zeroAddress, cancelled: false, consumed: false, completed: false,
+          effectHash: zeroHash, createdAt: 100n, approvedAt: 101n, consumedAt: 0n, completedAt: 0n,
+        };
+      }
+      if (fn === 'isMandateActive') return true;
+      if (fn === 'getMandate') {
+        const id = args[0] as bigint;
+        if (id === 1n) {
+          return [
+            1n, override.appId, override.workflowKey, override.roleKey, zeroHash, override.subjectId, zeroHash, zeroHash, zeroHash,
+            override.account, 1n, 10, ALLOCATOR_ADDR, 1n, 1, zeroAddress, '0x00000000', 999n, zeroAddress, 0n, false, false, false,
+          ];
+        }
+        return [
+          2n, APP_ID, WF_KEY, ROLE_ALLOCATOR, zeroHash, AUTH_ALLOCATOR, zeroHash, zeroHash, zeroHash,
+          ALLOCATOR_ADDR, 1n, 10, CREATOR_ADDR, 1n, 1, zeroAddress, '0x00000000', 999n, zeroAddress, 0n, false, false, false,
+        ];
+      }
+      if (fn === 'getSubject') {
+        return { subjectId: args[0], appId: APP_ID, roleKey: ROLE_CREATOR, account: CREATOR_ADDR, uri: '', active: true, assignedAt: 1n, deactivatedAt: 0n };
+      }
+      if (fn === 'getRecognisedState') return makeState(1n, 1n, { lastTransitionId: 10n, evidenceReceiptId: 1n });
+      if (fn === 'getEvidenceReference') {
+        return { id: 1n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, commitment: COMMITMENT_A, evidenceTypeHash: zeroHash, subjectId: AUTH_CREATOR, disclosurePolicyId: 1n, authorityId: AUTH_CREATOR, status: 1, lastLifecycleRecordId: 0n, replacementEvidenceId: 0n };
+      }
+      if (fn === 'getRecognisedStateTransition') {
+        return { id: 10n, recognisedStateId: 1n, governedObjectId: 1n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, decisionPackageId: 1n, sourceRecordId: 0n, fromStatus: 2, toStatus: 5, kind: 2, evidenceReceiptId: 1n, decisionEvidenceReceiptId: 0n, authorityId: AUTH_CREATOR, reasonHash: zeroHash, reasonURI: '', createdBy: CREATOR_ADDR, createdAt: 95n };
+      }
+      if (fn === 'getRulePackageById') {
+        return { packageId: 1n, appId: APP_ID, workflowKey: WF_KEY, modulesHash: zeroHash, modulesIdentityHash: zeroHash, modulesIdentityFingerprint: zeroHash, version: 1n, compatibilityKey: zeroHash, uri: 'ava://pkg/1', authorityId: AUTH_CREATOR, registeredBy: CREATOR_ADDR, active: true };
+      }
+      if (fn === 'getActivePackageId') return 1n;
+      throw new Error(`Unhandled fn: ${fn}`);
+    });
+    const exp = await explainRequestOnChain(client, sdk, 1n, {
+      extensions,
+      supplemental: { resolveDelegationMandates: () => ({ creatorMandateId: 1n, allocatorMandateId: 2n }) },
+    });
+    assert.equal(exp.authorityChain[0]!.delegation, undefined, `creator delegation must be omitted on ${label} mismatch`);
+    assert.equal(exp.authorityChain[1]!.delegation?.mandateId, '2', `valid allocator delegation must be retained on ${label} mismatch`);
+    assert.ok(
+      exp.limitations.some(note => note.includes('Delegation mandate #1') && note.includes('creator') && note.includes('no attributable delegation reported')),
+      `expected limitation note for ${label} mismatch, got ${JSON.stringify(exp.limitations)}`,
+    );
+  }
+
+  // 3. Synchronous getChainId() throw with pinnedBlockNumber classifies as AvaReadError inside Promise.allSettled.
+  {
+    const { client: baseClient } = noDependenciesClient(false);
+    const syncThrowClient = Object.assign(Object.create(baseClient), {
+      getChainId: () => { throw new Error('sync chainId boom'); },
+    }) as PublicClient;
+    await assert.rejects(
+      () => explainRequestOnChain(syncThrowClient, sdk, 1n, {
+        point: { blockHash: BLOCK_HASH, requireCanonical: true },
+        pinnedBlockNumber: 100n,
+      }),
+      AvaReadError,
+    );
+  }
+});
+
+test('explain reuses pinned helper addresses across calls and deduplicates overlapping correction cases across challenge waves', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses: ADDRESSES }, { multicallAddress: MULTICALL3_ADDR });
+
+  // 1. Pinned helper scope caches EXECUTION / DEPENDENCIES / CORRECTIONS across explainRequestOnChain and buildUpstreamDependencyTrace.
+  {
+    const { client, waveCalls } = noDependenciesClient(false);
+    await sdk.withPinnedHelpers({ blockHash: BLOCK_HASH, requireCanonical: true }, async pinned => {
+      await explainRequestOnChain(client, sdk, 1n, { point: pinned });
+      await explainRequestOnChain(client, sdk, 1n, { point: pinned });
+      await buildUpstreamDependencyTrace(client, sdk, [1n], { point: pinned });
+    });
+    const fns = waveCalls.flat().map(call => call.fn);
+    assert.equal(fns.filter(fn => fn === 'EXECUTION').length, 1);
+    assert.equal(fns.filter(fn => fn === 'DEPENDENCIES').length, 1);
+    assert.equal(fns.filter(fn => fn === 'CORRECTIONS').length, 1);
+  }
+
+  // 2. Shared correctionCaseId across knownChallengesPromise and extraCoreChallengeIds is fetched only once.
+  {
+    const { client, waveCalls } = makeMulticallWaveClient((_to, fn, args) => {
+      if (fn === 'DEPENDENCIES') return DEPS_ADDR;
+      if (fn === 'CORRECTIONS') return CORR_ADDR;
+      if (fn === 'EXECUTION') return EXEC_ADDR;
+      if (fn === 'isSplit') return false;
+      if (fn === 'decisionRequestIdByExecution') return 0n;
+      if (fn === 'lastResolutionIdByRequest') return 0n;
+      if (fn === 'getSupportWitness') return [];
+      if (fn === 'getRequest') {
+        return {
+          id: 1n,
+          input: { recognisedStateId: 2n, executor: EXECUTOR_ADDR, responseClass: zeroHash, parametersHash: zeroHash, burdenHash: zeroHash, validUntil: 999999n },
+          recognisedStateTransitionId: 20n, supersedesRequestId: 0n, appId: APP_ID, workflowKey: WF_KEY,
+          packageId: 1n, subjectId: AUTH_CREATOR, evidenceReceiptId: 2n,
+          creator: CREATOR_ADDR, creatorRoleKey: ROLE_CREATOR, creatorAuthorityId: AUTH_CREATOR,
+          allocator: zeroAddress, allocatorRoleKey: zeroHash, allocatorAuthorityId: zeroHash,
+          triggeredBy: zeroAddress, cancelled: false, consumed: false, completed: false,
+          effectHash: zeroHash, createdAt: 100n, approvedAt: 0n, consumedAt: 0n, completedAt: 0n,
+        };
+      }
+      if (fn === 'getSubject') {
+        return { subjectId: AUTH_CREATOR, appId: APP_ID, roleKey: ROLE_CREATOR, account: CREATOR_ADDR, uri: '', active: true, assignedAt: 1n, deactivatedAt: 0n };
+      }
+      if (fn === 'getRecognisedState') {
+        const id = args[0] as bigint;
+        return makeState(id, id, { lastTransitionId: id * 10n, evidenceReceiptId: id });
+      }
+      if (fn === 'getDependencies') {
+        return args[0] === 2n ? [{ recognisedStateId: 1n, transitionId: 10n }] : [];
+      }
+      if (fn === 'dependenciesCurrentBatch') return (args[0] as readonly bigint[]).map(() => true);
+      if (fn === 'getEvidenceReference') {
+        return { id: args[0], appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, commitment: COMMITMENT_A, evidenceTypeHash: zeroHash, subjectId: AUTH_CREATOR, disclosurePolicyId: 1n, authorityId: AUTH_CREATOR, status: 1, lastLifecycleRecordId: 0n, replacementEvidenceId: 0n };
+      }
+      if (fn === 'areEvidenceAvailableForPackages') return (args[0] as readonly bigint[]).map(() => true);
+      if (fn === 'getRecognisedStateTransition') {
+        return { id: args[0], recognisedStateId: 2n, governedObjectId: 2n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, decisionPackageId: 1n, sourceRecordId: 0n, fromStatus: 2, toStatus: 5, kind: 2, evidenceReceiptId: 2n, decisionEvidenceReceiptId: 0n, authorityId: AUTH_CREATOR, reasonHash: zeroHash, reasonURI: '', createdBy: CREATOR_ADDR, createdAt: 95n };
+      }
+      if (fn === 'getRulePackageById') {
+        return { packageId: 1n, appId: APP_ID, workflowKey: WF_KEY, modulesHash: zeroHash, modulesIdentityHash: zeroHash, modulesIdentityFingerprint: zeroHash, version: 1n, compatibilityKey: zeroHash, uri: 'ava://pkg/1', authorityId: AUTH_CREATOR, registeredBy: CREATOR_ADDR, active: true };
+      }
+      if (fn === 'getActivePackageId') return 1n;
+      if (fn === 'getChallenge') {
+        const id = args[0] as bigint;
+        return {
+          id, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, targetPackageId: 1n,
+          governedObjectId: id === 11n ? 2n : 1n, challengeRecognisedStateId: 90n + id,
+          challengedRecognisedStateId: id === 11n ? 2n : 1n, challengerSubjectId: AUTH_CREATOR,
+          evidenceReceiptId: 1n, responseEvidenceReceiptId: 0n, reasonCode: 1, challengeStateId: 0n,
+          filedTransitionId: 0n, resolvedTransitionId: 0n, supersededByChallengeId: 0n,
+          status: 2, outcome: 1, bondAmount: 0n, filedBy: CREATOR_ADDR, filedAt: 100n, decisionEvidenceReceiptId: 1n,
+        };
+      }
+      if (fn === 'correctionReviewCaseIdByChallenge') {
+        // Both core challenge 11 (known) and core challenge 22 (upstream extra) point to shared case 5; 22 also tests dedupe!
+        return 5n;
+      }
+      if (fn === 'getCase') {
+        return {
+          id: args[0],
+          origin: ADDRESSES.challenges,
+          input: {
+            kind: 0, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, targetPackageId: 1n,
+            sourceStateId: 1n, originCaseId: 11n, targetId: 1n, originalTargetVersion: 1n,
+            filingEvidenceId: 1n, challengerSubjectId: AUTH_CREATOR,
+            originalActor: CREATOR_ADDR, challenger: ALLOCATOR_ADDR, affectedActor: CREATOR_ADDR,
+          },
+          acceptedAt: 100n,
+          reviewId: 0n,
+        };
+      }
+      if (fn === 'findingIdByCase') return 0n;
+      throw new Error(`Unhandled fn: ${fn}`);
+    });
+
+    const exp = await explainRequestOnChain(client, sdk, 1n, {
+      supplemental: {
+        resolveStateHistory: stateIds => ({
+          coreChallengeIds: stateIds.includes(2n) ? [11n] : [22n],
+        }),
+      },
+    });
+    assert.deepEqual(exp.challengesAndCorrections.coreChallenges.map(c => c.challengeId), ['11', '22']);
+    assert.deepEqual(exp.challengesAndCorrections.correctionCases.map(c => c.caseId), ['5']);
+    const reads = waveCalls.flat();
+    assert.equal(reads.filter(c => c.fn === 'getCase').length, 1, 'overlapping correctionCaseId must be fetched only once');
+    assert.equal(reads.filter(c => c.fn === 'findingIdByCase').length, 1, 'overlapping findingIdByCase must be fetched only once');
+  }
+
+  // 3. If knownChallengesPromise throws before read(wave1Calls), extraCoreChallengeIds must not deadlock on knownCasesReady.
+  {
+    const { client } = makeMulticallWaveClient((_to, fn, args) => {
+      if (fn === 'DEPENDENCIES') return DEPS_ADDR;
+      if (fn === 'CORRECTIONS') return CORR_ADDR;
+      if (fn === 'EXECUTION') return EXEC_ADDR;
+      if (fn === 'isSplit') return false;
+      if (fn === 'decisionRequestIdByExecution') return 0n;
+      if (fn === 'lastResolutionIdByRequest') return 0n;
+      if (fn === 'getSupportWitness') return [];
+      if (fn === 'getRequest') {
+        return {
+          id: 1n,
+          input: { recognisedStateId: 2n, executor: EXECUTOR_ADDR, responseClass: zeroHash, parametersHash: zeroHash, burdenHash: zeroHash, validUntil: 999999n },
+          recognisedStateTransitionId: 20n, supersedesRequestId: 0n, appId: APP_ID, workflowKey: WF_KEY,
+          packageId: 1n, subjectId: AUTH_CREATOR, evidenceReceiptId: 2n,
+          creator: CREATOR_ADDR, creatorRoleKey: ROLE_CREATOR, creatorAuthorityId: AUTH_CREATOR,
+          allocator: zeroAddress, allocatorRoleKey: zeroHash, allocatorAuthorityId: zeroHash,
+          triggeredBy: zeroAddress, cancelled: false, consumed: false, completed: false,
+          effectHash: zeroHash, createdAt: 100n, approvedAt: 0n, consumedAt: 0n, completedAt: 0n,
+        };
+      }
+      if (fn === 'getSubject') {
+        return { subjectId: AUTH_CREATOR, appId: APP_ID, roleKey: ROLE_CREATOR, account: CREATOR_ADDR, uri: '', active: true, assignedAt: 1n, deactivatedAt: 0n };
+      }
+      if (fn === 'getRecognisedState') {
+        const id = args[0] as bigint;
+        return makeState(id, id, { lastTransitionId: id * 10n, evidenceReceiptId: id });
+      }
+      if (fn === 'getDependencies') return args[0] === 2n ? [{ recognisedStateId: 1n, transitionId: 10n }] : [];
+      if (fn === 'dependenciesCurrentBatch') return (args[0] as readonly bigint[]).map(() => true);
+      if (fn === 'getEvidenceReference') {
+        return { id: args[0], appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, commitment: COMMITMENT_A, evidenceTypeHash: zeroHash, subjectId: AUTH_CREATOR, disclosurePolicyId: 1n, authorityId: AUTH_CREATOR, status: 1, lastLifecycleRecordId: 0n, replacementEvidenceId: 0n };
+      }
+      if (fn === 'areEvidenceAvailableForPackages') return (args[0] as readonly bigint[]).map(() => true);
+      if (fn === 'getRecognisedStateTransition') {
+        return { id: args[0], recognisedStateId: 2n, governedObjectId: 2n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, decisionPackageId: 1n, sourceRecordId: 0n, fromStatus: 2, toStatus: 5, kind: 2, evidenceReceiptId: 2n, decisionEvidenceReceiptId: 0n, authorityId: AUTH_CREATOR, reasonHash: zeroHash, reasonURI: '', createdBy: CREATOR_ADDR, createdAt: 95n };
+      }
+      if (fn === 'getRulePackageById') {
+        return { packageId: 1n, appId: APP_ID, workflowKey: WF_KEY, modulesHash: zeroHash, modulesIdentityHash: zeroHash, modulesIdentityFingerprint: zeroHash, version: 1n, compatibilityKey: zeroHash, uri: 'ava://pkg/1', authorityId: AUTH_CREATOR, registeredBy: CREATOR_ADDR, active: true };
+      }
+      if (fn === 'getActivePackageId') return 1n;
+      if (fn === 'getChallenge') {
+        const id = args[0] as bigint;
+        return {
+          id, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, targetPackageId: 1n,
+          governedObjectId: 1n, challengeRecognisedStateId: 90n + id,
+          challengedRecognisedStateId: 1n, challengerSubjectId: AUTH_CREATOR,
+          evidenceReceiptId: 1n, responseEvidenceReceiptId: 0n, reasonCode: 1, challengeStateId: 0n,
+          filedTransitionId: 0n, resolvedTransitionId: 0n, supersededByChallengeId: 0n,
+          status: 2, outcome: 1, bondAmount: 0n, filedBy: CREATOR_ADDR, filedAt: 100n, decisionEvidenceReceiptId: 1n,
+        };
+      }
+      if (fn === 'correctionReviewCaseIdByChallenge') return 5n;
+      if (fn === 'getCase') {
+        return {
+          id: args[0], origin: ADDRESSES.challenges,
+          input: {
+            kind: 0, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, targetPackageId: 1n,
+            sourceStateId: 1n, originCaseId: 22n, targetId: 1n, originalTargetVersion: 1n,
+            filingEvidenceId: 1n, challengerSubjectId: AUTH_CREATOR,
+            originalActor: CREATOR_ADDR, challenger: ALLOCATOR_ADDR, affectedActor: CREATOR_ADDR,
+          },
+          acceptedAt: 100n, reviewId: 0n,
+        };
+      }
+      if (fn === 'findingIdByCase') return 0n;
+      throw new Error(`Unhandled fn: ${fn}`);
+    });
+    const throwingIterable = { [Symbol.iterator]() { throw new Error('bad correctionCaseIds iterable'); } } as unknown as readonly bigint[];
+    await assert.rejects(
+      () => explainRequestOnChain(client, sdk, 1n, {
+        supplemental: {
+          correctionCaseIds: throwingIterable,
+          resolveStateHistory: stateIds => ({ coreChallengeIds: stateIds.includes(1n) ? [22n] : [] }),
+        },
+      }),
+      /bad correctionCaseIds iterable/,
+    );
+  }
+
+  // 4. Pinned helper scope refuses unverified DEPENDENCIES (GOVERNANCE_KERNEL mismatch) and never caches on chainId mismatch.
+  {
+    const wrongKernel: Address = '0x000000000000000000000000000000000000dead';
+    let depsKernelReturn: Address = wrongKernel;
+    const { client, waveCalls } = makeMulticallWaveClient((_to, fn, args) => {
+      if (fn === 'DEPENDENCIES') return DEPS_ADDR;
+      if (fn === 'GOVERNANCE_KERNEL') return depsKernelReturn;
+      if (fn === 'CORRECTIONS') return CORR_ADDR;
+      if (fn === 'EXECUTION') return EXEC_ADDR;
+      if (fn === 'isSplit') return false;
+      if (fn === 'decisionRequestIdByExecution') return 0n;
+      if (fn === 'lastResolutionIdByRequest') return 0n;
+      if (fn === 'getSupportWitness') return [];
+      if (fn === 'getDependencies') return [];
+      if (fn === 'dependenciesCurrentBatch') return (args[0] as readonly bigint[]).map(() => true);
+      if (fn === 'areEvidenceAvailableForPackages') return (args[0] as readonly bigint[]).map(() => true);
+      if (fn === 'getRequest') {
+        return {
+          id: 1n,
+          input: { recognisedStateId: 1n, executor: EXECUTOR_ADDR, responseClass: zeroHash, parametersHash: zeroHash, burdenHash: zeroHash, validUntil: 999999n },
+          recognisedStateTransitionId: 10n, supersedesRequestId: 0n, appId: APP_ID, workflowKey: WF_KEY,
+          packageId: 1n, subjectId: AUTH_CREATOR, evidenceReceiptId: 1n,
+          creator: CREATOR_ADDR, creatorRoleKey: ROLE_CREATOR, creatorAuthorityId: AUTH_CREATOR,
+          allocator: zeroAddress, allocatorRoleKey: zeroHash, allocatorAuthorityId: zeroHash,
+          triggeredBy: zeroAddress, cancelled: false, consumed: false, completed: false,
+          effectHash: zeroHash, createdAt: 100n, approvedAt: 0n, consumedAt: 0n, completedAt: 0n,
+        };
+      }
+      if (fn === 'getSubject') {
+        return { subjectId: AUTH_CREATOR, appId: APP_ID, roleKey: ROLE_CREATOR, account: CREATOR_ADDR, uri: '', active: true, assignedAt: 1n, deactivatedAt: 0n };
+      }
+      if (fn === 'getRecognisedState') return makeState(1n, 1n, { lastTransitionId: 10n, evidenceReceiptId: 1n });
+      if (fn === 'getEvidenceReference') {
+        return { id: 1n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, commitment: COMMITMENT_A, evidenceTypeHash: zeroHash, subjectId: AUTH_CREATOR, disclosurePolicyId: 1n, authorityId: AUTH_CREATOR, status: 1, lastLifecycleRecordId: 0n, replacementEvidenceId: 0n };
+      }
+      if (fn === 'getRecognisedStateTransition') {
+        return { id: 10n, recognisedStateId: 1n, governedObjectId: 1n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, decisionPackageId: 1n, sourceRecordId: 0n, fromStatus: 2, toStatus: 5, kind: 2, evidenceReceiptId: 1n, decisionEvidenceReceiptId: 0n, authorityId: AUTH_CREATOR, reasonHash: zeroHash, reasonURI: '', createdBy: CREATOR_ADDR, createdAt: 95n };
+      }
+      if (fn === 'getRulePackageById') {
+        return { packageId: 1n, appId: APP_ID, workflowKey: WF_KEY, modulesHash: zeroHash, modulesIdentityHash: zeroHash, modulesIdentityFingerprint: zeroHash, version: 1n, compatibilityKey: zeroHash, uri: 'ava://pkg/1', authorityId: AUTH_CREATOR, registeredBy: CREATOR_ADDR, active: true };
+      }
+      if (fn === 'getActivePackageId') return 1n;
+      throw new Error(`Unhandled fn: ${fn}`);
+    });
+    await sdk.withPinnedHelpers({ blockHash: BLOCK_HASH, requireCanonical: true }, async pinned => {
+      await assert.rejects(() => explainRequestOnChain(client, sdk, 1n, { point: pinned }), AvaReadError);
+      await assert.rejects(() => buildUpstreamDependencyTrace(client, sdk, [1n], { point: pinned }), AvaReadError);
+      // Unverified address must not have been cached: subsequent objectDependencies must still check GOVERNANCE_KERNEL and fail.
+      await assert.rejects(() => sdk.objectDependencies(client, 1n, pinned), AvaReadError);
+      // Once valid, pinned cache succeeds and reuses verified helper across all callers.
+      depsKernelReturn = ADDRESSES.kernel;
+      const beforeGood = waveCalls.flat().filter(c => c.fn === 'DEPENDENCIES').length;
+      await explainRequestOnChain(client, sdk, 1n, { point: pinned });
+      await sdk.objectDependencies(client, 1n, pinned);
+      assert.equal(waveCalls.flat().filter(c => c.fn === 'DEPENDENCIES').length, beforeGood + 1);
+    });
+
+    // Wrong chainId with pinnedBlockNumber must not populate the caller's pinned helper cache.
+    const { client: okClient, waveCalls: okWaveCalls } = noDependenciesClient(false);
+    const wrongChainClient = Object.assign(Object.create(okClient), {
+      getChainId: async () => 999999,
+    }) as PublicClient;
+    await sdk.withPinnedHelpers({ blockHash: BLOCK_HASH, requireCanonical: true }, async pinned => {
+      await assert.rejects(
+        () => explainRequestOnChain(wrongChainClient, sdk, 1n, { point: pinned, pinnedBlockNumber: 100n }),
+        AvaReadError,
+      );
+      const callsAfterFailed = okWaveCalls.flat().filter(c => c.fn === 'EXECUTION').length;
+      await explainRequestOnChain(okClient, sdk, 1n, { point: pinned });
+      assert.equal(
+        okWaveCalls.flat().filter(c => c.fn === 'EXECUTION').length,
+        callsAfterFailed + 1,
+        'failed chainId call must not cache helpers into caller pinned scope',
+      );
+    });
+  }
+});
+
+test('buildUpstreamDependencyTrace rejects invalid dependenciesAddress before issuing RPCs', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses: ADDRESSES });
+  let rpcCount = 0;
+  const noRpcClient = {
+    getChainId: async () => { rpcCount += 1; return 31337; },
+    getBlock: async () => { rpcCount += 1; return { number: 1n, hash: BLOCK_HASH, timestamp: 1n }; },
+  } as unknown as PublicClient;
+
+  for (const bad of [zeroAddress, '' as Address, 'not-an-address' as Address]) {
+    await assert.rejects(
+      () => buildUpstreamDependencyTrace(noRpcClient, sdk, [1n], { dependenciesAddress: bad }),
+      /Invalid dependenciesAddress/,
+    );
+  }
+  assert.equal(rpcCount, 0);
+
+  // Mutating options.dependenciesAddress while getBlock is in flight must not bypass upfront validation.
+  const calledTargets: Address[] = [];
+  let releaseBlock!: () => void;
+  const blockGate = new Promise<void>(resolve => { releaseBlock = resolve; });
+  let blockCalls = 0;
+  const toctouClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getBlockByNumber') {
+          blockCalls += 1;
+          if (blockCalls === 1) await blockGate;
+          return { number: '0x64', hash: BLOCK_HASH, timestamp: '0x64' };
+        }
+        if (method === 'eth_call') {
+          const [{ to }] = params as [{ to: Address; data: Hex }];
+          calledTargets.push(to);
+          return encodeFunctionResult({ abi: mockAbi, functionName: 'getDependencies', result: [] });
+        }
+        throw new Error(`Unexpected method: ${method}`);
+      },
+    }, { retryCount: 0 }),
+  });
+  const mutableOptions: { dependenciesAddress: Address } = { dependenciesAddress: DEPS_ADDR };
+  const pendingTrace = buildUpstreamDependencyTrace(toctouClient, sdk, [1n], mutableOptions);
+  mutableOptions.dependenciesAddress = zeroAddress;
+  releaseBlock();
+  const trace = await pendingTrace;
+  assert.equal(trace.nodes.length, 0);
+  assert.deepEqual(calledTargets.map(a => a.toLowerCase()), [DEPS_ADDR.toLowerCase()]);
 });

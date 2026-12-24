@@ -1,42 +1,81 @@
-import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { link, lstat, mkdir, readFile, rm, unlink } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { link, lstat, mkdir, readdir, readFile, rm, rmdir, unlink } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { promisify } from 'node:util';
 import { createGzip, createGunzip } from 'node:zlib';
 
-const diskUsage = promisify(execFile);
 export const artifactLimitBytes = 31_000_000_000;
+
+async function measureDiskUsageBytes(roots: readonly string[]): Promise<number> {
+  const seenInodes = new Set<string>();
+  const stack: string[] = [...roots];
+  let total = 0;
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let stats;
+    try {
+      stats = await lstat(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
+    const inodeKey = `${stats.dev}:${stats.ino}`;
+    if (seenInodes.has(inodeKey)) continue;
+    seenInodes.add(inodeKey);
+    const entryBytes = typeof stats.blocks === 'number' && Number.isFinite(stats.blocks) && stats.blocks >= 0
+      ? stats.blocks * 512
+      : stats.size;
+    total += entryBytes;
+    if (stats.isDirectory()) {
+      let entries: string[];
+      try {
+        entries = await readdir(current);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+        throw error;
+      }
+      for (const name of entries) {
+        stack.push(join(current, name));
+      }
+    }
+  }
+  return total;
+}
 
 /** Check disk usage in .local and .tmp without deleting previous results. */
 export async function assertArtifactCapacity(projectRoot: string, limitBytes = artifactLimitBytes) {
-  const paths: string[] = [];
-  for (const name of ['.local', '.tmp']) {
-    const path = resolve(projectRoot, name);
-    try {
-      await lstat(path);
-      paths.push(path);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-  }
-  const { stdout } = paths.length ? await diskUsage('du', ['-sk', ...paths]) : { stdout: '' };
-  const bytes = stdout.trim()
-    ? stdout.trim().split('\n').reduce((sum, line) => sum + Number(line.split(/\s/, 1)[0]) * 1024, 0)
-    : 0;
+  const bytes = await measureDiskUsageBytes([
+    resolve(projectRoot, '.local'),
+    resolve(projectRoot, '.tmp'),
+  ]);
   if (!Number.isSafeInteger(bytes) || bytes >= limitBytes) {
     throw new Error(`Artifact capacity reached (${bytes} bytes; limit ${limitBytes} bytes). Existing data was preserved; review .local and .tmp before starting another check.`);
   }
   return bytes;
 }
 
+function isInsideDirectory(candidate: string, base: string): boolean {
+  const rel = relative(base, candidate);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
 /** Standalone checks share three directories. A failed run keeps its directory for inspection. */
-export async function beginTestArtifacts(projectRoot: string) {
+export async function beginTestArtifacts(projectRoot: string, limitBytes = artifactLimitBytes) {
   const previous = process.env.AVA_TEST_OUTPUT_ROOT;
-  if (previous) return { directory: resolve(previous), owned: false, finish: async () => {} };
-  await assertArtifactCapacity(projectRoot);
+  if (previous) {
+    const directory = resolve(previous);
+    if (
+      isInsideDirectory(directory, resolve(projectRoot, '.local'))
+      || isInsideDirectory(directory, resolve(projectRoot, '.tmp'))
+    ) {
+      await assertArtifactCapacity(projectRoot, limitBytes);
+    }
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    return { directory, owned: false, finish: async () => {} };
+  }
+  await assertArtifactCapacity(projectRoot, limitBytes);
   const parent = resolve(projectRoot, '.tmp/test-runs');
   await mkdir(parent, { recursive: true, mode: 0o700 });
   let directory: string | undefined;
@@ -63,8 +102,20 @@ export async function beginTestArtifacts(projectRoot: string) {
     finish(passed: boolean) {
       return finishing ??= (async () => {
         try {
-          if (passed) await rm(ownedDirectory, { recursive: true, force: true, maxRetries: 3 });
-          else console.error(`Check artifacts retained for diagnosis: ${ownedDirectory}`);
+          if (passed) {
+            await rm(ownedDirectory, { recursive: true, force: true, maxRetries: 3 });
+          } else {
+            try {
+              await rmdir(ownedDirectory);
+            } catch (error) {
+              const code = (error as NodeJS.ErrnoException).code;
+              if (code === 'ENOTEMPTY' || code === 'EEXIST') {
+                console.error(`Check artifacts retained for diagnosis: ${ownedDirectory}`);
+              } else if (code !== 'ENOENT') {
+                throw error;
+              }
+            }
+          }
         } finally {
           if (process.env.AVA_TEST_OUTPUT_ROOT === ownedDirectory) {
             if (previous === undefined) delete process.env.AVA_TEST_OUTPUT_ROOT;

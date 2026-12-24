@@ -1,9 +1,9 @@
 [package]
 name = "ava-custody"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
-description = "Audited pure-Rust privacy custody kernel and standalone evidence store for AVA Protocol"
+description = "Pure-Rust local custody kernel and content-addressed evidence store for AVA Protocol"
 
 [lib]
 name = "ava_custody"

@@ -2,7 +2,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { decodeAbiParameters, decodeEventLog, keccak256, stringToHex, toEventSelector, type Abi, type AbiEvent, type AbiParameter, type Address, type Hex, type PublicClient } from 'viem';
 import { correctionsAbi } from '@ava-protocol/sdk';
-import { ADDRESS_HEX, BYTES32_HEX, normalizeChainPin, sameBlockHash, type FinalityTag } from './chain-policy.ts';
+import { ADDRESS_HEX, BYTES32_HEX, normalizeChainPin, parseUint256Decimal, sameBlockHash, type FinalityTag } from './chain-policy.ts';
+import { mapBounded as mapBoundedConcurrent } from './concurrency.ts';
 import { decodeCursorPayload, encodeCursorPayload, inImmediateTxn, openWalDatabase, prepareCachedStatement, tryCheckpointWalTruncate } from './sqlite.ts';
 
 import type { QueryEvent, QueryHealth, QuerySyncMetrics } from '@ava-protocol/sdk';
@@ -32,7 +33,7 @@ export interface QueryOptions {
   /** Base exponential backoff delay in milliseconds for transient RPC retries (integer 0..5000, default 100). */
   rpcRetryBaseDelayMs?: number;
   /** Optional synchronous hook invoked right after each committed rollback, backfill, or block window. */
-  onCommitted?: (health: QueryHealth) => void;
+  onCommitted?: (health: QueryHealth, meta?: { readonly backfilled?: boolean }) => void;
 }
 export interface EventFilter {
   source?: string;
@@ -80,14 +81,12 @@ interface CompiledIndexedParam {
   readonly abiParam: readonly [AbiParameter];
 }
 interface CompiledEvent {
-  readonly selector: Hex;
   readonly name: string;
   readonly indexed: readonly CompiledIndexedParam[];
   readonly indexedParams: readonly AbiParameter[];
   readonly allIndexedStatic: boolean;
   readonly nonIndexed: readonly AbiParameter[];
   readonly nonIndexedNames: readonly string[];
-  readonly hasInputs: boolean;
 }
 interface DecodedBlockLog {
   readonly source: string;
@@ -152,7 +151,7 @@ function computeValidScalarArgs(events: readonly AbiEvent[], requireInEveryEvent
   }
   return allowed;
 }
-function compileEvent(selector: Hex, event: AbiEvent): CompiledEvent | undefined {
+function compileEvent(event: AbiEvent): CompiledEvent | undefined {
   const seenNames = new Set<string>();
   const indexed: CompiledIndexedParam[] = [];
   const indexedParams: AbiParameter[] = [];
@@ -177,14 +176,12 @@ function compileEvent(selector: Hex, event: AbiEvent): CompiledEvent | undefined
     }
   }
   return {
-    selector,
     name: event.name,
     indexed,
     indexedParams,
     allIndexedStatic,
     nonIndexed,
     nonIndexedNames,
-    hasInputs: event.inputs.length > 0,
   };
 }
 function assignCompiledArg(args: Record<string, unknown>, name: string, value: unknown): void {
@@ -263,7 +260,7 @@ function indexSourceEvents(source: { address: Address; abi: Abi }): IndexedSourc
   const compiledByTopic = new Map<Hex, CompiledEvent>();
   for (const [selector, events] of eventsByTopic) {
     if (events.length !== 1) continue;
-    const compiled = compileEvent(selector, events[0]!);
+    const compiled = compileEvent(events[0]!);
     if (compiled) compiledByTopic.set(selector, compiled);
   }
   const scalarArgs = computeValidScalarArgs(allEvents, false);
@@ -381,7 +378,6 @@ function anyProbeMatchesBloom(bloomHex: string, compiledProbes: readonly (readon
 const bigintReplacer = (_key: string, v: unknown) => (typeof v === 'bigint' ? v.toString() : v);
 const json = (value: unknown): string => JSON.stringify(value, bigintReplacer);
 const ABI_ITEM_TYPES = new Set(['constructor', 'error', 'event', 'fallback', 'function', 'receive']);
-const DIGITS_RE = /^\d+$/;
 const ID_KIND_SPECS = {
   objects: { source: 'kernel', event: 'GovernedObjectRegistered', select: "e.height, e.log_index, b.hash, json_extract(e.args, '$.id') AS item_id" },
   recognitions: { source: 'kernel', event: 'RecognisedStateFormed', select: "e.height, e.log_index, b.hash, json_extract(e.args, '$.id') AS item_id" },
@@ -393,6 +389,33 @@ type BoundedSqlPair = readonly [all: string, bounded: string];
 const boundedSqlPair = (where: string, limit = '?', select = SELECT_EVENTS_JOIN): BoundedSqlPair => [
   `${select} WHERE ${where} ${ORDER_EVENTS_ASC} LIMIT ${limit}`,
   `${select} WHERE ${where} AND e.height <= ? ${ORDER_EVENTS_ASC} LIMIT ${limit}`,
+];
+const groupedBoundedSqlPair = (
+  valExpr: string,
+  wherePrefix: string,
+  keyExpr: string,
+): BoundedSqlPair => [
+  `SELECT ids.value AS group_id,
+    (SELECT json_group_array(val) FROM (
+      SELECT ${valExpr} AS val
+      FROM q_events e
+      WHERE ${wherePrefix}
+        AND ${keyExpr} = ids.value
+      ${ORDER_EVENTS_ASC}
+      LIMIT ?
+    )) AS vals
+  FROM json_each(?) AS ids`,
+  `SELECT ids.value AS group_id,
+    (SELECT json_group_array(val) FROM (
+      SELECT ${valExpr} AS val
+      FROM q_events e
+      WHERE ${wherePrefix}
+        AND ${keyExpr} = ids.value
+        AND e.height <= ?
+      ${ORDER_EVENTS_ASC}
+      LIMIT ?
+    )) AS vals
+  FROM json_each(?) AS ids`,
 ];
 const WHERE_FORMED_BY_ID = "e.source = 'kernel' AND e.event = 'RecognisedStateFormed' AND CAST(json_extract(e.args, '$.id') AS TEXT) = ?";
 const WHERE_FORMED_BY_OBJECT = "e.source = 'kernel' AND e.event = 'RecognisedStateFormed' AND CAST(json_extract(e.args, '$.governedObjectId') AS TEXT) = ?";
@@ -406,11 +429,37 @@ const SQL_FORMED_META_BY_ID = boundedSqlPair(
   '1',
   "SELECT e.height, json_extract(e.args, '$.transitionId') AS transition_id FROM q_events e",
 );
+const SQL_FORMED_META_BY_STATES: BoundedSqlPair = [
+  `SELECT ids.value AS state_id,
+    (SELECT json_array(e.height, json_extract(e.args, '$.transitionId'))
+      FROM q_events e
+      WHERE e.source = 'kernel'
+        AND e.event = 'RecognisedStateFormed'
+        AND CAST(json_extract(e.args, '$.id') AS TEXT) = ids.value
+      ${ORDER_EVENTS_ASC}
+      LIMIT 1) AS meta
+  FROM json_each(?) AS ids`,
+  `SELECT ids.value AS state_id,
+    (SELECT json_array(e.height, json_extract(e.args, '$.transitionId'))
+      FROM q_events e
+      WHERE e.source = 'kernel'
+        AND e.event = 'RecognisedStateFormed'
+        AND CAST(json_extract(e.args, '$.id') AS TEXT) = ids.value
+        AND e.height <= ?
+      ${ORDER_EVENTS_ASC}
+      LIMIT 1) AS meta
+  FROM json_each(?) AS ids`,
+];
 const SQL_FORMED_BY_OBJECT = boundedSqlPair(WHERE_FORMED_BY_OBJECT);
 const SQL_FORMED_IDS_BY_OBJECT = boundedSqlPair(
   WHERE_FORMED_BY_OBJECT,
   '?',
   "SELECT json_extract(e.args, '$.id') AS val FROM q_events e",
+);
+const SQL_FORMED_IDS_BY_OBJECTS = groupedBoundedSqlPair(
+  "json_extract(e.args, '$.id')",
+  "e.source = 'kernel' AND e.event = 'RecognisedStateFormed'",
+  "CAST(json_extract(e.args, '$.governedObjectId') AS TEXT)",
 );
 const SQL_STATE_TRANSITIONS = boundedSqlPair(WHERE_STATE_TRANSITIONS);
 const SQL_STATE_TRANSITION_IDS = boundedSqlPair(
@@ -418,11 +467,21 @@ const SQL_STATE_TRANSITION_IDS = boundedSqlPair(
   '?',
   "SELECT json_extract(e.args, '$.transitionId') AS val FROM q_events e",
 );
+const SQL_STATE_TRANSITION_IDS_BY_STATES = groupedBoundedSqlPair(
+  "json_extract(e.args, '$.transitionId')",
+  "e.source = 'kernel' AND e.event = 'RecognisedStateTransitioned'",
+  "CAST(json_extract(e.args, '$.recognisedStateId') AS TEXT)",
+);
 const SQL_CORE_CHALLENGES = boundedSqlPair(WHERE_CORE_CHALLENGES);
 const SQL_CORE_CHALLENGE_IDS = boundedSqlPair(
   WHERE_CORE_CHALLENGES,
   '?',
   "SELECT json_extract(e.args, '$.challengeId') AS val FROM q_events e",
+);
+const SQL_CORE_CHALLENGE_IDS_BY_STATES = groupedBoundedSqlPair(
+  "json_extract(e.args, '$.challengeId')",
+  "e.source = 'challenges' AND e.event = 'ChallengeFiled'",
+  "CAST(json_extract(e.args, '$.challengedRecognisedStateId') AS TEXT)",
 );
 const SQL_REQUEST_EVENTS = boundedSqlPair(WHERE_REQUEST_EVENTS);
 const SQL_REQUEST_CHALLENGE_IDS = boundedSqlPair(
@@ -520,28 +579,8 @@ function parseNormalizedConfig(raw: string): NormalizedConfig | undefined {
 }
 const RPC_CONCURRENCY_LIMIT = 16;
 
-// Stop assigning work after a failure. Drain started reads and report failures in input order.
-async function mapBounded<T, U>(items: readonly T[], fn: (item: T) => Promise<U>): Promise<U[]> {
-  const results = new Array<U>(items.length);
-  let next = 0;
-  let failedAt = items.length;
-  let failure: unknown;
-  const workers = Math.min(RPC_CONCURRENCY_LIMIT, items.length);
-  await Promise.all(Array.from({ length: workers }, async () => {
-    while (failedAt === items.length && next < items.length) {
-      const index = next++;
-      try {
-        results[index] = await fn(items[index]!);
-      } catch (error) {
-        if (index < failedAt) {
-          failedAt = index;
-          failure = error;
-        }
-      }
-    }
-  }));
-  if (failedAt < items.length) throw failure;
-  return results;
+function mapBounded<T, U>(items: readonly T[], fn: (item: T) => Promise<U>): Promise<U[]> {
+  return mapBoundedConcurrent(items, RPC_CONCURRENCY_LIMIT, item => fn(item));
 }
 
 const height = (value: bigint): string => value.toString().padStart(78, '0');
@@ -571,8 +610,9 @@ export class AvaQuery {
   private readonly sources: QueryOptions['sources'];
   private readonly indexedSources: Map<string, IndexedSource>;
   private readonly sourcesByAddress: Map<string, [string, IndexedSource]>;
-  private readonly watchedAddresses: readonly Address[];
+  private readonly watchedAddresses: Address[];
   private readonly watchedBloomProbes: readonly (readonly BloomProbe[])[];
+  private readonly staticStmtCache = new Map<string, ReturnType<DatabaseSync['prepare']>>();
   private readonly stmtCache = new Map<string, ReturnType<DatabaseSync['prepare']>>();
   private readonly stmtTip: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtMetaGet: ReturnType<DatabaseSync['prepare']>;
@@ -600,7 +640,7 @@ export class AvaQuery {
   private readonly finalityTag: FinalityTag;
   private readonly rpcMaxRetries: number;
   private readonly rpcRetryBaseDelayMs: number;
-  private readonly onCommitted?: (health: QueryHealth) => void;
+  private readonly onCommitted?: (health: QueryHealth, meta?: { readonly backfilled?: boolean }) => void;
   private readonly argumentIndexSql: string[];
   private indexesEnsured = false;
   private effectiveRangeSpan: number;
@@ -674,46 +714,51 @@ export class AvaQuery {
     }));
     const config = json(stable({ startBlock: this.startBlock.toString(), confirmations: this.confirmations, sources: this.sources }));
     this.db = openWalDatabase(options.databasePath);
-    const userVersion = Number((this.db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version ?? 0);
-    if (userVersion < 1) this.db.exec('PRAGMA user_version = 1');
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS q_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS q_blocks (height TEXT PRIMARY KEY, hash TEXT NOT NULL, parent_hash TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS q_events (
-        height TEXT NOT NULL, log_index INTEGER NOT NULL, source TEXT NOT NULL, address TEXT NOT NULL,
-        event TEXT NOT NULL, args TEXT NOT NULL, transaction_hash TEXT NOT NULL,
-        PRIMARY KEY (height, log_index, source)
+    try {
+      const userVersion = Number((this.db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version ?? 0);
+      if (userVersion < 1) this.db.exec('PRAGMA user_version = 1');
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS q_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS q_blocks (height TEXT PRIMARY KEY, hash TEXT NOT NULL, parent_hash TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS q_events (
+          height TEXT NOT NULL, log_index INTEGER NOT NULL, source TEXT NOT NULL, address TEXT NOT NULL,
+          event TEXT NOT NULL, args TEXT NOT NULL, transaction_hash TEXT NOT NULL,
+          PRIMARY KEY (height, log_index, source)
+        );
+      `);
+      this.stmtTip = this.db.prepare('SELECT * FROM q_blocks ORDER BY height DESC LIMIT 1');
+      this.stmtMetaGet = this.db.prepare('SELECT value FROM q_meta WHERE key = ?');
+      this.stmtMetaSet = this.db.prepare('INSERT INTO q_meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+      this.stmtBlockHash = this.db.prepare('SELECT hash FROM q_blocks WHERE height = ?');
+      this.stmtInsertBlock = this.db.prepare('INSERT INTO q_blocks VALUES (?, ?, ?)');
+      this.stmtInsertEvent = this.db.prepare('INSERT OR IGNORE INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
+      this.stmtDeleteEventsAfter = this.db.prepare('DELETE FROM q_events WHERE height > ?');
+      this.stmtDeleteBlocksAfter = this.db.prepare('DELETE FROM q_blocks WHERE height > ?');
+      this.stmtEventsByReceiptDigest = this.db.prepare(
+        `${SELECT_EVENTS_JOIN} WHERE e.source = ? AND lower(json_extract(e.args, '$.receiptDigest')) = ? ${ORDER_EVENTS_ASC}`,
       );
-    `);
-    this.stmtTip = this.db.prepare('SELECT * FROM q_blocks ORDER BY height DESC LIMIT 1');
-    this.stmtMetaGet = this.db.prepare('SELECT value FROM q_meta WHERE key = ?');
-    this.stmtMetaSet = this.db.prepare('INSERT INTO q_meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
-    this.stmtBlockHash = this.db.prepare('SELECT hash FROM q_blocks WHERE height = ?');
-    this.stmtInsertBlock = this.db.prepare('INSERT INTO q_blocks VALUES (?, ?, ?)');
-    this.stmtInsertEvent = this.db.prepare('INSERT OR IGNORE INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
-    this.stmtDeleteEventsAfter = this.db.prepare('DELETE FROM q_events WHERE height > ?');
-    this.stmtDeleteBlocksAfter = this.db.prepare('DELETE FROM q_blocks WHERE height > ?');
-    this.stmtEventsByReceiptDigest = this.db.prepare(
-      `${SELECT_EVENTS_JOIN} WHERE e.source = ? AND lower(json_extract(e.args, '$.receiptDigest')) = ? ${ORDER_EVENTS_ASC}`,
-    );
-    this.stmtSourceEventsAll = this.db.prepare(`${SELECT_EVENTS_JOIN} WHERE e.source = ? ${ORDER_EVENTS_ASC}`);
-    this.stmtSourceEventsFrom = this.db.prepare(`${SELECT_EVENTS_JOIN} WHERE e.source = ? AND e.height >= ? ${ORDER_EVENTS_ASC}`);
-    this.reconcileConfig(config, options.allowSourceExpansion === true);
-    this.cachedChainJson = this.meta('chain');
-    this.lastSyncCheckpoint = this.meta('lastSyncCheckpoint');
-    this.hasPendingBackfill = this.meta('pending_backfill') !== undefined;
-    // Prepare indexes immediately for existing history and after the first sync for a new database.
-    if (this.db.prepare('SELECT 1 FROM q_events LIMIT 1').get()) {
-      this.ensureEventIndexes();
+      this.stmtSourceEventsAll = this.db.prepare(`${SELECT_EVENTS_JOIN} WHERE e.source = ? ${ORDER_EVENTS_ASC}`);
+      this.stmtSourceEventsFrom = this.db.prepare(`${SELECT_EVENTS_JOIN} WHERE e.source = ? AND e.height >= ? ${ORDER_EVENTS_ASC}`);
+      this.reconcileConfig(config, options.allowSourceExpansion === true);
+      this.cachedChainJson = this.meta('chain');
+      this.lastSyncCheckpoint = this.meta('lastSyncCheckpoint');
+      this.hasPendingBackfill = this.meta('pending_backfill') !== undefined;
+      // Prepare indexes immediately for existing history and after the first sync for a new database.
+      if (this.db.prepare('SELECT 1 FROM q_events LIMIT 1').get()) {
+        this.ensureEventIndexes();
+      }
+      const existingIndexId = this.meta('indexId');
+      if (existingIndexId === undefined) {
+        this.indexId = randomUUID();
+        this.setMeta('indexId', this.indexId);
+      } else {
+        this.indexId = existingIndexId;
+      }
+      this.lastSyncAt = this.meta('lastSyncAt');
+    } catch (error) {
+      try { this.db.close(); } catch { /* ignore */ }
+      throw error;
     }
-    const existingIndexId = this.meta('indexId');
-    if (existingIndexId === undefined) {
-      this.indexId = randomUUID();
-      this.setMeta('indexId', this.indexId);
-    } else {
-      this.indexId = existingIndexId;
-    }
-    this.lastSyncAt = this.meta('lastSyncAt');
   }
 
   private ensureEventIndexes(): void {
@@ -721,6 +766,7 @@ export class AvaQuery {
     this.db.exec(`
       ${appIndexSql};
       CREATE INDEX IF NOT EXISTS q_events_source_height ON q_events(source, height, log_index);
+      CREATE INDEX IF NOT EXISTS q_events_event_order ON q_events(event, height, log_index);
       CREATE INDEX IF NOT EXISTS q_events_source_event_order ON q_events(source, event, height, log_index);
       CREATE INDEX IF NOT EXISTS q_events_source_event_app_order ON q_events(source, event, lower(json_extract(args, '$.appId')), height, log_index);
       CREATE INDEX IF NOT EXISTS q_events_workflow_order ON q_events(lower(json_extract(args, '$.workflowKey')), height, log_index);
@@ -743,14 +789,12 @@ export class AvaQuery {
     let deferConfigUpdate = false;
     let expandRelayTargetsOnCommit = false;
     if (prior !== undefined && prior === config && this.meta('pending_backfill') !== undefined) {
-      this.db.close();
       throw new Error('query database has an incomplete source expansion backfill');
     }
     if (prior !== undefined && prior !== config) {
       const normalized = parseNormalizedConfig(prior);
       const compatible = normalized !== undefined && json(stable(normalized)) === config;
       if (compatible && this.meta('pending_backfill') !== undefined) {
-        this.db.close();
         throw new Error('query database has an incomplete source expansion backfill');
       }
       if (!compatible) {
@@ -777,7 +821,7 @@ export class AvaQuery {
                   || (normalizedPendingTarget !== undefined && json(stable(normalizedPendingTarget)) === config);
                 validExpansion = targetMatches
                   && JSON.stringify([...pending.sources].sort()) === JSON.stringify(addedNames)
-                  && DIGITS_RE.test(pending.nextBlock);
+                  && parseUint256Decimal(pending.nextBlock) !== undefined;
               } catch { validExpansion = false; }
               if (validExpansion) deferConfigUpdate = true;
             } else if (this.tip()) {
@@ -795,7 +839,6 @@ export class AvaQuery {
           }
         }
         if (!validExpansion) {
-          this.db.close();
           throw new Error('query database configuration mismatch');
         }
       }
@@ -854,11 +897,15 @@ export class AvaQuery {
           throw new Error('query database chain identity mismatch');
         }
       }
+      if (typeof head !== 'bigint' || head < 0n) {
+        throw new Error('inconsistent RPC block height');
+      }
       this.headBlock = head.toString();
       let target = head - BigInt(this.confirmations - 1);
       if (this.finalityTag !== 'latest') {
         const finalityBlock = finalityResult.value;
-        if (!finalityBlock || finalityBlock.number === null || !finalityBlock.hash) {
+        if (!finalityBlock || typeof finalityBlock.number !== 'bigint' || finalityBlock.number < 0n
+          || typeof finalityBlock.hash !== 'string' || !BYTES32_HEX.test(finalityBlock.hash)) {
           throw new Error(`${this.finalityTag} finality block unavailable`);
         }
         if (finalityBlock.number < target) target = finalityBlock.number;
@@ -901,9 +948,10 @@ export class AvaQuery {
       if (this.hasPendingBackfill) {
         const pendingRaw = this.meta('pending_backfill');
         if (pendingRaw !== undefined) {
-          await this.completePendingBackfill(JSON.parse(pendingRaw) as PendingBackfill, tip, this.stmtInsertEvent);
+          const backfillTip = await this.completePendingBackfill(JSON.parse(pendingRaw) as PendingBackfill, tip, this.stmtInsertEvent);
+          if (backfillTip) verifiedCanonicalTip = backfillTip;
           advanced = true;
-          this.onCommitted?.(this.buildHealth(this.tip()));
+          this.onCommitted?.(this.buildHealth(this.tip()), { backfilled: true });
         } else {
           this.hasPendingBackfill = false;
         }
@@ -923,14 +971,15 @@ export class AvaQuery {
           }
         });
         previousHash = last.block.hash!;
+        verifiedCanonicalTip = { height: last.number, hash: last.block.hash! };
         advanced = true;
         this.onCommitted?.(this.buildHealth({ height: last.blockHeight, hash: last.block.hash! }));
         first = last.number + 1n;
       }
       const indexed = (rolledBack || advanced) ? this.tip() : tip;
-      if (indexed && (rolledBack || advanced || !verifiedCanonicalTip
+      if (indexed && (!verifiedCanonicalTip
         || verifiedCanonicalTip.height !== BigInt(String(indexed.height))
-        || verifiedCanonicalTip.hash !== String(indexed.hash))) {
+        || !sameBlockHash(verifiedCanonicalTip.hash, String(indexed.hash)))) {
         const checked = await this.getBlockAt(BigInt(String(indexed.height)));
         if (!sameBlockHash(indexed.hash, checked.hash)) throw new Error('chain changed before sync completed; retry required');
       }
@@ -966,6 +1015,7 @@ export class AvaQuery {
     selectClause: string,
     mapRow: (row: Row) => T,
   ): { items: T[]; nextCursor?: string } {
+    this.ensureEventIndexes();
     const limit = pageLimit(filter.limit);
     if (filter.fromBlock !== undefined && filter.fromBlock < 0n) throw new Error('fromBlock must be nonnegative');
     const order = filter.order ?? 'asc';
@@ -1154,25 +1204,30 @@ export class AvaQuery {
     return block;
   }
 
-  private async fetchRangeLogsChunk(
+  private async fetchRangeLogsChunk<T extends { number: bigint }>(
     addresses: Address[],
-    blocks: readonly { number: bigint; block: Awaited<ReturnType<PublicClient['getBlock']>> }[],
+    blocks: readonly T[],
   ): Promise<{
     logs: Awaited<ReturnType<PublicClient['getLogs']>>;
-    fallbackBlocks: { number: bigint; block: Awaited<ReturnType<PublicClient['getBlock']>> }[];
+    fallbackBlocks: T[];
   }> {
     const outLogs: Awaited<ReturnType<PublicClient['getLogs']>> = [];
-    const outFallbackBlocks: { number: bigint; block: Awaited<ReturnType<PublicClient['getBlock']>> }[] = [];
+    const outFallbackBlocks: T[] = [];
     await this.collectRangeLogsChunk(addresses, blocks, outLogs, outFallbackBlocks);
     return { logs: outLogs, fallbackBlocks: outFallbackBlocks };
   }
 
-  private async collectRangeLogsChunk(
+  private async collectRangeLogsChunk<T extends { number: bigint }>(
     addresses: Address[],
-    blocks: readonly { number: bigint; block: Awaited<ReturnType<PublicClient['getBlock']>> }[],
+    blocks: readonly T[],
     outLogs: Awaited<ReturnType<PublicClient['getLogs']>>,
-    outFallbackBlocks: { number: bigint; block: Awaited<ReturnType<PublicClient['getBlock']>> }[],
+    outFallbackBlocks: T[],
   ): Promise<void> {
+    if (blocks.length === 0) return;
+    if (blocks.length === 1) {
+      outFallbackBlocks.push(blocks[0]!);
+      return;
+    }
     if (blocks.length > this.effectiveRangeSpan) {
       let index = 0;
       while (index < blocks.length) {
@@ -1220,7 +1275,7 @@ export class AvaQuery {
     numbers: readonly bigint[],
     previousHash: string | undefined,
   ): Promise<{ number: bigint; blockHeight: string; block: Awaited<ReturnType<PublicClient['getBlock']>>; decoded: DecodedBlockLog[] }[]> {
-    const addresses = [...this.watchedAddresses];
+    const addresses = this.watchedAddresses;
     if (this.logFetchMode === 'range' && numbers.length > 1) {
       // Fetch all block headers first to anchor parent-hash linkage before range log fetching.
       const blocks = await mapBounded(numbers, async number => ({
@@ -1346,8 +1401,8 @@ export class AvaQuery {
         args = fastResult.args;
       } else {
         const topicEvents = topic0 ? source.eventsByTopic.get(topic0) : undefined;
-        if (topic0 && topicEvents === undefined && source.anonymousEvents.length === 0) {
-          // ABIs may intentionally omit unrelated public events.
+        if (topicEvents === undefined && source.anonymousEvents.length === 0) {
+          // ABIs may intentionally omit unrelated public or anonymous LOG0 events.
           continue;
         }
         try {
@@ -1402,7 +1457,7 @@ export class AvaQuery {
     pending: PendingBackfill,
     tip: Row | undefined,
     insertEvent: ReturnType<DatabaseSync['prepare']>,
-  ): Promise<void> {
+  ): Promise<{ height: bigint; hash: string } | undefined> {
     const addedSources = new Map<string, [string, IndexedSource]>();
     const addedAddresses: Address[] = [];
     for (const name of pending.sources) {
@@ -1414,6 +1469,7 @@ export class AvaQuery {
     const endHeight = tip ? BigInt(String(tip.height)) : this.startBlock - 1n;
     let cursor = BigInt(pending.nextBlock);
     if (cursor < this.startBlock) cursor = this.startBlock;
+    let verifiedTip: { height: bigint; hash: string } | undefined;
     while (cursor <= endHeight) {
       const numbers: bigint[] = [];
       for (let n = cursor; n <= endHeight && numbers.length < this.syncBatchSize; n++) numbers.push(n);
@@ -1424,6 +1480,8 @@ export class AvaQuery {
         return { number: n, blockHeight, hash: row.hash as Hex };
       });
       const caseItems: PendingCaseAttribution[] = [];
+      // Always fetch backfill logs by canonical blockHash: q_blocks does not store logsBloom,
+      // so range eth_getLogs cannot verify empty blocks against a lagging RPC log index.
       const batch = await mapBounded(rows, async ({ number, blockHeight, hash }) => {
         const logs = await this.withRpcRetry(() => this.client.getLogs({ address: addedAddresses, blockHash: hash }));
         const decoded = logs.length > 0
@@ -1435,6 +1493,7 @@ export class AvaQuery {
       const last = rows.at(-1)!;
       const checked = await this.getBlockAt(last.number);
       if (!sameBlockHash(last.hash, checked.hash)) throw new Error('chain changed while fetching logs; retry required');
+      verifiedTip = { height: last.number, hash: last.hash };
       for (const item of batch) {
         for (const event of item.decoded) event.argsJson = JSON.stringify(event.args);
       }
@@ -1456,6 +1515,7 @@ export class AvaQuery {
       this.syncRelayTargetsIfPresent();
     });
     this.hasPendingBackfill = false;
+    return verifiedTip;
   }
 
   /** Extend the relay's allowed targets in the same transaction as source expansion, if the relay table exists. */
@@ -1478,10 +1538,32 @@ export class AvaQuery {
   /** Indexed ascending scan of all canonical events for one source from an optional starting block. */
   sourceEvents(source: string, fromBlock?: bigint): QueryEvent[] {
     if (fromBlock !== undefined && fromBlock < 0n) throw new Error('fromBlock must be nonnegative');
+    this.ensureEventIndexes();
     const rows = (fromBlock === undefined
       ? this.stmtSourceEventsAll.all(source)
       : this.stmtSourceEventsFrom.all(source, height(fromBlock))) as Row[];
     return rows.map(rowToEvent);
+  }
+
+  /** Streaming indexed ascending scan of canonical events for one source from an optional starting block. */
+  iterateSourceEvents(source: string, fromBlock?: bigint): IterableIterator<QueryEvent> {
+    if (fromBlock !== undefined && fromBlock < 0n) throw new Error('fromBlock must be nonnegative');
+    this.ensureEventIndexes();
+    // Prepare a dedicated StatementSync per iterator so interleaved scans never share a mutable sqlite3_stmt cursor.
+    const sql = fromBlock === undefined
+      ? `${SELECT_EVENTS_JOIN} WHERE e.source = ? ${ORDER_EVENTS_ASC}`
+      : `${SELECT_EVENTS_JOIN} WHERE e.source = ? AND e.height >= ? ${ORDER_EVENTS_ASC}`;
+    const minHeight = fromBlock === undefined ? undefined : height(fromBlock);
+    const db = this.db;
+    return (function* (): IterableIterator<QueryEvent> {
+      const stmt = db.prepare(sql);
+      const rows = (minHeight === undefined
+        ? stmt.iterate(source)
+        : stmt.iterate(source, minHeight)) as IterableIterator<Row>;
+      for (const row of rows) {
+        yield rowToEvent(row);
+      }
+    })();
   }
 
   /** Indexed lookup of canonical events referencing a specific receiptDigest for a source. */
@@ -1502,8 +1584,8 @@ export class AvaQuery {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 2000) throw new QueryFilterError('invalid limit');
     this.ensureEventIndexes();
     const rows = (maxBlock === undefined
-      ? this.prepareCached(sqlPair[0]).all(...params, limit + 1)
-      : this.prepareCached(sqlPair[1]).all(...params, height(maxBlock), limit + 1)) as Row[];
+      ? this.prepareStatic(sqlPair[0]).all(...params, limit + 1)
+      : this.prepareStatic(sqlPair[1]).all(...params, height(maxBlock), limit + 1)) as Row[];
     const truncated = rows.length > limit;
     if (truncated) rows.length = limit;
     return { rows, truncated };
@@ -1533,14 +1615,63 @@ export class AvaQuery {
     return { items, truncated };
   }
 
+  private queryBoundedBigIntGroups(
+    sqlPair: BoundedSqlPair,
+    ids: readonly bigint[],
+    invalidIdMessage: string,
+    maxBlock: bigint | undefined,
+    limitPerGroup: number,
+  ): Map<bigint, BoundedItems<bigint>> {
+    if (maxBlock !== undefined && maxBlock < 0n) throw new QueryFilterError('invalid maxBlock');
+    if (!Number.isSafeInteger(limitPerGroup) || limitPerGroup < 1 || limitPerGroup > 2000) {
+      throw new QueryFilterError('invalid limit');
+    }
+    const results = new Map<bigint, BoundedItems<bigint>>();
+    const uniqueIdStrings: string[] = [];
+    for (const id of ids) {
+      if (id <= 0n) throw new QueryFilterError(invalidIdMessage);
+      if (!results.has(id)) {
+        results.set(id, { items: [], truncated: false });
+        uniqueIdStrings.push(id.toString());
+      }
+    }
+    if (uniqueIdStrings.length === 0) return results;
+    this.ensureEventIndexes();
+    const idsJson = JSON.stringify(uniqueIdStrings);
+    const sqlLimit = limitPerGroup + 1;
+    const rows = (maxBlock === undefined
+      ? this.prepareStatic(sqlPair[0]).all(sqlLimit, idsJson)
+      : this.prepareStatic(sqlPair[1]).all(height(maxBlock), sqlLimit, idsJson)) as {
+        group_id: string;
+        vals: string | null;
+      }[];
+    for (const row of rows) {
+      const groupId = BigInt(row.group_id);
+      const parsed = row.vals ? (JSON.parse(row.vals) as (string | number | null)[]) : [];
+      const items: bigint[] = [];
+      let truncated = false;
+      for (const raw of parsed) {
+        if (raw === null || raw === undefined) continue;
+        if (items.length < limitPerGroup) {
+          items.push(BigInt(String(raw)));
+        } else {
+          truncated = true;
+          break;
+        }
+      }
+      results.set(groupId, { items, truncated });
+    }
+    return results;
+  }
+
   /** Indexed lookup of the RecognisedStateFormed event for one recognised state ID. */
   recognisedStateFormedEvent(stateId: bigint, maxBlock?: bigint): QueryEvent | undefined {
     if (stateId <= 0n) throw new QueryFilterError('invalid stateId');
     if (maxBlock !== undefined && maxBlock < 0n) throw new QueryFilterError('invalid maxBlock');
     this.ensureEventIndexes();
     const row = (maxBlock === undefined
-      ? this.prepareCached(SQL_FORMED_BY_ID[0]).get(stateId.toString())
-      : this.prepareCached(SQL_FORMED_BY_ID[1]).get(stateId.toString(), height(maxBlock))) as Row | undefined;
+      ? this.prepareStatic(SQL_FORMED_BY_ID[0]).get(stateId.toString())
+      : this.prepareStatic(SQL_FORMED_BY_ID[1]).get(stateId.toString(), height(maxBlock))) as Row | undefined;
     return row ? rowToEvent(row) : undefined;
   }
 
@@ -1553,8 +1684,8 @@ export class AvaQuery {
     if (maxBlock !== undefined && maxBlock < 0n) throw new QueryFilterError('invalid maxBlock');
     this.ensureEventIndexes();
     const row = (maxBlock === undefined
-      ? this.prepareCached(SQL_FORMED_META_BY_ID[0]).get(stateId.toString())
-      : this.prepareCached(SQL_FORMED_META_BY_ID[1]).get(stateId.toString(), height(maxBlock))) as Row | undefined;
+      ? this.prepareStatic(SQL_FORMED_META_BY_ID[0]).get(stateId.toString())
+      : this.prepareStatic(SQL_FORMED_META_BY_ID[1]).get(stateId.toString(), height(maxBlock))) as Row | undefined;
     if (!row) return undefined;
     return {
       blockNumber: BigInt(unpadHeight(String(row.height))),
@@ -1562,6 +1693,44 @@ export class AvaQuery {
         ? { transitionId: BigInt(String(row.transition_id)) }
         : {}),
     };
+  }
+
+  /** Batched lookup of indexed formation block and transition ID for multiple recognised states. */
+  recognisedStateFormedMetaForStates(
+    stateIds: readonly bigint[],
+    maxBlock?: bigint,
+  ): Map<bigint, { readonly blockNumber: bigint; readonly transitionId?: bigint }> {
+    if (maxBlock !== undefined && maxBlock < 0n) throw new QueryFilterError('invalid maxBlock');
+    const results = new Map<bigint, { readonly blockNumber: bigint; readonly transitionId?: bigint }>();
+    const seen = new Set<bigint>();
+    const uniqueIdStrings: string[] = [];
+    for (const stateId of stateIds) {
+      if (stateId <= 0n) throw new QueryFilterError('invalid stateId');
+      if (!seen.has(stateId)) {
+        seen.add(stateId);
+        uniqueIdStrings.push(stateId.toString());
+      }
+    }
+    if (uniqueIdStrings.length === 0) return results;
+    this.ensureEventIndexes();
+    const idsJson = JSON.stringify(uniqueIdStrings);
+    const rows = (maxBlock === undefined
+      ? this.prepareStatic(SQL_FORMED_META_BY_STATES[0]).all(idsJson)
+      : this.prepareStatic(SQL_FORMED_META_BY_STATES[1]).all(height(maxBlock), idsJson)) as {
+        state_id: string;
+        meta: string | null;
+      }[];
+    for (const row of rows) {
+      if (!row.meta) continue;
+      const parsed = JSON.parse(row.meta) as [string, string | number | null];
+      results.set(BigInt(row.state_id), {
+        blockNumber: BigInt(unpadHeight(String(parsed[0]))),
+        ...(parsed[1] !== null && parsed[1] !== undefined
+          ? { transitionId: BigInt(String(parsed[1])) }
+          : {}),
+      });
+    }
+    return results;
   }
 
   /** Indexed lookup of RecognisedStateFormed events for one governed object ID. */
@@ -1576,6 +1745,21 @@ export class AvaQuery {
     return this.queryBoundedBigInts(SQL_FORMED_IDS_BY_OBJECT, [objectId.toString()], maxBlock, limit);
   }
 
+  /** Batched lookup of formed recognised state IDs for multiple governed objects bounded per object in SQL. */
+  recognisedStateIdsFormedForObjects(
+    objectIds: readonly bigint[],
+    maxBlock?: bigint,
+    limitPerObject = 16,
+  ): Map<bigint, BoundedItems<bigint>> {
+    return this.queryBoundedBigIntGroups(
+      SQL_FORMED_IDS_BY_OBJECTS,
+      objectIds,
+      'invalid objectId',
+      maxBlock,
+      limitPerObject,
+    );
+  }
+
   /** Indexed lookup of RecognisedStateTransitioned events for one recognised state ID. */
   recognisedStateTransitions(stateId: bigint, maxBlock?: bigint, limit = 200): BoundedQueryEvents {
     if (stateId <= 0n) throw new QueryFilterError('invalid stateId');
@@ -1588,6 +1772,21 @@ export class AvaQuery {
     return this.queryBoundedBigInts(SQL_STATE_TRANSITION_IDS, [stateId.toString()], maxBlock, limit);
   }
 
+  /** Batched lookup of indexed transition IDs for multiple recognised states bounded per state in SQL. */
+  recognisedStateTransitionIdsForStates(
+    stateIds: readonly bigint[],
+    maxBlock?: bigint,
+    limitPerState = 200,
+  ): Map<bigint, BoundedItems<bigint>> {
+    return this.queryBoundedBigIntGroups(
+      SQL_STATE_TRANSITION_IDS_BY_STATES,
+      stateIds,
+      'invalid stateId',
+      maxBlock,
+      limitPerState,
+    );
+  }
+
   /** Indexed lookup of ChallengeFiled events targeting a specific recognised state ID. */
   coreChallengesForState(stateId: bigint, maxBlock?: bigint, limit = 100): BoundedQueryEvents {
     if (stateId <= 0n) throw new QueryFilterError('invalid stateId');
@@ -1598,6 +1797,21 @@ export class AvaQuery {
   coreChallengeIdsForState(stateId: bigint, maxBlock?: bigint, limit = 100): BoundedItems<bigint> {
     if (stateId <= 0n) throw new QueryFilterError('invalid stateId');
     return this.queryBoundedBigInts(SQL_CORE_CHALLENGE_IDS, [stateId.toString()], maxBlock, limit);
+  }
+
+  /** Batched lookup of indexed challenge IDs targeting multiple recognised states bounded per state in SQL. */
+  coreChallengeIdsForStates(
+    stateIds: readonly bigint[],
+    maxBlock?: bigint,
+    limitPerState = 100,
+  ): Map<bigint, BoundedItems<bigint>> {
+    return this.queryBoundedBigIntGroups(
+      SQL_CORE_CHALLENGE_IDS_BY_STATES,
+      stateIds,
+      'invalid stateId',
+      maxBlock,
+      limitPerState,
+    );
   }
 
   /** Indexed lookup of requests-contract events keyed by requestId. */
@@ -1638,8 +1852,8 @@ export class AvaQuery {
     }
     this.ensureEventIndexes();
     const rows = (transactionHash === undefined
-      ? this.prepareCached(SQL_SOURCE_EVENTS_AT_BLOCK).all(source, event, height(blockNumber), limit + 1)
-      : this.prepareCached(SQL_SOURCE_EVENTS_AT_BLOCK_TX).all(source, event, height(blockNumber), transactionHash.toLowerCase(), limit + 1)
+      ? this.prepareStatic(SQL_SOURCE_EVENTS_AT_BLOCK).all(source, event, height(blockNumber), limit + 1)
+      : this.prepareStatic(SQL_SOURCE_EVENTS_AT_BLOCK_TX).all(source, event, height(blockNumber), transactionHash.toLowerCase(), limit + 1)
     ) as Row[];
     return this.boundedEvents(rows, limit);
   }
@@ -1672,7 +1886,7 @@ export class AvaQuery {
       params.push(height(options.toBlock));
     }
     const sql = `${selectFrom} WHERE ${where.join(' AND ')} ${ORDER_EVENTS_ASC} LIMIT ?`;
-    const rows = this.prepareCached(sql).all(...params, limit + 1) as Row[];
+    const rows = this.prepareStatic(sql).all(...params, limit + 1) as Row[];
     const truncated = rows.length > limit;
     if (truncated) rows.length = limit;
     return { rows, truncated };
@@ -1747,8 +1961,17 @@ export class AvaQuery {
   }
 
   close(): void {
+    this.staticStmtCache.clear();
     this.stmtCache.clear();
     this.db.close();
+  }
+  private prepareStatic(sql: string): ReturnType<DatabaseSync['prepare']> {
+    let stmt = this.staticStmtCache.get(sql);
+    if (!stmt) {
+      stmt = this.db.prepare(sql);
+      this.staticStmtCache.set(sql, stmt);
+    }
+    return stmt;
   }
   private prepareCached(sql: string): ReturnType<DatabaseSync['prepare']> {
     return prepareCachedStatement(this.db, this.stmtCache, sql, AvaQuery.MAX_STMT_CACHE);
@@ -1758,11 +1981,12 @@ export class AvaQuery {
   } {
     try {
       const cursor = decodeCursorPayload(raw, 4096) as { v: number; b: string; h: string; l: number; f: string; i: string };
-      if (!cursor || typeof cursor !== 'object' || cursor.v !== 1 || typeof cursor.b !== 'string' || !DIGITS_RE.test(cursor.b)
+      const cursorBlock = cursor && typeof cursor === 'object' ? parseUint256Decimal(cursor.b) : undefined;
+      if (!cursor || typeof cursor !== 'object' || cursor.v !== 1 || cursorBlock === undefined
         || typeof cursor.h !== 'string' || !Number.isSafeInteger(cursor.l) || cursor.l < 0 || cursor.f !== fingerprint || cursor.i !== this.indexId) {
         throw new Error();
       }
-      const cursorHeight = height(BigInt(cursor.b));
+      const cursorHeight = height(cursorBlock);
       const existsSql = `SELECT 1 FROM q_events e JOIN q_blocks b ON b.height = e.height WHERE ${where.length ? `${where.join(' AND ')} AND ` : ''}e.height = ? AND e.log_index = ? AND b.hash = ?`;
       const event = this.prepareCached(existsSql).get(...values, cursorHeight, cursor.l, cursor.h);
       if (!event) throw new Error();

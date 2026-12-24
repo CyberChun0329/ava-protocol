@@ -763,6 +763,60 @@ test('EIP-5792 v2 status checks validate supplied IDs and require successful rec
   assert.equal(v1Compat.status, 'confirmed');
   assert.equal(v1Compat.id, 'v1-batch');
 
+  // getWalletBatchStatus and waitForWalletBatchCalls snapshot expectedChainId before wallet RPC yields.
+  const singleOpts = { expectedChainId: 84532 };
+  await assert.rejects(
+    () => getWalletBatchStatus(
+      {
+        request: async () => {
+          singleOpts.expectedChainId = 1;
+          return { id: 'batch-single', chainId: '0x1', status: 200, receipts: [okReceipt] };
+        },
+      },
+      'batch-single',
+      singleOpts,
+    ),
+    /chain ID mismatch/,
+  );
+
+  let pollCount = 0;
+  const mutableOpts = { expectedChainId: 84532, pollIntervalMs: 5, timeoutMs: 500 };
+  await assert.rejects(
+    () => waitForWalletBatchCalls(
+      {
+        request: async () => {
+          pollCount += 1;
+          if (pollCount === 1) {
+            mutableOpts.expectedChainId = 1;
+            return { id: 'batch-snap', chainId: '0x14a34', status: 100, receipts: [] };
+          }
+          return { id: 'batch-snap', chainId: '0x1', status: 200, receipts: [okReceipt] };
+        },
+      },
+      'batch-snap',
+      mutableOpts,
+    ),
+    /chain ID mismatch/,
+  );
+
+  // Reject pollIntervalMs and timeoutMs above the 32-bit signed timer limit before issuing any wallet RPC.
+  let overflowCalls = 0;
+  const overflowWallet = {
+    request: async () => {
+      overflowCalls += 1;
+      return { status: 'CONFIRMED', receipts: [okReceipt] };
+    },
+  };
+  await assert.rejects(
+    () => waitForWalletBatchCalls(overflowWallet, 'overflow-poll', { pollIntervalMs: 2_147_483_648 }),
+    RangeError,
+  );
+  await assert.rejects(
+    () => waitForWalletBatchCalls(overflowWallet, 'overflow-timeout', { timeoutMs: 2_147_483_648 }),
+    RangeError,
+  );
+  assert.equal(overflowCalls, 0);
+
   // sendWalletBatchCalls preserves optional capabilities returned by wallet_sendCalls and strips prototype keys.
   const sentWithCaps = await sendWalletBatchCalls(
     {
@@ -1062,4 +1116,60 @@ test('readContractsCanonical drains all sibling direct eth_call RPCs before reje
     );
     assert.equal(inFlightRpcCount, 0, 'inFlightRpcCount must be 0 when both calls fail');
   }
+});
+
+test('wallet-batch hex quantity checks reject oversized hex strings before BigInt parsing while accepting 32-byte padded hex', async () => {
+  const paddedChain = `0x${(84532).toString(16).padStart(64, '0')}`;
+  const paddedStatus = `0x${'0'.repeat(63)}1`;
+  const paddedBlock = `0x${'0'.repeat(62)}10`;
+  const receipt = {
+    transactionHash: CHECKPOINT.blockHash,
+    blockHash: CHECKPOINT.blockHash,
+    blockNumber: paddedBlock,
+    status: paddedStatus,
+  };
+  const okStatus = await getWalletBatchStatus(
+    { request: async () => ({ id: 'b1', chainId: paddedChain, status: 200, receipts: [receipt] }) },
+    'b1',
+    { expectedChainId: 84532 },
+  );
+  assert.equal(okStatus.status, 'confirmed');
+
+  const giantHex = `0x${'0'.repeat(200_000)}1`;
+  const giantChain = `0x${'f'.repeat(200_000)}`;
+  const t0 = performance.now();
+  await assert.rejects(
+    () => getWalletBatchStatus(
+      { request: async () => ({ id: 'b1', chainId: giantChain, status: 200, receipts: [receipt] }) },
+      'b1',
+      { expectedChainId: 84532 },
+    ),
+    /chain ID mismatch/,
+  );
+  await assert.rejects(
+    () => getWalletBatchStatus(
+      { request: async () => ({ id: 'b1', status: 200, receipts: [{ ...receipt, status: giantHex }] }) },
+      'b1',
+    ),
+    /Invalid receipt/,
+  );
+  await assert.rejects(
+    () => getWalletBatchStatus(
+      { request: async () => ({ id: 'b1', status: 200, receipts: [{ ...receipt, blockNumber: giantHex }] }) },
+      'b1',
+    ),
+    /Invalid receipt/,
+  );
+  const caps = await getWalletCapabilities(
+    {
+      request: async () => ({
+        [giantChain]: { atomic: { status: 'supported' } },
+        [paddedChain]: { paymasterService: { supported: true } },
+      }),
+    },
+    ACCOUNT.address,
+    84532,
+  );
+  assert.deepEqual(caps, { paymasterService: { supported: true } });
+  assert.ok(performance.now() - t0 < 250, 'oversized hex quantities must be rejected fast');
 });

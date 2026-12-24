@@ -7,6 +7,7 @@ import {AVAEventTime} from "../../core/AVAEventTime.sol";
 import {AVAGovernanceKernel} from "../../core/AVAGovernanceKernel.sol";
 import {RuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
 import {SignatureChecker} from "../../vendor/openzeppelin-v4.9.6/utils/cryptography/SignatureChecker.sol";
+import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
 
 /// @notice Records quorum-signed roots and revocations from source kernels and checks foreign proof validity.
 /// @dev The configured anchorers attest to source state and finality. Live reliance requires a valid proof
@@ -126,13 +127,13 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
     }
 
     struct StoredSourceConfig {
+        // Packed slot 2 write in submitAnchor depends on this slot/bit layout.
         bytes32 finalityRuleHash;
-        // Hot packed slot (32B): 8 + 8 + 8 + 2 + 2 + 1 + 1 + 1 + 1
+        // Packed window and status flags.
         uint64 maxFreshnessWindowSeconds;
         uint64 syncConfirmationWindowSeconds;
         uint64 latestSyncConfirmedAt;
-        uint16 anchorQuorum;
-        uint16 activeAnchorerCount;
+        uint32 finalityRuleId;
         bool requireSyncConfirmation;
         bool enabled;
         bool configured;
@@ -142,11 +143,12 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
         uint64 latestSourceTimestamp;
         uint64 latestAnchorSequence;
         uint64 latestAnchorId;
-        // Revocation telemetry, checkpoint epoch & compact IDs slot (24B): 8 + 8 + 4 + 4
+        // Quorum and sequence metadata.
         uint64 latestRevocationSequence;
         uint64 checkpointEpoch;
         uint32 sourceId;
-        uint32 finalityRuleId;
+        uint16 anchorQuorum;
+        uint16 activeAnchorerCount;
     }
 
     struct StoredSourceIdentity {
@@ -157,9 +159,10 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
     }
 
     struct StoredAnchorRecord {
+        // Packed writes in submitAnchor depend on this slot/bit layout.
         bytes32 sourceBlockHash;
         bytes32 stateRoot;
-        // Hot packed slot (31B): 8 + 8 + 6 + 4 + 4 + 1
+        // Packed anchor metadata and active flag.
         uint64 sourceBlockNumber;
         uint64 sourceTimestamp;
         uint48 recordedAt;
@@ -171,6 +174,7 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
     }
 
     struct StoredRevocationRecord {
+        // Packed write in recordUpstreamRevocation depends on this slot/bit layout.
         // Packed slot (25B): 8 + 8 + 8 + 1
         uint64 revokedAtSourceBlock;
         uint64 revocationSequence;
@@ -231,6 +235,8 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
     AVAGovernanceKernel public immutable GOVERNANCE_KERNEL;
     AVAApplicationRegistry public immutable APPLICATION_REGISTRY;
     bytes32 private immutable MODULE_CONFIG_HASH;
+    uint256 private immutable INITIAL_CHAIN_ID;
+    bytes32 private immutable INITIAL_DOMAIN_SEPARATOR;
 
     mapping(bytes32 => StoredSourceConfig) private sources;
     mapping(bytes32 => uint256) public activeSourceCountByApp;
@@ -300,6 +306,9 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
         GOVERNANCE_KERNEL = kernel_;
         APPLICATION_REGISTRY = appRegistry;
         MODULE_CONFIG_HASH = keccak256(abi.encode(address(kernel_), address(appRegistry)));
+        INITIAL_CHAIN_ID = block.chainid;
+        INITIAL_DOMAIN_SEPARATOR =
+            AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     function _moduleConfigurationHash() internal view override returns (bytes32) {
@@ -307,31 +316,9 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
     }
 
     function domainSeparator() public view returns (bytes32) {
-        bytes32 typeHash = EIP712_DOMAIN_TYPEHASH;
-        bytes32 nameHash = EIP712_NAME_HASH;
-        bytes32 versionHash = EIP712_VERSION_HASH;
-        bytes32 separator;
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, typeHash)
-            mstore(add(ptr, 0x20), nameHash)
-            mstore(add(ptr, 0x40), versionHash)
-            mstore(add(ptr, 0x60), chainid())
-            mstore(add(ptr, 0x80), address())
-            separator := keccak256(ptr, 0xa0)
-        }
-        return separator;
-    }
-
-    function _toTypedDataHash(bytes32 structHash) private view returns (bytes32 digest) {
-        bytes32 sep = domainSeparator();
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, shl(240, 0x1901))
-            mstore(add(ptr, 2), sep)
-            mstore(add(ptr, 34), structHash)
-            digest := keccak256(ptr, 66)
-        }
+        return block.chainid == INITIAL_CHAIN_ID
+            ? INITIAL_DOMAIN_SEPARATOR
+            : AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     /// @notice ERC-5267 EIP-712 domain introspection for wallets and external verifiers.
@@ -455,7 +442,7 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
             mstore(add(ptr, 0x120), and(anchorSequence, 0xffffffffffffffff))
             structHash := keccak256(ptr, 0x140)
         }
-        return _toTypedDataHash(structHash);
+        return AVAExtensionHelpers.toTypedDataHash(domainSeparator(), structHash);
     }
 
     function revocationDigest(RevocationInput calldata input) public view returns (bytes32) {
@@ -482,7 +469,7 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
             mstore(add(ptr, 0x100), and(revocationSequence, 0xffffffffffffffff))
             structHash := keccak256(ptr, 0x120)
         }
-        return _toTypedDataHash(structHash);
+        return AVAExtensionHelpers.toTypedDataHash(domainSeparator(), structHash);
     }
 
     /// @notice Sets the finality rule, freshness limits and anchorer quorum for a local application's foreign source.
@@ -766,22 +753,21 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
         unchecked {
             nextAnchorId = anchorId + 1;
         }
-        anchors[anchorId] = StoredAnchorRecord({
-            sourceBlockHash: input.sourceBlockHash,
-            stateRoot: input.stateRoot,
-            sourceBlockNumber: input.sourceBlockNumber,
-            sourceTimestamp: input.sourceTimestamp,
-            recordedAt: uint48(block.timestamp),
-            sourceId: cfg.sourceId,
-            finalityRuleId: cfg.finalityRuleId,
-            active: true,
-            anchorSequence: input.anchorSequence
-        });
-
-        cfg.latestSourceBlockNumber = input.sourceBlockNumber;
-        cfg.latestAnchorSequence = input.anchorSequence;
-        cfg.latestSourceTimestamp = input.sourceTimestamp;
-        cfg.latestAnchorId = uint64(anchorId);
+        StoredAnchorRecord storage anchor = anchors[anchorId];
+        anchor.sourceBlockHash = input.sourceBlockHash;
+        anchor.stateRoot = input.stateRoot;
+        uint256 anchorSlot2 = uint256(input.sourceBlockNumber) | (uint256(input.sourceTimestamp) << 64)
+            | (uint256(uint48(block.timestamp)) << 128) | (uint256(cfg.sourceId) << 176)
+            | (uint256(cfg.finalityRuleId) << 208) | (uint256(1) << 240);
+        uint256 anchorSeq = input.anchorSequence;
+        uint256 cfgSlot2 = uint256(input.sourceBlockNumber) | (uint256(input.sourceTimestamp) << 64)
+            | (anchorSeq << 128) | (anchorId << 192);
+        assembly ("memory-safe") {
+            let a := anchor.slot
+            sstore(add(a, 2), anchorSlot2)
+            sstore(add(a, 3), anchorSeq)
+            sstore(add(cfg.slot, 2), cfgSlot2)
+        }
         if (input.sourceTimestamp > cfg.latestSyncConfirmedAt) {
             cfg.latestSyncConfirmedAt = input.sourceTimestamp;
         }
@@ -830,13 +816,13 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
         if (input.revocationSequence > cfg.latestRevocationSequence) {
             cfg.latestRevocationSequence = input.revocationSequence;
         }
-        revocations[revKey] = StoredRevocationRecord({
-            revokedAtSourceBlock: input.revokedAtSourceBlock,
-            revocationSequence: input.revocationSequence,
-            recordedAt: uint64(block.timestamp),
-            revoked: true,
-            revocationReasonHash: input.revocationReasonHash
-        });
+        StoredRevocationRecord storage rev = revocations[revKey];
+        uint256 revSlot0 = uint256(input.revokedAtSourceBlock) | (uint256(input.revocationSequence) << 64)
+            | (uint256(uint64(block.timestamp)) << 128) | (uint256(1) << 192);
+        assembly ("memory-safe") {
+            sstore(rev.slot, revSlot0)
+        }
+        rev.revocationReasonHash = input.revocationReasonHash;
 
         emit UpstreamRevocationRecorded(
             sourceKey,
@@ -971,7 +957,7 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
 
         bytes32 sourceKey = identity.sourceKey;
         StoredSourceConfig storage cfg = sources[sourceKey];
-        if (!cfg.configured || !cfg.enabled) {
+        if (!cfg.enabled) {
             reason = ProofFailureReason.SourceDisabled;
             return (false, reason, AVAEventTime.Relation.Unknown, AVAEventTime.Relation.Unknown);
         }
@@ -985,7 +971,7 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
         unchecked {
             window = expiresAt - sourceTs;
         }
-        if (expiresAt <= sourceTs || window > cfg.maxFreshnessWindowSeconds) {
+        if (expiresAt <= sourceTs || window <= 1 || window > cfg.maxFreshnessWindowSeconds) {
             reason = ProofFailureReason.FreshnessWindowExceeded;
             return (false, reason, AVAEventTime.Relation.Unknown, AVAEventTime.Relation.Unknown);
         }
@@ -1038,7 +1024,7 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
 
         bytes32 sourceKey = computeSourceKey(localAppId, leaf.sourceChainId, leaf.sourceKernel);
         StoredSourceConfig storage cfg = sources[sourceKey];
-        if (!cfg.configured || !cfg.enabled) revert SourceNotActive(sourceKey);
+        if (!cfg.enabled) revert SourceNotActive(sourceKey);
         uint32 anchorRuleId = anchor.finalityRuleId;
         if (anchorRuleId != cfg.finalityRuleId) {
             revert FinalityRuleMismatch(cfg.finalityRuleHash, finalityRuleHashById[anchorRuleId]);
@@ -1149,7 +1135,7 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
         if (cfg.requireSyncConfirmation) {
             uint64 latestId = cfg.latestAnchorId;
             uint64 latestSyncConfirmedAt = cfg.latestSyncConfirmedAt;
-            if (latestId == 0 || latestSyncConfirmedAt == 0) {
+            if (latestSyncConfirmedAt == 0) {
                 return (
                     false,
                     ProofFailureReason.SyncConfirmationExpired,

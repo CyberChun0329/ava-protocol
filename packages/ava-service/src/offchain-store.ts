@@ -1,27 +1,26 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { encodeFunctionData, hashTypedData, isAddress, zeroAddress, zeroHash, type Address, type Hex, type PublicClient } from 'viem';
+import { encodeFunctionData, isAddress, zeroAddress, zeroHash, type Address, type Hex, type PublicClient } from 'viem';
 import {
   avaAbis,
   buildReceiptMerkleBatch,
   offchainAnchorAbi,
-  offchainReceiptTypedData,
+  offchainReceiptHash,
+  parseSignedOffchainReceipt,
   readContractsCanonicalSettled,
-  readRejection,
   verifyHistoricalDigestSignature,
   withCanonicalSnapshot,
   type AvaCall,
   type CanonicalBatchOptions,
   type CanonicalReadCall,
-  type CanonicalSettledReadResult,
   type OffchainReceipt,
   type OffchainReceiptDomain,
-  type OffchainReceiptKindValue,
   type QueryEvent,
   type SignedOffchainReceipt,
 } from '@ava-protocol/sdk';
-import { BYTES32_HEX, HEX_BYTES_RE, NON_NEGATIVE_DECIMAL_RE } from './chain-policy.ts';
+import { BYTES32_HEX, HEX_BYTES_RE, MAX_UINT256, parseUint256Decimal } from './chain-policy.ts';
 import { QueryCursorError, QueryFilterError } from './query.ts';
+import { directReadCall, resolveSettledRead } from './settled-read.ts';
 import { decodeCursorPayload, encodeCursorPayload, inImmediateTxn, openWalDatabase, prepareCachedStatement } from './sqlite.ts';
 
 export class OffchainReceiptValidationError extends Error {}
@@ -147,73 +146,86 @@ function decodeOffchainCursor(raw: string, expectedFingerprint: string): { c: st
   }
 }
 
-function parseNonNegativeBigIntField(value: unknown, field: string): bigint {
+function parseReceiptBigInt(value: unknown, field: string): bigint {
   if (typeof value === 'bigint') {
-    if (value < 0n) throw new Error(`Invalid serialized bigint field ${field}`);
-    return value;
+    if (value >= 0n && value <= MAX_UINT256) return value;
+    throw new Error(`Invalid serialized bigint field ${field}`);
   }
-  if (typeof value === 'string' && NON_NEGATIVE_DECIMAL_RE.test(value)) return BigInt(value);
+  const parsed = parseUint256Decimal(value);
+  if (parsed !== undefined) return parsed;
   throw new Error(`Invalid serialized bigint field ${field}`);
 }
 
-function normalizeRawEnvelope(rawEnvelope: string | SignedOffchainReceipt | Record<string, unknown>): SignedOffchainReceipt {
-  let raw: unknown;
-  if (typeof rawEnvelope === 'string') {
-    try { raw = JSON.parse(rawEnvelope); } catch { throw new Error('Malformed offchain receipt JSON'); }
-  } else {
-    raw = rawEnvelope;
-  }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+function parseOffchainReceiptInput(
+  rawEnvelope: string | SignedOffchainReceipt | Record<string, unknown>,
+): SignedOffchainReceipt {
+  if (typeof rawEnvelope === 'string') return parseSignedOffchainReceipt(rawEnvelope);
+  if (!rawEnvelope || typeof rawEnvelope !== 'object' || Array.isArray(rawEnvelope)) {
     throw new Error('Invalid offchain receipt envelope');
   }
-  const obj = raw as Record<string, unknown>;
-  const dom = obj.domain as Record<string, unknown> | undefined;
-  const rec = obj.receipt as Record<string, unknown> | undefined;
-  if (!dom || typeof dom !== 'object' || Array.isArray(dom) || !rec || typeof rec !== 'object' || Array.isArray(rec)) {
+  const { domain: dom, receipt: rec, signature, digest } = rawEnvelope as Record<string, unknown>;
+  if (!dom || typeof dom !== 'object' || Array.isArray(dom)
+    || !rec || typeof rec !== 'object' || Array.isArray(rec)) {
     throw new Error('Missing domain or receipt in offchain receipt envelope');
   }
-  if (typeof obj.signature !== 'string' || !HEX_BYTES_RE.test(obj.signature)
-    || typeof obj.digest !== 'string' || !BYTES32_HEX.test(obj.digest)) {
+  if (typeof signature !== 'string' || !HEX_BYTES_RE.test(signature)
+    || typeof digest !== 'string' || !BYTES32_HEX.test(digest)) {
     throw new Error('Invalid signature or digest in offchain receipt envelope');
   }
+  const d = dom as Record<string, unknown>;
+  const r = rec as Record<string, unknown>;
   const domain: OffchainReceiptDomain = {
-    chainId: dom.chainId as number,
-    verifyingContract: dom.verifyingContract as Address,
+    chainId: d.chainId as number,
+    verifyingContract: d.verifyingContract as Address,
   };
   const receipt: OffchainReceipt = {
-    version: rec.version as 'ava.offchain-receipt.v1',
-    kind: rec.kind as OffchainReceiptKindValue,
-    appId: rec.appId as Hex,
-    workflowKey: rec.workflowKey as Hex,
-    packageId: parseNonNegativeBigIntField(rec.packageId, 'packageId'),
-    roleKey: rec.roleKey as Hex,
-    actionKey: rec.actionKey as Hex,
-    authorityId: rec.authorityId as Hex,
-    signer: rec.signer as Address,
-    subjectId: rec.subjectId as Hex,
-    commitment: rec.commitment as Hex,
-    scopeHash: rec.scopeHash as Hex,
-    parentReceiptHash: rec.parentReceiptHash as Hex,
-    issuedAt: parseNonNegativeBigIntField(rec.issuedAt, 'issuedAt'),
-    expiresAt: parseNonNegativeBigIntField(rec.expiresAt, 'expiresAt'),
-    nonce: rec.nonce as Hex,
-    uri: rec.uri as string,
+    version: r.version as 'ava.offchain-receipt.v1',
+    kind: r.kind as OffchainReceipt['kind'],
+    appId: r.appId as Hex,
+    workflowKey: r.workflowKey as Hex,
+    packageId: parseReceiptBigInt(r.packageId, 'packageId'),
+    roleKey: r.roleKey as Hex,
+    actionKey: r.actionKey as Hex,
+    authorityId: r.authorityId as Hex,
+    signer: r.signer as Address,
+    subjectId: r.subjectId as Hex,
+    commitment: r.commitment as Hex,
+    scopeHash: r.scopeHash as Hex,
+    parentReceiptHash: r.parentReceiptHash as Hex,
+    issuedAt: parseReceiptBigInt(r.issuedAt, 'issuedAt'),
+    expiresAt: parseReceiptBigInt(r.expiresAt, 'expiresAt'),
+    nonce: r.nonce as Hex,
+    uri: r.uri as string,
   };
-  const expectedDigest = hashTypedData(offchainReceiptTypedData(domain, receipt));
-  if (obj.digest.toLowerCase() !== expectedDigest.toLowerCase()) {
+  const expectedDigest = offchainReceiptHash(domain, receipt);
+  if (digest.toLowerCase() !== expectedDigest.toLowerCase()) {
     throw new Error('Offchain receipt digest mismatch');
   }
-  return { domain, receipt, signature: obj.signature as Hex, digest: expectedDigest };
+  return { domain, receipt, signature: signature as Hex, digest: expectedDigest };
 }
 
 function serializeVerifiedEnvelope(signed: SignedOffchainReceipt): string {
+  const r = signed.receipt;
   return JSON.stringify({
     domain: { chainId: signed.domain.chainId, verifyingContract: signed.domain.verifyingContract },
     receipt: {
-      ...signed.receipt,
-      packageId: signed.receipt.packageId.toString(),
-      issuedAt: signed.receipt.issuedAt.toString(),
-      expiresAt: signed.receipt.expiresAt.toString(),
+      version: r.version,
+      kind: r.kind,
+      appId: r.appId,
+      workflowKey: r.workflowKey,
+      packageId: r.packageId.toString(),
+      roleKey: r.roleKey,
+      actionKey: r.actionKey,
+      authorityId: r.authorityId,
+      signer: r.signer,
+      subjectId: r.subjectId,
+      commitment: r.commitment,
+      scopeHash: r.scopeHash,
+      parentReceiptHash: r.parentReceiptHash,
+      issuedAt: r.issuedAt.toString(),
+      expiresAt: r.expiresAt.toString(),
+      nonce: r.nonce,
+      uri: r.uri,
     },
     signature: signed.signature,
     digest: signed.digest,
@@ -240,13 +252,19 @@ function deserializeStoredEnvelope(serialized: string): SignedOffchainReceipt {
     || typeof raw.signature !== 'string' || typeof raw.digest !== 'string') {
     throw new Error('Corrupted stored offchain receipt envelope');
   }
+  const packageId = parseUint256Decimal(raw.receipt.packageId);
+  const issuedAt = parseUint256Decimal(raw.receipt.issuedAt);
+  const expiresAt = parseUint256Decimal(raw.receipt.expiresAt);
+  if (packageId === undefined || issuedAt === undefined || expiresAt === undefined) {
+    throw new Error('Corrupted stored offchain receipt envelope');
+  }
   return {
     domain: raw.domain,
     receipt: {
       ...raw.receipt,
-      packageId: BigInt(raw.receipt.packageId),
-      issuedAt: BigInt(raw.receipt.issuedAt),
-      expiresAt: BigInt(raw.receipt.expiresAt),
+      packageId,
+      issuedAt,
+      expiresAt,
     },
     signature: raw.signature,
     digest: raw.digest,
@@ -256,12 +274,11 @@ function deserializeStoredEnvelope(serialized: string): SignedOffchainReceipt {
 type Stmt = ReturnType<DatabaseSync['prepare']>;
 
 type CachedMerkleBatch = {
-  merkleRoot: Hex;
-  chainBatchId?: string;
-  tree: ReturnType<typeof buildReceiptMerkleBatch>;
+  readonly merkleRoot: Hex;
+  readonly tree: ReturnType<typeof buildReceiptMerkleBatch>;
 };
 
-/** Store signed L1 receipts in SQLite and prepare batches for caller-submitted anchoring transactions. */
+/** Store signed off-chain receipts in SQLite and prepare batches for caller-submitted anchoring transactions. */
 export class AvaOffchainStore {
   private static readonly MAX_MERKLE_BATCH_CACHE = 64;
   private static readonly MAX_STMT_CACHE = 32;
@@ -272,7 +289,6 @@ export class AvaOffchainStore {
   private readonly identityRegistryAddress?: Address;
   private readonly rulePackageRegistryAddress?: Address;
   private readonly batchOptions?: CanonicalBatchOptions;
-  private readonly canBatchReads: boolean;
   private readonly anchorAddressLower: string;
   private readonly merkleBatchCache = new Map<string, CachedMerkleBatch>();
   private readonly stmtCache = new Map<string, Stmt>();
@@ -280,7 +296,6 @@ export class AvaOffchainStore {
   private readonly stmtInsertReceipt: Stmt;
   private readonly stmtSelectBatch: Stmt;
   private readonly stmtSelectBatchStatus: Stmt;
-  private readonly stmtSelectBatchMeta: Stmt;
   private readonly stmtSelectBatchItems: Stmt;
   private readonly stmtSelectUnbatched: Stmt;
   private readonly stmtInsertBatch: Stmt;
@@ -324,141 +339,165 @@ export class AvaOffchainStore {
     this.identityRegistryAddress = options.identityRegistryAddress;
     this.rulePackageRegistryAddress = options.rulePackageRegistryAddress;
     this.batchOptions = options.batchOptions;
-    this.canBatchReads = options.batchOptions?.multicallAddress !== undefined
-      || options.batchOptions?.deployless === true
-      || options.client.chain?.contracts?.multicall3?.address !== undefined;
     this.anchorAddress = options.anchorAddress;
     this.anchorAddressLower = options.anchorAddress.toLowerCase();
     this.db = openWalDatabase(options.databasePath, { synchronous: 'FULL' });
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS o_meta (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
+    try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS o_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS o_receipts (
+          digest TEXT PRIMARY KEY,
+          app_id TEXT NOT NULL,
+          workflow_key TEXT NOT NULL,
+          package_id TEXT NOT NULL,
+          kind INTEGER NOT NULL,
+          signer TEXT NOT NULL,
+          authority_id TEXT NOT NULL,
+          role_key TEXT NOT NULL,
+          action_key TEXT NOT NULL,
+          issued_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          envelope_json TEXT NOT NULL,
+          status TEXT NOT NULL,
+          batch_id TEXT,
+          leaf_index INTEGER,
+          created_at TEXT NOT NULL,
+          verified_block_number TEXT,
+          verified_block_hash TEXT
+        );
+        CREATE INDEX IF NOT EXISTS o_receipts_app_workflow_created
+          ON o_receipts(app_id, workflow_key, created_at, digest);
+        CREATE INDEX IF NOT EXISTS o_receipts_app_workflow_status_created
+          ON o_receipts(app_id, workflow_key, status, created_at, digest);
+        CREATE INDEX IF NOT EXISTS o_receipts_app_created
+          ON o_receipts(app_id, created_at, digest);
+        CREATE INDEX IF NOT EXISTS o_receipts_workflow_created
+          ON o_receipts(workflow_key, created_at, digest);
+        CREATE INDEX IF NOT EXISTS o_receipts_workflow_status_created
+          ON o_receipts(workflow_key, status, created_at, digest);
+        CREATE INDEX IF NOT EXISTS o_receipts_app_status_created
+          ON o_receipts(app_id, status, created_at, digest);
+        CREATE INDEX IF NOT EXISTS o_receipts_status_created
+          ON o_receipts(status, created_at, digest);
+        CREATE INDEX IF NOT EXISTS o_receipts_unbatched_order
+          ON o_receipts(app_id, workflow_key, package_id, created_at, digest)
+          WHERE status = 'signed';
+        CREATE INDEX IF NOT EXISTS o_receipts_batch_id
+          ON o_receipts(batch_id)
+          WHERE batch_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS o_receipts_order
+          ON o_receipts(created_at, digest);
+        CREATE TABLE IF NOT EXISTS o_batches (
+          batch_id TEXT PRIMARY KEY,
+          app_id TEXT NOT NULL,
+          workflow_key TEXT NOT NULL,
+          package_id TEXT NOT NULL,
+          merkle_root TEXT NOT NULL,
+          leaf_count INTEGER NOT NULL,
+          window_start TEXT NOT NULL,
+          window_end TEXT NOT NULL,
+          status TEXT NOT NULL,
+          chain_batch_id TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS o_batches_merkle_root
+          ON o_batches(merkle_root, app_id, workflow_key, package_id);
+        CREATE INDEX IF NOT EXISTS o_batches_scope_order
+          ON o_batches(app_id, workflow_key, status, created_at, batch_id);
+        CREATE INDEX IF NOT EXISTS o_batches_app_status_order
+          ON o_batches(app_id, status, created_at, batch_id);
+        CREATE INDEX IF NOT EXISTS o_batches_order
+          ON o_batches(created_at, batch_id);
+        CREATE INDEX IF NOT EXISTS o_batches_status_order
+          ON o_batches(status, created_at, batch_id);
+        CREATE INDEX IF NOT EXISTS o_batches_app_order
+          ON o_batches(app_id, created_at, batch_id);
+        CREATE INDEX IF NOT EXISTS o_batches_workflow_order
+          ON o_batches(workflow_key, created_at, batch_id);
+        CREATE INDEX IF NOT EXISTS o_batches_workflow_status_order
+          ON o_batches(workflow_key, status, created_at, batch_id);
+        CREATE INDEX IF NOT EXISTS o_batches_app_workflow_order
+          ON o_batches(app_id, workflow_key, created_at, batch_id);
+        CREATE TABLE IF NOT EXISTS o_batch_items (
+          batch_id TEXT NOT NULL,
+          leaf_index INTEGER NOT NULL,
+          digest TEXT NOT NULL,
+          PRIMARY KEY (batch_id, leaf_index)
+        );
+      `);
+      if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'o_receipts_status_scope'").get()) {
+        this.db.exec('DROP INDEX IF EXISTS o_receipts_status_scope');
+      }
+      const receiptCols = new Set(
+        (this.db.prepare('PRAGMA table_info(o_receipts)').all() as { name?: string }[]).map(c => c.name),
       );
-      CREATE TABLE IF NOT EXISTS o_receipts (
-        digest TEXT PRIMARY KEY,
-        app_id TEXT NOT NULL,
-        workflow_key TEXT NOT NULL,
-        package_id TEXT NOT NULL,
-        kind INTEGER NOT NULL,
-        signer TEXT NOT NULL,
-        authority_id TEXT NOT NULL,
-        role_key TEXT NOT NULL,
-        action_key TEXT NOT NULL,
-        issued_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL,
-        envelope_json TEXT NOT NULL,
-        status TEXT NOT NULL,
-        batch_id TEXT,
-        leaf_index INTEGER,
-        created_at TEXT NOT NULL
+      if (!receiptCols.has('verified_block_number')) {
+        this.db.exec('ALTER TABLE o_receipts ADD COLUMN verified_block_number TEXT');
+      }
+      if (!receiptCols.has('verified_block_hash')) {
+        this.db.exec('ALTER TABLE o_receipts ADD COLUMN verified_block_hash TEXT');
+      }
+      this.stmtSelectReceipt = this.db.prepare(`
+        SELECT r.*, b.merkle_root AS batch_merkle_root, b.chain_batch_id AS batch_chain_batch_id
+        FROM o_receipts r
+        LEFT JOIN o_batches b ON b.batch_id = r.batch_id
+        WHERE r.digest = ?
+      `);
+      this.stmtInsertReceipt = this.db.prepare(`
+        INSERT INTO o_receipts (
+          digest, app_id, workflow_key, package_id, kind, signer, authority_id, role_key, action_key,
+          issued_at, expires_at, envelope_json, status, batch_id, leaf_index, created_at,
+          verified_block_number, verified_block_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'signed', NULL, NULL, ?, ?, ?)
+      `);
+      this.stmtSelectBatch = this.db.prepare('SELECT * FROM o_batches WHERE batch_id = ?');
+      this.stmtSelectBatchStatus = this.db.prepare('SELECT status FROM o_batches WHERE batch_id = ?');
+      this.stmtSelectBatchItems = this.db.prepare('SELECT digest FROM o_batch_items WHERE batch_id = ? ORDER BY leaf_index ASC');
+      this.stmtSelectUnbatched = this.db.prepare(`
+        SELECT digest, issued_at FROM o_receipts
+        WHERE status = 'signed' AND app_id = ? AND workflow_key = ? AND package_id = ?
+        ORDER BY created_at ASC, digest ASC LIMIT ?
+      `);
+      this.stmtInsertBatch = this.db.prepare(`
+        INSERT INTO o_batches (
+          batch_id, app_id, workflow_key, package_id, merkle_root, leaf_count,
+          window_start, window_end, status, chain_batch_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'prepared', NULL, ?)
+      `);
+      this.stmtInsertBatchItem = this.db.prepare('INSERT INTO o_batch_items (batch_id, leaf_index, digest) VALUES (?, ?, ?)');
+      this.stmtMarkReceiptBatched = this.db.prepare('UPDATE o_receipts SET status = ?, batch_id = ?, leaf_index = ? WHERE digest = ?');
+      this.stmtReleaseReceipts = this.db.prepare(
+        "UPDATE o_receipts SET status = 'signed', batch_id = NULL, leaf_index = NULL WHERE batch_id = ? AND status = 'batched'",
       );
-      CREATE INDEX IF NOT EXISTS o_receipts_app_workflow_created
-        ON o_receipts(app_id, workflow_key, created_at, digest);
-      CREATE INDEX IF NOT EXISTS o_receipts_app_workflow_status_created
-        ON o_receipts(app_id, workflow_key, status, created_at, digest);
-      CREATE INDEX IF NOT EXISTS o_receipts_app_created
-        ON o_receipts(app_id, created_at, digest);
-      CREATE INDEX IF NOT EXISTS o_receipts_workflow_created
-        ON o_receipts(workflow_key, created_at, digest);
-      CREATE INDEX IF NOT EXISTS o_receipts_app_status_created
-        ON o_receipts(app_id, status, created_at, digest);
-      CREATE INDEX IF NOT EXISTS o_receipts_status_created
-        ON o_receipts(status, created_at, digest);
-      CREATE INDEX IF NOT EXISTS o_receipts_unbatched_order
-        ON o_receipts(status, app_id, workflow_key, package_id, created_at, digest);
-      CREATE INDEX IF NOT EXISTS o_receipts_batch_id
-        ON o_receipts(batch_id);
-      CREATE INDEX IF NOT EXISTS o_receipts_order
-        ON o_receipts(created_at, digest);
-      CREATE TABLE IF NOT EXISTS o_batches (
-        batch_id TEXT PRIMARY KEY,
-        app_id TEXT NOT NULL,
-        workflow_key TEXT NOT NULL,
-        package_id TEXT NOT NULL,
-        merkle_root TEXT NOT NULL,
-        leaf_count INTEGER NOT NULL,
-        window_start TEXT NOT NULL,
-        window_end TEXT NOT NULL,
-        status TEXT NOT NULL,
-        chain_batch_id TEXT,
-        created_at TEXT NOT NULL
+      this.stmtClearReleasedBatchRef = this.db.prepare(
+        "UPDATE o_receipts SET batch_id = NULL, leaf_index = NULL WHERE batch_id = ? AND status != 'batched'",
       );
-      CREATE INDEX IF NOT EXISTS o_batches_merkle_root
-        ON o_batches(merkle_root, app_id, workflow_key, package_id);
-      CREATE INDEX IF NOT EXISTS o_batches_scope_order
-        ON o_batches(app_id, workflow_key, status, created_at, batch_id);
-      CREATE INDEX IF NOT EXISTS o_batches_app_status_order
-        ON o_batches(app_id, status, created_at, batch_id);
-      CREATE INDEX IF NOT EXISTS o_batches_order
-        ON o_batches(created_at, batch_id);
-      CREATE INDEX IF NOT EXISTS o_batches_status_order
-        ON o_batches(status, created_at, batch_id);
-      CREATE INDEX IF NOT EXISTS o_batches_app_order
-        ON o_batches(app_id, created_at, batch_id);
-      CREATE INDEX IF NOT EXISTS o_batches_workflow_order
-        ON o_batches(workflow_key, created_at, batch_id);
-      CREATE INDEX IF NOT EXISTS o_batches_app_workflow_order
-        ON o_batches(app_id, workflow_key, created_at, batch_id);
-      CREATE TABLE IF NOT EXISTS o_batch_items (
-        batch_id TEXT NOT NULL,
-        leaf_index INTEGER NOT NULL,
-        digest TEXT NOT NULL,
-        PRIMARY KEY (batch_id, leaf_index)
-      );
-    `);
-    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'o_receipts_status_scope'").get()) {
-      this.db.exec('DROP INDEX IF EXISTS o_receipts_status_scope');
+      this.stmtDeleteBatchItems = this.db.prepare('DELETE FROM o_batch_items WHERE batch_id = ?');
+      this.stmtDeleteBatch = this.db.prepare('DELETE FROM o_batches WHERE batch_id = ?');
+      this.stmtResetBatches = this.db.prepare("UPDATE o_batches SET status = 'prepared', chain_batch_id = NULL WHERE status = 'anchored'");
+      this.stmtResetReceipts = this.db.prepare(`
+        UPDATE o_receipts
+        SET status = CASE WHEN batch_id IS NOT NULL THEN 'batched' ELSE 'signed' END
+        WHERE status IN ('anchored', 'materialized', 'revoked')
+      `);
+      this.stmtFindBatchByRoot = this.db.prepare(`
+        SELECT batch_id FROM o_batches
+        WHERE merkle_root = ? AND app_id = ? AND workflow_key = ? AND package_id = ? AND leaf_count = ?
+      `);
+      this.stmtAnchorBatch = this.db.prepare("UPDATE o_batches SET status = 'anchored', chain_batch_id = ? WHERE batch_id = ?");
+      this.stmtAnchorReceipts = this.db.prepare("UPDATE o_receipts SET status = 'anchored' WHERE batch_id = ? AND status = 'batched'");
+      this.stmtMaterializeReceipt = this.db.prepare("UPDATE o_receipts SET status = 'materialized' WHERE digest = ?");
+      this.stmtRevokeBySigner = this.db.prepare("UPDATE o_receipts SET status = 'revoked' WHERE digest = ? AND signer = ? AND status != 'materialized'");
+      this.stmtRevokeByApp = this.db.prepare("UPDATE o_receipts SET status = 'revoked' WHERE digest = ? AND app_id = ? AND status != 'materialized'");
+      this.stmtMetaGet = this.db.prepare('SELECT value FROM o_meta WHERE key = ?');
+      this.stmtMetaSet = this.db.prepare('INSERT INTO o_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+    } catch (error) {
+      try { this.db.close(); } catch { /* ignore */ }
+      throw error;
     }
-    this.stmtSelectReceipt = this.db.prepare('SELECT * FROM o_receipts WHERE digest = ?');
-    this.stmtInsertReceipt = this.db.prepare(`
-      INSERT INTO o_receipts (
-        digest, app_id, workflow_key, package_id, kind, signer, authority_id, role_key, action_key,
-        issued_at, expires_at, envelope_json, status, batch_id, leaf_index, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'signed', NULL, NULL, ?)
-    `);
-    this.stmtSelectBatch = this.db.prepare('SELECT * FROM o_batches WHERE batch_id = ?');
-    this.stmtSelectBatchStatus = this.db.prepare('SELECT status FROM o_batches WHERE batch_id = ?');
-    this.stmtSelectBatchMeta = this.db.prepare('SELECT merkle_root, chain_batch_id FROM o_batches WHERE batch_id = ?');
-    this.stmtSelectBatchItems = this.db.prepare('SELECT digest FROM o_batch_items WHERE batch_id = ? ORDER BY leaf_index ASC');
-    this.stmtSelectUnbatched = this.db.prepare(`
-      SELECT digest, issued_at FROM o_receipts
-      WHERE status = 'signed' AND app_id = ? AND workflow_key = ? AND package_id = ?
-      ORDER BY created_at ASC, digest ASC LIMIT ?
-    `);
-    this.stmtInsertBatch = this.db.prepare(`
-      INSERT INTO o_batches (
-        batch_id, app_id, workflow_key, package_id, merkle_root, leaf_count,
-        window_start, window_end, status, chain_batch_id, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'prepared', NULL, ?)
-    `);
-    this.stmtInsertBatchItem = this.db.prepare('INSERT INTO o_batch_items (batch_id, leaf_index, digest) VALUES (?, ?, ?)');
-    this.stmtMarkReceiptBatched = this.db.prepare('UPDATE o_receipts SET status = ?, batch_id = ?, leaf_index = ? WHERE digest = ?');
-    this.stmtReleaseReceipts = this.db.prepare(
-      "UPDATE o_receipts SET status = 'signed', batch_id = NULL, leaf_index = NULL WHERE batch_id = ? AND status = 'batched'",
-    );
-    this.stmtClearReleasedBatchRef = this.db.prepare(
-      "UPDATE o_receipts SET batch_id = NULL, leaf_index = NULL WHERE batch_id = ? AND status != 'batched'",
-    );
-    this.stmtDeleteBatchItems = this.db.prepare('DELETE FROM o_batch_items WHERE batch_id = ?');
-    this.stmtDeleteBatch = this.db.prepare('DELETE FROM o_batches WHERE batch_id = ?');
-    this.stmtResetBatches = this.db.prepare("UPDATE o_batches SET status = 'prepared', chain_batch_id = NULL WHERE status = 'anchored'");
-    this.stmtResetReceipts = this.db.prepare(`
-      UPDATE o_receipts
-      SET status = CASE WHEN batch_id IS NOT NULL THEN 'batched' ELSE 'signed' END
-      WHERE status IN ('anchored', 'materialized', 'revoked')
-    `);
-    this.stmtFindBatchByRoot = this.db.prepare(`
-      SELECT batch_id FROM o_batches
-      WHERE merkle_root = ? AND app_id = ? AND workflow_key = ? AND package_id = ? AND leaf_count = ?
-    `);
-    this.stmtAnchorBatch = this.db.prepare("UPDATE o_batches SET status = 'anchored', chain_batch_id = ? WHERE batch_id = ?");
-    this.stmtAnchorReceipts = this.db.prepare("UPDATE o_receipts SET status = 'anchored' WHERE batch_id = ? AND status = 'batched'");
-    this.stmtMaterializeReceipt = this.db.prepare("UPDATE o_receipts SET status = 'materialized' WHERE digest = ?");
-    this.stmtRevokeBySigner = this.db.prepare("UPDATE o_receipts SET status = 'revoked' WHERE digest = ? AND signer = ? AND status != 'materialized'");
-    this.stmtRevokeByApp = this.db.prepare("UPDATE o_receipts SET status = 'revoked' WHERE digest = ? AND app_id = ? AND status != 'materialized'");
-    this.stmtMetaGet = this.db.prepare('SELECT value FROM o_meta WHERE key = ?');
-    this.stmtMetaSet = this.db.prepare('INSERT INTO o_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
   }
 
   getReconcileCheckpoint(): { block: bigint; hash: Hex } | undefined {
@@ -466,8 +505,9 @@ export class AvaOffchainStore {
     if (!row?.value) return undefined;
     try {
       const parsed = JSON.parse(row.value) as { block?: string; hash?: string };
-      if (typeof parsed.block === 'string' && NON_NEGATIVE_DECIMAL_RE.test(parsed.block) && isNonZeroBytes32(parsed.hash)) {
-        return { block: BigInt(parsed.block), hash: parsed.hash };
+      const block = parseUint256Decimal(parsed.block);
+      if (block !== undefined && isNonZeroBytes32(parsed.hash)) {
+        return { block, hash: parsed.hash };
       }
     } catch { /* ignore malformed checkpoint */ }
     return undefined;
@@ -489,11 +529,14 @@ export class AvaOffchainStore {
   /** Verify new receipts at a canonical snapshot. Subject and package checks use the configured Core registries. */
   async submit(
     rawEnvelope: string | SignedOffchainReceipt | Record<string, unknown>,
-    options: { allowCounterfactualErc6492?: boolean } = {},
+    options: {
+      allowCounterfactualErc6492?: boolean;
+      onVerified?: (snapshot: { blockNumber: bigint; blockHash: Hex }) => void;
+    } = {},
   ): Promise<StoredOffchainReceipt> {
     let signed: SignedOffchainReceipt;
     try {
-      signed = normalizeRawEnvelope(rawEnvelope);
+      signed = parseOffchainReceiptInput(rawEnvelope);
     } catch (error) {
       throw new OffchainReceiptValidationError(error instanceof Error ? error.message : 'Invalid offchain receipt');
     }
@@ -505,11 +548,19 @@ export class AvaOffchainStore {
 
     const digestLower = signed.digest.toLowerCase();
     const existing = this.stmtSelectReceipt.get(digestLower) as Row | undefined;
-    if (existing) return this.matchExistingReceipt(existing, signed);
+    if (existing) {
+      const matched = this.matchExistingReceipt(existing, signed);
+      const snapshot = this.rowVerifiedSnapshot(existing);
+      if (snapshot) options.onVerified?.(snapshot);
+      return matched;
+    }
 
-    await withCanonicalSnapshot(this.client, async snapshot => {
+    type SubmitVerificationResult =
+      | { readonly ok: true; readonly snapshot: { blockNumber: bigint; blockHash: Hex } }
+      | { readonly ok: false; readonly error: OffchainReceiptValidationError };
+    const verification = await withCanonicalSnapshot<SubmitVerificationResult>(this.client, async snapshot => {
       if (signed.receipt.expiresAt !== 0n && snapshot.timestamp > signed.receipt.expiresAt) {
-        throw new OffchainReceiptValidationError('Offchain receipt is expired');
+        return { ok: false, error: new OffchainReceiptValidationError('Offchain receipt is expired') };
       }
 
       const calls: CanonicalReadCall[] = [
@@ -540,7 +591,8 @@ export class AvaOffchainStore {
       ];
       let subjectIdx = -1;
       let packageIdx = -1;
-      if (this.identityRegistryAddress) {
+      if (this.identityRegistryAddress
+        && signed.receipt.subjectId.toLowerCase() !== signed.receipt.authorityId.toLowerCase()) {
         subjectIdx = calls.length;
         calls.push({
           address: this.identityRegistryAddress,
@@ -558,14 +610,7 @@ export class AvaOffchainStore {
           args: [signed.receipt.packageId],
         });
       }
-      const readsPromise: Promise<CanonicalSettledReadResult[]> = this.canBatchReads
-        ? readContractsCanonicalSettled(this.client, calls, snapshot.point, this.batchOptions)
-        : (async () => (await Promise.allSettled(calls.map(call => this.client.readContract({
-            ...call,
-            ...snapshot.point,
-          } as Parameters<PublicClient['readContract']>[0])))).map(entry => (entry.status === 'fulfilled'
-            ? { status: 'success' as const, result: entry.value }
-            : { status: 'failure' as const, error: entry.reason })))();
+      const readsPromise = readContractsCanonicalSettled(this.client, calls, snapshot.point, this.batchOptions);
       const [sigResult, readsResult] = await Promise.allSettled([
         verifyHistoricalDigestSignature(this.client, {
           account: signed.receipt.signer,
@@ -578,7 +623,7 @@ export class AvaOffchainStore {
       ]);
       if (sigResult.status === 'rejected') throw sigResult.reason;
       if (!sigResult.value) {
-        throw new OffchainReceiptValidationError('Offchain receipt signature is invalid');
+        return { ok: false, error: new OffchainReceiptValidationError('Offchain receipt signature is invalid') };
       }
       if (readsResult.status === 'rejected') throw readsResult.reason;
       const readResults = readsResult.value;
@@ -591,35 +636,42 @@ export class AvaOffchainStore {
       if (materializedRes.status === 'failure') throw materializedRes.error;
       if (authorisedRes.status === 'failure') throw authorisedRes.error;
       if (revokedRes.result === true) {
-        throw new OffchainReceiptValidationError('Offchain receipt has been revoked on-chain');
+        return { ok: false, error: new OffchainReceiptValidationError('Offchain receipt has been revoked on-chain') };
       }
       if (typeof materializedRes.result === 'bigint' && materializedRes.result > 0n) {
-        throw new OffchainReceiptValidationError('Offchain receipt is already materialized on-chain');
+        return { ok: false, error: new OffchainReceiptValidationError('Offchain receipt is already materialized on-chain') };
       }
       if (authorisedRes.result !== true) {
-        throw new OffchainReceiptValidationError('Signer is not currently authorised for this action');
+        return { ok: false, error: new OffchainReceiptValidationError('Signer is not currently authorised for this action') };
       }
-      if (subjectRes?.status === 'failure') {
-        if (readRejection(subjectRes.error)) {
-          throw new OffchainReceiptValidationError('Subject reference is not active for this application');
+      if (subjectRes) {
+        const resolved = await resolveSettledRead(
+          subjectRes,
+          directReadCall(this.client, calls[subjectIdx]!, snapshot.point),
+        );
+        if (!resolved.ok) {
+          return { ok: false, error: new OffchainReceiptValidationError('Subject reference is not active for this application') };
         }
-        throw subjectRes.error;
-      }
-      if (packageRes?.status === 'failure') {
-        if (readRejection(packageRes.error)) {
-          throw new OffchainReceiptValidationError('Rule package is not active or verified');
-        }
-        throw packageRes.error;
       }
       if (packageRes) {
-        const pkg = packageRes.result as { appId?: Hex; workflowKey?: Hex } | undefined;
+        const resolved = await resolveSettledRead<{ appId?: Hex; workflowKey?: Hex } | undefined>(
+          packageRes,
+          directReadCall(this.client, calls[packageIdx]!, snapshot.point),
+        );
+        if (!resolved.ok) {
+          return { ok: false, error: new OffchainReceiptValidationError('Rule package is not active or verified') };
+        }
+        const pkg = resolved.value;
         if (!pkg || !pkg.appId || !pkg.workflowKey
           || pkg.appId.toLowerCase() !== signed.receipt.appId.toLowerCase()
           || pkg.workflowKey.toLowerCase() !== signed.receipt.workflowKey.toLowerCase()) {
-          throw new OffchainReceiptValidationError('Rule package does not match receipt appId and workflowKey');
+          return { ok: false, error: new OffchainReceiptValidationError('Rule package does not match receipt appId and workflowKey') };
         }
       }
+      return { ok: true, snapshot: { blockNumber: snapshot.blockNumber, blockHash: snapshot.blockHash } };
     });
+    if (!verification.ok) throw verification.error;
+    const verifiedSnapshot = verification.snapshot;
 
     const createdAt = new Date().toISOString();
     const serialized = serializeVerifiedEnvelope(signed);
@@ -634,9 +686,14 @@ export class AvaOffchainStore {
     const expiresAtStr = signed.receipt.expiresAt.toString();
 
     // Check again inside the write transaction so a concurrent submission can reuse the stored receipt.
-    return inImmediateTxn(this.db, () => {
+    let reportedSnapshot = verifiedSnapshot;
+    const stored = inImmediateTxn(this.db, () => {
       const concurrent = this.stmtSelectReceipt.get(digestLower) as Row | undefined;
-      if (concurrent) return this.matchExistingReceipt(concurrent, signed);
+      if (concurrent) {
+        const matched = this.matchExistingReceipt(concurrent, signed);
+        reportedSnapshot = this.rowVerifiedSnapshot(concurrent) ?? verifiedSnapshot;
+        return matched;
+      }
       this.stmtInsertReceipt.run(
         digestLower,
         appIdLower,
@@ -651,6 +708,8 @@ export class AvaOffchainStore {
         expiresAtStr,
         serialized,
         createdAt,
+        verifiedSnapshot.blockNumber.toString(),
+        verifiedSnapshot.blockHash.toLowerCase(),
       );
       return {
         digest: digestLower as Hex,
@@ -669,6 +728,8 @@ export class AvaOffchainStore {
         createdAt,
       };
     });
+    options.onVerified?.(reportedSnapshot);
+    return stored;
   }
 
   get(digest: Hex): StoredOffchainReceipt | undefined {
@@ -733,17 +794,21 @@ export class AvaOffchainStore {
     const limit = normalizePageLimit(filter.limit);
     let cachedFingerprint: string | undefined;
     const getFingerprint = () => (cachedFingerprint ??= offchainCursorFingerprint(kind, filter));
+    const col = table === 'o_receipts' ? 'r.' : '';
     const where: string[] = [];
     const params: (string | number)[] = [];
-    if (filter.appId) { where.push('app_id = ?'); params.push(filter.appId.toLowerCase()); }
-    if (filter.workflowKey) { where.push('workflow_key = ?'); params.push(filter.workflowKey.toLowerCase()); }
-    if (filter.status) { where.push('status = ?'); params.push(filter.status); }
+    if (filter.appId) { where.push(`${col}app_id = ?`); params.push(filter.appId.toLowerCase()); }
+    if (filter.workflowKey) { where.push(`${col}workflow_key = ?`); params.push(filter.workflowKey.toLowerCase()); }
+    if (filter.status) { where.push(`${col}status = ?`); params.push(filter.status); }
     if (filter.after !== undefined) {
       const cursor = decodeOffchainCursor(filter.after, getFingerprint());
-      where.push(`(created_at, ${keyColumn}) > (?, ?)`);
+      where.push(`(${col}created_at, ${col}${keyColumn}) > (?, ?)`);
       params.push(cursor.c, cursor.k);
     }
-    const sql = `SELECT * FROM ${table}${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at ASC, ${keyColumn} ASC LIMIT ?`;
+    const fromClause = table === 'o_receipts'
+      ? 'r.*, b.merkle_root AS batch_merkle_root, b.chain_batch_id AS batch_chain_batch_id FROM o_receipts r LEFT JOIN o_batches b ON b.batch_id = r.batch_id'
+      : `* FROM ${table}`;
+    const sql = `SELECT ${fromClause}${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY ${col}created_at ASC, ${col}${keyColumn} ASC LIMIT ?`;
     params.push(limit + 1);
     const rows = this.prepareCached(sql).all(...params) as Row[];
     const hasMore = rows.length > limit;
@@ -757,7 +822,7 @@ export class AvaOffchainStore {
     };
   }
 
-  /** Aggregate unbatched L1 receipts into a deterministic Merkle batch and return unsigned anchorBatch calldata. */
+  /** Aggregate unbatched off-chain receipts into a deterministic Merkle batch and return unsigned anchorBatch calldata. */
   prepareBatch(input: {
     appId: Hex;
     workflowKey: Hex;
@@ -785,17 +850,17 @@ export class AvaOffchainStore {
     const workflowKeyLower = input.workflowKey.toLowerCase();
     const packageIdStr = input.packageId.toString();
 
-    const preRows = this.stmtSelectUnbatched.all(
-      appIdLower,
-      workflowKeyLower,
-      packageIdStr,
-      maxReceipts,
-    ) as Row[];
-    if (preRows.length === 0) {
-      throw new OffchainReceiptValidationError('No unbatched L1 receipts available for this scope');
-    }
+    const { batchId, batchURI, digests, tree, windowStart, windowEnd } = inImmediateTxn(this.db, () => {
+      const rows = this.stmtSelectUnbatched.all(
+        appIdLower,
+        workflowKeyLower,
+        packageIdStr,
+        maxReceipts,
+      ) as Row[];
+      if (rows.length === 0) {
+        throw new OffchainReceiptValidationError('No unbatched off-chain receipts available for this scope');
+      }
 
-    const computeBatchData = (rows: readonly Row[]) => {
       const selectedDigests = rows.map(r => String(r.digest) as Hex);
       const merkleTree = buildReceiptMerkleBatch(selectedDigests);
       let start = BigInt(String(rows[0]!.issued_at));
@@ -805,54 +870,36 @@ export class AvaOffchainStore {
         if (issued < start) start = issued;
         if (issued > end) end = issued;
       }
-      return { digests: selectedDigests, tree: merkleTree, windowStart: start, windowEnd: end };
-    };
 
-    const precomputed = computeBatchData(preRows);
-    const batchId = randomUUID();
-    const createdAt = new Date().toISOString();
-    const batchURI = input.batchURI ?? `ava://offchain-batch/${batchId}`;
-
-    const { digests, tree, windowStart, windowEnd } = inImmediateTxn(this.db, () => {
-      const rowsNow = this.stmtSelectUnbatched.all(
-        appIdLower,
-        workflowKeyLower,
-        packageIdStr,
-        maxReceipts,
-      ) as Row[];
-      if (rowsNow.length === 0) {
-        throw new OffchainReceiptValidationError('No unbatched L1 receipts available for this scope');
-      }
-
-      let unchanged = rowsNow.length === precomputed.digests.length;
-      if (unchanged) {
-        for (let i = 0; i < rowsNow.length; i += 1) {
-          if (String(rowsNow[i]!.digest) !== precomputed.digests[i]) {
-            unchanged = false;
-            break;
-          }
-        }
-      }
-      const data = unchanged ? precomputed : computeBatchData(rowsNow);
+      const id = randomUUID();
+      const createdAt = new Date().toISOString();
+      const uri = input.batchURI ?? `ava://offchain-batch/${id}`;
 
       this.stmtInsertBatch.run(
-        batchId,
+        id,
         appIdLower,
         workflowKeyLower,
         packageIdStr,
-        data.tree.root,
-        data.digests.length,
-        data.windowStart.toString(),
-        data.windowEnd.toString(),
+        merkleTree.root,
+        selectedDigests.length,
+        start.toString(),
+        end.toString(),
         createdAt,
       );
-      for (let i = 0; i < data.digests.length; i += 1) {
-        this.stmtInsertBatchItem.run(batchId, i, data.digests[i]!);
-        this.stmtMarkReceiptBatched.run('batched', batchId, i, data.digests[i]!);
+      for (let i = 0; i < selectedDigests.length; i += 1) {
+        this.stmtInsertBatchItem.run(id, i, selectedDigests[i]!);
+        this.stmtMarkReceiptBatched.run('batched', id, i, selectedDigests[i]!);
       }
-      return data;
+      return {
+        batchId: id,
+        batchURI: uri,
+        digests: selectedDigests,
+        tree: merkleTree,
+        windowStart: start,
+        windowEnd: end,
+      };
     });
-    this.putMerkleBatchCache(batchId, { merkleRoot: tree.root, chainBatchId: undefined, tree });
+    this.putMerkleBatchCache(batchId, { merkleRoot: tree.root, tree });
 
     const data = encodeFunctionData({
       abi: offchainAnchorAbi,
@@ -905,11 +952,7 @@ export class AvaOffchainStore {
 
   /** Record the on-chain batch ID when root, application, workflow, package, and leaf count match. */
   markBatchAnchored(match: AnchorBatchMatch): void {
-    const anchored = inImmediateTxn(this.db, () => this.applyBatchAnchored(match));
-    if (anchored !== undefined) {
-      const cached = this.merkleBatchCache.get(anchored.batchId);
-      if (cached) cached.chainBatchId = anchored.chainBatchId;
-    }
+    inImmediateTxn(this.db, () => { this.applyBatchAnchored(match); });
   }
 
   /** Update the local receipt projection after observing on-chain materialization. */
@@ -917,67 +960,104 @@ export class AvaOffchainStore {
     this.stmtMaterializeReceipt.run(digest.toLowerCase());
   }
 
-  /** Record app-scoped or signer-scoped revocation of an unmaterialized L1 receipt. */
+  /** Record app-scoped or signer-scoped revocation of an unmaterialized off-chain receipt. */
   markReceiptRevoked(digest: Hex, scope: { appId: Hex; actor: Address }): void {
     this.applyReceiptRevoked(digest, scope);
   }
 
   /** Apply canonical anchor events and any checkpoint together. A reorg can reset derived state before replay. */
   reconcileEvents(
-    events: readonly QueryEvent[],
+    events: Iterable<QueryEvent>,
     options: { fullReset?: boolean; checkpoint?: { block: bigint; hash: Hex } | null } = {},
   ): void {
-    if (options.fullReset !== true && events.length === 0 && options.checkpoint === undefined) return;
-    const affectedBatches: { batchId: string; chainBatchId: string }[] = [];
-    inImmediateTxn(this.db, () => {
-      if (options.fullReset === true) {
-        this.stmtResetBatches.run();
-        this.stmtResetReceipts.run();
+    const needsTxnWithoutEvents = options.fullReset === true || options.checkpoint !== undefined;
+    if (!needsTxnWithoutEvents && Array.isArray(events) && events.length === 0) return;
+    const applyEvent = (ev: QueryEvent): void => {
+      if (ev.event === 'OffchainBatchAnchored'
+        && typeof ev.args.batchRoot === 'string'
+        && typeof ev.args.appId === 'string'
+        && typeof ev.args.workflowKey === 'string'
+        && ev.args.batchId !== undefined
+        && ev.args.packageId !== undefined
+        && ev.args.leafCount !== undefined) {
+        this.applyBatchAnchored({
+          merkleRoot: ev.args.batchRoot as Hex,
+          chainBatchId: BigInt(String(ev.args.batchId)),
+          appId: ev.args.appId as Hex,
+          workflowKey: ev.args.workflowKey as Hex,
+          packageId: BigInt(String(ev.args.packageId)),
+          leafCount: Number(ev.args.leafCount),
+        });
+      } else if (ev.event === 'OffchainReceiptMaterialized' && typeof ev.args.receiptDigest === 'string') {
+        this.stmtMaterializeReceipt.run(ev.args.receiptDigest.toLowerCase());
+      } else if (ev.event === 'OffchainReceiptRevoked'
+        && typeof ev.args.receiptDigest === 'string'
+        && typeof ev.args.appId === 'string'
+        && typeof ev.args.actor === 'string') {
+        this.applyReceiptRevoked(ev.args.receiptDigest as Hex, {
+          appId: ev.args.appId as Hex,
+          actor: ev.args.actor as Address,
+        });
       }
-      for (const ev of events) {
-        if (ev.event === 'OffchainBatchAnchored'
-          && typeof ev.args.batchRoot === 'string'
-          && typeof ev.args.appId === 'string'
-          && typeof ev.args.workflowKey === 'string'
-          && ev.args.batchId !== undefined
-          && ev.args.packageId !== undefined
-          && ev.args.leafCount !== undefined) {
-          const affected = this.applyBatchAnchored({
-            merkleRoot: ev.args.batchRoot as Hex,
-            chainBatchId: BigInt(String(ev.args.batchId)),
-            appId: ev.args.appId as Hex,
-            workflowKey: ev.args.workflowKey as Hex,
-            packageId: BigInt(String(ev.args.packageId)),
-            leafCount: Number(ev.args.leafCount),
-          });
-          if (affected !== undefined) affectedBatches.push(affected);
-        } else if (ev.event === 'OffchainReceiptMaterialized' && typeof ev.args.receiptDigest === 'string') {
-          this.stmtMaterializeReceipt.run(ev.args.receiptDigest.toLowerCase());
-        } else if (ev.event === 'OffchainReceiptRevoked'
-          && typeof ev.args.receiptDigest === 'string'
-          && typeof ev.args.appId === 'string'
-          && typeof ev.args.actor === 'string') {
-          this.applyReceiptRevoked(ev.args.receiptDigest as Hex, {
-            appId: ev.args.appId as Hex,
-            actor: ev.args.actor as Address,
-          });
+    };
+    const iter = events[Symbol.iterator]();
+    let exhausted = false;
+    let threw = false;
+    try {
+      if (needsTxnWithoutEvents) {
+        inImmediateTxn(this.db, () => {
+          if (options.fullReset === true) {
+            this.stmtResetBatches.run();
+            this.stmtResetReceipts.run();
+          }
+          while (true) {
+            const next = iter.next();
+            if (next.done) {
+              exhausted = true;
+              break;
+            }
+            applyEvent(next.value);
+          }
+          if (options.checkpoint !== undefined) {
+            this.setReconcileCheckpoint(options.checkpoint ?? undefined);
+          }
+        });
+      } else {
+        const first = iter.next();
+        if (first.done) {
+          exhausted = true;
+          return;
+        }
+        inImmediateTxn(this.db, () => {
+          applyEvent(first.value);
+          while (true) {
+            const next = iter.next();
+            if (next.done) {
+              exhausted = true;
+              break;
+            }
+            applyEvent(next.value);
+          }
+        });
+      }
+    } catch (error) {
+      threw = true;
+      throw error;
+    } finally {
+      if (!exhausted) {
+        if (threw) {
+          try { iter.return?.(); } catch { /* preserve original error per ES IteratorClose */ }
+        } else {
+          iter.return?.();
         }
       }
-      if (options.checkpoint !== undefined) {
-        this.setReconcileCheckpoint(options.checkpoint ?? undefined);
-      }
-    });
+    }
     if (options.fullReset === true) {
       this.merkleBatchCache.clear();
-    } else {
-      for (const { batchId, chainBatchId } of affectedBatches) {
-        const cached = this.merkleBatchCache.get(batchId);
-        if (cached) cached.chainBatchId = chainBatchId;
-      }
     }
   }
 
-  private applyBatchAnchored(match: AnchorBatchMatch): { batchId: string; chainBatchId: string } | undefined {
+  private applyBatchAnchored(match: AnchorBatchMatch): void {
     const batch = this.stmtFindBatchByRoot.get(
       match.merkleRoot.toLowerCase(),
       match.appId.toLowerCase(),
@@ -985,12 +1065,11 @@ export class AvaOffchainStore {
       match.packageId.toString(),
       match.leafCount,
     ) as Row | undefined;
-    if (!batch) return undefined;
+    if (!batch) return;
     const batchId = String(batch.batch_id);
     const chainBatchId = match.chainBatchId.toString();
     this.stmtAnchorBatch.run(chainBatchId, batchId);
     this.stmtAnchorReceipts.run(batchId);
-    return { batchId, chainBatchId };
   }
 
   private applyReceiptRevoked(digest: Hex, scope: { appId: Hex; actor: Address }): void {
@@ -1011,20 +1090,17 @@ export class AvaOffchainStore {
     this.merkleBatchCache.set(batchId, entry);
   }
 
-  private getOrBuildBatchCache(batchId: string): CachedMerkleBatch | undefined {
+  private getOrBuildBatchCache(batchId: string, merkleRoot: Hex): CachedMerkleBatch | undefined {
     const hit = this.merkleBatchCache.get(batchId);
     if (hit) {
       this.merkleBatchCache.delete(batchId);
       this.merkleBatchCache.set(batchId, hit);
       return hit;
     }
-    const batch = this.stmtSelectBatchMeta.get(batchId) as Row | undefined;
-    if (!batch) return undefined;
     const itemRows = this.stmtSelectBatchItems.all(batchId) as Row[];
     if (itemRows.length === 0) return undefined;
     const entry: CachedMerkleBatch = {
-      merkleRoot: String(batch.merkle_root) as Hex,
-      chainBatchId: batch.chain_batch_id !== null ? String(batch.chain_batch_id) : undefined,
+      merkleRoot,
       tree: buildReceiptMerkleBatch(itemRows.map(r => String(r.digest) as Hex)),
     };
     this.putMerkleBatchCache(batchId, entry);
@@ -1033,6 +1109,14 @@ export class AvaOffchainStore {
 
   private prepareCached(sql: string): Stmt {
     return prepareCachedStatement(this.db, this.stmtCache, sql, AvaOffchainStore.MAX_STMT_CACHE);
+  }
+
+  private rowVerifiedSnapshot(row: Row): { blockNumber: bigint; blockHash: Hex } | undefined {
+    const blockNumber = parseUint256Decimal(row.verified_block_number);
+    if (blockNumber !== undefined && isNonZeroBytes32(row.verified_block_hash)) {
+      return { blockNumber, blockHash: row.verified_block_hash };
+    }
+    return undefined;
   }
 
   private matchExistingReceipt(row: Row, signed: SignedOffchainReceipt): StoredOffchainReceipt {
@@ -1069,17 +1153,19 @@ export class AvaOffchainStore {
     let merkleRoot: Hex | undefined;
     let merkleProof: Hex[] | undefined;
     let chainBatchId: string | undefined;
-    if (batchId !== undefined && row.leaf_index !== null) {
+    if (batchId !== undefined && row.leaf_index !== null && typeof row.batch_merkle_root === 'string') {
       let cached: CachedMerkleBatch | undefined;
       if (pageBatchMemo && pageBatchMemo.has(batchId)) {
         cached = pageBatchMemo.get(batchId);
       } else {
-        cached = this.getOrBuildBatchCache(batchId);
+        cached = this.getOrBuildBatchCache(batchId, row.batch_merkle_root as Hex);
         pageBatchMemo?.set(batchId, cached);
       }
       if (cached) {
         merkleRoot = cached.merkleRoot;
-        chainBatchId = cached.chainBatchId;
+        chainBatchId = row.batch_chain_batch_id !== null && row.batch_chain_batch_id !== undefined
+          ? String(row.batch_chain_batch_id)
+          : undefined;
         merkleProof = cached.tree.getProof(Number(row.leaf_index));
       }
     }

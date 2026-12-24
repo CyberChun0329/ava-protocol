@@ -136,14 +136,20 @@ contract AVAEvidenceContinuationTest is RequestAllocationFixture {
         authorityMatrix.setPermission(APP, ROLE_SOURCE, evidenceRegistry.ACTION_REGISTER_CORRECTION_EVIDENCE(), true);
         requestVm.prank(SOURCE_ACTOR);
         uint256 correctionId = evidenceRegistry.registerCorrectionEvidence(input, admissionPackageId, REASON);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 secondCorrectionId = evidenceRegistry.registerCorrectionEvidence(input, admissionPackageId, REASON);
+
+        // Cross-purpose superseding (ordinary -> correction and correction -> ordinary) is blocked at registry level.
+        requestVm.expectRevert();
         _lifecycle(originalId, AVACoreTypes.EvidenceLifecycleKind.Supersede, correctionId);
-
-        _assertNoCurrent(correctionId, expected, _availability());
-        _assertNoCurrent(originalId, expected, _availability());
-
+        requestVm.expectRevert();
         _lifecycle(correctionId, AVACoreTypes.EvidenceLifecycleKind.Supersede, ordinaryId);
+
+        // Correction-only originals and correction -> correction chains never resolve as ordinary continuation.
         _assertNoCurrent(correctionId, expected, _availability());
-        _assertNoCurrent(originalId, expected, _availability());
+        _lifecycle(correctionId, AVACoreTypes.EvidenceLifecycleKind.Supersede, secondCorrectionId);
+        _assertNoCurrent(correctionId, expected, _availability());
+        _assertNoCurrent(secondCorrectionId, expected, _availability());
     }
 
     function testCanContinueAcrossIndependentlyAuthorisedRegistrars() public {

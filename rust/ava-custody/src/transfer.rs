@@ -5,11 +5,11 @@
 //! wraps the data encryption key. The envelope preserves the exact canonical record bytes
 //! whose SHA-256 digest appears in `receipt.ciphertextHash`.
 
-use crate::json::{has_exact_keys, JsonValue};
+use crate::json::{has_exact_keys, json_obj, JsonValue};
 use crate::private_files::{
     b64_decode, b64_decode_array, b64_decode_zeroizing_array, b64_encode, b64_encode_into,
-    b64_encode_slice, b64_encoded_len, ct_eq, entry_exists_at, hex_encode_0x, hmac_sha256,
-    open_parent_dir_fd, publish_private_file_excl_at, random_bytes, read_private_zeroizing_at,
+    b64_encode_slice, b64_encoded_len, ct_eq, entry_exists_at, fill_random, hex_encode_0x,
+    hmac_sha256, open_parent_dir_fd, publish_private_file_excl_at, read_private_zeroizing_at,
     sha256, sha256_hex_0x, validate_hex32, AtomicPublishError, ProjectRoot, RECEIPT_FIELDS,
 };
 use crate::vault::{
@@ -20,6 +20,7 @@ use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
 use ml_kem::{Decapsulate, DecapsulationKey, EncapsulationKey, KeyExport, MlKem768, Seed, B32};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::path::Path;
 use subtle::{Choice, ConstantTimeEq};
@@ -197,25 +198,13 @@ fn build_recipient_public_key_json(
     x25519_pk_b64: String,
     mlkem_ek_b64: String,
 ) -> JsonValue {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "mlkem768PublicKeyBase64".to_string(),
-        JsonValue::String(mlkem_ek_b64),
-    );
-    map.insert(
-        "recipientKeyId".to_string(),
-        JsonValue::String(recipient_key_id.to_string()),
-    );
-    map.insert(
-        "suite".to_string(),
-        JsonValue::String(TRANSFER_SUITE.to_string()),
-    );
-    map.insert("version".to_string(), JsonValue::int_u64(TRANSFER_VERSION));
-    map.insert(
-        "x25519PublicKeyBase64".to_string(),
-        JsonValue::String(x25519_pk_b64),
-    );
-    JsonValue::Object(map)
+    json_obj! {
+        "mlkem768PublicKeyBase64" => JsonValue::String(mlkem_ek_b64),
+        "recipientKeyId" => JsonValue::String(recipient_key_id.to_string()),
+        "suite" => JsonValue::String(TRANSFER_SUITE.to_string()),
+        "version" => JsonValue::int_u64(TRANSFER_VERSION),
+        "x25519PublicKeyBase64" => JsonValue::String(x25519_pk_b64),
+    }
 }
 
 /// Write the five-field canonical recipient private key JSON to a zeroizing buffer.
@@ -311,10 +300,8 @@ pub fn generate_recipient_key(
         return Err(CustodyError::vault("Cannot create recipient key file"));
     }
 
-    let rand_seeds = Zeroizing::new(
-        random_bytes::<{ X25519_KEY_BYTES + MLKEM768_SEED_BYTES }>()
-            .map_err(|_| CustodyError::vault("CSPRNG failure"))?,
-    );
+    let mut rand_seeds = Zeroizing::new([0u8; X25519_KEY_BYTES + MLKEM768_SEED_BYTES]);
+    fill_random(&mut *rand_seeds).map_err(|_| CustodyError::vault("CSPRNG failure"))?;
     let x25519_sk_bytes: &[u8; X25519_KEY_BYTES] =
         rand_seeds[..X25519_KEY_BYTES].try_into().unwrap();
     let mlkem_seed_bytes: &[u8; MLKEM768_SEED_BYTES] =
@@ -468,7 +455,8 @@ fn x25519_encap(
     if is_all_zero(&eph_pk_bytes) || !ss.was_contributory() {
         return Err(CustodyError::vault("Non-contributory X25519 shared secret"));
     }
-    let ss_bytes = Zeroizing::new(ss.to_bytes());
+    let mut ss_bytes = Zeroizing::new([0u8; X25519_KEY_BYTES]);
+    ss_bytes.copy_from_slice(ss.as_bytes());
     Ok((eph_pk_bytes, ss_bytes))
 }
 
@@ -597,10 +585,8 @@ fn seal_crypto_random(
     receipt_canonical: &[u8],
     dek: &KeyBytes,
 ) -> Result<SealedTransferCrypto, CustodyError> {
-    let rand_mat = Zeroizing::new(
-        random_bytes::<{ X25519_KEY_BYTES + 32 + WRAP_NONCE_BYTES }>()
-            .map_err(|_| CustodyError::vault("CSPRNG failure"))?,
-    );
+    let mut rand_mat = Zeroizing::new([0u8; X25519_KEY_BYTES + 32 + WRAP_NONCE_BYTES]);
+    fill_random(&mut *rand_mat).map_err(|_| CustodyError::vault("CSPRNG failure"))?;
     let mut eph_sk_bytes = Zeroizing::new([0u8; X25519_KEY_BYTES]);
     eph_sk_bytes.copy_from_slice(&rand_mat[..X25519_KEY_BYTES]);
     let mut mlkem_m_bytes = Zeroizing::new([0u8; 32]);
@@ -625,38 +611,17 @@ fn build_sealed_bundle_json(
     encoded_record: &[u8],
     crypto: &SealedTransferCrypto,
 ) -> JsonValue {
-    let mut bundle = BTreeMap::new();
-    bundle.insert(
-        "envelopeBase64".to_string(),
-        JsonValue::String(b64_encode(encoded_record)),
-    );
-    bundle.insert(
-        "mlkem768CiphertextBase64".to_string(),
-        JsonValue::String(b64_encode(&crypto.ct_mlkem_bytes)),
-    );
-    bundle.insert("receipt".to_string(), receipt);
-    bundle.insert(
-        "recipientKeyId".to_string(),
-        JsonValue::String(recipient_key_id.to_string()),
-    );
-    bundle.insert(
-        "suite".to_string(),
-        JsonValue::String(TRANSFER_SUITE.to_string()),
-    );
-    bundle.insert("version".to_string(), JsonValue::int_u64(TRANSFER_VERSION));
-    bundle.insert(
-        "wrapNonceBase64".to_string(),
-        JsonValue::String(b64_encode(&crypto.wrap_nonce)),
-    );
-    bundle.insert(
-        "wrappedContentKeyBase64".to_string(),
-        JsonValue::String(b64_encode(&*crypto.wrapped_dek)),
-    );
-    bundle.insert(
-        "x25519EphemeralPublicKeyBase64".to_string(),
-        JsonValue::String(b64_encode(&crypto.eph_x25519_pk_bytes)),
-    );
-    JsonValue::Object(bundle)
+    json_obj! {
+        "envelopeBase64" => JsonValue::String(b64_encode(encoded_record)),
+        "mlkem768CiphertextBase64" => JsonValue::String(b64_encode(&crypto.ct_mlkem_bytes)),
+        "receipt" => receipt,
+        "recipientKeyId" => JsonValue::String(recipient_key_id.to_string()),
+        "suite" => JsonValue::String(TRANSFER_SUITE.to_string()),
+        "version" => JsonValue::int_u64(TRANSFER_VERSION),
+        "wrapNonceBase64" => JsonValue::String(b64_encode(&crypto.wrap_nonce)),
+        "wrappedContentKeyBase64" => JsonValue::String(b64_encode(&*crypto.wrapped_dek)),
+        "x25519EphemeralPublicKeyBase64" => JsonValue::String(b64_encode(&crypto.eph_x25519_pk_bytes)),
+    }
 }
 
 /// Write the nine-field canonical `SealedTransferBundle` with `prefix` and `suffix` into
@@ -672,32 +637,33 @@ fn format_sealed_bundle_bytes(
     max_total_bytes: usize,
 ) -> Result<Zeroizing<Vec<u8>>, CustodyError> {
     // Strict lexicographic key order matching `SEALED_BUNDLE_FIELDS`.
-    const P1: &[u8] = b"{\"envelopeBase64\":\"";
-    const P2: &[u8] = b"\",\"mlkem768CiphertextBase64\":\"";
-    const P3: &[u8] = b"\",\"receipt\":";
-    const P4: &[u8] = b",\"recipientKeyId\":\"";
-    const P5: &[u8] = b"\",\"suite\":\"x25519-mlkem768\",\"version\":1,\"wrapNonceBase64\":\"";
-    const P6: &[u8] = b"\",\"wrappedContentKeyBase64\":\"";
-    const P7: &[u8] = b"\",\"x25519EphemeralPublicKeyBase64\":\"";
-    const P8: &[u8] = b"\"}";
+    const ENVELOPE_PREFIX: &[u8] = b"{\"envelopeBase64\":\"";
+    const MLKEM_CT_FIELD: &[u8] = b"\",\"mlkem768CiphertextBase64\":\"";
+    const RECEIPT_FIELD: &[u8] = b"\",\"receipt\":";
+    const RECIPIENT_KEY_ID_FIELD: &[u8] = b",\"recipientKeyId\":\"";
+    const SUITE_VERSION_NONCE_FIELD: &[u8] =
+        b"\",\"suite\":\"x25519-mlkem768\",\"version\":1,\"wrapNonceBase64\":\"";
+    const WRAPPED_DEK_FIELD: &[u8] = b"\",\"wrappedContentKeyBase64\":\"";
+    const EPH_PK_FIELD: &[u8] = b"\",\"x25519EphemeralPublicKeyBase64\":\"";
+    const BUNDLE_SUFFIX: &[u8] = b"\"}";
 
     debug_assert!(validate_hex32(recipient_key_id, false));
     let total_len = prefix.len()
-        + P1.len()
+        + ENVELOPE_PREFIX.len()
         + b64_encoded_len(encoded_record.len())
-        + P2.len()
+        + MLKEM_CT_FIELD.len()
         + b64_encoded_len(MLKEM768_CT_BYTES)
-        + P3.len()
+        + RECEIPT_FIELD.len()
         + receipt_canonical.len()
-        + P4.len()
+        + RECIPIENT_KEY_ID_FIELD.len()
         + recipient_key_id.len()
-        + P5.len()
+        + SUITE_VERSION_NONCE_FIELD.len()
         + b64_encoded_len(WRAP_NONCE_BYTES)
-        + P6.len()
+        + WRAPPED_DEK_FIELD.len()
         + b64_encoded_len(WRAPPED_DEK_BYTES)
-        + P7.len()
+        + EPH_PK_FIELD.len()
         + b64_encoded_len(X25519_KEY_BYTES)
-        + P8.len()
+        + BUNDLE_SUFFIX.len()
         + suffix.len();
     if total_len > max_total_bytes {
         return Err(CustodyError::vault(
@@ -707,21 +673,21 @@ fn format_sealed_bundle_bytes(
 
     let mut out = Zeroizing::new(Vec::with_capacity(total_len));
     out.extend_from_slice(prefix);
-    out.extend_from_slice(P1);
+    out.extend_from_slice(ENVELOPE_PREFIX);
     b64_encode_into(encoded_record, &mut out);
-    out.extend_from_slice(P2);
+    out.extend_from_slice(MLKEM_CT_FIELD);
     b64_encode_into(&crypto.ct_mlkem_bytes, &mut out);
-    out.extend_from_slice(P3);
+    out.extend_from_slice(RECEIPT_FIELD);
     out.extend_from_slice(receipt_canonical);
-    out.extend_from_slice(P4);
+    out.extend_from_slice(RECIPIENT_KEY_ID_FIELD);
     out.extend_from_slice(recipient_key_id.as_bytes());
-    out.extend_from_slice(P5);
+    out.extend_from_slice(SUITE_VERSION_NONCE_FIELD);
     b64_encode_into(&crypto.wrap_nonce, &mut out);
-    out.extend_from_slice(P6);
+    out.extend_from_slice(WRAPPED_DEK_FIELD);
     b64_encode_into(&*crypto.wrapped_dek, &mut out);
-    out.extend_from_slice(P7);
+    out.extend_from_slice(EPH_PK_FIELD);
     b64_encode_into(&crypto.eph_x25519_pk_bytes, &mut out);
-    out.extend_from_slice(P8);
+    out.extend_from_slice(BUNDLE_SUFFIX);
     out.extend_from_slice(suffix);
     debug_assert_eq!(out.len(), total_len);
     Ok(out)
@@ -989,7 +955,6 @@ fn parse_sealed_bundle<'a>(
 }
 
 pub(crate) struct OpenedTransfer {
-    pub receipt: JsonValue,
     pub receipt_canonical: Vec<u8>,
     pub payload: Zeroizing<Vec<u8>>,
     pub metadata: JsonValue,
@@ -1013,8 +978,7 @@ pub(crate) fn open_transfer_core(
 
     let decoded = Vault::parse_and_verify_record(&parsed.envelope_bytes, Some(parsed.resource_id))?;
     drop(parsed.envelope_bytes);
-    let actual_receipt = decoded.build_receipt_with_hash(actual_hash);
-    if actual_receipt != *parsed.receipt_val {
+    if !decoded.matches_receipt(parsed.receipt_val, &actual_hash) {
         return Err(CustodyError::vault("Transfer receipt mismatch"));
     }
     if !allow_legacy_v1 && matches!(decoded.version, RecordVersion::V1) {
@@ -1040,7 +1004,6 @@ pub(crate) fn open_transfer_core(
         if !ss_x25519.was_contributory() {
             return Err(());
         }
-        let ss_x25519_bytes = Zeroizing::new(ss_x25519.to_bytes());
 
         let ct_arr =
             ml_kem::array::Array::try_from(parsed.ct_mlkem_bytes.as_slice()).map_err(|_| ())?;
@@ -1051,7 +1014,7 @@ pub(crate) fn open_transfer_core(
 
         let (kek, dek_aad) = derive_kek_and_aad(
             &ss_mlkem,
-            &ss_x25519_bytes,
+            ss_x25519.as_bytes(),
             &KekTranscript {
                 ct_mlkem: &parsed.ct_mlkem_bytes,
                 eph_x25519_pk: &parsed.eph_x25519_pk_bytes,
@@ -1087,7 +1050,6 @@ pub(crate) fn open_transfer_core(
         }
     })?;
     Ok(OpenedTransfer {
-        receipt: actual_receipt,
         receipt_canonical: actual_receipt_canonical,
         payload,
         metadata,
@@ -1114,14 +1076,19 @@ pub fn open_transfer_with_options(
         require_default_policy,
         allow_legacy_v1,
     )?;
-    Ok((opened.receipt, opened.payload, opened.metadata))
+    let receipt = bundle
+        .as_object()
+        .and_then(|m| m.get("receipt"))
+        .cloned()
+        .ok_or_else(|| CustodyError::vault("Invalid transfer bundle"))?;
+    Ok((receipt, opened.payload, opened.metadata))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::json::parse_unique_json;
-    use crate::private_files::{fchmod, openat_file_excl, write_all_fd};
+    use crate::private_files::{fchmod, openat_file_excl, random_bytes, write_all_fd};
     use crate::vault::{encode_canonical_json, test_counters};
     use aes_gcm::aead::{Aead, Payload};
     use std::cell::Cell;
@@ -2021,7 +1988,7 @@ mod tests {
 
     #[test]
     fn test_open_transfer_v2_key_commitment_gcm_and_forged_dek_uniform_error() {
-        let td = TestDir::new("v2-cmt4-transfer");
+        let td = TestDir::new("v2-key-commit-transfer");
         let vault_dir = td.dir.join("vault");
         let master_key = [0x11u8; 32];
         let vault = Vault::new(&vault_dir, &master_key, Box::new(|_, _, _, _| Ok(true))).unwrap();
@@ -2029,9 +1996,9 @@ mod tests {
         let mut meta = BTreeMap::new();
         meta.insert(
             "kind".to_string(),
-            JsonValue::String("cmt4-transfer".to_string()),
+            JsonValue::String("key-commit-transfer".to_string()),
         );
-        let payload = b"CMT-4 uniform transfer error verification payload";
+        let payload = b"Key-committed uniform transfer error verification payload";
         let receipt = vault
             .put(
                 &id(1),
@@ -2224,7 +2191,7 @@ mod tests {
             JsonValue::String(b64_encode(&v1_wrapped)),
         );
         let v1_encoded = encode_canonical_json(&JsonValue::Object(v1_rec_map.clone())).unwrap();
-        let v1_receipt = Vault::build_receipt(v1_ctx_map.clone(), &v1_encoded);
+        let v1_receipt = Vault::build_receipt(v1_ctx_map.clone(), &v1_encoded).unwrap();
         let v1_bundle = seal_envelope_deterministic(
             &validated,
             &v1_receipt,
@@ -2271,7 +2238,7 @@ mod tests {
             JsonValue::String(b64_encode(&bad_v1_ct)),
         );
         let bad_v1_encoded = encode_canonical_json(&JsonValue::Object(bad_v1_map)).unwrap();
-        let bad_v1_receipt = Vault::build_receipt(v1_ctx_map, &bad_v1_encoded);
+        let bad_v1_receipt = Vault::build_receipt(v1_ctx_map, &bad_v1_encoded).unwrap();
         let bad_v1_bundle = seal_envelope_deterministic(
             &validated,
             &bad_v1_receipt,

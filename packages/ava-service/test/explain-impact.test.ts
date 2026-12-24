@@ -27,11 +27,12 @@ import {
   RecognitionStatus,
   Stage,
   avaAbis,
-  buildGrantMandateCall,
   decisionsAbi,
+  delegationAbi,
   explainRequestOnChain,
   readRejection,
   requestsAbi,
+  type buildGrantMandateCall,
 } from '@ava-protocol/sdk';
 import { buildAvaService } from '../src/server.ts';
 import { artifact, bootstrapLocalApp, deployDecisionHost, deployLocalCore, localChain } from '../src/testing.ts';
@@ -728,6 +729,27 @@ test('Anvil history traces requests and effects through an upstream correction a
         "SELECT json_extract(e.args, '$.challengeId') AS val FROM q_events e WHERE e.source = 'challenges' AND e.event = 'ChallengeFiled' AND CAST(json_extract(e.args, '$.challengedRecognisedStateId') AS TEXT) = ? AND e.height <= ? ORDER BY e.height ASC, e.log_index ASC LIMIT ?",
         ['1', maxHeight, 101],
       );
+      const batchedChallengePlan = (inspectDb.prepare(`EXPLAIN QUERY PLAN
+        SELECT ids.value AS state_id,
+          (SELECT json_group_array(val) FROM (
+            SELECT json_extract(e.args, '$.challengeId') AS val
+            FROM q_events e
+            WHERE e.source = 'challenges'
+              AND e.event = 'ChallengeFiled'
+              AND CAST(json_extract(e.args, '$.challengedRecognisedStateId') AS TEXT) = ids.value
+              AND e.height <= ?
+            ORDER BY e.height ASC, e.log_index ASC
+            LIMIT ?
+          )) AS vals
+        FROM json_each(?) AS ids`).all(maxHeight, 101, JSON.stringify(['1', '2'])) as { detail?: string }[])
+        .map(r => String(r.detail ?? ''));
+      const batchedChallengeJoined = batchedChallengePlan.join(' | ');
+      assert.ok(
+        batchedChallengePlan.some(d => d.includes('SEARCH e USING INDEX q_events_challenges_by_target_state')),
+        `batched:coreChallengeIdsForStates expected q_events_challenges_by_target_state, got: ${batchedChallengeJoined}`,
+      );
+      assert.doesNotMatch(batchedChallengeJoined, /\bSCAN\s+(?:e|q_events)\b/i);
+      assert.doesNotMatch(batchedChallengeJoined, /TEMP B-TREE/i);
       assertIndexedNoTempBTree(
         inspectDb,
         'scalar:requestChallengeIds',
@@ -928,14 +950,6 @@ test('Anvil history traces requests and effects through an upstream correction a
     const batchDir = await mkdtemp(join(tmpdir(), 'ava-explain-delegation-batch-'));
     let batchService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
     try {
-      const principalAccount = await deploy('AVADelegatedAccount', [admin.account.address, core.delegation!]);
-      const principalAuth = keccak256(toHex('explain.auth.principal-delegated'));
-      await core.write(admin, {
-        address: core.addresses.identities,
-        abi: avaAbis.identities,
-        functionName: 'assignSubject',
-        args: [principalAccount, APP_ID, ROLE_ADMIN, principalAuth, 'ava://subject/principal-delegated'],
-      });
       await send(admin, extensions.configureDelegatableAction({
         appId: APP_ID,
         roleKey: ROLE_ADMIN,
@@ -963,12 +977,16 @@ test('Anvil history traces requests and effects through an upstream correction a
       const delNow = (await client.getBlock()).timestamp;
       const validAfter = delNow > 10n ? delNow - 10n : 0n;
       const validUntilDel = delNow + 3600n;
-      await send(admin, buildGrantMandateCall(principalAccount, {
+      const grantDirectMandate = (input: Parameters<typeof buildGrantMandateCall>[1]) => ({
+        to: core.delegation!,
+        data: encodeFunctionData({ abi: delegationAbi, functionName: 'grantMandate', args: [input] }),
+      });
+      await send(admin, grantDirectMandate({
         appId: APP_ID,
         workflowKey: WORKFLOW_KEY,
         roleKey: ROLE_ADMIN,
         actionKey: ACTION_REGISTER_EVIDENCE,
-        principalSubjectId: principalAuth,
+        principalSubjectId: adminAuth,
         delegate: executor.account.address,
         target: core.addresses.evidence,
         selector: DELEGATION_SELECTORS.registerEvidence,
@@ -980,12 +998,12 @@ test('Anvil history traces requests and effects through an upstream correction a
         maxUses: 2,
         allowOffchainReceipts: false,
       }));
-      await send(admin, buildGrantMandateCall(principalAccount, {
+      await send(admin, grantDirectMandate({
         appId: APP_ID,
         workflowKey: WORKFLOW_KEY,
         roleKey: ROLE_ADMIN,
         actionKey: ACTION_CREATE_REQUEST,
-        principalSubjectId: principalAuth,
+        principalSubjectId: adminAuth,
         delegate: executor.account.address,
         target: core.addresses.requests,
         selector: DELEGATION_SELECTORS.createRequest,
@@ -1138,6 +1156,45 @@ test('Anvil history traces requests and effects through an upstream correction a
         decisions: decisionsAddress,
       });
 
+      await send(admin, extensions.configureDelegatableAction({
+        appId: APP_ID,
+        roleKey: ROLE_ALLOCATOR,
+        actionKey: ACTION_RECORD_ALLOCATION,
+        target: decisionsAddress,
+        selector: DELEGATION_SELECTORS.decisionChoose,
+        allowL1: false,
+        allowL2: true,
+        maxDuration: 7200n,
+        maxUsesCap: 3,
+        enabled: true,
+      }));
+      const allocDelNow = (await client.getBlock()).timestamp;
+      await send(allocator, {
+        to: core.delegation!,
+        data: encodeFunctionData({
+          abi: delegationAbi,
+          functionName: 'grantMandate',
+          args: [{
+            appId: APP_ID,
+            workflowKey: WORKFLOW_KEY,
+            roleKey: ROLE_ALLOCATOR,
+            actionKey: ACTION_RECORD_ALLOCATION,
+            principalSubjectId: allocatorAuth,
+            delegate: executor.account.address,
+            target: decisionsAddress,
+            selector: DELEGATION_SELECTORS.decisionChoose,
+            scopeHash: zeroHash,
+            exactCallHash: zeroHash,
+            policyModule: zeroAddress,
+            validAfter: allocDelNow > 10n ? allocDelNow - 10n : 0n,
+            validUntil: allocDelNow + 3600n,
+            maxUses: 2,
+            allowOffchainReceipts: false,
+          }],
+        }),
+      });
+      assert.equal((await extensions.mandate(client, 3n)).id, 3n);
+
       // Combine delegated and direct creation with a procedural decision before direct approval.
       const boundaryDbPath = join(boundaryDir, 'boundary.sqlite');
       const seedBoundary = await buildAvaService({
@@ -1200,7 +1257,7 @@ test('Anvil history traces requests and effects through an upstream correction a
           core.delegation!.toLowerCase(),
           'DelegatedActionExecuted',
           JSON.stringify({
-            mandateId: '2',
+            mandateId: '3',
             appId: APP_ID,
             principalSubjectId: allocatorAuth,
             target: decisionsAddress,
@@ -1415,8 +1472,8 @@ test('Anvil history traces requests and effects through an upstream correction a
       assert.equal(expRedecided.authorityChain[1]!.role, 'allocator');
       assert.equal(
         expRedecided.authorityChain[1]!.delegation?.mandateId,
-        '2',
-        'withdrawn and re-decided ER1 must retain its historical delegated choose mandate #2 via immutable getDecision(1)',
+        '3',
+        'withdrawn and re-decided ER1 must retain its historical delegated choose mandate #3 via immutable getDecision(1)',
       );
       assert.equal(
         expRedecided.decision,

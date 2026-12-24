@@ -1,16 +1,60 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, readdir } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { dirname, resolve } from 'node:path';
+import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-const LOCAL_DOC_PATH = /\bfile:\/\/|(?:^|[\s(`])\/(?:Users|home)\/[^/\s]+\/|\b[A-Za-z]:[\\/]Users[\\/]/i;
+const LOCAL_DOC_PATH_RE = /\bfile:\/\/|(?:^|[\s(`"'<])\/(?:Users|home)\/[^/\s]+\/|\b[A-Za-z]:[\\/]Users[\\/]/i;
 
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function splitFileLines(content) {
+  if (content.length === 0) return [];
+  const normalized = content.endsWith('\n') ? content.slice(0, -1) : content;
+  return normalized.split('\n');
+}
+
+function parseLineAnchor(fragment) {
+  if (!fragment) return null;
+  const match = fragment.match(/^L(\d+)(?:-L(\d+))?$/);
+  if (match) {
+    const start = Number(match[1]);
+    const end = match[2] !== undefined ? Number(match[2]) : start;
+    return { start, end };
+  }
+  if (/^L\d+-[\dLl-]*$/.test(fragment)) {
+    return { malformed: true };
+  }
+  return null;
+}
+
+async function assertValidLineAnchor(sourceRel, target, resolvedPath, fragment, lineCache) {
+  const parsed = parseLineAnchor(fragment);
+  if (!parsed) return null;
+  assert.equal(
+    Boolean(parsed.malformed),
+    false,
+    `Malformed line anchor in ${sourceRel}: ${target}#${fragment} (expected #L<start> or #L<start>-L<end>)`,
+  );
+  let lines = lineCache.get(resolvedPath);
+  if (!lines) {
+    const content = await readFile(resolvedPath, 'utf8');
+    lines = splitFileLines(content);
+    lineCache.set(resolvedPath, lines);
+  }
+  const lineCount = lines.length;
+  assert.ok(
+    parsed.start >= 1 && parsed.start <= parsed.end && parsed.end <= lineCount,
+    `Out-of-range or inverted line anchor in ${sourceRel}: ${target}#${fragment} (target has ${lineCount} lines)`,
+  );
+  return { ...parsed, lines };
 }
 
 function hasExactIdentifier(content, symbol) {
@@ -112,7 +156,7 @@ function parsePublicLeanTheorems(source) {
   return { shortNames, qualifiedNames };
 }
 
-test('Published guides link to portable files and document the protocol interfaces', async () => {
+test('Public documentation and cross-links resolve cleanly without local filesystem paths', async () => {
   const docFiles = [
     'README.md',
     'SECURITY.md',
@@ -129,6 +173,7 @@ test('Published guides link to portable files and document the protocol interfac
     'docs/patterns/README.md',
     'deploy/trust-tiers/README.md',
     'docs/governance.md',
+    'docs/commitment-fulfillment.md',
     'docs/offchain-substrate.md',
     'docs/decisions-agents.md',
     'docs/agent-collaboration-architecture.md',
@@ -150,22 +195,24 @@ test('Published guides link to portable files and document the protocol interfac
     'examples/decisions-agent/README.md',
     'examples/independent-app/README.md',
   ];
-  const linkRe = /\[[^\]]+\]\(([^)#\s]+)(?:#[^)\s]*)?\)/g;
+  const linkRe = /\[[^\]]+\]\(([^)#\s]+)(?:#([^)\s]*))?\)/g;
+  const lineCache = new Map();
 
   for (const rel of docFiles) {
     const abs = resolve(root, rel);
     assert.equal(existsSync(abs), true, `Expected doc file ${rel} to exist`);
     const text = await readFile(abs, 'utf8');
     assert.equal(
-      LOCAL_DOC_PATH.test(text),
+      LOCAL_DOC_PATH_RE.test(text),
       false,
-      `Public doc ${rel} contains a local filesystem path`,
+      `Public doc ${rel} must not contain a local filesystem path`,
     );
     for (const match of text.matchAll(linkRe)) {
-      const target = match[1];
+      const [, target, fragment] = match;
       if (/^(?:https?:|mailto:|#)/.test(target)) continue;
       const resolved = resolve(dirname(abs), target);
       assert.equal(existsSync(resolved), true, `Broken markdown link in ${rel}: ${target}`);
+      await assertValidLineAnchor(rel, target, resolved, fragment, lineCache);
     }
   }
 
@@ -250,6 +297,59 @@ test('Published guides link to portable files and document the protocol interfac
     assert.ok(workflowDoc.includes(symbol), `Expected docs/workflow-runtime.md to document ${symbol}`);
     assert.equal(typeof sdk[symbol], 'function', `Expected @ava-protocol/sdk to export function ${symbol}`);
   }
+
+  // Shipped package READMEs must stay self-contained after installation outside the workspace (no escaping relative links).
+  const headingSlug = text => text
+    .trim()
+    .toLowerCase()
+    .replace(/[`*_~]/g, '')
+    .replace(/[^\p{L}\p{N}\s-]/gu, '')
+    .replace(/\s+/g, '-');
+  const anyLinkRe = /\[[^\]]+\]\(([^)\s]+)\)/g;
+  for (const pkgDir of ['packages/ava-sdk', 'packages/ava-agent-sdk', 'packages/ava-contracts', 'packages/ava-service']) {
+    const pkgRoot = resolve(root, pkgDir);
+    const readmePath = resolve(pkgRoot, 'README.md');
+    const readmeText = await readFile(readmePath, 'utf8');
+    const headings = new Set();
+    let inFence = false;
+    for (const line of readmeText.split('\n')) {
+      if (/^\s*(?:```|~~~)/.test(line)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      const heading = line.match(/^#{1,6}\s+(.+)$/)?.[1];
+      if (heading) headings.add(headingSlug(heading));
+    }
+    for (const match of readmeText.matchAll(anyLinkRe)) {
+      const rawUrl = match[1];
+      if (/^(?:https?:|mailto:)/.test(rawUrl)) continue;
+      if (rawUrl.startsWith('#')) {
+        assert.ok(headings.has(rawUrl.slice(1)), `Broken local heading anchor in ${pkgDir}/README.md: ${rawUrl}`);
+        continue;
+      }
+      const [target, fragment] = rawUrl.split('#');
+      const resolved = resolve(pkgRoot, target);
+      const relToPkg = relative(pkgRoot, resolved);
+      assert.ok(
+        relToPkg !== '' && !relToPkg.startsWith('..') && !relToPkg.startsWith('/'),
+        `Package README ${pkgDir}/README.md links outside its package root: ${rawUrl}`,
+      );
+      assert.equal(existsSync(resolved), true, `Broken package-local link in ${pkgDir}/README.md: ${rawUrl}`);
+      if (fragment) {
+        await assertValidLineAnchor(`${pkgDir}/README.md`, target, resolved, fragment, lineCache);
+      }
+    }
+  }
+
+  const sdkReadmeText = await readFile(resolve(root, 'packages/ava-sdk/README.md'), 'utf8');
+  const specDigest = createHash('sha256')
+    .update(await readFile(resolve(root, 'packages/ava-sdk/spec/portable-rule-v1.json')))
+    .digest('hex');
+  assert.ok(
+    sdkReadmeText.includes(specDigest),
+    `packages/ava-sdk/README.md must record current spec/portable-rule-v1.json SHA-256 (${specDigest})`,
+  );
 });
 
 test('Normative protocol spec and traceability matrix stay synchronized and machine-checked', async () => {
@@ -260,15 +360,16 @@ test('Normative protocol spec and traceability matrix stay synchronized and mach
     'Design-Convention',
   ]);
   const CLAUSE_ID_RE = /^(?:AX[1-7]\.\d+|SM-[A-Z]+|BND-[1-4]|SIZE-1)$/;
-  const linkRe = /\[[^\]]+\]\(([^)#\s]+)(?:#[^)\s]*)?\)/g;
+  const linkRe = /\[[^\]]+\]\(([^)#\s]+)(?:#([^)\s]*))?\)/g;
+  const lineCache = new Map();
 
   const specPath = resolve(root, 'docs/spec/protocol-spec.md');
   const matrixPath = resolve(root, 'docs/spec/traceability-matrix.md');
   const specText = await readFile(specPath, 'utf8');
   const matrixText = await readFile(matrixPath, 'utf8');
 
-  assert.equal(LOCAL_DOC_PATH.test(specText), false, 'docs/spec/protocol-spec.md contains a local filesystem path');
-  assert.equal(LOCAL_DOC_PATH.test(matrixText), false, 'docs/spec/traceability-matrix.md contains a local filesystem path');
+  assert.equal(LOCAL_DOC_PATH_RE.test(specText), false, 'docs/spec/protocol-spec.md must not contain a local filesystem path');
+  assert.equal(LOCAL_DOC_PATH_RE.test(matrixText), false, 'docs/spec/traceability-matrix.md must not contain a local filesystem path');
 
   for (const requiredMarker of [
     'RFC 2119',
@@ -329,29 +430,34 @@ test('Normative protocol spec and traceability matrix stay synchronized and mach
     assert.equal(matrixClauses.has(clauseId), false, `Duplicate clause ID ${clauseId} in traceability-matrix.md`);
     matrixClauses.set(clauseId, tag);
 
-    const sourceLinks = [...sourceCol.matchAll(linkRe)].map(m => m[1]);
-    const testLinks = [...testCol.matchAll(linkRe)].map(m => m[1]);
+    const sourceLinks = [...sourceCol.matchAll(linkRe)].map(m => [m[1], m[2]]);
+    const testLinks = [...testCol.matchAll(linkRe)].map(m => [m[1], m[2]]);
     assert.ok(sourceLinks.length > 0, `Clause ${clauseId} in traceability-matrix.md must link at least one source entry`);
     assert.ok(testLinks.length > 0, `Clause ${clauseId} in traceability-matrix.md must link at least one test entry`);
-    for (const target of [...sourceLinks, ...testLinks]) {
+    for (const [target, fragment] of [...sourceLinks, ...testLinks]) {
       if (/^(?:https?:|mailto:|#)/.test(target)) continue;
       const resolved = resolve(dirname(matrixPath), target);
       assert.equal(existsSync(resolved), true, `Broken traceability link for ${clauseId}: ${target}`);
+      await assertValidLineAnchor('docs/spec/traceability-matrix.md', target, resolved, fragment, lineCache);
     }
   }
 
   // Verify every symbol cited right after a file link in traceability-matrix.md exists with exact identifier boundaries.
-  const symbolEntryRe = /\[[^\]]+\]\(([^)#\s]+)(?:#[^)\s]*)?\)\s*\(([^)]+)\)/g;
+  const symbolEntryRe = /\[[^\]]+\]\(([^)#\s]+)(?:#([^)\s]*))?\)\s*\(([^)]+)\)/g;
   for (const match of matrixText.matchAll(symbolEntryRe)) {
-    const [, target, symsRaw] = match;
+    const [, target, fragment, symsRaw] = match;
     if (/^(?:https?:|mailto:|#)/.test(target)) continue;
     const fileAbs = resolve(dirname(matrixPath), target);
     const content = await readFile(fileAbs, 'utf8');
+    const anchor = await assertValidLineAnchor('docs/spec/traceability-matrix.md', target, fileAbs, fragment, lineCache);
+    const scopedContent = anchor ? anchor.lines.slice(anchor.start - 1, anchor.end).join('\n') : content;
     for (const symMatch of symsRaw.matchAll(/`([^`]+)`/g)) {
       const symbol = symMatch[1];
       assert.ok(
-        hasExactIdentifier(content, symbol),
-        `Symbol "${symbol}" cited in traceability-matrix.md not found as exact identifier in ${target}`,
+        hasExactIdentifier(scopedContent, symbol),
+        anchor
+          ? `Symbol "${symbol}" cited in traceability-matrix.md not found in ${target}#${fragment}`
+          : `Symbol "${symbol}" cited in traceability-matrix.md not found as exact identifier in ${target}`,
       );
     }
   }
@@ -382,38 +488,45 @@ test('Normative protocol spec and traceability matrix stay synchronized and mach
 });
 
 test('Lean traceability manifest and AxiomAudit #guard_msgs stay synchronized with Lean modules', async () => {
-  const linkRe = /\[[^\]]+\]\(([^)#\s]+)(?:#[^)\s]*)?\)/g;
-  const symbolEntryRe = /\[[^\]]+\]\(([^)#\s]+)(?:#[^)\s]*)?\)\s*\(([^)]+)\)/g;
+  const linkRe = /\[[^\]]+\]\(([^)#\s]+)(?:#([^)\s]*))?\)/g;
+  const symbolEntryRe = /\[[^\]]+\]\(([^)#\s]+)(?:#([^)\s]*))?\)\s*\(([^)]+)\)/g;
+  const lineCache = new Map();
 
   const leanTracePath = resolve(root, 'docs/spec/lean-traceability.md');
   const leanTraceText = await readFile(leanTracePath, 'utf8');
   assert.equal(
-    LOCAL_DOC_PATH.test(leanTraceText),
+    LOCAL_DOC_PATH_RE.test(leanTraceText),
     false,
-    'docs/spec/lean-traceability.md contains a local filesystem path',
+    'docs/spec/lean-traceability.md must not contain a local filesystem path',
   );
 
-  // 1. Every relative markdown link in docs/spec/lean-traceability.md resolves on disk.
+  // 1. Every relative markdown link in docs/spec/lean-traceability.md resolves on disk and has valid #L... bounds.
   for (const match of leanTraceText.matchAll(linkRe)) {
-    const target = match[1];
+    const [, target, fragment] = match;
     if (/^(?:https?:|mailto:|#)/.test(target)) continue;
     const resolved = resolve(dirname(leanTracePath), target);
     assert.equal(existsSync(resolved), true, `Broken markdown link in docs/spec/lean-traceability.md: ${target}`);
+    await assertValidLineAnchor('docs/spec/lean-traceability.md', target, resolved, fragment, lineCache);
   }
 
-  // 2. Every Solidity symbol cited in parentheses right after a file link matches via exact identifier-boundary regex.
+  // 2. Every Solidity symbol cited in parentheses right after a file link matches via exact identifier-boundary regex
+  //    (and within the exact #L<start>-L<end> line range when a line anchor is specified).
   let checkedSolSymbols = 0;
   for (const match of leanTraceText.matchAll(symbolEntryRe)) {
-    const [, target, symsRaw] = match;
+    const [, target, fragment, symsRaw] = match;
     if (/^(?:https?:|mailto:|#)/.test(target) || !target.endsWith('.sol')) continue;
     const fileAbs = resolve(dirname(leanTracePath), target);
     const content = await readFile(fileAbs, 'utf8');
+    const anchor = await assertValidLineAnchor('docs/spec/lean-traceability.md', target, fileAbs, fragment, lineCache);
+    const scopedContent = anchor ? anchor.lines.slice(anchor.start - 1, anchor.end).join('\n') : content;
     for (const symMatch of symsRaw.matchAll(/`([^`]+)`/g)) {
       const symbol = symMatch[1];
       checkedSolSymbols += 1;
       assert.ok(
-        hasExactIdentifier(content, symbol),
-        `Solidity symbol "${symbol}" cited in lean-traceability.md not found as exact identifier in ${target}`,
+        hasExactIdentifier(scopedContent, symbol),
+        anchor
+          ? `Solidity symbol "${symbol}" cited in lean-traceability.md not found in ${target}#${fragment}`
+          : `Solidity symbol "${symbol}" cited in lean-traceability.md not found as exact identifier in ${target}`,
       );
     }
   }
@@ -549,4 +662,39 @@ test('Lean traceability manifest and AxiomAudit #guard_msgs stay synchronized wi
     sortedDeclared,
     'AxiomAudit.lean bare #print axioms lines must match all public AVAFormal/*.lean theorems 1-to-1',
   );
+});
+
+test('Markdown #L line anchor validator catches out-of-range, inverted, and malformed anchors without false positives', async () => {
+  const dir = await mkdtemp(resolve(tmpdir(), 'ava-doc-line-anchor-'));
+  const sampleFile = resolve(dir, 'sample.sol');
+  const lineCache = new Map();
+  try {
+    await writeFile(sampleFile, 'line1\nline2\nline3\n');
+
+    const single = await assertValidLineAnchor('doc.md', 'sample.sol', sampleFile, 'L1', lineCache);
+    assert.deepEqual({ start: single.start, end: single.end }, { start: 1, end: 1 });
+    const range = await assertValidLineAnchor('doc.md', 'sample.sol', sampleFile, 'L1-L3', lineCache);
+    assert.deepEqual({ start: range.start, end: range.end }, { start: 1, end: 3 });
+
+    // Heading anchors (including ones starting with L2-text) must not trigger false positives.
+    assert.equal(await assertValidLineAnchor('doc.md', 'sample.sol', sampleFile, 'overview', lineCache), null);
+    assert.equal(await assertValidLineAnchor('doc.md', 'sample.sol', sampleFile, 'L2-execution', lineCache), null);
+
+    for (const bad of ['L0', 'L0-L2', 'L4', 'L2-L4', 'L3-L2']) {
+      await assert.rejects(
+        assertValidLineAnchor('doc.md', 'sample.sol', sampleFile, bad, lineCache),
+        /Out-of-range or inverted line anchor/,
+        `Expected #${bad} to fail range check`,
+      );
+    }
+    for (const malformed of ['L1-3', 'L1-L', 'L1-', 'L1-l3']) {
+      await assert.rejects(
+        assertValidLineAnchor('doc.md', 'sample.sol', sampleFile, malformed, lineCache),
+        /Malformed line anchor/,
+        `Expected #${malformed} to fail syntax check`,
+      );
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

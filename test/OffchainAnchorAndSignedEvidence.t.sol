@@ -14,6 +14,7 @@ interface SignVm {
     function addr(uint256 privateKey) external returns (address);
     function sign(uint256 privateKey, bytes32 digest) external returns (uint8 v, bytes32 r, bytes32 s);
     function expectCall(address callee, bytes calldata data, uint64 count) external;
+    function expectRevert(bytes calldata revertData) external;
 }
 
 contract MockERC1271Signer is IERC1271 {
@@ -588,5 +589,181 @@ contract OffchainAnchorAndSignedEvidenceTest is RequestAllocationFixture {
         requestVm.expectRevert();
         anchor.materializeAnchoredReceipt(batchId, r0, emptyProof, sig0);
         require(anchor.materializedIdByDigest(d0) == 0, "drifted package materialized receipt");
+    }
+
+    function testVerifyAnchoredReceiptEnforcesMerkleProofDepthBoundsAndSelfMaterialization() public {
+        uint64 expiry = uint64(block.timestamp + 1 days);
+        AVAOffchainAnchorExtension.OffchainReceiptData memory r0 =
+            _sampleReceipt(signerAddr, ROLE_SIGNER, _authority(ROLE_SIGNER), keccak256("depth-0"), expiry);
+        AVAOffchainAnchorExtension.OffchainReceiptData memory r1 =
+            _sampleReceipt(signerAddr, ROLE_SIGNER, _authority(ROLE_SIGNER), keccak256("depth-1"), expiry);
+        AVAOffchainAnchorExtension.OffchainReceiptData memory r2 =
+            _sampleReceipt(signerAddr, ROLE_SIGNER, _authority(ROLE_SIGNER), keccak256("depth-2"), expiry);
+        bytes32 d0 = anchor.receiptDigest(r0);
+        bytes32 d1 = anchor.receiptDigest(r1);
+        bytes32 d2 = anchor.receiptDigest(r2);
+        bytes memory sig0 = _signEoa(SIGNER_PK, d0);
+        bytes memory sig2 = _signEoa(SIGNER_PK, d2);
+
+        bytes32 l0 = _leaf(d0);
+        bytes32 l1 = _leaf(d1);
+        bytes32 l2 = _leaf(d2);
+
+        // 1-leaf batch: crafted 1-element proof must be rejected even if root matches _node(l0, l1).
+        bytes32 forgedDepth1Root = _node(l0, l1);
+        requestVm.prank(ANCHOR_ACTOR);
+        uint256 singleLeafBatch = anchor.anchorBatch(
+            AVAOffchainAnchorExtension.AnchorBatchInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_ANCHOR,
+                authorityId: _authority(ROLE_ANCHOR),
+                batchRoot: forgedDepth1Root,
+                leafCount: 1,
+                windowStart: uint64(block.timestamp),
+                windowEnd: uint64(block.timestamp + 60),
+                batchURI: "ava://batch/single-leaf-forged"
+            })
+        );
+        bytes32[] memory oneElem = new bytes32[](1);
+        oneElem[0] = l1;
+        requestVm.expectRevert();
+        anchor.verifyAnchoredReceipt(singleLeafBatch, r0, oneElem, sig0);
+
+        // 3-leaf batch (max depth ceil(log2(3)) == 2): rejects empty proof and 3-element proof, accepts 1 and 2.
+        bytes32 extraSibling = keccak256("extra.sibling");
+        bytes32 forgedDepth3Root = _node(_node(_node(l0, l1), l2), extraSibling);
+        requestVm.prank(ANCHOR_ACTOR);
+        uint256 forgedThreeBatch = anchor.anchorBatch(
+            AVAOffchainAnchorExtension.AnchorBatchInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_ANCHOR,
+                authorityId: _authority(ROLE_ANCHOR),
+                batchRoot: forgedDepth3Root,
+                leafCount: 3,
+                windowStart: uint64(block.timestamp),
+                windowEnd: uint64(block.timestamp + 60),
+                batchURI: "ava://batch/three-leaf-forged"
+            })
+        );
+        bytes32[] memory threeElems = new bytes32[](3);
+        threeElems[0] = l1;
+        threeElems[1] = l2;
+        threeElems[2] = extraSibling;
+        requestVm.expectRevert();
+        anchor.verifyAnchoredReceipt(forgedThreeBatch, r0, threeElems, sig0);
+
+        bytes32[] memory emptyProof = new bytes32[](0);
+        requestVm.prank(ANCHOR_ACTOR);
+        uint256 validThreeBatch = anchor.anchorBatch(
+            AVAOffchainAnchorExtension.AnchorBatchInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_ANCHOR,
+                authorityId: _authority(ROLE_ANCHOR),
+                batchRoot: _node(_node(l0, l1), l2),
+                leafCount: 3,
+                windowStart: uint64(block.timestamp),
+                windowEnd: uint64(block.timestamp + 60),
+                batchURI: "ava://batch/three-leaf-valid"
+            })
+        );
+        requestVm.expectRevert();
+        anchor.verifyAnchoredReceipt(validThreeBatch, r0, emptyProof, sig0);
+
+        // Leaf 2 (depth 1) and leaf 0 (depth 2) verify; self-materialization preserves packed slot readback.
+        bytes32[] memory depth1Proof = new bytes32[](1);
+        depth1Proof[0] = _node(l0, l1);
+        requestVm.prank(signerAddr);
+        uint256 matId = anchor.materializeAnchoredReceipt(validThreeBatch, r2, depth1Proof, sig2);
+        AVAOffchainAnchorExtension.MaterializedReceipt memory rec = anchor.getMaterializedReceipt(matId);
+        require(
+            rec.batchId == validThreeBatch && rec.expiresAt == expiry && rec.materializedAt == block.timestamp
+                && rec.materializedBy == signerAddr && rec.receiptDigest == d2,
+            "self-materialized receipt fields mismatch"
+        );
+    }
+
+    function testVerifyAnchoredReceiptEnforcesBatchTimeWindowBounds() public {
+        requestVm.warp(2_000);
+        uint64 winStart = 1_000;
+        uint64 winEnd = 1_060;
+
+        AVAOffchainAnchorExtension.OffchainReceiptData memory rEarly =
+            _sampleReceipt(signerAddr, ROLE_SIGNER, _authority(ROLE_SIGNER), keccak256("win-early"), 0);
+        rEarly.issuedAt = winStart - 1;
+
+        AVAOffchainAnchorExtension.OffchainReceiptData memory rStart =
+            _sampleReceipt(signerAddr, ROLE_SIGNER, _authority(ROLE_SIGNER), keccak256("win-start"), 0);
+        rStart.issuedAt = winStart;
+
+        AVAOffchainAnchorExtension.OffchainReceiptData memory rEnd =
+            _sampleReceipt(signerAddr, ROLE_SIGNER, _authority(ROLE_SIGNER), keccak256("win-end"), 0);
+        rEnd.issuedAt = winEnd;
+
+        AVAOffchainAnchorExtension.OffchainReceiptData memory rLate =
+            _sampleReceipt(signerAddr, ROLE_SIGNER, _authority(ROLE_SIGNER), keccak256("win-late"), 0);
+        rLate.issuedAt = winEnd + 1;
+
+        bytes32 dEarly = anchor.receiptDigest(rEarly);
+        bytes32 dStart = anchor.receiptDigest(rStart);
+        bytes32 dEnd = anchor.receiptDigest(rEnd);
+        bytes32 dLate = anchor.receiptDigest(rLate);
+
+        bytes32 l0 = _leaf(dEarly);
+        bytes32 l1 = _leaf(dStart);
+        bytes32 l2 = _leaf(dEnd);
+        bytes32 l3 = _leaf(dLate);
+        bytes32 n01 = _node(l0, l1);
+        bytes32 n23 = _node(l2, l3);
+        bytes32 root = _node(n01, n23);
+
+        requestVm.prank(ANCHOR_ACTOR);
+        uint256 batchId = anchor.anchorBatch(
+            AVAOffchainAnchorExtension.AnchorBatchInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_ANCHOR,
+                authorityId: _authority(ROLE_ANCHOR),
+                batchRoot: root,
+                leafCount: 4,
+                windowStart: winStart,
+                windowEnd: winEnd,
+                batchURI: "ava://batch/window-bounds"
+            })
+        );
+
+        bytes32[] memory proofEarly = new bytes32[](2);
+        proofEarly[0] = l1;
+        proofEarly[1] = n23;
+        signVm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, batchId));
+        anchor.verifyAnchoredReceipt(batchId, rEarly, proofEarly, _signEoa(SIGNER_PK, dEarly));
+
+        bytes32[] memory proofStart = new bytes32[](2);
+        proofStart[0] = l0;
+        proofStart[1] = n23;
+        require(
+            anchor.verifyAnchoredReceipt(batchId, rStart, proofStart, _signEoa(SIGNER_PK, dStart)) == dStart,
+            "issuedAt == windowStart must verify"
+        );
+
+        bytes32[] memory proofEnd = new bytes32[](2);
+        proofEnd[0] = l3;
+        proofEnd[1] = n01;
+        require(
+            anchor.verifyAnchoredReceipt(batchId, rEnd, proofEnd, _signEoa(SIGNER_PK, dEnd)) == dEnd,
+            "issuedAt == windowEnd must verify"
+        );
+
+        bytes32[] memory proofLate = new bytes32[](2);
+        proofLate[0] = l2;
+        proofLate[1] = n01;
+        signVm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, batchId));
+        anchor.verifyAnchoredReceipt(batchId, rLate, proofLate, _signEoa(SIGNER_PK, dLate));
     }
 }

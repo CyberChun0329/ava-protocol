@@ -562,6 +562,30 @@ contract RequestAllocationTest is RequestAllocationFixture {
         _expectCreationRevert(input);
     }
 
+    function testSupersededExactRequestSetsForwardLinkAndBlocksSplitMode() public {
+        bytes32 splitConfig = keccak256("exact.split.config");
+        FencedSplitExactExecutor splitExecutor = new FencedSplitExactExecutor(splitConfig);
+        uint64 expiry = uint64(block.timestamp + 1 days);
+        uint256 stateId = _createRequestState(address(splitExecutor), RESPONSE, PARAMETERS, BURDEN, expiry);
+        AVARequestAllocation.RequestInput memory input =
+            AVARequestAllocation.RequestInput(stateId, address(splitExecutor), RESPONSE, PARAMETERS, BURDEN, expiry);
+        uint256 oldId = _createRequest(input);
+        _restoreSource(stateId, AVACoreTypes.RecognisedStateStatus.Restored);
+        uint256 newId = _createRequest(input);
+
+        require(requestAllocation.getRequest(newId).supersedesRequestId == oldId, "backward supersede link missing");
+        require(requestAllocation.supersededByRequest(oldId) == newId, "forward supersede link missing");
+        require(requestAllocation.supersededByRequest(newId) == 0, "current request unexpectedly superseded");
+
+        requestVm.prank(SOURCE_ACTOR);
+        requestVm.expectRevert();
+        requestAllocation.declareSplitMode(oldId, splitConfig);
+
+        requestVm.prank(SOURCE_ACTOR);
+        requestAllocation.declareSplitMode(newId, splitConfig);
+        require(requestAllocation.EXECUTION().isSplit(newId), "current request split mode not recorded");
+    }
+
     function testHistoricalPackageRemainsBindingAfterNewVersion() public {
         uint256 id = _approved();
         uint256 historicalPackage = requestPackageId;
@@ -742,5 +766,25 @@ contract RequestAllocationTest is RequestAllocationFixture {
         uint64 expiry = uint64(block.timestamp + 1 days);
         uint256 stateId = _createRequestState(address(executor), RESPONSE, PARAMETERS, BURDEN, expiry);
         return AVARequestAllocation.RequestInput(stateId, address(executor), RESPONSE, PARAMETERS, BURDEN, expiry);
+    }
+}
+
+contract FencedSplitExactExecutor {
+    bytes32 private immutable CONFIG_HASH;
+
+    constructor(bytes32 configHash_) {
+        CONFIG_HASH = configHash_;
+    }
+
+    function fencedSplitInterfaceVersion() external pure returns (uint256) {
+        return 1;
+    }
+
+    function fencedExecutionConfigurationHash() external view returns (bytes32) {
+        return CONFIG_HASH;
+    }
+
+    function executeFencedEffect(uint256, uint256, bytes calldata parameters) external pure returns (bytes32) {
+        return keccak256(parameters);
     }
 }

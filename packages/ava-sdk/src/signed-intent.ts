@@ -2,7 +2,7 @@ import { keccak256, parseTransaction, recoverAddress, serializeTransaction,
   type Address, type Hex, type TransactionSerializable } from 'viem';
 import type { AvaCall } from './index.js';
 import { AvaSigningError } from './signing-errors.js';
-import { SECP256K1_HALF_N } from './validation.js';
+import { isIntInRange, SECP256K1_HALF_N } from './validation.js';
 
 /** Transaction types supported by simulation and signed-intent verification. */
 export function isSupportedTransactionType(type: string | undefined): boolean {
@@ -24,7 +24,7 @@ export async function verifyCanonicalSignedPayload(
   if (!isSupportedTransactionType(transaction.type) || !transaction.r || !transaction.s) {
     throw new Error('unsupported or unsigned transaction');
   }
-  if (BigInt(transaction.s) > SECP256K1_HALF_N) {
+  if (transaction.s.length > 66 || BigInt(transaction.s) > SECP256K1_HALF_N) {
     throw new Error('noncanonical signature');
   }
   const signature = { r: transaction.r, s: transaction.s, v: transaction.v!, yParity: transaction.yParity! };
@@ -33,10 +33,10 @@ export async function verifyCanonicalSignedPayload(
   }
   const { r: _r, s: _s, v: _v, yParity: _parity, ...unsigned } = transaction;
   const unsignedPayload = serializeTransaction(unsigned as TransactionSerializable);
-  if (expected.unsignedPayload !== undefined && unsignedPayload !== expected.unsignedPayload) {
+  if (expected.unsignedPayload !== undefined && unsignedPayload.toLowerCase() !== expected.unsignedPayload.toLowerCase()) {
     throw new Error('unsigned payload mismatch');
   }
-  if (transaction.chainId !== expected.chainId || !matchesCall(transaction, expected.call)) {
+  if (!isIntInRange(expected.chainId, 1) || transaction.chainId !== expected.chainId || !matchesCall(transaction, expected.call)) {
     throw new Error('intent mismatch');
   }
   const from = await recoverAddress({ hash: keccak256(unsignedPayload), signature });

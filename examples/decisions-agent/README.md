@@ -15,7 +15,7 @@ Run a decision assessment, sign an off-chain receipt and build unsigned calldata
 Install Node.js 24 or later, npm and a stable Rust toolchain with `cargo` and `rustc`. Run these commands from the repository root. The runtime build also compiles the local service's native custody binary. Setup may download npm packages and Rust crates.
 
 ```sh
-npm ci --ignore-scripts --cache .tmp/npm-cache
+npm ci --ignore-scripts
 npm run build:runtime
 ```
 
@@ -32,7 +32,7 @@ node --import tsx examples/decisions-agent/run.ts
 Both Anvil modes require Foundry and compiled artifacts in `.build/out/`.
 
 ```sh
-forge build --skip test
+forge build src script test/helpers/PermissiveApplicationModule.sol
 node --import tsx examples/decisions-agent/run.ts --anvil
 ```
 

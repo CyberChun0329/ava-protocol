@@ -3,8 +3,12 @@ pragma solidity ^0.8.26;
 
 import {AVACoreTypes} from "../src/core/AVACoreTypes.sol";
 import {AVACapabilityKeys} from "../src/core/AVACapabilityKeys.sol";
+import {AVAAuthorityMatrix} from "../src/core/AVAAuthorityMatrix.sol";
+import {AVACoreRulePackageRegistry} from "../src/core/AVACoreRulePackageRegistry.sol";
+import {AVACorrectionRegistry} from "../src/core/AVACorrectionRegistry.sol";
 import {AVAEvidenceRegistry} from "../src/core/AVAEvidenceRegistry.sol";
 import {AVAGovernanceKernel} from "../src/core/AVAGovernanceKernel.sol";
+import {AVAWorkflowPolicyRouter} from "../src/core/AVAWorkflowPolicyRouter.sol";
 import {IAVACorrectionReview} from "../src/core/interfaces/IAVACorrectionReview.sol";
 import {AVARequestAllocation} from "../src/extensions/requests/AVARequestAllocation.sol";
 import {AVARequestSupport} from "../src/extensions/requests/AVARequestSupport.sol";
@@ -18,6 +22,9 @@ import {AVACrossKernelEvidencePolicy} from "../src/extensions/crosskernel/AVACro
 import {AVALivenessGuard} from "../src/extensions/liveness/AVALivenessGuard.sol";
 import {AVALeasePolicy} from "../src/extensions/liveness/AVALeasePolicy.sol";
 import {AVAKeeperGateway} from "../src/extensions/liveness/AVAKeeperGateway.sol";
+import {AVANoticeObligationExtension} from "../src/extensions/commitment/AVANoticeObligationExtension.sol";
+import {AVADispatchTrackGuard} from "../src/extensions/commitment/AVADispatchTrackGuard.sol";
+import {AVABatchCommitmentExtension} from "../src/extensions/commitment/AVABatchCommitmentExtension.sol";
 import {IAVADecisionPolicy} from "../src/core/interfaces/IAVADecisionPolicy.sol";
 import {IAVARequestPolicy} from "../src/core/interfaces/IAVARequestPolicy.sol";
 import {RequestAllocationFixture} from "./helpers/RequestAllocationFixture.sol";
@@ -66,24 +73,43 @@ contract RuntimeSizeAndStoragePackingTest is RequestAllocationFixture {
         authorityMatrix.setPermission(APP, ROLE_RESOLVER, requestAllocation.ACTION_RESOLVE_REQUEST_CHALLENGE(), true);
     }
 
-    /// @notice Reserve 1 KiB below the EIP-170 runtime limit and 4 KiB below the EIP-3860 initcode limit.
+    /// @notice Reserve 1 KiB below the EIP-170 runtime limit and 4 KiB below the EIP-3860 initcode limit
+    ///         across every tight or modified Core contract and primary allocation/decision extension.
     function testAllTightContractsPreserveOneKiBRuntimeHeadroom() public view {
-        require(address(requestAllocation).code.length <= 24_576 - 1_024, "requestAllocation runtime lacks 1 KiB");
-        require(address(registry).code.length <= 24_576 - 1_024, "decisionRegistry runtime lacks 1 KiB");
-        require(address(kernel).code.length <= 24_576 - 1_024, "governanceKernel runtime lacks 1 KiB");
-        require(
-            type(AVARequestAllocation).creationCode.length + 32 <= 49_152 - 4_096,
-            "requestAllocation initcode lacks 4 KiB"
+        _assertHeadroom(address(requestAllocation), type(AVARequestAllocation).creationCode.length, 1, "AVARequestAllocation");
+        _assertHeadroom(address(registry), type(AVADecisionRegistry).creationCode.length, 2, "AVADecisionRegistry");
+        _assertHeadroom(address(kernel), type(AVAGovernanceKernel).creationCode.length, 6, "AVAGovernanceKernel");
+        _assertHeadroom(
+            address(evidenceRegistry), type(AVAEvidenceRegistry).creationCode.length, 4, "AVAEvidenceRegistry"
         );
-        require(
-            type(AVADecisionRegistry).creationCode.length + 2 * 32 <= 49_152 - 4_096,
-            "decisionRegistry initcode lacks 4 KiB"
+        _assertHeadroom(
+            address(packageRegistry),
+            type(AVACoreRulePackageRegistry).creationCode.length,
+            2,
+            "AVACoreRulePackageRegistry"
         );
-        require(type(AVAGovernanceKernel).creationCode.length + 6 * 32 <= 49_152 - 4_096, "kernel initcode lacks 4 KiB");
+        _assertHeadroom(
+            address(kernel.CORRECTIONS()), type(AVACorrectionRegistry).creationCode.length, 1, "AVACorrectionRegistry"
+        );
+        _assertHeadroom(
+            address(kernel.DEPENDENCIES()),
+            type(AVARecognitionDependencies).creationCode.length,
+            3,
+            "AVARecognitionDependencies"
+        );
+        _assertHeadroom(
+            address(authorityMatrix), type(AVAAuthorityMatrix).creationCode.length, 2, "AVAAuthorityMatrix"
+        );
+        _assertHeadroom(
+            address(kernel.POLICY_ROUTER()),
+            type(AVAWorkflowPolicyRouter).creationCode.length,
+            3,
+            "AVAWorkflowPolicyRouter"
+        );
     }
 
-    /// @notice Apply the same limits to all seven extensions. Include constructor arguments in the 45,056-byte
-    ///         initcode budget and allow up to 23,552 bytes of runtime code.
+    /// @notice Apply the same limits to optional extensions (delegation, cross-kernel, liveness, and commitment).
+    ///         Include constructor arguments in the 45,056-byte initcode budget and allow up to 23,552 bytes of runtime code.
     function testExtensionRuntimeAndInitcodeHeadroom() public {
         AVAHierarchicalDelegation hierarchical = new AVAHierarchicalDelegation(kernel, address(0), address(0));
         _assertHeadroom(
@@ -122,6 +148,40 @@ contract RuntimeSizeAndStoragePackingTest is RequestAllocationFixture {
 
         AVAKeeperGateway keeperGateway = new AVAKeeperGateway(kernel, livenessGuard);
         _assertHeadroom(address(keeperGateway), type(AVAKeeperGateway).creationCode.length, 2, "AVAKeeperGateway");
+
+        AVANoticeObligationExtension noticeExtension = new AVANoticeObligationExtension(
+            kernel, authorityMatrix, APP, ROLE_RESOLVER, keccak256("packing.stay")
+        );
+        _assertHeadroom(
+            address(noticeExtension),
+            type(AVANoticeObligationExtension).creationCode.length,
+            5,
+            "AVANoticeObligationExtension"
+        );
+
+        AVADispatchTrackGuard dispatchGuard =
+            new AVADispatchTrackGuard(authorityMatrix, APP, ROLE_RESOLVER, keccak256("packing.stay"));
+        _assertHeadroom(
+            address(dispatchGuard), type(AVADispatchTrackGuard).creationCode.length, 4, "AVADispatchTrackGuard"
+        );
+
+        AVABatchCommitmentExtension batchCommitment = new AVABatchCommitmentExtension(
+            kernel,
+            dispatchGuard,
+            noticeExtension,
+            APP,
+            REQUEST_WORKFLOW,
+            keccak256("packing.bridge"),
+            ROLE_RESOLVER,
+            keccak256("packing.stay"),
+            keccak256("packing.authorise")
+        );
+        _assertHeadroom(
+            address(batchCommitment),
+            type(AVABatchCommitmentExtension).creationCode.length,
+            9,
+            "AVABatchCommitmentExtension"
+        );
     }
 
     function _assertHeadroom(address deployed, uint256 creationLen, uint256 argWords, string memory label)

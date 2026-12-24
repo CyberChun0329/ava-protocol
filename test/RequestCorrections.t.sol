@@ -18,6 +18,10 @@ import {
 } from "../src/extensions/requests/AVARequestAllocation.sol";
 import {RequestAllocationFixture} from "./helpers/RequestAllocationFixture.sol";
 
+interface RequestCorrectionExactRevertVm {
+    function expectRevert(bytes calldata revertData) external;
+}
+
 contract RequestCorrectionApplication is IAVAApplicationModule, RuleModuleIdentity {
     bytes32 public immutable APP_ID;
     bytes32 public immutable RESPONSE;
@@ -343,8 +347,40 @@ contract RequestCorrectionsTest is RequestAllocationFixture {
     function testRejectedConcernKeepsExecutionAndLaterResolutionAppendsWithoutOverwrite() public {
         uint256 id = _approved();
         uint256 first = _file(id, AVARequestAllocation.ChallengeTarget.Allocation);
-        _resolve(first, AVARequestAllocation.ResolutionOutcome.Rejected, 0);
+        AVARequestAllocation.RequestRecord memory rec = requestAllocation.getRequest(id);
+        AVAGovernanceKernel.RecognisedStateReference memory src =
+            kernel.getRecognisedStateReference(rec.input.recognisedStateId);
+        bytes32 expectedContextHash = keccak256(
+            abi.encode(
+                id,
+                requestAllocation.supportWitnessHash(id),
+                rec.recognisedStateTransitionId,
+                src.lastTransitionId,
+                src.status,
+                rec.consumed,
+                rec.completed,
+                rec.completed ? rec.effectHash : bytes32(0)
+            )
+        );
+        AVARequestAllocation.ResolutionInput memory firstInput =
+            _resolutionInput(first, AVARequestAllocation.ResolutionOutcome.Rejected, 0);
+        requestVm.prank(VERIFIER_ACTOR);
+        requestAllocation.resolveRequestChallenge(firstInput);
         AVARequestAllocation.RequestChallenge memory rejected = requestAllocation.getRequestChallenge(first);
+        require(
+            rejected.resolutionHash
+                == keccak256(
+                    abi.encode(
+                        requestAllocation.ACTION_RESOLVE_REQUEST_CHALLENGE(),
+                        block.chainid,
+                        address(requestAllocation),
+                        id,
+                        firstInput,
+                        expectedContextHash
+                    )
+                ),
+            "resolution hash encoding mismatch"
+        );
         require(requestAllocation.withdrawalResolutionIdByRequest(id) == 0, "rejection withdrew decision");
         require(
             requestAllocation.validateExecution(id, RESPONSE, PARAMETERS, address(executor)),
@@ -1251,6 +1287,191 @@ contract RequestCorrectionsTest is RequestAllocationFixture {
         requestVm.prank(BENEFICIARY);
         requestVm.expectRevert();
         requestAllocation.claimCompensation(challenge);
+    }
+
+    function testCoreReviewCannotAffirmAlreadyWithdrawnAllocation() public {
+        uint256 id = _approved();
+        uint256 first = _file(id, AVARequestAllocation.ChallengeTarget.Allocation);
+        _resolve(first, AVARequestAllocation.ResolutionOutcome.Withdrawn, 0);
+        require(
+            requestAllocation.withdrawalResolutionIdByRequest(id) == first
+                && requestAllocation.lastResolutionIdByRequest(id) == first,
+            "withdrawal head missing"
+        );
+
+        uint256 secondEvidence = _freshEvidence(SOURCE_ACTOR, ROLE_SOURCE);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 second = requestAllocation.fileRequestChallenge(
+            id,
+            AVARequestAllocation.ChallengeTarget.Allocation,
+            secondEvidence,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            REASON
+        );
+        IAVACorrectionReview.ReviewInput memory input = _coreReview(second, IAVACorrectionReview.Outcome.Affirmed);
+        input.expectedTargetVersion = first;
+        IAVACorrectionReview corrections = IAVACorrectionReview(address(kernel.CORRECTIONS()));
+        uint256 findingsBefore = kernel.CORRECTIONS().nextFindingId();
+        uint256 reviewsBefore = kernel.CORRECTIONS().nextReviewId();
+
+        requestVm.prank(VERIFIER_ACTOR);
+        RequestCorrectionExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, second));
+        corrections.review(input);
+
+        require(
+            kernel.CORRECTIONS().nextFindingId() == findingsBefore && kernel.CORRECTIONS().nextReviewId() == reviewsBefore
+                && corrections.findingIdByCase(input.caseId) == 0 && corrections.getCase(input.caseId).reviewId == 0
+                && requestAllocation.getRequestChallenge(second).outcome == AVARequestAllocation.ResolutionOutcome.None
+                && requestAllocation.lastResolutionIdByRequest(id) == first,
+            "failed Core affirmation of withdrawn allocation did not roll back atomically"
+        );
+    }
+
+    function testOrdinaryResolveCannotRejectAlreadyWithdrawnAllocation() public {
+        uint256 id = _approved();
+        uint256 first = _file(id, AVARequestAllocation.ChallengeTarget.Allocation);
+        uint256 secondEvidence = _freshEvidence(SOURCE_ACTOR, ROLE_SOURCE);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 second = requestAllocation.fileRequestChallenge(
+            id,
+            AVARequestAllocation.ChallengeTarget.Allocation,
+            secondEvidence,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            REASON
+        );
+        _resolve(first, AVARequestAllocation.ResolutionOutcome.Withdrawn, 0);
+        require(
+            requestAllocation.withdrawalResolutionIdByRequest(id) == first
+                && requestAllocation.lastResolutionIdByRequest(id) == first,
+            "withdrawal head missing"
+        );
+
+        AVARequestAllocation.ResolutionInput memory rejectInput =
+            _resolutionInput(second, AVARequestAllocation.ResolutionOutcome.Rejected, first);
+        IAVACorrectionReview corrections = IAVACorrectionReview(address(kernel.CORRECTIONS()));
+        uint256 secondCase = requestAllocation.correctionReviewCaseIdByChallenge(second);
+        uint256 findingsBefore = kernel.CORRECTIONS().nextFindingId();
+
+        requestVm.prank(VERIFIER_ACTOR);
+        RequestCorrectionExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, second));
+        requestAllocation.resolveRequestChallenge(rejectInput);
+
+        require(
+            kernel.CORRECTIONS().nextFindingId() == findingsBefore && corrections.findingIdByCase(secondCase) == 0
+                && requestAllocation.getRequestChallenge(second).outcome == AVARequestAllocation.ResolutionOutcome.None
+                && requestAllocation.lastResolutionIdByRequest(id) == first,
+            "failed ordinary rejection of withdrawn allocation mutated state"
+        );
+
+        AVARequestAllocation.ResolutionInput memory neutral =
+            _resolutionInput(second, AVARequestAllocation.ResolutionOutcome.AlreadyWithdrawn, first);
+        neutral.decisionEvidenceId = 0;
+        requestVm.prank(VERIFIER_ACTOR);
+        requestAllocation.resolveRequestChallenge(neutral);
+        require(
+            requestAllocation.getRequestChallenge(second).outcome
+                == AVARequestAllocation.ResolutionOutcome.AlreadyWithdrawn
+                && corrections.findingIdByCase(secondCase) == 0
+                && requestAllocation.lastResolutionIdByRequest(id) == second,
+            "neutral AlreadyWithdrawn closure failed"
+        );
+    }
+
+    function testCoreReviewTargetChangedClosesPostWithdrawalAllocationNeutrally() public {
+        _withPolicy(
+            AVACapabilityKeys.CHALLENGE_POLICY,
+            address(new RejectCorrectionChallengePolicy(AVARequestCorrectionActions.RESOLVE))
+        );
+        uint256 id = _approved();
+        uint256 first = _file(id, AVARequestAllocation.ChallengeTarget.Allocation);
+        IAVACorrectionReview corrections = IAVACorrectionReview(address(kernel.CORRECTIONS()));
+        authorityMatrix.setPermission(APP, ROLE_VERIFIER, AVACoreTypes.ACTION_REVIEW_CORRECTION, true);
+
+        // Non-withdrawn allocation with unchanged targetVersion must still reject TargetChanged.
+        uint256 firstCase = requestAllocation.correctionReviewCaseIdByChallenge(first);
+        IAVACorrectionReview.ReviewInput memory unchangedTargetChanged = IAVACorrectionReview.ReviewInput({
+            caseId: firstCase,
+            expectedTargetVersion: 0,
+            outcome: IAVACorrectionReview.Outcome.TargetChanged,
+            evidenceId: 0,
+            roleKey: ROLE_VERIFIER,
+            authorityId: _authority(ROLE_VERIFIER),
+            reasonHash: REASON,
+            asset: address(0),
+            recipient: address(0),
+            amount: 0,
+            finding: _findingInput(false)
+        });
+        requestVm.prank(VERIFIER_ACTOR);
+        RequestCorrectionExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, firstCase));
+        corrections.review(unchangedTargetChanged);
+
+        // Withdraw allocation R via Core review (ordinary policy vetoes RESOLVE).
+        IAVACorrectionReview.ReviewInput memory withdrawInput =
+            _coreReview(first, IAVACorrectionReview.Outcome.Withdrawn);
+        requestVm.prank(VERIFIER_ACTOR);
+        corrections.review(withdrawInput);
+        require(
+            requestAllocation.withdrawalResolutionIdByRequest(id) == first
+                && requestAllocation.lastResolutionIdByRequest(id) == first,
+            "Core withdrawal head missing"
+        );
+
+        // File post-withdrawal Allocation challenge C2 (originalTargetVersion == first).
+        uint256 secondEvidence = _freshEvidence(SOURCE_ACTOR, ROLE_SOURCE);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 second = requestAllocation.fileRequestChallenge(
+            id,
+            AVARequestAllocation.ChallengeTarget.Allocation,
+            secondEvidence,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            REASON
+        );
+        uint256 secondCase = requestAllocation.correctionReviewCaseIdByChallenge(second);
+        require(
+            corrections.getCase(secondCase).input.originalTargetVersion == first,
+            "post-withdrawal originalTargetVersion mismatch"
+        );
+
+        // Confirm historical ordinary policy vetoes ordinary AlreadyWithdrawn resolution.
+        AVARequestAllocation.ResolutionInput memory blockedOrdinary =
+            _resolutionInput(second, AVARequestAllocation.ResolutionOutcome.AlreadyWithdrawn, first);
+        blockedOrdinary.decisionEvidenceId = 0;
+        _expectResolutionRevert(blockedOrdinary);
+
+        // Core TargetChanged must close C2 neutrally as AlreadyWithdrawn with zero finding minted.
+        uint256 findingsBefore = kernel.CORRECTIONS().nextFindingId();
+        IAVACorrectionReview.ReviewInput memory neutralReview = IAVACorrectionReview.ReviewInput({
+            caseId: secondCase,
+            expectedTargetVersion: first,
+            outcome: IAVACorrectionReview.Outcome.TargetChanged,
+            evidenceId: 0,
+            roleKey: ROLE_VERIFIER,
+            authorityId: _authority(ROLE_VERIFIER),
+            reasonHash: REASON,
+            asset: address(0),
+            recipient: address(0),
+            amount: 0,
+            finding: _findingInput(false)
+        });
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 reviewId = corrections.review(neutralReview);
+
+        require(
+            reviewId != 0 && corrections.getCase(secondCase).reviewId == reviewId
+                && corrections.findingIdByCase(secondCase) == 0 && kernel.CORRECTIONS().nextFindingId() == findingsBefore
+                && requestAllocation.getRequestChallenge(second).outcome
+                    == AVARequestAllocation.ResolutionOutcome.AlreadyWithdrawn
+                && requestAllocation.lastResolutionIdByRequest(id) == second
+                && requestAllocation.withdrawalResolutionIdByRequest(id) == first,
+            "Core TargetChanged did not close post-withdrawal allocation neutrally"
+        );
     }
 
     function _coreReview(uint256 challenge, IAVACorrectionReview.Outcome outcome)

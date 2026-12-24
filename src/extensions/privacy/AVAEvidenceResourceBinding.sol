@@ -80,10 +80,13 @@ contract AVAEvidenceResourceBinding {
         external
     {
         BindingCache memory cache;
-        for (uint256 i; i < 2; ++i) {
+        for (uint256 i; i < 2;) {
             BindingInput calldata item = input[i];
             if (_bindEvidence(item.evidenceId, item.resourceId, roleKey, authorityId, cache) != caseId) {
                 revert AVACoreTypes.InvalidState(item.evidenceId);
+            }
+            unchecked {
+                ++i;
             }
         }
     }

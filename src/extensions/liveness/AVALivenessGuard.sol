@@ -8,7 +8,7 @@ import {AVAGovernanceKernel} from "../../core/AVAGovernanceKernel.sol";
 import {IAVATransitionRuleModule} from "../../core/interfaces/IAVACoreRuleModules.sol";
 import {IAVATransitionGuard} from "../../core/interfaces/IAVATransitionGuard.sol";
 import {IAVAApplicationModule} from "../../interfaces/IAVAApplicationModule.sol";
-import {IRuleModuleIdentity, RuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
+import {RuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
 import {IAVATimelinePointFeed} from "./IAVATimelinePointFeed.sol";
 
 interface IAVAOpenChallengeQuery {
@@ -313,6 +313,9 @@ contract AVALivenessGuard is IAVATransitionGuard, IAVATransitionRuleModule, Rule
         AVACoreTypes.RecognisedStateStatus toStatus,
         AVACoreTypes.TransitionKind kind
     ) external view override {
+        if (msg.sender != address(GOVERNANCE_KERNEL)) {
+            _requireCanonicalSource(recognisedStateId, packageId, bytes32(0), bytes32(0), 0, false);
+        }
         _enforceDeadline(packageId, recognisedStateId, fromStatus, toStatus, kind);
 
         if (INNER_TRANSITION_GUARD != address(0)) {
@@ -329,6 +332,14 @@ contract AVALivenessGuard is IAVATransitionGuard, IAVATransitionRuleModule, Rule
         view
         override
     {
+        _requireCanonicalSource(
+            context.recognisedStateId,
+            context.packageId,
+            context.appId,
+            context.workflowKey,
+            context.governedObjectId,
+            true
+        );
         if (isKeeperGateway[context.appId][context.actor]) {
             TimeoutOutcome outcome = deadlines[context.recognisedStateId].outcome;
             if (
@@ -348,6 +359,30 @@ contract AVALivenessGuard is IAVATransitionGuard, IAVATransitionRuleModule, Rule
         if (INNER_TRANSITION_RULE != address(0)) {
             _requirePinnedIdentity(INNER_TRANSITION_RULE, INNER_TRANSITION_RULE_IDENTITY, context.packageId);
             IAVATransitionRuleModule(INNER_TRANSITION_RULE).validateTransition(context);
+        }
+    }
+
+    function _requireCanonicalSource(
+        uint256 recognisedStateId,
+        uint256 packageId,
+        bytes32 expectedAppId,
+        bytes32 expectedWorkflowKey,
+        uint256 expectedObjectId,
+        bool checkContext
+    ) private view {
+        (uint256 stateWord, bytes32 stateAppId, bytes32 stateWorkflowKey) =
+            GOVERNANCE_KERNEL.fetchSourceStateTuple(recognisedStateId);
+        if (
+            ((stateWord >> 120) & 0xffffffffff) != packageId
+                || (
+                    checkContext
+                        && (
+                            stateAppId != expectedAppId || stateWorkflowKey != expectedWorkflowKey
+                                || (stateWord & 0xffffffffff) != expectedObjectId
+                        )
+                )
+        ) {
+            revert AVACoreTypes.InvalidState(recognisedStateId);
         }
     }
 
@@ -485,19 +520,6 @@ contract AVALivenessGuard is IAVATransitionGuard, IAVATransitionRuleModule, Rule
             default {
                 blocked := or(iszero(eq(returndatasize(), 0x20)), iszero(iszero(mload(0x00))))
             }
-        }
-    }
-
-    function _pinOptionalIdentity(address module) private view returns (bytes32 identity) {
-        if (module == address(0)) return bytes32(0);
-        if (!AVACoreTypes.hasContractCode(module)) revert AVACoreTypes.EmptyValue();
-        identity = IRuleModuleIdentity(module).moduleIdentityHash();
-        if (identity == bytes32(0)) revert AVACoreTypes.InvalidState(0);
-    }
-
-    function _requirePinnedIdentity(address module, bytes32 expectedIdentity, uint256 packageId) private view {
-        if (IRuleModuleIdentity(module).moduleIdentityHash() != expectedIdentity) {
-            revert AVACoreTypes.InvalidState(packageId);
         }
     }
 

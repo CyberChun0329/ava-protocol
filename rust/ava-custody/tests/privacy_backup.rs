@@ -8,8 +8,10 @@ use ava_custody::credentials::{
     CredentialSource, SELECTOR,
 };
 use ava_custody::json::{canonical_json, parse_unique_json, JsonValue};
-use ava_custody::private_files::{b64_decode, b64_encode, random_bytes, sha256_hex};
-use ava_custody::vault::{AuthorizerFn, CustodyError, Vault};
+use ava_custody::private_files::{
+    b64_decode, b64_encode, b64_encoded_len, random_bytes, sha256_hex,
+};
+use ava_custody::vault::{AuthorizerFn, CustodyError, Vault, MAX_RECORD_BYTES};
 use common::{
     contains_subslice, identifier, json_obj, no_restore_residue, write_legacy_v1_record, TempDir,
 };
@@ -1880,6 +1882,33 @@ fn test_oversized_static_backup_returns_size_limit_error() {
         )
         .unwrap_err(),
         CustodyError::backup("Unsafe backup material")
+    );
+    assert!(!f.destination.exists());
+    assert!(no_restore_residue(&f.tmp.dir));
+}
+
+#[test]
+fn test_backup_unpack_rejects_oversized_record_string_before_decode() {
+    let f = BackupFixture::new("oversized-record-b64");
+    f.create_default().unwrap();
+
+    // Craft an authenticated v1 archive (under MAX_BACKUP_BYTES) whose record string exceeds
+    // b64_encoded_len(MAX_RECORD_BYTES) with non-base64 bytes to prove size cap triggers first.
+    let oversized_len = b64_encoded_len(MAX_RECORD_BYTES) + 1;
+    f.rewrite_v1_bundle(|pkg| {
+        let records = pkg.as_object_mut().unwrap().get_mut("records").unwrap();
+        let JsonValue::Array(ref mut items) = records else {
+            panic!("records must be an array");
+        };
+        items[0].as_object_mut().unwrap().insert(
+            "record".to_string(),
+            JsonValue::String("!".repeat(oversized_len)),
+        );
+    });
+
+    assert_eq!(
+        f.restore_default().unwrap_err(),
+        CustodyError::backup("Encrypted record exceeds its size limit")
     );
     assert!(!f.destination.exists());
     assert!(no_restore_residue(&f.tmp.dir));

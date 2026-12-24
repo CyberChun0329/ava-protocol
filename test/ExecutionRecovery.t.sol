@@ -259,6 +259,32 @@ contract ExecutionRecoveryTest is RequestAllocationFixture {
         require(executor.effects() == 1, "completion replayed");
     }
 
+    function testPostCompletionReportOnRetiredAttemptFreezesDeclaration() public {
+        uint256 id = _split();
+        uint256 firstAttempt = executor.start(id, RESPONSE, keccak256(effectData));
+        uint256 firstReport = executor.report(
+            id, firstAttempt, AVAExecutionLifecycle.ReportKind.FailedNoEffect, keccak256("first failed")
+        );
+        AVAExecutionLifecycle.Attempt memory prior = requestAllocation.EXECUTION().getAttempt(firstAttempt);
+        require(prior.retired && !prior.completed, "first attempt retired");
+
+        uint256 recovery = _authorise(id, firstReport);
+        uint256 secondAttempt = executor.recover(id, recovery);
+        executor.finish(id, secondAttempt, effectData);
+
+        AVAExecutionLifecycle.Declaration memory afterComplete = requestAllocation.EXECUTION().getDeclaration(id);
+        require(afterComplete.completed && !afterComplete.frozen, "completed declaration not frozen");
+
+        uint256 lateReport = executor.report(
+            id, firstAttempt, AVAExecutionLifecycle.ReportKind.FailedNoEffect, keccak256("late retired report")
+        );
+        AVAExecutionLifecycle.Declaration memory afterLateReport = requestAllocation.EXECUTION().getDeclaration(id);
+        require(
+            afterLateReport.frozen && afterLateReport.completed && afterLateReport.latestReportId == lateReport,
+            "post-completion report must freeze declaration"
+        );
+    }
+
     function testRecoveryRechecksOriginalAllocatorPermission() public {
         (uint256 id, uint256 recovery) = _failedAndAuthorised();
         authorityMatrix.setPermission(APP, ROLE_ALLOCATOR, AVACoreTypes.ACTION_RECORD_ALLOCATION, false);

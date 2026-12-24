@@ -65,7 +65,7 @@ Bind `AVALivenessGuard` as `AVACapabilityKeys.TRANSITION_RULE` and call `setKeep
 `AVALeasePolicy` requires live Core authority on both `validateAuthority` and `validateDelegation`. For a role that requires a lease, the lease must be active for its `(appId, workflowKey, roleKey, subjectId)` scope. Deactivating the subject or revoking the underlying authority blocks use even while the lease is current.
 
 - **Grant.** Use `grantLease` as an application admin or authorised lease manager. Set `leasedUntil > leasedAfter + 1` and choose a future `leasedUntil`. Use `leasedAfter = 0` to allow use as soon as the grant is recorded. Both window endpoints are exclusive.
-- **Renew.** Before expiry, call `renewLease(leaseId, newLeasedUntil)` for the current unrevoked lease on an active subject. A renewable lease has a positive `maxRenewalExtension`, and each renewal must extend the window within that bound and the `maxRenewals` limit.
+- **Renew.** Before expiry, call `renewLease(leaseId, newLeasedUntil)` for the current unrevoked lease on an active subject. A renewable lease requires positive `maxRenewals` and `maxRenewalExtension`, and each renewal must extend the window within that bound and the `maxRenewals` limit.
 - **Revoke.** Use `revokeLease` to revoke one lease. Use `revokeSubjectLeases` to invalidate existing leases across all roles and workflows for that subject in the application.
 
 For a Core workflow, bind the deployed policy to `AVACapabilityKeys.AUTHORITY_POLICY` in the rule package. For roles intentionally outside the lease requirement, such as a timeout gateway in the same package, use `setRoleLeaseExempt(appId, workflowKey, roleKey, true)`. Core authority still applies to exempt roles.

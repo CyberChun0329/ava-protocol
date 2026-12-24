@@ -17,6 +17,8 @@ import {IAVATransitionGuard} from "../src/core/interfaces/IAVATransitionGuard.so
 import {IAVAApplicationModule} from "../src/interfaces/IAVAApplicationModule.sol";
 import {RuleModuleIdentity} from "../src/interfaces/IRuleModuleIdentity.sol";
 import {AVAChallengeExtension} from "../src/extensions/challenge/AVAChallengeExtension.sol";
+import {AVALocalRuleRevisionPolicy} from "../src/extensions/governance/AVALocalRuleRevisionPolicy.sol";
+import {AVARecognisedRuleGovernance} from "../src/extensions/governance/AVARecognisedRuleGovernance.sol";
 import {AVADelegatedAccount} from "../src/extensions/delegation/AVADelegatedAccount.sol";
 import {AVADelegationRegistry} from "../src/extensions/delegation/AVADelegationRegistry.sol";
 import {AVAHierarchicalDelegatedAccount} from "../src/extensions/delegation/AVAHierarchicalDelegatedAccount.sol";
@@ -2411,6 +2413,23 @@ contract LivenessAndLeaseExtensionTest is RequestAllocationFixture {
             })
         );
 
+        // A positive extension limit with zero maxRenewals is also rejected (biconditional bound).
+        lvm.expectRevert(
+            abi.encodeWithSelector(AVALeasePolicy.InvalidRenewalBound.selector, uint32(0), uint64(1 hours))
+        );
+        leasePolicy.grantLease(
+            AVALeasePolicy.LeaseInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                roleKey: ROLE_VERIFIER,
+                subjectId: verifierSubject,
+                leasedAfter: 0,
+                leasedUntil: uint64(block.timestamp + 1 hours),
+                maxRenewals: 0,
+                maxRenewalExtension: 1 hours
+            })
+        );
+
         // A zero limit is valid for a non-renewable lease.
         uint64 endTs = uint64(block.timestamp + 1 hours);
         uint256 leaseId = leasePolicy.grantLease(
@@ -2878,5 +2897,276 @@ contract LivenessAndLeaseExtensionTest is RequestAllocationFixture {
         principalAccount.executeDelegatedWithSignature(
             mandateId, address(evidenceRegistry), callData, deadline, nonce, abi.encodePacked(r, s, v)
         );
+    }
+
+    function testLivenessGuardWrappingChallengeExtensionWithRuleGovernance() public {
+        // Deploy AVALivenessGuard wrapping AVAChallengeExtension as INNER_TRANSITION_GUARD.
+        AVALivenessGuard wrappedGuard =
+            new AVALivenessGuard(kernel, address(challenges), address(0), address(0), address(0));
+        AVAKeeperGateway wrappedGateway = new AVAKeeperGateway(kernel, wrappedGuard);
+        bytes32 wrappedGwRole = keccak256("ava.test.liveness.role.wrapped-gw.v1");
+        bytes32 wrappedGwSubject = keccak256("ava.test.liveness.subject.wrapped-gw.v1");
+        identityRegistry.assignSubject(
+            address(wrappedGateway), APP, wrappedGwRole, wrappedGwSubject, "liveness:wrapped-gw"
+        );
+        authorityMatrix.setPermission(APP, wrappedGwRole, AVACoreTypes.ACTION_TRANSITION_RECOGNISED_STATE, true);
+        wrappedGateway.configureAppGateway(APP, wrappedGwRole, wrappedGwSubject, false);
+
+        // Supersede REQUEST_WORKFLOW with default transition rule (liveness is bound ONLY via transitionGuardByPackage).
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindings = _coreBindings(appMod);
+        uint256 wrappedPkgId = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                APP,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                3,
+                keccak256("request.compatibility"),
+                "liveness:wrapped-chal-v3"
+            ),
+            requestPackageId,
+            bindings
+        );
+        kernel.bindSourceBoundTransitionRequester(wrappedPkgId, address(challenges));
+        kernel.bindTransitionGuard(wrappedPkgId, address(wrappedGuard));
+
+        // 1) Filing a challenge succeeds when transitionGuardByPackage wraps AVAChallengeExtension.
+        uint64 deadline = uint64(block.timestamp + 1 hours);
+        (, uint256 stateId) = _createChallengeableState(wrappedPkgId, keccak256("liveness.wrapped.target"));
+        wrappedGuard.setDeadline(
+            stateId, deadline, AVALivenessGuard.TimeoutOutcome.DefaultFreezeOnExpiry, bytes32(0), bytes32(0)
+        );
+
+        requestVm.startPrank(CHALLENGER_ACTOR);
+        uint256 filingEvId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: wrappedPkgId,
+                roleKey: ROLE_SOURCE,
+                subjectId: SUBJECT_CHALLENGER,
+                commitment: keccak256("liveness.wrapped.filing-ev"),
+                evidenceTypeHash: keccak256("liveness.wrapped.ev-type"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: SUBJECT_CHALLENGER,
+                uri: "liveness:wrapped-ev"
+            })
+        );
+        uint256 chalObjId = kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: wrappedPkgId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: keccak256("liveness.wrapped.chal-obj-type"),
+                objectCommitment: keccak256("liveness.wrapped.chal-obj"),
+                parentObjectId: kernel.getRecognisedStateReference(stateId).governedObjectId,
+                subjectId: SUBJECT_CHALLENGER,
+                evidenceReceiptId: filingEvId,
+                disclosurePolicyId: requestPolicyId,
+                metadataHash: keccak256("liveness.wrapped.chal-meta"),
+                authorityId: SUBJECT_CHALLENGER,
+                uri: "liveness:wrapped-chal-obj"
+            })
+        );
+        uint256 chalStateId = kernel.formRecognisedState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: chalObjId,
+                roleKey: ROLE_SOURCE,
+                authorityId: SUBJECT_CHALLENGER,
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Registered,
+                reasonHash: keccak256("liveness.wrapped.chal-form"),
+                reasonURI: "liveness:wrapped-chal-form"
+            })
+        );
+        uint256 challengeId = challenges.fileChallenge(
+            AVAChallengeExtension.ChallengeFilingInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: wrappedPkgId,
+                challengeRecognisedStateId: chalStateId,
+                challengedRecognisedStateId: stateId,
+                roleKey: ROLE_SOURCE,
+                reasonHash: keccak256("liveness.wrapped.reason"),
+                reasonURI: "liveness:wrapped-reason"
+            })
+        );
+        requestVm.stopPrank();
+        require(challengeId != 0, "challenge filing under wrapped guard must succeed");
+
+        // 2) Before deadline, open challenge blocks vesting through wrappedGuard -> AVAChallengeExtension.
+        requestVm.prank(VERIFIER_ACTOR);
+        lvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, stateId));
+        kernel.vestRecognisedState(_transitionInput(stateId, AVACoreTypes.RecognisedStateStatus.Vested));
+
+        // 3) After deadline, open challenge still blocks timeout freeze through wrappedGateway.
+        requestVm.warp(deadline + 10);
+        bytes32 commit = wrappedGateway.computeTransitionCommitment(stateId);
+        requestVm.prank(EXTERNAL_KEEPER);
+        lvm.expectRevert(
+            abi.encodeWithSelector(
+                AVAKeeperGateway.TimeoutNotTriggerable.selector,
+                stateId,
+                AVAEventTime.Relation.After,
+                AVALivenessGuard.TimeoutOutcome.DefaultFreezeOnExpiry
+            )
+        );
+        wrappedGateway.triggerTimeoutTransition(stateId, commit, keccak256("wrapped.blocked.freeze"));
+
+        // 4) Resolving the challenge as RejectedGoodFaith clears the open challenge, allowing timeout freeze.
+        requestVm.prank(VERIFIER_ACTOR);
+        challenges.screenChallenge(challengeId, ROLE_VERIFIER, _authority(ROLE_VERIFIER));
+        requestVm.prank(VERIFIER_ACTOR);
+        challenges.resolveChallenge(
+            AVAChallengeExtension.ChallengeResolutionInput({
+                challengeId: challengeId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _authority(ROLE_VERIFIER),
+                outcome: AVAChallengeExtension.ChallengeOutcome.RejectedGoodFaith,
+                correctionStatus: AVACoreTypes.RecognisedStateStatus.Challengeable,
+                reasonHash: keccak256("liveness.wrapped.rejected"),
+                reasonURI: "liveness:wrapped-rejected",
+                finding: IAVACorrectionReview.FindingInput({
+                    existingFindingId: 0,
+                    supersedesFindingId: 0,
+                    claimHash: keccak256("liveness.wrapped.claim"),
+                    useScopeHash: keccak256("liveness.wrapped.scope"),
+                    burdenHash: keccak256("liveness.wrapped.burden")
+                })
+            })
+        );
+
+        authorityMatrix.setPermission(APP, ROLE_VERIFIER, AVACoreTypes.ACTION_CLOSE_CHALLENGE, true);
+        requestVm.prank(VERIFIER_ACTOR);
+        challenges.closeChallenge(
+            challengeId,
+            ROLE_VERIFIER,
+            _authority(ROLE_VERIFIER),
+            keccak256("liveness.wrapped.closed"),
+            "liveness:wrapped-closed"
+        );
+
+        requestVm.prank(EXTERNAL_KEEPER);
+        uint256 freezeTxId = wrappedGateway.triggerTimeoutTransition(stateId, commit, keccak256("wrapped.post.freeze"));
+        require(freezeTxId != 0, "timeout freeze must succeed after challenge resolves");
+        require(
+            kernel.getRecognisedStateReference(stateId).status == AVACoreTypes.RecognisedStateStatus.Frozen,
+            "state must be Frozen"
+        );
+
+        // 5) AVARecognisedRuleGovernance accepts packages whose transitionGuard wraps the bound requester,
+        //    and rejects packages whose transitionGuard wraps a different guard.
+        bytes32 govWorkflow = keccak256("ava.test.liveness.gov-workflow.v1");
+        bytes32 badWorkflow = keccak256("ava.test.liveness.bad-workflow.v1");
+        bytes32[] memory electorate = new bytes32[](1);
+        electorate[0] = _authority(ROLE_ALLOCATOR);
+        AVALocalRuleRevisionPolicy revPolicy =
+            new AVALocalRuleRevisionPolicy(identityRegistry, APP, govWorkflow, 1, true, true, electorate);
+
+        AVACoreRulePackageRegistry.ModuleBinding[] memory baseBindings = _coreBindings(appMod);
+        AVACoreRulePackageRegistry.ModuleBinding[] memory govBindings =
+            new AVACoreRulePackageRegistry.ModuleBinding[](baseBindings.length + 1);
+        for (uint256 i; i < baseBindings.length; ++i) {
+            govBindings[i] = baseBindings[i];
+        }
+        govBindings[baseBindings.length] = _coreBinding(AVACapabilityKeys.RULE_REVISION, address(revPolicy));
+
+        uint256 govPkgId = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP, govWorkflow, ROLE_PACKAGE, _authority(ROLE_PACKAGE), 1, keccak256("liveness.gov.compat"), "l:gov"
+            ),
+            govBindings
+        );
+        kernel.bindSourceBoundTransitionRequester(govPkgId, address(challenges));
+        kernel.bindTransitionGuard(govPkgId, address(wrappedGuard));
+
+        AVARecognisedRuleGovernance governor = new AVARecognisedRuleGovernance(kernel, govWorkflow);
+        packageRegistry.sealGovernance(APP, govWorkflow, govPkgId, governor);
+        require(
+            packageRegistry.governanceController(APP, govWorkflow) == address(governor),
+            "governance must seal with wrapped transition guard"
+        );
+
+        // A package whose transitionGuard wraps an unrelated guard (innerGuard != challenges) must be rejected.
+        uint256 badPkgId = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP, badWorkflow, ROLE_PACKAGE, _authority(ROLE_PACKAGE), 1, keccak256("liveness.bad.compat"), "l:bad"
+            ),
+            baseBindings
+        );
+        kernel.bindSourceBoundTransitionRequester(badPkgId, address(challenges));
+        kernel.bindTransitionGuard(badPkgId, address(livenessGuard));
+        lvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, badPkgId));
+        packageRegistry.sealGovernance(APP, badWorkflow, badPkgId, governor);
+    }
+
+    function testDirectValidateTransitionRejectsSpoofedPackageAndAppId() public {
+        uint64 deadline = uint64(block.timestamp + 1 hours);
+        (, uint256 stateId) = _createChallengeableState(requestPackageId, keccak256("liveness.spoof.state"));
+        livenessGuard.setDeadline(
+            stateId, deadline, AVALivenessGuard.TimeoutOutcome.DefaultFreezeOnExpiry, bytes32(0), bytes32(0)
+        );
+        requestVm.warp(deadline + 10);
+
+        // IAVATransitionGuard overload rejects spoofed packageId from non-kernel callers.
+        uint256 spoofedPkgId = requestPackageId + 999;
+        lvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, stateId));
+        livenessGuard.validateTransition(
+            spoofedPkgId,
+            stateId,
+            AVACoreTypes.RecognisedStateStatus.Challengeable,
+            AVACoreTypes.RecognisedStateStatus.Frozen,
+            AVACoreTypes.TransitionKind.Generic
+        );
+
+        // IAVATransitionRuleModule overload rejects spoofed packageId or appId from non-router callers.
+        IAVAApplicationModule.RecognisedStateTransitionContext memory ctx =
+            IAVAApplicationModule.RecognisedStateTransitionContext({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: spoofedPkgId,
+                roleKey: ROLE_VERIFIER,
+                recognisedStateId: stateId,
+                governedObjectId: kernel.getRecognisedStateReference(stateId).governedObjectId,
+                objectTypeKey: keccak256("liveness.object"),
+                subjectId: _authority(ROLE_SOURCE),
+                stage: AVACoreTypes.Stage.Verification,
+                fromStatus: AVACoreTypes.RecognisedStateStatus.Challengeable,
+                toStatus: AVACoreTypes.RecognisedStateStatus.Frozen,
+                transitionKind: AVACoreTypes.TransitionKind.Generic,
+                actionKey: AVACoreTypes.ACTION_TRANSITION_RECOGNISED_STATE,
+                sourceRecordId: 0,
+                authorityId: _authority(ROLE_VERIFIER),
+                actor: address(keeperGateway)
+            });
+        lvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, stateId));
+        livenessGuard.validateTransition(ctx);
+
+        ctx.packageId = requestPackageId;
+        ctx.appId = keccak256("liveness.spoofed.app");
+        lvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, stateId));
+        livenessGuard.validateTransition(ctx);
+
+        // Even a confused-deputy call with msg.sender == POLICY_ROUTER rejects spoofed context fields.
+        address routerAddr = address(kernel.POLICY_ROUTER());
+        lvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, stateId));
+        requestVm.prank(routerAddr);
+        livenessGuard.validateTransition(ctx);
+
+        // Spoofed workflowKey and governedObjectId are also rejected.
+        ctx.appId = APP;
+        ctx.workflowKey = keccak256("liveness.spoofed.workflow");
+        lvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, stateId));
+        livenessGuard.validateTransition(ctx);
+
+        ctx.workflowKey = REQUEST_WORKFLOW;
+        ctx.governedObjectId = ctx.governedObjectId + 1;
+        lvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, stateId));
+        livenessGuard.validateTransition(ctx);
+
+        // Canonical appId + workflowKey + packageId + governedObjectId succeeds for a valid timeout freeze.
+        ctx.governedObjectId = kernel.getRecognisedStateReference(stateId).governedObjectId;
+        livenessGuard.validateTransition(ctx);
     }
 }

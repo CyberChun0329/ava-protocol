@@ -256,7 +256,8 @@ test('request execution heads and retained history use one canonical point while
     if (method === 'eth_getBlockByNumber') {
       snapshots++;
       if (failSnapshot) throw { code: -32603, message: 'SYNTHETIC_PRIVATE_SNAPSHOT' };
-      return { hash: head, number: '0x2a', transactions: [] };
+      const tag = (params as [string])[0];
+      return { hash: head, number: tag === '0x0' ? '0x0' : '0x2a', transactions: [] };
     }
     assert.equal(method, 'eth_call');
     const [call, reference] = params as [{ to: Address; data: Hex }, unknown];
@@ -305,9 +306,9 @@ test('request execution heads and retained history use one canonical point while
   expectedPoint = { blockHash: head, requireCanonical: true };
   await sdk.request(client, 23n);
   assert.equal(snapshots, 2);
-  expectedPoint = '0x0';
+  expectedPoint = { blockHash: head, requireCanonical: true };
   await sdk.request(client, 23n, 0n);
-  assert.equal(snapshots, 2);
+  assert.equal(snapshots, 4);
   failSnapshot = true;
   await assert.rejects(sdk.request(client, 23n), error => error instanceof Error
     && error.name === 'AvaReadError' && !String(error).includes('SYNTHETIC_PRIVATE'));
@@ -491,7 +492,7 @@ test('deployment verification and helper createdId reject EIP-7702 delegation de
     codeOverrides.set(registry, designator);
     await assert.rejects(sdk.verify(client, defaultPoint), /No code at corrections/);
     await assert.rejects(
-      sdk.createdId(client, `0x${'11'.repeat(32)}`, { source: 'corrections', eventName: 'CaseOpened', idField: 'caseId' }),
+      sdk.createdId(client, `0x${'11'.repeat(32)}`, { source: 'corrections', eventName: 'CaseAccepted', idField: 'caseId' }),
       error => error instanceof AvaReceiptError && error.code === 'helper_mismatch',
     );
     codeOverrides.clear();

@@ -5,6 +5,8 @@ import {AVACoreTypes} from "../src/core/AVACoreTypes.sol";
 import {AVAGovernanceKernel} from "../src/core/AVAGovernanceKernel.sol";
 import {AVAEvidenceRegistry} from "../src/core/AVAEvidenceRegistry.sol";
 import {IAVADecisionPolicy} from "../src/core/interfaces/IAVADecisionPolicy.sol";
+import {IAVAEvidencePolicyModule} from "../src/core/interfaces/IAVACoreRuleModules.sol";
+import {IAVAApplicationModule} from "../src/interfaces/IAVAApplicationModule.sol";
 import {IAVARequestPolicy} from "../src/core/interfaces/IAVARequestPolicy.sol";
 import {AVARequestSupport} from "../src/extensions/requests/AVARequestSupport.sol";
 import {AVARecognitionDependencies} from "../src/core/AVARecognitionDependencies.sol";
@@ -166,11 +168,34 @@ contract RecognitionDependenciesTest is RecognitionDependenciesFixture {
         IAVARequestPolicy.WitnessInput memory c = _dependent(b, input, "later evidence C");
         uint256 root = kernel.getRecognisedStateReference(c.recognisedStateId).governedObjectId;
         uint256 evidenceId = kernel.getRecognisedStateReference(a.recognisedStateId).evidenceReceiptId;
+        AVAEvidenceRegistry.EvidenceReference memory evRef = evidenceRegistry.getEvidenceReference(evidenceId);
+        address evPolicy = packageRegistry.getModule(requestPackageId, AVACapabilityKeys.EVIDENCE_POLICY);
         bytes memory failure = abi.encodeWithSignature("Error(string)", "later evidence failure");
         RecognitionDependenciesVm vm = RecognitionDependenciesVm(address(requestVm));
         vm.mockCallRevert(
-            address(evidenceRegistry),
-            abi.encodeCall(evidenceRegistry.isEvidenceAvailableForPackage, (evidenceId, requestPackageId)),
+            evPolicy,
+            abi.encodeCall(
+                IAVAEvidencePolicyModule.validateEvidenceUse,
+                (
+                    IAVAApplicationModule.EvidenceUseContext({
+                        appId: evRef.appId,
+                        workflowKey: evRef.workflowKey,
+                        packageId: evRef.packageId,
+                        actionKey: evidenceRegistry.ACTION_REQUIRE_USABLE_EVIDENCE(),
+                        roleKey: bytes32(0),
+                        stage: AVACoreTypes.Stage.None,
+                        targetId: 0,
+                        objectTypeKey: bytes32(0),
+                        subjectId: evRef.subjectId,
+                        evidenceId: evidenceId,
+                        evidenceTypeHash: evRef.evidenceTypeHash,
+                        disclosurePolicyId: evRef.disclosurePolicyId,
+                        evidenceStatus: AVACoreTypes.EvidenceStatus.Active,
+                        authorityId: bytes32(0),
+                        actor: address(0)
+                    })
+                )
+            ),
             failure
         );
         (bool ok, bytes memory result) =

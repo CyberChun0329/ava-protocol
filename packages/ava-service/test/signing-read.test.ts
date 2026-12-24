@@ -105,6 +105,105 @@ test('enforces RPC shape, calldata and gas bounds before contacting the upstream
     { method: 'eth_chainId', id: 1 },
     { method: 'eth_chainId', params: [{}] },
     { method: 'eth_call', params: [{ ...tx, data: '0x1' }] },
+    { method: 'eth_call', params: [{ ...tx, gas: `0x${'f'.repeat(50_000)}` }] },
+    { method: 'eth_call', params: [{ ...tx, value: `0x${'f'.repeat(50_000)}` }] },
+    { method: 'eth_call', params: [{ ...tx, gas: `0x1${'0'.repeat(64)}` }] },
   ]) assert.deepEqual(await dispatch(actor, input), { error: { code: -32602, message: 'Invalid parameters' } });
-  assert.equal(calls, 1);
+  // Legitimate max uint256 value (64 hex digits) remains accepted.
+  assert.deepEqual(await dispatch(actor, { method: 'eth_call', params: [{ ...tx, value: `0x${'f'.repeat(64)}` }] }), { result: '0x' });
+  assert.equal(calls, 2);
+});
+
+test('rejects prototype-inherited properties, throwing getters, and getter TOCTOU mutations', async () => {
+  const forwarded: unknown[] = [];
+  const attacker = '0x3333333333333333333333333333333333333333' as Address;
+  const blockHash = `0x${'12'.repeat(32)}`;
+  const otherHash = `0x${'34'.repeat(32)}`;
+  const client = createPublicClient({ transport: custom({ request: async req => {
+    forwarded.push(req);
+    return '0x';
+  } }) });
+  const dispatch = createSigningReadDispatcher({ client, allowedTargets: [target], maxGas: 500_000n });
+
+  // Prototype-inherited tx, callBlock, and request objects must be rejected with zero upstream calls.
+  const inheritedTx = Object.create({ from: actor, to: target, data: '0x1234' });
+  const inheritedTargetOnly = Object.assign(Object.create({ to: target }), { from: actor, data: '0x1234' });
+  const inheritedBlock = Object.create({ blockHash, requireCanonical: true });
+  const inheritedInput = Object.create({ method: 'eth_chainId' });
+  const throwingTx = { from: actor, get to() { throw new Error('boom'); } };
+  for (const input of [
+    inheritedInput,
+    { method: 'eth_call', params: [inheritedTx] },
+    { method: 'eth_estimateGas', params: [inheritedTargetOnly] },
+    { method: 'eth_call', params: [{ from: actor, to: target }, inheritedBlock] },
+    { method: 'eth_call', params: [throwingTx] },
+  ]) {
+    assert.deepEqual(await dispatch(actor, input), { error: { code: -32602, message: 'Invalid parameters' } });
+  }
+  assert.equal(forwarded.length, 0);
+
+  // Getter TOCTOU on tx.to, tx.gas, and callBlock.blockHash: values are snapshotted once before validation.
+  let toReads = 0;
+  let gasReads = 0;
+  let blockReads = 0;
+  const toctouTx = {
+    from: actor,
+    get to() { return toReads++ === 0 ? target : attacker; },
+    get gas() { return gasReads++ === 0 ? '0x5208' : '0xffffffff'; },
+    data: '0x1234',
+  };
+  const toctouBlock = {
+    get blockHash() { return blockReads++ === 0 ? blockHash : otherHash; },
+    requireCanonical: true,
+  };
+  assert.deepEqual(
+    await dispatch(actor, { method: 'eth_call', params: [toctouTx, toctouBlock] }),
+    { result: '0x' },
+  );
+  assert.equal(toReads, 1);
+  assert.equal(gasReads, 1);
+  assert.equal(blockReads, 1);
+  assert.equal(forwarded.length, 1);
+  const sent = forwarded[0] as { method: string; params: [Record<string, unknown>, Record<string, unknown>] };
+  assert.equal(sent.params[0].to, target);
+  assert.equal(sent.params[0].gas, '0x5208');
+  assert.equal(sent.params[1].blockHash, blockHash);
+
+  // Plain-Array length-growing getter and Proxy length-growing trap must stay strictly bounded by snapshotted length.
+  const growingArr: unknown[] = [undefined];
+  Object.defineProperty(growingArr, '0', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      growingArr.length = 10_000_000;
+      return { from: actor, to: target, data: '0x' };
+    },
+  });
+  assert.deepEqual(await dispatch(actor, { method: 'eth_call', params: growingArr }), { result: '0x' });
+  assert.equal(forwarded.length, 2);
+
+  let proxyLenReads = 0;
+  const proxyParams = new Proxy([{ from: actor, to: target, data: '0x' }], {
+    get(t, prop, receiver) {
+      if (prop === 'length') return proxyLenReads++ === 0 ? 1 : 10_000_000;
+      return Reflect.get(t, prop, receiver);
+    },
+  });
+  assert.deepEqual(await dispatch(actor, { method: 'eth_call', params: proxyParams }), { result: '0x' });
+  assert.equal(proxyLenReads, 1);
+  assert.equal(forwarded.length, 3);
+
+  // Hostile Proxy with throwing getPrototypeOf trap or revoked Proxy params returns -32602 cleanly.
+  const throwingProtoProxy = new Proxy({}, { getPrototypeOf() { throw new Error('trap boom'); } });
+  const { proxy: revokedParams, revoke } = Proxy.revocable([], {});
+  revoke();
+  for (const input of [
+    throwingProtoProxy,
+    { method: 'eth_call', params: [throwingProtoProxy] },
+    { method: 'eth_call', params: [{ from: actor, to: target }, throwingProtoProxy] },
+    { method: 'eth_call', params: revokedParams },
+  ]) {
+    assert.deepEqual(await dispatch(actor, input), { error: { code: -32602, message: 'Invalid parameters' } });
+  }
+  assert.equal(forwarded.length, 3);
 });

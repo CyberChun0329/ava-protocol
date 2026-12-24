@@ -223,13 +223,58 @@ contract ProcedureDecisionsTest is DecisionSetFixture {
         _procedure(id, IAVADecisionPolicy.Kind.SeekEvidence, 0);
         uint256 head = _procedure(id, IAVADecisionPolicy.Kind.Escalate, target);
         uint256 evidence = _resolverEvidence();
-        AVAProcedureAdjudication.ResolutionInput memory input =
+        AVAProcedureAdjudication.ResolutionInput memory staleAffirm =
             _resolution(challenge, target, IAVAProcedurePolicy.Outcome.Affirmed, evidence);
+        _expectResolutionRevert(staleAffirm);
+        staleAffirm.expectedCurrentDecisionId = head;
+        requestVm.prank(VERIFIER_ACTOR);
+        ProcedureExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, challenge));
+        adjudicator.resolve(staleAffirm);
+
+        AVAProcedureAdjudication.ResolutionInput memory input =
+            _resolution(challenge, target, IAVAProcedurePolicy.Outcome.TargetChanged, 0);
         _expectResolutionRevert(input);
         input.expectedCurrentDecisionId = head;
         uint256 resolution = _resolve(input);
         require(adjudicator.getResolution(resolution).currentDecisionId == head, "lost observed head");
         require(registry.getRequest(id).lastDecisionId == head && registry.getRequest(id).paused, "review rewound head");
+    }
+
+    function testOrdinaryResolveCannotAffirmSupersededProcedure() public {
+        _permitAll(ROLE_ALLOCATOR);
+        uint256 id = _emptyRequest("ordinary affirm superseded");
+        uint256 target = _procedure(id, IAVADecisionPolicy.Kind.Pause, 0);
+        uint256 challenge = _file(target, _sourceEvidence());
+        uint256 later = _procedure(id, IAVADecisionPolicy.Kind.Escalate, target);
+        require(
+            !registry.isProcedureCurrent(target) && registry.procedureDisposition(target) == 0
+                && registry.getRequest(id).lastDecisionId == later,
+            "target was not superseded cleanly"
+        );
+        IAVACorrectionReview corrections = kernel.CORRECTIONS();
+        uint256 reviewCase = adjudicator.correctionReviewCaseIdByChallenge(challenge);
+        uint256 findingsBefore = kernel.CORRECTIONS().nextFindingId();
+        uint256 resolutionsBefore = adjudicator.nextResolutionId();
+        AVAProcedureAdjudication.ResolutionInput memory affirmSuperseded =
+            _resolution(challenge, later, IAVAProcedurePolicy.Outcome.Affirmed, _resolverEvidence());
+        requestVm.prank(VERIFIER_ACTOR);
+        ProcedureExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, challenge));
+        adjudicator.resolve(affirmSuperseded);
+        require(
+            kernel.CORRECTIONS().nextFindingId() == findingsBefore && corrections.findingIdByCase(reviewCase) == 0
+                && adjudicator.nextResolutionId() == resolutionsBefore
+                && adjudicator.getChallenge(challenge).resolutionId == 0 && registry.procedureDisposition(target) == 0,
+            "failed affirmation of superseded procedure mutated state"
+        );
+        uint256 resolution = _resolve(_resolution(challenge, later, IAVAProcedurePolicy.Outcome.TargetChanged, 0));
+        require(
+            adjudicator.getChallenge(challenge).resolutionId == resolution
+                && adjudicator.getResolution(resolution).currentDecisionId == later
+                && corrections.findingIdByCase(reviewCase) == 0 && registry.getRequest(id).lastDecisionId == later,
+            "neutral TargetChanged closure failed after supersession"
+        );
     }
 
     function testSubstantiveDecisionCannotBeFiledForProcedureReview() public {
@@ -769,6 +814,144 @@ contract ProcedureDecisionsTest is DecisionSetFixture {
         _expectResolutionRevert(ordinary);
     }
 
+    function testCoreReviewCannotAffirmAlreadyWithdrawnSameHeadProcedure() public {
+        _permitAll(ROLE_ALLOCATOR);
+        (uint256 id,, uint256 positive) = _approved("Core affirm withdrawn procedure");
+        uint256 target = _procedure(id, IAVADecisionPolicy.Kind.Pause, positive);
+        uint256 filingEvidence = _sourceEvidence();
+        uint256 first = _file(target, filingEvidence);
+        bytes32 source = _authority(ROLE_SOURCE);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 second = adjudicator.file(target, filingEvidence, ROLE_SOURCE, source, keccak256("second affirm issue"));
+        IAVACorrectionReview corrections = IAVACorrectionReview(address(kernel.CORRECTIONS()));
+        uint256 firstCase = adjudicator.correctionReviewCaseIdByChallenge(first);
+        uint256 secondCase = adjudicator.correctionReviewCaseIdByChallenge(second);
+        authorityMatrix.setPermission(APP, ROLE_VERIFIER, AVACoreTypes.ACTION_REVIEW_CORRECTION, true);
+
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory receipt =
+            _receipt(ROLE_VERIFIER, _authority(ROLE_VERIFIER), requestPackageId);
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 withdrawEvidence = evidenceRegistry.registerReviewEvidence(receipt, corrections, firstCase);
+        IAVACorrectionReview.ReviewInput memory withdrawInput;
+        withdrawInput.caseId = firstCase;
+        withdrawInput.expectedTargetVersion = target;
+        withdrawInput.outcome = IAVACorrectionReview.Outcome.Withdrawn;
+        withdrawInput.evidenceId = withdrawEvidence;
+        withdrawInput.roleKey = ROLE_VERIFIER;
+        withdrawInput.authorityId = _authority(ROLE_VERIFIER);
+        withdrawInput.reasonHash = REASON;
+        withdrawInput.finding = _findingInput(true);
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 withdrawal = corrections.review(withdrawInput);
+        require(
+            !registry.isProcedureCurrent(target) && registry.getRequest(id).lastDecisionId == target,
+            "withdrawal did not preserve disposed head"
+        );
+
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory affirmReceipt =
+            _receipt(ROLE_VERIFIER, _authority(ROLE_VERIFIER), requestPackageId);
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 affirmEvidence = evidenceRegistry.registerReviewEvidence(affirmReceipt, corrections, secondCase);
+        IAVACorrectionReview.ReviewInput memory affirmInput;
+        affirmInput.caseId = secondCase;
+        affirmInput.expectedTargetVersion = target;
+        affirmInput.outcome = IAVACorrectionReview.Outcome.Affirmed;
+        affirmInput.evidenceId = affirmEvidence;
+        affirmInput.roleKey = ROLE_VERIFIER;
+        affirmInput.authorityId = _authority(ROLE_VERIFIER);
+        affirmInput.reasonHash = REASON;
+        affirmInput.finding = _findingInput(true);
+
+        uint256 findingsBefore = kernel.CORRECTIONS().nextFindingId();
+        uint256 expectedReviewId = kernel.CORRECTIONS().nextReviewId();
+        requestVm.prank(VERIFIER_ACTOR);
+        ProcedureExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, expectedReviewId));
+        corrections.review(affirmInput);
+
+        require(
+            kernel.CORRECTIONS().nextFindingId() == findingsBefore
+                && kernel.CORRECTIONS().nextReviewId() == expectedReviewId && corrections.findingIdByCase(secondCase) == 0
+                && corrections.getCase(secondCase).reviewId == 0 && adjudicator.getChallenge(second).resolutionId == 0
+                && registry.procedureDisposition(target) == withdrawal,
+            "failed affirmation did not roll back atomically"
+        );
+    }
+
+    function testOrdinaryResolveCannotAffirmAlreadyWithdrawnOrReplacedProcedure() public {
+        _permitAll(ROLE_ALLOCATOR);
+        _permit(ROLE_VERIFIER, IAVADecisionPolicy.Kind.Close, true);
+        uint256 id = _emptyRequest("ordinary affirm disposed");
+        uint256 target = _procedure(id, IAVADecisionPolicy.Kind.Pause, 0);
+        uint256 filingEvidence = _sourceEvidence();
+        uint256 first = _file(target, filingEvidence);
+        bytes32 source = _authority(ROLE_SOURCE);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 second = adjudicator.file(target, filingEvidence, ROLE_SOURCE, source, keccak256("second affirm issue"));
+
+        uint256 withdrawal =
+            _resolve(_resolution(first, target, IAVAProcedurePolicy.Outcome.Withdrawn, _resolverEvidence()));
+        require(
+            !registry.isProcedureCurrent(target) && registry.getRequest(id).lastDecisionId == target
+                && registry.procedureDisposition(target) == withdrawal,
+            "withdrawal did not dispose same-head procedure"
+        );
+
+        IAVACorrectionReview corrections = kernel.CORRECTIONS();
+        uint256 secondCase = adjudicator.correctionReviewCaseIdByChallenge(second);
+        uint256 findingsBefore = kernel.CORRECTIONS().nextFindingId();
+        uint256 resolutionsBefore = adjudicator.nextResolutionId();
+        AVAProcedureAdjudication.ResolutionInput memory affirmWithdrawn =
+            _resolution(second, target, IAVAProcedurePolicy.Outcome.Affirmed, _resolverEvidence());
+        requestVm.prank(VERIFIER_ACTOR);
+        ProcedureExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, second));
+        adjudicator.resolve(affirmWithdrawn);
+        require(
+            kernel.CORRECTIONS().nextFindingId() == findingsBefore && corrections.findingIdByCase(secondCase) == 0
+                && adjudicator.nextResolutionId() == resolutionsBefore
+                && adjudicator.getChallenge(second).resolutionId == 0
+                && registry.procedureDisposition(target) == withdrawal,
+            "failed ordinary affirmation of withdrawn procedure mutated state"
+        );
+        _resolve(_resolution(second, target, IAVAProcedurePolicy.Outcome.TargetChanged, 0));
+        require(
+            adjudicator.getChallenge(second).resolutionId != 0 && corrections.findingIdByCase(secondCase) == 0,
+            "neutral TargetChanged closure blocked after withdrawal"
+        );
+
+        uint256 id2 = _emptyRequest("ordinary affirm replaced");
+        uint256 target2 = _procedure(id2, IAVADecisionPolicy.Kind.Pause, 0);
+        uint256 filingEvidence2 = _sourceEvidence();
+        uint256 first2 = _file(target2, filingEvidence2);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 second2 =
+            adjudicator.file(target2, filingEvidence2, ROLE_SOURCE, source, keccak256("second replaced affirm issue"));
+        AVAProcedureAdjudication.ResolutionInput memory replaceInput =
+            _resolution(first2, target2, IAVAProcedurePolicy.Outcome.Replaced, _resolverEvidence());
+        replaceInput.replacementKey = _key(IAVADecisionPolicy.Kind.Close);
+        uint256 replaceRes = _resolve(replaceInput);
+        uint256 replacement = adjudicator.getResolution(replaceRes).replacementDecisionId;
+        require(
+            registry.getRequest(id2).lastDecisionId == replacement
+                && registry.procedureDisposition(target2) == replaceRes,
+            "replacement did not dispose target"
+        );
+        uint256 second2Case = adjudicator.correctionReviewCaseIdByChallenge(second2);
+        uint256 findingsBefore2 = kernel.CORRECTIONS().nextFindingId();
+        AVAProcedureAdjudication.ResolutionInput memory affirmReplaced =
+            _resolution(second2, replacement, IAVAProcedurePolicy.Outcome.Affirmed, _resolverEvidence());
+        requestVm.prank(VERIFIER_ACTOR);
+        ProcedureExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, second2));
+        adjudicator.resolve(affirmReplaced);
+        require(
+            kernel.CORRECTIONS().nextFindingId() == findingsBefore2 && corrections.findingIdByCase(second2Case) == 0
+                && adjudicator.getChallenge(second2).resolutionId == 0,
+            "failed ordinary affirmation of replaced procedure mutated state"
+        );
+    }
+
     function testReplacementFailsWhenPolicyRuleValidIsFalse() public {
         uint64 ruleExpiry = uint64(block.timestamp + 10 minutes);
         policy = new ExpiringRuleDecisionPolicy(APP, REQUEST_WORKFLOW, _procedureOptions(), ruleExpiry);
@@ -922,6 +1105,54 @@ contract ProcedureDecisionsTest is DecisionSetFixture {
             adjudicator.getResolution(resolution).outcome == IAVAProcedurePolicy.Outcome.Withdrawn
                 && !registry.getRequest(id).paused,
             "caller-sensitive procedural resolution failed"
+        );
+    }
+
+    function testApplyProcedureReviewRejectsZeroSenderWhenModuleUnset() public {
+        AVACoreRulePackageRegistry.ModuleBinding[] memory base = _coreBindings(application);
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindings = new AVACoreRulePackageRegistry.ModuleBinding[](20);
+        for (uint256 i; i < base.length; ++i) {
+            bindings[i] = base[i];
+        }
+        bindings[9] = _coreBinding(AVACapabilityKeys.ALLOCATION, address(bridge));
+        bindings[19] = _coreBinding(AVACapabilityKeys.DECISION_SET, address(policy));
+        requestPackageId = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                APP,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                ++version,
+                keccak256("request.compatibility"),
+                "test:procedure-unset-module"
+            ),
+            requestPackageId,
+            bindings
+        );
+        kernel.bindSourceBoundTransitionRequester(requestPackageId, address(transitionRequester));
+
+        _permitAll(ROLE_ALLOCATOR);
+        uint256 id = _emptyRequest("zero sender unset review");
+        uint256 target = _procedure(id, IAVADecisionPolicy.Kind.Pause, 0);
+
+        bytes32 resolveAction = registry.ACTION_RESOLVE_PROCEDURE_CHALLENGE();
+        bytes32 verifierAuth = _authority(ROLE_VERIFIER);
+        ProcedureExactRevertVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.NotAuthorised.selector, address(0), resolveAction)
+        );
+        requestVm.prank(address(0));
+        registry.applyProcedureReview(
+            AVADecisionRegistry.ProcedureApplication({
+                decisionId: target,
+                expectedCurrentDecisionId: target,
+                resolutionId: 1,
+                outcome: IAVAProcedurePolicy.Outcome.Withdrawn,
+                replacementKey: bytes32(0),
+                resolver: VERIFIER_ACTOR,
+                roleKey: ROLE_VERIFIER,
+                authorityId: verifierAuth,
+                reasonHash: REASON
+            })
         );
     }
 

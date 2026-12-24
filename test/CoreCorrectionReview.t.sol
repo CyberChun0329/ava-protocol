@@ -103,6 +103,65 @@ contract CorrectionAdmissionExecutor {
     }
 }
 
+/// @notice Models a bound source-transition requester whose moduleIdentityHash can drift or return zero.
+contract DriftingSourceRequesterOrigin {
+    AVAGovernanceKernel public immutable GOVERNANCE_KERNEL;
+    bytes32 private currentIdentity;
+    uint256 private currentTargetVersion;
+
+    constructor(AVAGovernanceKernel host, bytes32 initialIdentity) {
+        GOVERNANCE_KERNEL = host;
+        currentIdentity = initialIdentity;
+    }
+
+    function setIdentity(bytes32 nextIdentity) external {
+        currentIdentity = nextIdentity;
+    }
+
+    function setTargetVersion(uint256 nextTargetVersion) external {
+        currentTargetVersion = nextTargetVersion;
+    }
+
+    function moduleIdentityHash() external view returns (bytes32) {
+        return currentIdentity;
+    }
+
+    function accept(IAVACorrectionReview.CaseInput calldata input) external returns (uint256) {
+        return GOVERNANCE_KERNEL.CORRECTIONS().registerCase(input);
+    }
+
+    function recordFinding(IAVACorrectionReview.FindingFormation calldata input) external returns (uint256) {
+        return GOVERNANCE_KERNEL.CORRECTIONS().recordFinding(input);
+    }
+
+    function correctionTargetVersion(uint256) external view returns (uint256) {
+        return currentTargetVersion;
+    }
+
+    function applyCorrectionReview(uint256) external pure {}
+}
+
+/// @notice Minimal review registry fixture returning a fixed scope for evidence registration tests.
+contract StaticScopeReviewRegistry {
+    bytes32 private immutable appId;
+    bytes32 private immutable workflowKey;
+    uint256 private immutable packageId;
+
+    constructor(bytes32 appId_, bytes32 workflowKey_, uint256 packageId_) {
+        appId = appId_;
+        workflowKey = workflowKey_;
+        packageId = packageId_;
+    }
+
+    function canRegisterEvidence(uint256, address, bytes32, bytes32)
+        external
+        view
+        returns (bytes32, bytes32, uint256)
+    {
+        return (appId, workflowKey, packageId);
+    }
+}
+
 /// @notice Loses future intake eligibility through a public API, while retaining its accepted-case callback.
 contract RetainedCorrectionOrigin {
     AVAGovernanceKernel public GOVERNANCE_KERNEL;
@@ -1105,6 +1164,40 @@ contract CoreCorrectionReviewTest is RequestAllocationFixture {
         require(corrections.getCase(freshCase).reviewId == 0, "ordinary/Core race resolved twice");
     }
 
+    function testOrdinaryEvidenceCannotBeSupersededByReviewEvidence() public {
+        requestPackageId = _registerRequestPackage(new PermissiveApplicationModule(APP), 3);
+        _bindChallengePackage();
+        uint256 freshTarget = _createStateForCommitment(keccak256("supersede.review.source"));
+        (uint256 freshChallenge,,) =
+            _file(freshTarget, keccak256("supersede.review.challenge"), CHALLENGER, CHALLENGER_SUBJECT);
+        _screen(freshChallenge);
+        uint256 freshCase = challenges.correctionReviewCaseIdByChallenge(freshChallenge);
+
+        authorityMatrix.setPermission(APP, ROLE_REVIEW, AVACoreTypes.ACTION_REGISTER_EVIDENCE, true);
+        authorityMatrix.setPermission(APP, ROLE_REVIEW, AVACoreTypes.ACTION_RECORD_EVIDENCE_LIFECYCLE, true);
+
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory ordinaryInput = _reviewEvidenceInput(freshCase);
+        requestVm.prank(REVIEWER);
+        uint256 ordinaryId = evidenceRegistry.registerEvidence(ordinaryInput);
+        uint256 reviewId = _reviewEvidence(freshCase);
+
+        requestVm.prank(REVIEWER);
+        requestVm.expectRevert();
+        evidenceRegistry.recordEvidenceLifecycle(
+            ordinaryId,
+            ROLE_REVIEW,
+            REVIEW_SUBJECT,
+            AVACoreTypes.EvidenceLifecycleKind.Supersede,
+            reviewId,
+            keccak256("supersede.by.review"),
+            "test:supersede-by-review"
+        );
+        require(
+            evidenceRegistry.getEvidenceReference(ordinaryId).status == AVACoreTypes.EvidenceStatus.Active,
+            "ordinary evidence must remain active after rejected review replacement"
+        );
+    }
+
     function _installVetoPackage() private {
         vetoPolicy = new CoreReviewOrdinaryVetoPolicy();
         AVACoreRulePackageRegistry.ModuleBinding[] memory base = _coreBindings(new PermissiveApplicationModule(APP));
@@ -1341,6 +1434,414 @@ contract CoreCorrectionReviewTest is RequestAllocationFixture {
         requestVm.prank(actor);
         requestVm.expectRevert();
         corrections.review(input);
+    }
+
+    function testRegisterReviewEvidenceRejectsZeroWorkflowKeyAndSupersedeRejectsCrossWorkflow() public {
+        (bytes32 pkgApp, bytes32 pkgWf) = packageRegistry.getPackageScope(requestPackageId);
+        require(pkgApp == APP && pkgWf == REQUEST_WORKFLOW, "package scope mismatch");
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.UnknownReference.selector, uint256(0)));
+        packageRegistry.getPackageScope(0);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.UnknownReference.selector, uint256(999)));
+        packageRegistry.getPackageScope(999);
+
+        bytes32 sharedType = keccak256("cross.workflow.supersede.type");
+        StaticScopeReviewRegistry zeroWorkflowRegistry =
+            new StaticScopeReviewRegistry(APP, bytes32(0), requestPackageId);
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory zeroWfInput = AVAEvidenceRegistry.EvidenceRegistrationInput({
+            appId: APP,
+            workflowKey: bytes32(0),
+            packageId: requestPackageId,
+            roleKey: ROLE_REVIEW,
+            subjectId: REVIEW_SUBJECT,
+            commitment: keccak256("zero.workflow.review.evidence"),
+            evidenceTypeHash: sharedType,
+            disclosurePolicyId: requestPolicyId,
+            authorityId: REVIEW_SUBJECT,
+            uri: "test:zero-workflow-review"
+        });
+
+        // Non-contract registry (EOA) must fail closed.
+        zeroWfInput.workflowKey = REQUEST_WORKFLOW;
+        requestVm.prank(REVIEWER);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(76)));
+        evidenceRegistry.registerReviewEvidence(zeroWfInput, IAVACorrectionReview(address(0xBEEF)), 76);
+
+        zeroWfInput.workflowKey = bytes32(0);
+        requestVm.prank(REVIEWER);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(77)));
+        evidenceRegistry.registerReviewEvidence(zeroWfInput, IAVACorrectionReview(address(zeroWorkflowRegistry)), 77);
+
+        // Mismatched workflowKey against immutable package scope must fail closed at registration.
+        bytes32 otherWorkflow = keccak256("other.review.workflow");
+        StaticScopeReviewRegistry otherWorkflowRegistry =
+            new StaticScopeReviewRegistry(APP, otherWorkflow, requestPackageId);
+        zeroWfInput.workflowKey = otherWorkflow;
+        zeroWfInput.commitment = keccak256("cross.workflow.review.evidence");
+        requestVm.prank(REVIEWER);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(78)));
+        evidenceRegistry.registerReviewEvidence(
+            zeroWfInput, IAVACorrectionReview(address(otherWorkflowRegistry)), 78
+        );
+
+        // Mismatched appId against immutable package scope must also fail closed at registration.
+        bytes32 otherApp = keccak256("other.review.scope.app");
+        bytes32 otherAppSubject = keccak256("other.review.scope.subject");
+        applicationRegistry.registerApplication(
+            otherApp, keccak256("other.review.app"), keccak256("other.review.auth"), address(this), "test:other-review"
+        );
+        identityRegistry.assignSubject(REVIEWER, otherApp, ROLE_REVIEW, otherAppSubject, "test:other-reviewer");
+        authorityMatrix.setPermission(otherApp, ROLE_REVIEW, AVACoreTypes.ACTION_REVIEW_CORRECTION, true);
+        StaticScopeReviewRegistry otherAppRegistry =
+            new StaticScopeReviewRegistry(otherApp, REQUEST_WORKFLOW, requestPackageId);
+        zeroWfInput.appId = otherApp;
+        zeroWfInput.workflowKey = REQUEST_WORKFLOW;
+        zeroWfInput.subjectId = otherAppSubject;
+        zeroWfInput.authorityId = otherAppSubject;
+        zeroWfInput.commitment = keccak256("cross.app.review.evidence");
+        requestVm.prank(REVIEWER);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(79)));
+        evidenceRegistry.registerReviewEvidence(
+            zeroWfInput, IAVACorrectionReview(address(otherAppRegistry)), 79
+        );
+
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 ordinaryId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: REVIEW_SUBJECT,
+                commitment: keccak256("same.package.ordinary.replacement"),
+                evidenceTypeHash: sharedType,
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:same-package-ordinary"
+            })
+        );
+
+        StaticScopeReviewRegistry sameWorkflowRegistry =
+            new StaticScopeReviewRegistry(APP, REQUEST_WORKFLOW, requestPackageId);
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory sameWfReviewInput = AVAEvidenceRegistry.EvidenceRegistrationInput({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: requestPackageId,
+            roleKey: ROLE_REVIEW,
+            subjectId: REVIEW_SUBJECT,
+            commitment: keccak256("same.workflow.review.evidence"),
+            evidenceTypeHash: sharedType,
+            disclosurePolicyId: requestPolicyId,
+            authorityId: REVIEW_SUBJECT,
+            uri: "test:same-workflow-review"
+        });
+        requestVm.prank(REVIEWER);
+        uint256 sameWfReviewId = evidenceRegistry.registerReviewEvidence(
+            sameWfReviewInput, IAVACorrectionReview(address(sameWorkflowRegistry)), 80
+        );
+        sameWfReviewInput.commitment = keccak256("same.workflow.review.evidence.2");
+        requestVm.prank(REVIEWER);
+        uint256 secondReviewId = evidenceRegistry.registerReviewEvidence(
+            sameWfReviewInput, IAVACorrectionReview(address(sameWorkflowRegistry)), 81
+        );
+
+        // Superseding review evidence is blocked (whether targeting ordinary or another review receipt).
+        authorityMatrix.setPermission(APP, ROLE_SOURCE, AVACoreTypes.ACTION_RECORD_EVIDENCE_LIFECYCLE, true);
+        requestVm.prank(SOURCE_ACTOR);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, ordinaryId));
+        evidenceRegistry.recordEvidenceLifecycle(
+            sameWfReviewId,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            AVACoreTypes.EvidenceLifecycleKind.Supersede,
+            ordinaryId,
+            keccak256("review.supersede.ordinary"),
+            "test:review-supersede-ordinary"
+        );
+        requestVm.prank(SOURCE_ACTOR);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, secondReviewId));
+        evidenceRegistry.recordEvidenceLifecycle(
+            sameWfReviewId,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            AVACoreTypes.EvidenceLifecycleKind.Supersede,
+            secondReviewId,
+            keccak256("review.supersede.review"),
+            "test:review-supersede-review"
+        );
+        require(
+            evidenceRegistry.getEvidence(sameWfReviewId).status == AVACoreTypes.EvidenceStatus.Active,
+            "blocked review supersede mutated status"
+        );
+
+        // Revoke and Expire on review evidence continue to work.
+        requestVm.prank(SOURCE_ACTOR);
+        evidenceRegistry.recordEvidenceLifecycle(
+            sameWfReviewId,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("review.revoke"),
+            "test:review-revoke"
+        );
+        require(
+            evidenceRegistry.getEvidence(sameWfReviewId).status == AVACoreTypes.EvidenceStatus.Revoked,
+            "review revoke failed"
+        );
+        requestVm.prank(SOURCE_ACTOR);
+        evidenceRegistry.recordEvidenceLifecycle(
+            secondReviewId,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            AVACoreTypes.EvidenceLifecycleKind.Expire,
+            0,
+            keccak256("review.expire"),
+            "test:review-expire"
+        );
+        require(
+            evidenceRegistry.getEvidence(secondReviewId).status == AVACoreTypes.EvidenceStatus.Expired,
+            "review expire failed"
+        );
+
+        // Review evidence registration must still succeed on a drifted/vetoed historical package.
+        vetoPolicy.invalidatePinnedIdentity();
+        sameWfReviewInput.commitment = keccak256("drifted.historical.review.evidence");
+        requestVm.prank(REVIEWER);
+        uint256 driftedReviewId = evidenceRegistry.registerReviewEvidence(
+            sameWfReviewInput, IAVACorrectionReview(address(sameWorkflowRegistry)), 82
+        );
+        require(
+            evidenceRegistry.reviewEvidenceCaseIdById(driftedReviewId) == 82,
+            "drifted historical package review registration failed"
+        );
+    }
+
+    function testSourceCaseIntakeRejectsDriftedOrZeroRequesterIdentity() public {
+        bytes32 driftedWorkflow = keccak256("core.review.drifted.requester.workflow");
+        uint256 driftedPackageId = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                driftedWorkflow,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256("core.review.drifted.compat"),
+                "test:drifted-requester-pkg"
+            ),
+            _coreBindings(new PermissiveApplicationModule(APP))
+        );
+        bytes32 initialIdentity = keccak256("drifted.requester.identity.v1");
+        DriftingSourceRequesterOrigin requester = new DriftingSourceRequesterOrigin(kernel, initialIdentity);
+        kernel.bindSourceBoundTransitionRequester(driftedPackageId, address(requester));
+
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 evId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: driftedWorkflow,
+                packageId: driftedPackageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: keccak256("drifted.requester.ev"),
+                evidenceTypeHash: keccak256("drifted.requester.ev.type"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:drifted-requester-ev"
+            })
+        );
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 objId = kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP,
+                workflowKey: driftedWorkflow,
+                packageId: driftedPackageId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: keccak256("drifted.requester.obj"),
+                objectCommitment: keccak256("drifted.requester.obj.commit"),
+                parentObjectId: 0,
+                subjectId: _authority(ROLE_SOURCE),
+                evidenceReceiptId: evId,
+                disclosurePolicyId: requestPolicyId,
+                metadataHash: keccak256("drifted.requester.obj.meta"),
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:drifted-requester-obj"
+            })
+        );
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 stId = kernel.formChallengeableState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: objId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _authority(ROLE_VERIFIER),
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Provisional,
+                reasonHash: keccak256("drifted.requester.form"),
+                reasonURI: ""
+            }),
+            keccak256("drifted.requester.challengeable"),
+            ""
+        );
+        uint256 headTx = kernel.getRecognisedStateReference(stId).lastTransitionId;
+
+        IAVACorrectionReview.CaseInput memory sourceCase = IAVACorrectionReview.CaseInput({
+            kind: IAVACorrectionReview.TargetKind.Source,
+            appId: APP,
+            workflowKey: driftedWorkflow,
+            packageId: driftedPackageId,
+            targetPackageId: driftedPackageId,
+            sourceStateId: stId,
+            originCaseId: 501,
+            targetId: stId,
+            originalTargetVersion: headTx,
+            filingEvidenceId: evId,
+            challengerSubjectId: CHALLENGER_SUBJECT,
+            originalActor: address(0),
+            challenger: CHALLENGER,
+            affectedActor: address(0)
+        });
+
+        // Drifted non-zero identity must fail closed.
+        requester.setIdentity(keccak256("drifted.requester.identity.v2"));
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, stId));
+        requester.accept(sourceCase);
+
+        // Zero identity must fail closed.
+        requester.setIdentity(bytes32(0));
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, stId));
+        requester.accept(sourceCase);
+
+        // Restored matching identity succeeds.
+        requester.setIdentity(initialIdentity);
+        uint256 acceptedId = requester.accept(sourceCase);
+        require(acceptedId != 0 && corrections.getCase(acceptedId).input.targetId == stId, "valid requester rejected");
+    }
+
+    function testSourceCaseRecordFindingRejectsDriftedOrZeroOriginIdentity() public {
+        bytes32 driftedWorkflow = keccak256("core.review.drifted.finding.workflow");
+        uint256 driftedPackageId = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                driftedWorkflow,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256("core.review.drifted.finding.compat"),
+                "test:drifted-finding-pkg"
+            ),
+            _coreBindings(new PermissiveApplicationModule(APP))
+        );
+        bytes32 initialIdentity = keccak256("drifted.finding.requester.identity.v1");
+        DriftingSourceRequesterOrigin requester = new DriftingSourceRequesterOrigin(kernel, initialIdentity);
+        kernel.bindSourceBoundTransitionRequester(driftedPackageId, address(requester));
+
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 evId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: driftedWorkflow,
+                packageId: driftedPackageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: keccak256("drifted.finding.ev"),
+                evidenceTypeHash: keccak256("drifted.finding.ev.type"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:drifted-finding-ev"
+            })
+        );
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 objId = kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP,
+                workflowKey: driftedWorkflow,
+                packageId: driftedPackageId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: keccak256("drifted.finding.obj"),
+                objectCommitment: keccak256("drifted.finding.obj.commit"),
+                parentObjectId: 0,
+                subjectId: _authority(ROLE_SOURCE),
+                evidenceReceiptId: evId,
+                disclosurePolicyId: requestPolicyId,
+                metadataHash: keccak256("drifted.finding.obj.meta"),
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:drifted-finding-obj"
+            })
+        );
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 stId = kernel.formChallengeableState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: objId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _authority(ROLE_VERIFIER),
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Provisional,
+                reasonHash: keccak256("drifted.finding.form"),
+                reasonURI: ""
+            }),
+            keccak256("drifted.finding.challengeable"),
+            ""
+        );
+        uint256 headTx = kernel.getRecognisedStateReference(stId).lastTransitionId;
+        requester.setTargetVersion(headTx);
+
+        uint256 acceptedId = requester.accept(
+            IAVACorrectionReview.CaseInput({
+                kind: IAVACorrectionReview.TargetKind.Source,
+                appId: APP,
+                workflowKey: driftedWorkflow,
+                packageId: driftedPackageId,
+                targetPackageId: driftedPackageId,
+                sourceStateId: stId,
+                originCaseId: 502,
+                targetId: stId,
+                originalTargetVersion: headTx,
+                filingEvidenceId: evId,
+                challengerSubjectId: CHALLENGER_SUBJECT,
+                originalActor: address(0),
+                challenger: CHALLENGER,
+                affectedActor: address(0)
+            })
+        );
+
+        IAVACorrectionReview.FindingFormation memory formation = IAVACorrectionReview.FindingFormation({
+            caseId: acceptedId,
+            targetVersion: headTx,
+            evidenceId: evId,
+            roleKey: ROLE_VERIFIER,
+            authorityId: _authority(ROLE_VERIFIER),
+            verifier: VERIFIER_ACTOR,
+            substantive: true,
+            finding: _findingInput(true)
+        });
+
+        // Drifted non-zero identity must be rejected on recordFinding for an already-registered pending case.
+        requester.setIdentity(keccak256("drifted.finding.requester.identity.v2"));
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, acceptedId));
+        requester.recordFinding(formation);
+        require(corrections.findingIdByCase(acceptedId) == 0, "drifted source origin recorded finding");
+
+        // Zero identity must also be rejected on recordFinding.
+        requester.setIdentity(bytes32(0));
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, acceptedId));
+        requester.recordFinding(formation);
+        require(corrections.findingIdByCase(acceptedId) == 0, "zero-identity source origin recorded finding");
+
+        // Restored matching identity succeeds on the same pending case.
+        requester.setIdentity(initialIdentity);
+        uint256 findingId = requester.recordFinding(formation);
+        require(findingId != 0 && corrections.findingIdByCase(acceptedId) == findingId, "valid origin finding rejected");
     }
 
     function _reviewerObject(uint256 evidenceId) private view returns (AVAGovernanceKernel.GovernedObjectInput memory) {

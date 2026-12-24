@@ -16,7 +16,8 @@ import {
   verifyAssessmentInputCommitment,
 } from '../packages/ava-agent-sdk/src/index.ts';
 
-if (!process.env.OPENAI_API_KEY?.trim()) {
+const apiKey = process.env.OPENAI_API_KEY?.trim();
+if (!apiKey) {
   console.error('Set OPENAI_API_KEY in the environment to run the live Decisions check.');
   process.exit(1);
 }
@@ -24,7 +25,7 @@ if (!process.env.OPENAI_API_KEY?.trim()) {
 const model = process.env.AVA_OPENAI_DECISIONS_MODEL?.trim() || 'gpt-6-luna';
 const baseUrl = process.env.AVA_OPENAI_BASE_URL?.trim() || undefined;
 const provider = openAIDecisionsProvider({
-  apiKey: process.env.OPENAI_API_KEY,
+  apiKey,
   ...(baseUrl ? { baseUrl } : {}),
   model,
   timeoutMs: 30_000,

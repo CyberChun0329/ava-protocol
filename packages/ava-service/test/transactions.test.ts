@@ -464,6 +464,60 @@ test('transaction lookup outages expose only a safe diagnostic and recover the o
   } finally { reopened.close(); }
 });
 
+test('transactions mined between missing receipt and lookup resolve canonically while persistent receipt absence stays unknown', async () => {
+  let dropFirstReceipt = true;
+  let receiptCalls = 0;
+  const raceClient = rpcBoundary(async (method, run) => {
+    if (method === 'eth_sendRawTransaction') {
+      const txHash = await run() as Hex;
+      await client.waitForTransactionReceipt({ hash: txHash });
+      return txHash;
+    }
+    if (method === 'eth_getTransactionReceipt') {
+      receiptCalls++;
+      if (dropFirstReceipt) {
+        dropFirstReceipt = false;
+        return null;
+      }
+    }
+    return run();
+  });
+  const manager = new AvaTransactions({ ...options('mine-race.sqlite'), client: raceClient });
+  try {
+    const raw = await signed('mine-race');
+    const submitted = await manager.submit('mine-race', raw);
+    assert.equal(submitted.status, 'confirmed');
+    assert.equal(submitted.error, undefined);
+    assert.equal(receiptCalls, 2);
+  } finally {
+    manager.close();
+  }
+
+  let alwaysNullCalls = 0;
+  const inconsistentClient = rpcBoundary(async (method, run) => {
+    if (method === 'eth_sendRawTransaction') {
+      const txHash = await run() as Hex;
+      await client.waitForTransactionReceipt({ hash: txHash });
+      return txHash;
+    }
+    if (method === 'eth_getTransactionReceipt') {
+      alwaysNullCalls++;
+      return null;
+    }
+    return run();
+  });
+  const inconsistent = new AvaTransactions({ ...options('inconsistent-receipt.sqlite'), client: inconsistentClient });
+  try {
+    const raw = await signed('inconsistent-receipt');
+    const submitted = await inconsistent.submit('inconsistent-receipt', raw);
+    assert.equal(submitted.status, 'unknown');
+    assert.equal(submitted.error, 'Receipt verification unavailable');
+    assert.equal(alwaysNullCalls, 2);
+  } finally {
+    inconsistent.close();
+  }
+});
+
 test('protected legacy and EIP-2930 calls retain the caller signature and execute normally', async () => {
   const manager = new AvaTransactions(options('transaction-types.sqlite'));
   for (const type of ['legacy', 'eip2930'] as const) {

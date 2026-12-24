@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { keccak256, toHex, zeroAddress, zeroHash, type Address } from 'viem';
 import {
   DELEGATION_SELECTORS, buildBumpPrincipalEpochCall, buildDelegatedExecutionCall, buildGrantMandateCall,
@@ -14,7 +15,7 @@ const hash = (label: string) => keccak256(toHex(label));
 const ACTION_REGISTER_EVIDENCE = hash('ava.core.register-evidence.v1');
 const ACTION_ALLOCATE = hash('ava.example.decisions-agent.action.allocate');
 const EVIDENCE_TYPE = hash('ava.example.decisions-agent.evidence.v1');
-const DEMO_SERVICE_TOKEN = 'ava-delegated-example-token-32-chars-minimum';
+const DEMO_SERVICE_TOKEN = randomBytes(32).toString('base64url');
 
 export interface LiveAnvilDelegatedDemoResult {
   readonly extensionsVerified: boolean;

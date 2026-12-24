@@ -1496,3 +1496,1015 @@ fn test_backup_recipient_key_and_restore_atomic_excl_publish_cleanup() {
     assert_eq!(fs::read_dir(&pre_existing_empty).unwrap().count(), 0);
     assert!(no_restore_residue(&ws.dir));
 }
+
+#[test]
+fn prepare_rotation_rejects_record_wrapped_under_unactivated_new_key() {
+    let ws = TempWorkspace::new("rot-unactivated-key");
+    let vault_dir = ws.dir.join("vault");
+    let key1_file = ws.write_key("key1.key");
+    let key2_file = ws.write_key("key2.key");
+    let key1 = fs::read(&key1_file).unwrap();
+    let key2 = fs::read(&key2_file).unwrap();
+
+    let vault1 = Vault::new(&vault_dir, &key1, crate::vault::deny_all()).unwrap();
+    let r1 = put_sample(&vault1, b"record-1");
+
+    // Inject a record wrapped under the not-yet-activated `key2` into the same vault directory.
+    let vault2 = Vault::new(&vault_dir, &key2, crate::vault::deny_all()).unwrap();
+    let r2 = put_sample(&vault2, b"record-2-unactivated");
+
+    let expected_receipts = JsonValue::Array(vec![r1, r2]);
+    let res = prepare_rotation(
+        &ws.root,
+        &vault_dir,
+        &key2_file,
+        &expected_receipts,
+        Some(CredentialSource::MasterKeyFile(&key1_file)),
+    );
+    assert!(
+        res.is_err(),
+        "prepare_rotation must reject records wrapped under the unactivated new key"
+    );
+}
+
+#[test]
+fn hmac_sha256_matches_rfc4231_vectors_after_state_scrubbing() {
+    use crate::private_files::{hex_encode, hmac_sha256};
+
+    // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    let mac = hmac_sha256(b"Jefe", &[b"what do ya want ", b"for nothing"], b"?");
+    assert_eq!(
+        hex_encode(&*mac),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+
+    // RFC 4231 Test Case 6: 131-byte key (0xaa * 131), testing the >64-byte key_hasher path.
+    let long_key = [0xaa_u8; 131];
+    let data = b"Test Using Larger Than Block-Size Key - Hash Key First";
+    let mac6 = hmac_sha256(&long_key, &[data], b"");
+    assert_eq!(
+        hex_encode(&*mac6),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    );
+}
+
+#[test]
+fn vault_and_evidence_strip_sgid_on_newly_created_dirs() {
+    let ws = TempWorkspace::new("sgid-strip");
+    let sgid_parent = ws.dir.join("sgid-parent");
+    fs::create_dir(&sgid_parent).unwrap();
+    // Set SGID bit on parent; fchmod(0o700) on newly created child dirs guarantees mode 0o700.
+    let _ = fs::set_permissions(&sgid_parent, fs::Permissions::from_mode(0o2700));
+
+    let vault_dir = sgid_parent.join("vault");
+    let key = random_bytes::<32>().unwrap();
+    let vault = Vault::new(&vault_dir, &key, crate::vault::deny_all()).unwrap();
+    assert_eq!(fs::metadata(&vault_dir).unwrap().mode() & 0o7777, 0o700);
+    let _ = put_sample(&vault, b"sgid-ok");
+
+    let src = ws.dir.join("doc.txt");
+    fs::write(&src, b"evidence under sgid").unwrap();
+    let ev_store = sgid_parent.join("nested").join("store");
+    let rec = evidence::put(&ws.root, &ev_store, &src).unwrap();
+    assert!(rec.as_object().unwrap().contains_key("uri"));
+    assert_eq!(fs::metadata(sgid_parent.join("nested")).unwrap().mode() & 0o7777, 0o700);
+    assert_eq!(fs::metadata(&ev_store).unwrap().mode() & 0o7777, 0o700);
+}
+
+#[test]
+fn backup_restore_verifies_in_memory_before_writing_records_and_fsyncs_rollback() {
+    let ws = TempWorkspace::new("backup-mem-verify");
+    let src_vault_dir = ws.dir.join("src-vault");
+    let key = random_bytes::<32>().unwrap();
+    let wrong_key = random_bytes::<32>().unwrap();
+    let backup_key = random_bytes::<32>().unwrap();
+    let vault = Vault::new(&src_vault_dir, &key, Box::new(|_, _, _, _| Ok(true))).unwrap();
+    let r1 = put_sample(&vault, b"first-record");
+    let r2 = put_sample(&vault, b"second-record");
+    let archive = ws.dir.join("two-records.backup");
+    create_backup(
+        &vault,
+        &[r1, r2],
+        &archive,
+        &backup_key,
+        &id(4),
+        &id(5),
+        &id(6),
+    )
+    .unwrap();
+
+    // Count fsync calls during a wrong-key restore: zero record files should be written/fsynced
+    // because in-memory verification rejects the archive before writing records to disk.
+    let fsync_count = Rc::new(Cell::new(0usize));
+    let count_clone = fsync_count.clone();
+    pf_hooks::set_fsync_hook(Some(Box::new(move |_fd| {
+        count_clone.set(count_clone.get() + 1);
+        None
+    })));
+    let dest = ws.dir.join("restored-wrong-key");
+    let res = restore_backup(
+        &ws.root,
+        &archive,
+        &dest,
+        &backup_key,
+        &wrong_key,
+        None,
+        None,
+    );
+    pf_hooks::set_fsync_hook(None);
+    assert!(res.is_err());
+    assert!(!dest.exists());
+    // Only the rollback parent_fd fsync (1 call) should run — no per-record file fsyncs!
+    assert_eq!(
+        fsync_count.get(),
+        1,
+        "expected only 1 rollback parent fsync (0 record writes), got {}",
+        fsync_count.get()
+    );
+}
+
+#[test]
+fn openat_dir_normalizes_symlink_to_eloop_and_keeps_regular_file_enotdir() {
+    use crate::private_files::{open_dir_fd_parts, open_dir_path, openat_dir};
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::fs::symlink;
+
+    let ws = TempWorkspace::new("openat-dir-eloop");
+    let target_dir = ws.dir.join("real-dir");
+    fs::create_dir(&target_dir).unwrap();
+    let sym_dir = ws.dir.join("sym-dir");
+    symlink(&target_dir, &sym_dir).unwrap();
+    let reg_file = ws.dir.join("regular-file");
+    fs::write(&reg_file, b"not a dir").unwrap();
+
+    let parent_fd = open_dir_path(&ws.dir, true).unwrap();
+    let sym_err = openat_dir(parent_fd.as_raw_fd(), OsStr::new("sym-dir"), true).unwrap_err();
+    assert_eq!(
+        sym_err.raw_os_error(),
+        Some(libc::ELOOP),
+        "openat_dir(nofollow=true) on symlink must normalize to ELOOP, got {sym_err:?}"
+    );
+
+    let parts_err = open_dir_fd_parts(&ws.root, &[OsString::from("sym-dir")]).unwrap_err();
+    assert_eq!(parts_err.raw_os_error(), Some(libc::ELOOP));
+
+    let reg_err = openat_dir(parent_fd.as_raw_fd(), OsStr::new("regular-file"), true).unwrap_err();
+    assert_eq!(reg_err.raw_os_error(), Some(libc::ENOTDIR));
+}
+
+#[test]
+fn publish_private_file_excl_and_evidence_read_verify_inode_before_dir_fsync_rollback() {
+    use crate::private_files::{open_dir_path, publish_private_file_excl_at, AtomicPublishError};
+    use std::ffi::OsStr;
+    use std::os::unix::fs::symlink;
+
+    let ws = TempWorkspace::new("inode-verified-rollback");
+    let dir_ino = fs::metadata(&ws.dir).unwrap().ino();
+    let dir_fd = open_dir_path(&ws.dir, true).unwrap();
+
+    // Case 1: publish_private_file_excl_at unlinks target when fsync(dir_fd) fails and inode matches.
+    let target1 = ws.dir.join("same-inode.bin");
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if let Ok(info) = fstat(fd) {
+            if (info.st_mode & libc::S_IFMT) == libc::S_IFDIR && info.st_ino == dir_ino {
+                return Some(Err(io::Error::other("simulated dir fsync failure")));
+            }
+        }
+        None
+    })));
+    assert_eq!(
+        publish_private_file_excl_at(
+            dir_fd.as_raw_fd(),
+            ".tmp-pub-",
+            OsStr::new("same-inode.bin"),
+            b"published-bytes",
+            true,
+        ),
+        Err(AtomicPublishError::SyncDir)
+    );
+    pf_hooks::clear_all();
+    assert!(!target1.exists());
+
+    // Case 2: publish_private_file_excl_at preserves target if replaced by a different inode before rollback.
+    let target2 = ws.dir.join("replaced-inode.bin");
+    let target2_hook = target2.clone();
+    let replaced_once = Rc::new(Cell::new(false));
+    let replaced_flag = replaced_once.clone();
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if let Ok(info) = fstat(fd) {
+            if (info.st_mode & libc::S_IFMT) == libc::S_IFDIR && info.st_ino == dir_ino {
+                if !replaced_flag.get() {
+                    replaced_flag.set(true);
+                    let replacement = target2_hook.with_extension("replacement");
+                    fs::write(&replacement, b"external-replacement").unwrap();
+                    fs::rename(&replacement, &target2_hook).unwrap();
+                }
+                return Some(Err(io::Error::other("simulated dir fsync failure")));
+            }
+        }
+        None
+    })));
+    assert_eq!(
+        publish_private_file_excl_at(
+            dir_fd.as_raw_fd(),
+            ".tmp-pub-",
+            OsStr::new("replaced-inode.bin"),
+            b"published-bytes",
+            true,
+        ),
+        Err(AtomicPublishError::SyncDir)
+    );
+    pf_hooks::clear_all();
+    assert!(replaced_once.get());
+    assert_eq!(fs::read(&target2).unwrap(), b"external-replacement");
+
+    // Case 3: publish_private_file_excl_at preserves target if replaced by a symlink before rollback.
+    let target3 = ws.dir.join("replaced-symlink.bin");
+    let target3_hook = target3.clone();
+    let decoy = ws.dir.join("decoy.txt");
+    fs::write(&decoy, b"decoy").unwrap();
+    let decoy_hook = decoy.clone();
+    let symlinked_once = Rc::new(Cell::new(false));
+    let symlinked_flag = symlinked_once.clone();
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if let Ok(info) = fstat(fd) {
+            if (info.st_mode & libc::S_IFMT) == libc::S_IFDIR && info.st_ino == dir_ino {
+                if !symlinked_flag.get() {
+                    symlinked_flag.set(true);
+                    fs::remove_file(&target3_hook).unwrap();
+                    symlink(&decoy_hook, &target3_hook).unwrap();
+                }
+                return Some(Err(io::Error::other("simulated dir fsync failure")));
+            }
+        }
+        None
+    })));
+    assert_eq!(
+        publish_private_file_excl_at(
+            dir_fd.as_raw_fd(),
+            ".tmp-pub-",
+            OsStr::new("replaced-symlink.bin"),
+            b"published-bytes",
+            true,
+        ),
+        Err(AtomicPublishError::SyncDir)
+    );
+    pf_hooks::clear_all();
+    assert!(symlinked_once.get());
+    assert!(fs::symlink_metadata(&target3)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // Case 4 & 5: evidence::read_to_output unlinks matching inode on dir fsync failure,
+    // but preserves a replacement inode if swapped before rollback.
+    let source = ws.dir.join("evidence-src.txt");
+    fs::write(&source, b"evidence payload for rollback test").unwrap();
+    let store = ws.dir.join("evidence-store");
+    let rec = evidence::put(&ws.root, &store, &source).unwrap();
+    let uri = rec.as_object().unwrap()["uri"].as_str().unwrap();
+
+    let out_same = ws.dir.join("ev-same.txt");
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if let Ok(info) = fstat(fd) {
+            if (info.st_mode & libc::S_IFMT) == libc::S_IFDIR && info.st_ino == dir_ino {
+                return Some(Err(io::Error::other("simulated out_dir fsync failure")));
+            }
+        }
+        None
+    })));
+    assert!(evidence::read_to_output(&ws.root, &store, uri, &out_same).is_err());
+    pf_hooks::clear_all();
+    assert!(!out_same.exists());
+
+    let out_replaced = ws.dir.join("ev-replaced.txt");
+    let out_replaced_hook = out_replaced.clone();
+    let ev_swapped = Rc::new(Cell::new(false));
+    let ev_swapped_flag = ev_swapped.clone();
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if let Ok(info) = fstat(fd) {
+            if (info.st_mode & libc::S_IFMT) == libc::S_IFDIR && info.st_ino == dir_ino {
+                if !ev_swapped_flag.get() {
+                    ev_swapped_flag.set(true);
+                    let replacement = out_replaced_hook.with_extension("other");
+                    fs::write(&replacement, b"concurrent-output-owner").unwrap();
+                    fs::rename(&replacement, &out_replaced_hook).unwrap();
+                }
+                return Some(Err(io::Error::other("simulated out_dir fsync failure")));
+            }
+        }
+        None
+    })));
+    assert!(evidence::read_to_output(&ws.root, &store, uri, &out_replaced).is_err());
+    pf_hooks::clear_all();
+    assert!(ev_swapped.get());
+    assert_eq!(fs::read(&out_replaced).unwrap(), b"concurrent-output-owner");
+}
+
+#[test]
+fn inspect_credentials_recovery_skips_mismatched_candidates_without_decrypting() {
+    let ws = TempWorkspace::new("inspect-recovery-perf");
+    let vault_dir = ws.dir.join("vault");
+    let old = ws.write_key("old");
+
+    let legacy = open_vault(
+        &ws.root,
+        &vault_dir,
+        Box::new(|_, _, _, _| Ok(true)),
+        Some(CredentialSource::MasterKeyFile(&old)),
+    )
+    .unwrap();
+
+    // Prepare 3 stale candidate generations as records are added one by one.
+    let r1 = put_sample(&legacy, b"rec-1");
+    let k_stale_1 = ws.write_key("stale-1");
+    let _ = prepare_rotation(
+        &ws.root,
+        &vault_dir,
+        &k_stale_1,
+        &JsonValue::Array(vec![r1.clone()]),
+        Some(CredentialSource::MasterKeyFile(&old)),
+    )
+    .unwrap();
+
+    let r2 = put_sample(&legacy, b"rec-2");
+    let k_stale_2 = ws.write_key("stale-2");
+    let _ = prepare_rotation(
+        &ws.root,
+        &vault_dir,
+        &k_stale_2,
+        &JsonValue::Array(vec![r1.clone(), r2.clone()]),
+        Some(CredentialSource::MasterKeyFile(&old)),
+    )
+    .unwrap();
+
+    let k_stale_3 = ws.write_key("stale-3");
+    let _ = prepare_rotation(
+        &ws.root,
+        &vault_dir,
+        &k_stale_3,
+        &JsonValue::Array(vec![r1.clone(), r2.clone()]),
+        Some(CredentialSource::MasterKeyFile(&old)),
+    )
+    .unwrap();
+
+    // Add a 3rd record and prepare the one generation that matches current on-disk state.
+    let r3 = put_sample(&legacy, b"rec-3");
+    let k_match = ws.write_key("match");
+    let prepared_match = prepare_rotation(
+        &ws.root,
+        &vault_dir,
+        &k_match,
+        &JsonValue::Array(vec![r1, r2, r3]),
+        Some(CredentialSource::MasterKeyFile(&old)),
+    )
+    .unwrap();
+    let match_gen_id = prepared_match.as_object().unwrap()["generationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Interrupt activation after MANAGED is published and before SELECTOR is renamed.
+    pf_hooks::set_rename_hook(Some(Box::new(|_, new_name| {
+        if new_name == SELECTOR {
+            Some(Err(io::Error::other(
+                "simulated selector rename interruption",
+            )))
+        } else {
+            None
+        }
+    })));
+    assert!(activate_rotation(&ws.root, &vault_dir, &match_gen_id).is_err());
+    pf_hooks::clear_all();
+
+    // Inspecting recovery candidates should only decrypt the 3 records for the 1 matching
+    // generation, skipping all 3 stale candidates via the single on-disk hash snapshot.
+    test_counters::reset_decrypt_calls();
+    let inspected = inspect_credentials(&ws.root, &vault_dir).unwrap();
+    let decrypts = test_counters::decrypt_calls();
+    let obj = inspected.as_object().unwrap();
+    assert_eq!(obj["mode"].as_str(), Some("activation_incomplete"));
+    assert_eq!(
+        obj["candidateGenerationIds"],
+        JsonValue::Array(vec![JsonValue::String(match_gen_id)])
+    );
+    assert_eq!(
+        decrypts, 3,
+        "expected exactly 3 decrypts (1 matching candidate * 3 records), got {decrypts}"
+    );
+}
+
+#[test]
+fn dir_creation_fchmods_before_parent_fsync_and_rolls_back_on_error() {
+    use crate::private_files::open_anchored_abs_dir_fd;
+    use std::cell::RefCell;
+
+    let ws = TempWorkspace::new("dir-sgid-order-rollback");
+    let sgid_parent = ws.dir.join("sgid-parent");
+    fs::create_dir(&sgid_parent).unwrap();
+    let _ = fs::set_permissions(&sgid_parent, fs::Permissions::from_mode(0o2700));
+    let sgid_parent_ino = fs::metadata(&sgid_parent).unwrap().ino();
+
+    // 1. open_anchored_abs_dir_fd: openat_dir + fchmod(0o700) must complete BEFORE fsync(parent_fd).
+    let leaf = sgid_parent.join("anchored-leaf");
+    let events = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let ev_open = events.clone();
+    let leaf_for_open = leaf.clone();
+    pf_hooks::set_open_dir_at_hook(Some(Box::new(move |name| {
+        if name == "anchored-leaf" {
+            // Simulate S_ISGID / looser mode inherited immediately after mkdirat, before openat_dir+fchmod.
+            if fs::set_permissions(&leaf_for_open, fs::Permissions::from_mode(0o2750)).is_err() {
+                fs::set_permissions(&leaf_for_open, fs::Permissions::from_mode(0o750)).unwrap();
+            }
+            ev_open.borrow_mut().push("open_child");
+        }
+        None
+    })));
+    let ev_fsync = events.clone();
+    let leaf_for_fsync = leaf.clone();
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if let Ok(info) = fstat(fd) {
+            if info.st_ino == sgid_parent_ino {
+                assert_eq!(
+                    fs::metadata(&leaf_for_fsync).unwrap().mode() & 0o7777,
+                    0o700,
+                    "child dir must be fchmod(0o700) BEFORE parent fsync"
+                );
+                ev_fsync.borrow_mut().push("fsync_parent");
+            }
+        }
+        None
+    })));
+    let leaf_fd = open_anchored_abs_dir_fd(&leaf, true).unwrap();
+    pf_hooks::clear_all();
+    assert_eq!(
+        fstat(leaf_fd.as_raw_fd()).unwrap().st_mode as u32 & 0o7777,
+        0o700
+    );
+    assert_eq!(*events.borrow(), vec!["open_child", "fsync_parent"]);
+    drop(leaf_fd);
+
+    // 2. ensure_store_dirs (via evidence::put): same fchmod-before-parent-fsync guarantee.
+    let ev_parent = sgid_parent.join("ev-parent");
+    fs::create_dir(&ev_parent).unwrap();
+    let _ = fs::set_permissions(&ev_parent, fs::Permissions::from_mode(0o2700));
+    let ev_parent_ino = fs::metadata(&ev_parent).unwrap().ino();
+    let ev_store = ev_parent.join("ev-store");
+    let src = ws.dir.join("src.bin");
+    fs::write(&src, b"evidence-order-test").unwrap();
+
+    events.borrow_mut().clear();
+    let ev_open = events.clone();
+    let store_for_open = ev_store.clone();
+    pf_hooks::set_open_dir_at_hook(Some(Box::new(move |name| {
+        if name == "ev-store" {
+            if fs::set_permissions(&store_for_open, fs::Permissions::from_mode(0o2750)).is_err() {
+                fs::set_permissions(&store_for_open, fs::Permissions::from_mode(0o750)).unwrap();
+            }
+            ev_open.borrow_mut().push("open_child");
+        }
+        None
+    })));
+    let ev_fsync = events.clone();
+    let store_for_fsync = ev_store.clone();
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if let Ok(info) = fstat(fd) {
+            if info.st_ino == ev_parent_ino {
+                assert_eq!(
+                    fs::metadata(&store_for_fsync).unwrap().mode() & 0o7777,
+                    0o700,
+                    "evidence store dir must be fchmod(0o700) BEFORE parent fsync"
+                );
+                ev_fsync.borrow_mut().push("fsync_parent");
+            }
+        }
+        None
+    })));
+    let rec = evidence::put(&ws.root, &ev_store, &src).unwrap();
+    pf_hooks::clear_all();
+    assert!(rec.as_object().unwrap().contains_key("uri"));
+    assert_eq!(fs::metadata(&ev_store).unwrap().mode() & 0o7777, 0o700);
+    assert_eq!(*events.borrow(), vec!["open_child", "fsync_parent"]);
+
+    // 3. Rollback on openat_dir error when newly created, and preserve pre-existing dirs.
+    let rb_open = sgid_parent.join("rollback-open");
+    pf_hooks::set_open_dir_at_hook(Some(Box::new(|name| {
+        if name == "rollback-open" {
+            Some(Err(io::Error::other("synthetic openat_dir failure")))
+        } else {
+            None
+        }
+    })));
+    assert!(open_anchored_abs_dir_fd(&rb_open, true).is_err());
+    pf_hooks::clear_all();
+    assert!(
+        !rb_open.exists(),
+        "newly created dir must be unlinked on openat_dir error"
+    );
+
+    let rb_fchmod = sgid_parent.join("rollback-fchmod");
+    pf_hooks::set_fchmod_hook(Some(Box::new(|_, mode| {
+        if mode == 0o700 {
+            Some(Err(io::Error::other("synthetic fchmod failure")))
+        } else {
+            None
+        }
+    })));
+    assert!(open_anchored_abs_dir_fd(&rb_fchmod, true).is_err());
+    pf_hooks::clear_all();
+    assert!(
+        !rb_fchmod.exists(),
+        "newly created dir must be unlinked on fchmod error"
+    );
+
+    let existing = sgid_parent.join("existing-dir");
+    fs::create_dir(&existing).unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o700)).unwrap();
+    pf_hooks::set_open_dir_at_hook(Some(Box::new(|name| {
+        if name == "existing-dir" {
+            Some(Err(io::Error::other("synthetic openat_dir failure")))
+        } else {
+            None
+        }
+    })));
+    assert!(open_anchored_abs_dir_fd(&existing, true).is_err());
+    pf_hooks::clear_all();
+    assert!(
+        existing.exists(),
+        "pre-existing dir must NOT be unlinked when created == false"
+    );
+
+    // 4. Same rollback and preservation guarantees for ensure_store_dirs via evidence::put.
+    let ev_rb_open = ev_parent.join("ev-rollback-open");
+    pf_hooks::set_open_dir_at_hook(Some(Box::new(|name| {
+        if name == "ev-rollback-open" {
+            Some(Err(io::Error::other("synthetic openat_dir failure")))
+        } else {
+            None
+        }
+    })));
+    assert!(evidence::put(&ws.root, &ev_rb_open, &src).is_err());
+    pf_hooks::clear_all();
+    assert!(
+        !ev_rb_open.exists(),
+        "newly created evidence store dir must be unlinked on openat_dir error"
+    );
+
+    let ev_rb_fchmod = ev_parent.join("ev-rollback-fchmod");
+    pf_hooks::set_fchmod_hook(Some(Box::new(|_, mode| {
+        if mode == 0o700 {
+            Some(Err(io::Error::other("synthetic fchmod failure")))
+        } else {
+            None
+        }
+    })));
+    assert!(evidence::put(&ws.root, &ev_rb_fchmod, &src).is_err());
+    pf_hooks::clear_all();
+    assert!(
+        !ev_rb_fchmod.exists(),
+        "newly created evidence store dir must be unlinked on fchmod error"
+    );
+
+    let ev_existing = ev_parent.join("ev-existing");
+    fs::create_dir(&ev_existing).unwrap();
+    fs::set_permissions(&ev_existing, fs::Permissions::from_mode(0o700)).unwrap();
+    pf_hooks::set_open_dir_at_hook(Some(Box::new(|name| {
+        if name == "ev-existing" {
+            Some(Err(io::Error::other("synthetic openat_dir failure")))
+        } else {
+            None
+        }
+    })));
+    assert!(evidence::put(&ws.root, &ev_existing, &src).is_err());
+    pf_hooks::clear_all();
+    assert!(
+        ev_existing.exists(),
+        "pre-existing evidence store dir must NOT be unlinked when created == false"
+    );
+}
+
+#[test]
+fn prepare_rotation_rolls_back_staged_generation_on_write_and_fsync_failures() {
+    let ws = TempWorkspace::new("prepare-rot-rollback");
+    let vault_dir = ws.dir.join("vault");
+    let old = ws.write_key("old");
+    let new1 = ws.write_key("new1");
+    let new2 = ws.write_key("new2");
+
+    let legacy = open_vault(
+        &ws.root,
+        &vault_dir,
+        Box::new(|_, _, _, _| Ok(true)),
+        Some(CredentialSource::MasterKeyFile(&old)),
+    )
+    .unwrap();
+    let r1 = put_sample(&legacy, b"prepare-rollback-payload");
+    let expected = JsonValue::Array(vec![r1.clone()]);
+
+    // 1. Fail generation.json rename on first prepare_rotation: `.ava-credentials` must be
+    // completely removed so the legacy vault stays spotless and retryable.
+    pf_hooks::set_rename_hook(Some(Box::new(|old_name, new_name| {
+        if old_name.starts_with(".ava-gen-") && new_name == "generation.json" {
+            Some(Err(io::Error::other("simulated generation rename failure")))
+        } else {
+            None
+        }
+    })));
+    assert!(prepare_rotation(
+        &ws.root,
+        &vault_dir,
+        &new1,
+        &expected,
+        Some(CredentialSource::MasterKeyFile(&old)),
+    )
+    .is_err());
+    pf_hooks::clear_all();
+    assert!(
+        !vault_dir.join(GENERATIONS).exists(),
+        "failed initial prepare_rotation must roll back newly created .ava-credentials dir"
+    );
+
+    // 2. Fail fsync of `.ava-credentials` directory after writing manifest + generation.json:
+    // must still roll back the staged generation AND newly created `.ava-credentials`.
+    let vault_ino = fs::metadata(&vault_dir).unwrap().ino();
+    let failed_gens_sync = Rc::new(Cell::new(false));
+    let failed_gens_sync_c = failed_gens_sync.clone();
+    let vault_dir_c = vault_dir.clone();
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if !failed_gens_sync_c.get() {
+            if let Ok(gens_meta) = fs::metadata(vault_dir_c.join(GENERATIONS)) {
+                if let Ok(info) = fstat(fd) {
+                    if (info.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                        && info.st_ino == gens_meta.ino()
+                        && info.st_ino != vault_ino
+                    {
+                        failed_gens_sync_c.set(true);
+                        return Some(Err(io::Error::other("simulated generations dir fsync failure")));
+                    }
+                }
+            }
+        }
+        None
+    })));
+    assert!(prepare_rotation(
+        &ws.root,
+        &vault_dir,
+        &new1,
+        &expected,
+        Some(CredentialSource::MasterKeyFile(&old)),
+    )
+    .is_err());
+    pf_hooks::clear_all();
+    assert!(failed_gens_sync.get());
+    assert!(
+        !vault_dir.join(GENERATIONS).exists(),
+        "failed generations-dir fsync must remove staged generation and newly created .ava-credentials"
+    );
+
+    // 3. Succeed with first rotation, then fail a second prepare_rotation: must remove ONLY the
+    // failed generation dir while preserving the active first generation under `.ava-credentials`.
+    let p1 = prepare_rotation(
+        &ws.root,
+        &vault_dir,
+        &new1,
+        &expected,
+        Some(CredentialSource::MasterKeyFile(&old)),
+    )
+    .unwrap();
+    let g1 = p1.as_object().unwrap()["generationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    activate_rotation(&ws.root, &vault_dir, &g1).unwrap();
+    let sel = vault_dir.join(SELECTOR);
+
+    pf_hooks::set_rename_hook(Some(Box::new(|old_name, new_name| {
+        if old_name.starts_with(".ava-gen-") && new_name == "generation.json" {
+            Some(Err(io::Error::other("simulated 2nd generation rename failure")))
+        } else {
+            None
+        }
+    })));
+    assert!(prepare_rotation(
+        &ws.root,
+        &vault_dir,
+        &new2,
+        &expected,
+        Some(CredentialSource::CredentialProfileFile(&sel)),
+    )
+    .is_err());
+    pf_hooks::clear_all();
+
+    let gen_entries: Vec<String> = fs::read_dir(vault_dir.join(GENERATIONS))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        gen_entries,
+        vec![g1.clone()],
+        "failed 2nd prepare_rotation must clean up only the new failed generation"
+    );
+
+    // Active vault remains readable and a subsequent prepare_rotation succeeds.
+    let active = open_vault(
+        &ws.root,
+        &vault_dir,
+        Box::new(|_, _, _, _| Ok(true)),
+        Some(CredentialSource::CredentialProfileFile(&sel)),
+    )
+    .unwrap();
+    let res_id = r1.as_object().unwrap()["resourceId"].as_str().unwrap();
+    assert_eq!(
+        active.read(res_id, &id(4), &id(5), &id(6)).unwrap().0,
+        b"prepare-rollback-payload"
+    );
+    let p2 = prepare_rotation(
+        &ws.root,
+        &vault_dir,
+        &new2,
+        &expected,
+        Some(CredentialSource::CredentialProfileFile(&sel)),
+    )
+    .unwrap();
+    assert_ne!(p2.as_object().unwrap()["generationId"].as_str(), Some(g1.as_str()));
+}
+
+#[test]
+fn ensure_dir_0700_at_rolls_back_on_parent_fsync_failure_with_inode_verification() {
+    use crate::private_files::{ensure_dir_0700_at, open_dir_path};
+    use std::ffi::OsStr;
+
+    let ws = TempWorkspace::new("ensure-dir-fsync-rb");
+    let parent_ino = fs::metadata(&ws.dir).unwrap().ino();
+    let parent_fd = open_dir_path(&ws.dir, true).unwrap();
+
+    // Case 1: Newly created dir is unlinked when parent fsync fails and inode matches.
+    let d1 = ws.dir.join("new-dir-rollback");
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if let Ok(info) = fstat(fd) {
+            if (info.st_mode & libc::S_IFMT) == libc::S_IFDIR && info.st_ino == parent_ino {
+                return Some(Err(io::Error::other("simulated parent fsync failure")));
+            }
+        }
+        None
+    })));
+    assert!(ensure_dir_0700_at(parent_fd.as_raw_fd(), OsStr::new("new-dir-rollback")).is_err());
+    pf_hooks::clear_all();
+    assert!(!d1.exists(), "newly created dir must be rolled back on parent fsync error");
+
+    // Case 2: If a concurrent actor replaced the directory with an empty dir of a different inode
+    // before parent fsync fails, preserve it (empty replacement avoids a vacuous ENOTEMPTY pass).
+    let d2 = ws.dir.join("replaced-dir");
+    let d2_hook = d2.clone();
+    let replacement_ino = Rc::new(Cell::new(None::<u64>));
+    let replacement_ino_c = replacement_ino.clone();
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if let Ok(info) = fstat(fd) {
+            if (info.st_mode & libc::S_IFMT) == libc::S_IFDIR && info.st_ino == parent_ino {
+                if replacement_ino_c.get().is_none() {
+                    fs::remove_dir(&d2_hook).unwrap();
+                    fs::create_dir(&d2_hook).unwrap();
+                    replacement_ino_c.set(Some(fs::metadata(&d2_hook).unwrap().ino()));
+                }
+                return Some(Err(io::Error::other("simulated parent fsync failure")));
+            }
+        }
+        None
+    })));
+    assert!(ensure_dir_0700_at(parent_fd.as_raw_fd(), OsStr::new("replaced-dir")).is_err());
+    pf_hooks::clear_all();
+    let expected_ino = replacement_ino
+        .get()
+        .expect("fsync hook must swap replacement dir");
+    assert!(d2.exists(), "empty replacement dir must be preserved when inode differs");
+    assert_eq!(fs::metadata(&d2).unwrap().ino(), expected_ino);
+}
+
+#[test]
+fn evidence_toctou_eloop_reports_symlinks_forbidden_consistently() {
+    let ws = TempWorkspace::new("evidence-toctou-eloop");
+    let sub = ws.dir.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let src = sub.join("report.txt");
+    fs::write(&src, b"toctou-test").unwrap();
+    let store = ws.dir.join("store");
+
+    // Inject ELOOP when opening `sub` during `evidence::put` (models TOCTOU symlink swap after local_parts).
+    pf_hooks::set_open_dir_at_hook(Some(Box::new(|name| {
+        if name == "sub" {
+            Some(Err(io::Error::from_raw_os_error(libc::ELOOP)))
+        } else {
+            None
+        }
+    })));
+    let err = evidence::put(&ws.root, &store, &src).unwrap_err();
+    pf_hooks::clear_all();
+    assert_eq!(err.to_string(), "symlinks are not allowed");
+
+    // Put cleanly, then inject ELOOP when opening output parent dir during `read_to_output`.
+    let rec = evidence::put(&ws.root, &store, &src).unwrap();
+    let uri = rec.as_object().unwrap()["uri"].as_str().unwrap();
+    let out_file = sub.join("out.txt");
+    pf_hooks::set_open_dir_at_hook(Some(Box::new(|name| {
+        if name == "sub" {
+            Some(Err(io::Error::from_raw_os_error(libc::ELOOP)))
+        } else {
+            None
+        }
+    })));
+    let err = evidence::read_to_output(&ws.root, &store, uri, &out_file).unwrap_err();
+    pf_hooks::clear_all();
+    assert_eq!(err.to_string(), "symlinks are not allowed");
+}
+
+#[test]
+fn activate_rotation_idempotent_retry_enforces_root_dir_fsync_durability() {
+    let ws = TempWorkspace::new("activate-retry-fsync");
+    let vault_dir = ws.dir.join("vault");
+    let old = ws.write_key("old");
+    let new = ws.write_key("new");
+
+    let legacy = open_vault(
+        &ws.root,
+        &vault_dir,
+        Box::new(|_, _, _, _| Ok(true)),
+        Some(CredentialSource::MasterKeyFile(&old)),
+    )
+    .unwrap();
+    let r1 = put_sample(&legacy, b"durability-retry-payload");
+    let prepared = prepare_rotation(
+        &ws.root,
+        &vault_dir,
+        &new,
+        &JsonValue::Array(vec![r1]),
+        Some(CredentialSource::MasterKeyFile(&old)),
+    )
+    .unwrap();
+    let gen_id = prepared.as_object().unwrap()["generationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Fail fsync(vault_dir) ONLY once SELECTOR has been renamed into place.
+    let vault_ino = fs::metadata(&vault_dir).unwrap().ino();
+    let vault_sel = vault_dir.join(SELECTOR);
+    let sel_hook = vault_sel.clone();
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if let Ok(info) = fstat(fd) {
+            if (info.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                && info.st_ino == vault_ino
+                && sel_hook.exists()
+            {
+                return Some(Err(io::Error::other("simulated selector dir fsync failure")));
+            }
+        }
+        None
+    })));
+
+    // First activation fails on post-rename dir fsync even though SELECTOR is now visible.
+    assert!(activate_rotation(&ws.root, &vault_dir, &gen_id).is_err());
+    assert!(vault_sel.exists());
+
+    // Idempotent retry MUST still fail while fsync(vault_dir) is failing (must not falsely succeed).
+    assert!(
+        activate_rotation(&ws.root, &vault_dir, &gen_id).is_err(),
+        "idempotent activate_rotation retry must sync root_fd before returning Ok"
+    );
+
+    // Once fsync succeeds, retry completes durably and observes an fsync on vault_dir.
+    let synced_root = Rc::new(Cell::new(false));
+    let synced_root_c = synced_root.clone();
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if let Ok(info) = fstat(fd) {
+            if (info.st_mode & libc::S_IFMT) == libc::S_IFDIR && info.st_ino == vault_ino {
+                synced_root_c.set(true);
+            }
+        }
+        None
+    })));
+    let activated = activate_rotation(&ws.root, &vault_dir, &gen_id).unwrap();
+    pf_hooks::clear_all();
+    assert!(synced_root.get(), "idempotent retry must fsync vault_dir");
+    assert_eq!(
+        activated.as_object().unwrap()["generationId"].as_str(),
+        Some(gen_id.as_str())
+    );
+}
+
+#[test]
+fn evidence_put_duplicate_retry_enforces_store_dir_fsync_durability() {
+    let ws = TempWorkspace::new("evidence-retry-fsync");
+    let src = ws.dir.join("payload.bin");
+    fs::write(&src, b"evidence-durability-retry").unwrap();
+    let store = ws.dir.join("store");
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    let store_ino = fs::metadata(&store).unwrap().ino();
+    let expected = evidence::receipt(b"evidence-durability-retry");
+    let digest = expected.as_object().unwrap()["commitment"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("0x")
+        .unwrap()
+        .to_string();
+    let entry_dir = store.join(&digest);
+
+    // Fail fsync(store) whenever the content-addressed entry directory exists in store.
+    let entry_hook = entry_dir.clone();
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if let Ok(info) = fstat(fd) {
+            if (info.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                && info.st_ino == store_ino
+                && entry_hook.exists()
+            {
+                return Some(Err(io::Error::other("simulated store dir fsync failure")));
+            }
+        }
+        None
+    })));
+
+    // Initial put publishes via renameat_excl then fails on fsync(store).
+    assert!(evidence::put(&ws.root, &store, &src).is_err());
+    assert!(entry_dir.exists());
+
+    // Retry hits AlreadyExists, cleans up its stage dir, and MUST still fail while fsync(store) fails.
+    assert!(
+        evidence::put(&ws.root, &store, &src).is_err(),
+        "evidence::put retry on AlreadyExists must fsync store_fd before returning Ok"
+    );
+
+    // Once fsync recovers, retry succeeds and syncs store_fd (cleanup + checked Available fsync).
+    let store_fsyncs = Rc::new(Cell::new(0usize));
+    let store_fsyncs_c = store_fsyncs.clone();
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if let Ok(info) = fstat(fd) {
+            if (info.st_mode & libc::S_IFMT) == libc::S_IFDIR && info.st_ino == store_ino {
+                store_fsyncs_c.set(store_fsyncs_c.get() + 1);
+            }
+        }
+        None
+    })));
+    let retried = evidence::put(&ws.root, &store, &src).unwrap();
+    pf_hooks::clear_all();
+    assert!(
+        store_fsyncs.get() >= 2,
+        "AlreadyExists retry must run checked store_fd fsync after stage cleanup (saw {})",
+        store_fsyncs.get()
+    );
+    assert_eq!(retried, expected);
+}
+
+#[test]
+fn write_private_and_ensure_dir_verify_inode_before_fchmod_error_rollback() {
+    use crate::private_files::{ensure_dir_0700_at, open_dir_path, write_private_at};
+    use std::ffi::OsStr;
+
+    let ws = TempWorkspace::new("fchmod-inode-rb");
+    let dir_fd = open_dir_path(&ws.dir, true).unwrap();
+
+    // 1. write_private_at preserves a concurrently swapped target file if fchmod fails.
+    let target_file = ws.dir.join("swapped-file.bin");
+    let target_file_hook = target_file.clone();
+    let swapped_file = Rc::new(Cell::new(false));
+    let swapped_file_c = swapped_file.clone();
+    pf_hooks::set_fchmod_hook(Some(Box::new(move |_, mode| {
+        if mode == 0o600 && !swapped_file_c.get() {
+            swapped_file_c.set(true);
+            let replacement = target_file_hook.with_extension("other");
+            fs::write(&replacement, b"replacement-owner").unwrap();
+            fs::rename(&replacement, &target_file_hook).unwrap();
+            return Some(Err(io::Error::other("simulated fchmod failure")));
+        }
+        None
+    })));
+    assert!(write_private_at(
+        dir_fd.as_raw_fd(),
+        OsStr::new("swapped-file.bin"),
+        b"original-bytes",
+        true,
+    )
+    .is_err());
+    pf_hooks::clear_all();
+    assert!(swapped_file.get());
+    assert_eq!(fs::read(&target_file).unwrap(), b"replacement-owner");
+
+    // 2. ensure_dir_0700_at preserves a concurrently swapped empty directory if fchmod fails.
+    let target_dir = ws.dir.join("swapped-dir");
+    let target_dir_hook = target_dir.clone();
+    let replacement_ino = Rc::new(Cell::new(None::<u64>));
+    let replacement_ino_c = replacement_ino.clone();
+    pf_hooks::set_fchmod_hook(Some(Box::new(move |_, mode| {
+        if mode == 0o700 && replacement_ino_c.get().is_none() {
+            fs::remove_dir(&target_dir_hook).unwrap();
+            fs::create_dir(&target_dir_hook).unwrap();
+            replacement_ino_c.set(Some(fs::metadata(&target_dir_hook).unwrap().ino()));
+            return Some(Err(io::Error::other("simulated dir fchmod failure")));
+        }
+        None
+    })));
+    assert!(ensure_dir_0700_at(dir_fd.as_raw_fd(), OsStr::new("swapped-dir")).is_err());
+    pf_hooks::clear_all();
+    let expected_ino = replacement_ino.get().expect("fchmod hook must swap dir");
+    assert!(target_dir.exists());
+    assert_eq!(fs::metadata(&target_dir).unwrap().ino(), expected_ino);
+}

@@ -11,6 +11,7 @@ import {AVAWorkflowPolicyRouter} from "../../core/AVAWorkflowPolicyRouter.sol";
 import {IAVATransitionGuard} from "../../core/interfaces/IAVATransitionGuard.sol";
 import {RuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
 import {IAVACorrectionReview} from "../../core/interfaces/IAVACorrectionReview.sol";
+import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
 import {AVAChallengePolicyValidation} from "./AVAChallengePolicyValidation.sol";
 
 contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
@@ -98,6 +99,7 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
     }
 
     struct StoredChallengeRecord {
+        // getChallenge, getChallengeTransition, and packed writes in fileChallenge depend on this slot/bit layout.
         bytes32 challengerSubjectId;
         uint48 packageId;
         uint48 targetPackageId;
@@ -336,25 +338,30 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
         }
         StoredChallengeRecord storage stored = challenges[challengeId];
         stored.challengerSubjectId = challengeState.subjectId;
-        stored.packageId = uint48(input.packageId);
-        stored.targetPackageId = uint48(target.packageId);
-        stored.challengeGovernedObjectId = uint48(challengeObject.id);
-        stored.challengeRecognisedStateId = uint48(challengeState.id);
-        stored.challengedRecognisedStateId = uint48(input.challengedRecognisedStateId);
-        stored.targetStatusAtFiling = target.status;
-        stored.status = ChallengeStatus.ConcernFiled;
-        stored.filedBy = msg.sender;
-        stored.filedAt = uint64(block.timestamp);
+        uint256 slot1 = input.packageId | (target.packageId << 48) | (challengeObject.id << 96)
+            | (challengeState.id << 144) | (input.challengedRecognisedStateId << 192)
+            | (uint256(uint8(target.status)) << 240);
+        uint256 slot2Base = challengeState.evidenceReceiptId | (challengeState.disclosurePolicyId << 48)
+            | (target.lastTransitionId << 96);
+        uint256 slot3 = uint256(uint160(msg.sender)) | (uint256(uint64(block.timestamp)) << 160);
+        uint256 slot4 = uint256(uint8(ChallengeStatus.ConcernFiled)) << 144;
+        assembly ("memory-safe") {
+            let s := stored.slot
+            sstore(add(s, 1), slot1)
+            sstore(add(s, 2), slot2Base)
+            sstore(add(s, 3), slot3)
+            sstore(add(s, 4), slot4)
+        }
         challengeIdByRecognisedState[challengeState.id] = challengeId;
+        openChallengeCountByRecognisedState[input.challengedRecognisedStateId]++;
         uint256 challengeStateTransitionId =
             _requestChallengeFilingTransition(challengeId, challengeState, target, input);
         uint48 packedChallengeTransitionId = _toU48(challengeStateTransitionId);
-        stored.evidenceReceiptId = uint48(challengeState.evidenceReceiptId);
-        stored.disclosurePolicyId = uint48(challengeState.disclosurePolicyId);
-        stored.targetTransitionIdAtFiling = uint48(target.lastTransitionId);
-        stored.challengeStateTransitionIdAtFiling = packedChallengeTransitionId;
-        stored.challengeStateTransitionIdAfterResolution = packedChallengeTransitionId;
-        openChallengeCountByRecognisedState[input.challengedRecognisedStateId]++;
+        uint256 slot2Full =
+            slot2Base | (uint256(packedChallengeTransitionId) << 144) | (uint256(packedChallengeTransitionId) << 192);
+        assembly ("memory-safe") {
+            sstore(add(stored.slot, 2), slot2Full)
+        }
         _recordTransition(
             challengeId,
             stored,
@@ -429,7 +436,7 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
         );
         challenge.status = ChallengeStatus.AdmissibilityScreening;
         uint256 challengeTr = challenge.challengeStateTransitionIdAfterResolution;
-        uint256 targetTr = challenge.targetTransitionIdAtFiling;
+        uint256 targetTr = target.lastTransitionId;
         transitionId = _recordTransition(
             challengeId,
             challenge,
@@ -451,33 +458,35 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
         _registerCorrectionCase(challengeId, packageId, appId, workflowKey, challenge);
     }
 
-    function resolveChallenge(ChallengeResolutionInput calldata input)
-        external
-        nonReentrantLifecycle
-        returns (uint256 transitionId)
-    {
-        return _resolveChallenge(input, false, 0);
+    function resolveChallenge(ChallengeResolutionInput calldata input) external returns (uint256 transitionId) {
+        return _resolveChallenge(input);
     }
 
     /// @notice Select evidence for this decision while keeping the original filing receipt.
     function resolveChallengeWithEvidence(ChallengeResolutionInput calldata input, uint256 decisionEvidenceReceiptId)
         external
+        returns (uint256 transitionId)
+    {
+        decisionEvidenceReceiptId;
+        return _resolveChallenge(input);
+    }
+
+    function _resolveChallenge(ChallengeResolutionInput calldata input)
+        private
         nonReentrantLifecycle
         returns (uint256 transitionId)
     {
-        return _resolveChallenge(input, true, decisionEvidenceReceiptId);
-    }
-
-    function _resolveChallenge(
-        ChallengeResolutionInput calldata input,
-        bool hasExplicitEvidence,
-        uint256 explicitEvidenceId
-    ) private returns (uint256 transitionId) {
         StoredChallengeRecord storage challenge = _challengeStorage(input.challengeId);
         ChallengeStatus fromStatus = challenge.status;
-        uint256 decisionEvidenceReceiptId = hasExplicitEvidence
-            ? explicitEvidenceId
-            : (input.outcome != ChallengeOutcome.Unavailable ? challenge.evidenceReceiptId : 0);
+        uint256 decisionEvidenceReceiptId;
+        if (msg.sig == this.resolveChallengeWithEvidence.selector) {
+            // Dynamic input occupies head word 0x04; explicit evidence ID sits at 0x24.
+            assembly ("memory-safe") {
+                decisionEvidenceReceiptId := calldataload(0x24)
+            }
+        } else if (input.outcome != ChallengeOutcome.Unavailable) {
+            decisionEvidenceReceiptId = challenge.evidenceReceiptId;
+        }
         bool nonMerits =
             input.outcome == ChallengeOutcome.Unavailable || input.outcome == ChallengeOutcome.TargetChangedNoReversal;
         if (
@@ -493,10 +502,9 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
         bytes32 appId = scope.appId;
         bytes32 workflowKey = scope.workflowKey;
         if (input.outcome == ChallengeOutcome.Unavailable) {
-            if (decisionEvidenceReceiptId != 0) revert AVACoreTypes.InvalidState(input.challengeId);
             if (
-                IDENTITY_REGISTRY.getSubjectContext(challenge.challengerSubjectId).active
-                    && EVIDENCE_REGISTRY.isEvidenceAvailableForPackage(challenge.evidenceReceiptId, packageId)
+                decisionEvidenceReceiptId != 0
+                    || EVIDENCE_REGISTRY.isEvidenceAvailableForPackage(challenge.evidenceReceiptId, packageId)
             ) {
                 revert AVACoreTypes.InvalidState(input.challengeId);
             }
@@ -509,7 +517,8 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
             );
         if (
             input.outcome == ChallengeOutcome.TargetChangedNoReversal
-                && target.lastTransitionId == challenge.targetTransitionIdAtFiling
+                ? target.lastTransitionId == challenge.targetTransitionIdAtFiling
+                : (!nonMerits && target.lastTransitionId != challenge.targetTransitionIdAtFiling)
         ) revert AVACoreTypes.InvalidState(input.challengeId);
         // Policies that call getChallenge during validation must see the proposed evidence.
         if (decisionEvidenceReceiptId != 0) challenge.decisionEvidenceReceiptId = _toU48(decisionEvidenceReceiptId);
@@ -528,7 +537,10 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
                 authorityActor: authorityActor
             })
         );
-        CORRECTIONS.recordFinding(
+        if (nonMerits) {
+            AVAExtensionHelpers.requireEmptyFinding(input.finding, challenge.reviewCaseId);
+        } else {
+            CORRECTIONS.recordFinding(
                 IAVACorrectionReview.FindingFormation({
                     caseId: challenge.reviewCaseId,
                     targetVersion: target.lastTransitionId,
@@ -536,19 +548,19 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
                     roleKey: input.roleKey,
                     authorityId: input.authorityId,
                     verifier: authorityActor,
-                    substantive: !nonMerits,
+                    substantive: true,
                     finding: input.finding
                 })
             );
+        }
         uint256 transitionIdBefore = target.lastTransitionId;
         uint256 transitionIdAfter = transitionIdBefore;
         uint256 challengeLastTr = _stateLastTransitionId(challenge.challengeRecognisedStateId);
         challenge.challengeStateTransitionIdAfterResolution = _toU48(challengeLastTr);
         if (input.outcome == ChallengeOutcome.Upheld) {
             if (
-                transitionIdBefore != challenge.targetTransitionIdAtFiling
-                    || (input.correctionStatus != AVACoreTypes.RecognisedStateStatus.Downgraded
-                        && input.correctionStatus != AVACoreTypes.RecognisedStateStatus.Voided)
+                input.correctionStatus != AVACoreTypes.RecognisedStateStatus.Downgraded
+                    && input.correctionStatus != AVACoreTypes.RecognisedStateStatus.Voided
             ) {
                 revert AVACoreTypes.InvalidState(input.challengeId);
             }
@@ -598,7 +610,13 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
         );
     }
 
-    function _prepareRestoration(uint256 challengeId, bytes32 roleKey, bytes32 authorityId, bytes32 reasonHash)
+    function _prepareRestoration(
+        uint256 challengeId,
+        ChallengeStatus expectedStatus,
+        bytes32 roleKey,
+        bytes32 authorityId,
+        bytes32 reasonHash
+    )
         private
         view
         returns (
@@ -610,9 +628,6 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
             ChallengeOutcome outcome
         )
     {
-        ChallengeStatus expectedStatus = msg.sig == this.recordRestorationAvailability.selector
-            ? ChallengeStatus.Resolved
-            : ChallengeStatus.RestorationAvailable;
         challenge = _challengeStorage(challengeId);
         outcome = challenge.outcome;
         if (challenge.status != expectedStatus || !_isRestorableOutcome(outcome) || reasonHash == bytes32(0)) {
@@ -661,7 +676,7 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
             ,
             AVACoreTypes.RecognisedStateStatus restorationStatus,
             ChallengeOutcome outcome
-        ) = _prepareRestoration(challengeId, roleKey, authorityId, reasonHash);
+        ) = _prepareRestoration(challengeId, ChallengeStatus.Resolved, roleKey, authorityId, reasonHash);
         if (target.status != restorationStatus) {
             // Check the subject and evidence before offering restoration. Applying it checks both again.
             IDENTITY_REGISTRY.requireActiveSubjectReference(target.subjectId, target.appId);
@@ -704,7 +719,7 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
             bytes32 decisionHash,
             AVACoreTypes.RecognisedStateStatus restorationStatus,
             ChallengeOutcome outcome
-        ) = _prepareRestoration(challengeId, roleKey, authorityId, reasonHash);
+        ) = _prepareRestoration(challengeId, ChallengeStatus.RestorationAvailable, roleKey, authorityId, reasonHash);
         uint256 restorationTransitionId = target.lastTransitionId;
         if (target.status != restorationStatus) {
             restorationTransitionId = _requestRestorationTransition(
@@ -747,10 +762,7 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
         bool preResolutionClose = fromStatus == ChallengeStatus.ConcernFiled;
         bool postResolutionClose =
             fromStatus == ChallengeStatus.Resolved || fromStatus == ChallengeStatus.RestorationAvailable;
-        if (
-            (!preResolutionClose && !postResolutionClose)
-                || (preResolutionClose && outcome != ChallengeOutcome.None) || reasonHash == bytes32(0)
-        ) {
+        if ((!preResolutionClose && !postResolutionClose) || reasonHash == bytes32(0)) {
             revert AVACoreTypes.InvalidState(challengeId);
         }
         PackageScope storage scope = packageScopes[challenge.packageId];
@@ -1228,17 +1240,13 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
                     skipReason = true;
                 }
             }
+        } else if (input.kind == ChallengeTransitionKind.Screening) {
+            flags = FLAG_DEFAULT_SCREENING_REASON;
+            skipReason = true;
         }
         if (!skipAuth && input.authorityId == challenge.challengerSubjectId) {
             flags |= FLAG_AUTH_EQ_CHALLENGER;
             skipAuth = true;
-        }
-        if (
-            !skipReason && input.kind == ChallengeTransitionKind.Screening
-                && input.reasonHash == _screeningReasonHash(challengeId)
-        ) {
-            flags |= FLAG_DEFAULT_SCREENING_REASON;
-            skipReason = true;
         }
         StoredChallengeTransitionRecord storage record = transitions[transitionId];
         uint256 slot0 = challengeId | (input.challengeStateTransitionIdBefore << 40)
@@ -1386,7 +1394,6 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
         }
         if (
             target.lastTransitionId != challenge.targetTransitionIdAtFiling
-                || challenge.targetTransitionIdAfterResolution != challenge.targetTransitionIdAtFiling
                 || target.status != challenge.targetStatusAtFiling
         ) {
             revert AVACoreTypes.InvalidState(challengeId);

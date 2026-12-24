@@ -95,7 +95,7 @@ Use `verifyOffchainReceiptSignature(client, signed, checkpoint)` or `verifyHisto
 
 ## Store and query receipts with the Local Service
 
-Receipt routes are disabled by default. Enable `enableOffchainReceipts: true` and configure the anchor via `extensions.addresses.offchainAnchor` or `offchainAnchorAddress`. The service stores signed envelopes and batch metadata in SQLite. Signing keys and any private materials referenced by the envelope remain in caller custody.
+Receipt routes are disabled by default. Enable `enableOffchainReceipts: true` and configure the anchor via `extensions: new AvaExtensions(sdk, { offchainAnchor })` or `offchainAnchorAddress` in `buildAvaService` (or `extensions.offchainAnchor` or `offchainAnchorAddress` in CLI JSON config). The service stores signed envelopes and batch metadata in SQLite. Signing keys and any private materials referenced by the envelope remain in caller custody.
 
 | Route | Use |
 | --- | --- |

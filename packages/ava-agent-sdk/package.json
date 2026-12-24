@@ -1,6 +1,6 @@
 {
   "name": "@ava-protocol/agent-sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "sideEffects": false,
@@ -13,7 +13,7 @@
     "./package.json": "./package.json"
   },
   "dependencies": {
-    "@ava-protocol/sdk": "0.1.0",
+    "@ava-protocol/sdk": "0.2.0",
     "viem": "^2.0.0"
   },
   "engines": {

@@ -41,20 +41,23 @@ contract WorkOrderModule is IAVAApplicationModule, RuleModuleIdentity {
 
     function validateGovernedObject(GovernedObjectContext calldata c) external pure virtual {
         require(
-            c.appId == WorkOrder.APP && c.objectTypeKey == WorkOrder.OBJECT && c.roleKey == WorkOrder.REQUESTER
-                && c.parentObjectId == 0,
+            c.appId == WorkOrder.APP && c.workflowKey == WorkOrder.WORKFLOW && c.objectTypeKey == WorkOrder.OBJECT
+                && c.roleKey == WorkOrder.REQUESTER && c.parentObjectId == 0,
             "Invalid work order"
         );
     }
 
     function validateEvidence(EvidenceContext calldata c) external pure {
-        require(c.appId == WorkOrder.APP && c.roleKey == WorkOrder.REQUESTER, "Requester evidence required");
+        require(
+            c.appId == WorkOrder.APP && c.workflowKey == WorkOrder.WORKFLOW && c.roleKey == WorkOrder.REQUESTER,
+            "Requester evidence required"
+        );
     }
 
     function validateRecognisedStateFormation(RecognisedStateFormationContext calldata c) external pure {
         require(
-            c.appId == WorkOrder.APP && c.objectTypeKey == WorkOrder.OBJECT && c.roleKey == WorkOrder.INSPECTOR
-                && c.stage == AVACoreTypes.Stage.Verification
+            c.appId == WorkOrder.APP && c.workflowKey == WorkOrder.WORKFLOW && c.objectTypeKey == WorkOrder.OBJECT
+                && c.roleKey == WorkOrder.INSPECTOR && c.stage == AVACoreTypes.Stage.Verification
                 && c.status == AVACoreTypes.RecognisedStateStatus.Provisional,
             "Inspector recognition required"
         );
@@ -62,15 +65,16 @@ contract WorkOrderModule is IAVAApplicationModule, RuleModuleIdentity {
 
     function validateRecognisedStateTransition(RecognisedStateTransitionContext calldata c) external pure {
         require(
-            c.appId == WorkOrder.APP && c.objectTypeKey == WorkOrder.OBJECT && c.roleKey == WorkOrder.INSPECTOR
-                && c.stage == AVACoreTypes.Stage.Verification,
+            c.appId == WorkOrder.APP && c.workflowKey == WorkOrder.WORKFLOW && c.objectTypeKey == WorkOrder.OBJECT
+                && c.roleKey == WorkOrder.INSPECTOR && c.stage == AVACoreTypes.Stage.Verification,
             "Inspector transition required"
         );
     }
 
     function validateDownstreamRecord(DownstreamRecordContext calldata c) external pure {
         require(
-            c.appId == WorkOrder.APP && c.objectTypeKey == WorkOrder.OBJECT && c.recordTypeKey == WorkOrder.CLOSE,
+            c.appId == WorkOrder.APP && c.workflowKey == WorkOrder.WORKFLOW && c.objectTypeKey == WorkOrder.OBJECT
+                && c.recordTypeKey == WorkOrder.CLOSE,
             "Invalid closure response"
         );
         if (c.actionKey == AVARequestCorrectionActions.FILE && c.roleKey == WorkOrder.REQUESTER) return;
@@ -117,7 +121,8 @@ contract WorkOrderLedger {
         AVAGovernanceKernel.GovernedObjectReference memory object =
             KERNEL.getGovernedObjectReference(source.governedObjectId);
         require(
-            request.appId == WorkOrder.APP && object.objectTypeKey == WorkOrder.OBJECT
+            request.appId == WorkOrder.APP && request.workflowKey == WorkOrder.WORKFLOW
+                && object.objectTypeKey == WorkOrder.OBJECT
                 && EVIDENCE.getEvidenceReference(source.evidenceReceiptId).commitment == completionHash,
             "Wrong work-order inspection"
         );

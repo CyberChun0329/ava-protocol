@@ -12,15 +12,23 @@ contract AVAAuthorityMatrix {
         bool allowed;
     }
 
+    uint256 private constant ALLOWED_MASK = 1;
+    uint256 private constant EPOCH_SHIFT = 8;
+
     AVAApplicationRegistry public immutable APPLICATION_REGISTRY;
     AVAIdentityRegistry public immutable IDENTITY_REGISTRY;
 
-    mapping(bytes32 => bool) private permissions;
+    // Bit 0: current allowed flag. Bits 8..71: monotonic uint64 revocationEpoch
+    // incremented only on actual true -> false transitions. Bits 1..7 and 72..255 reserved 0.
+    mapping(bytes32 => uint256) private permissionStates;
 
     event PermissionConfigured(bytes32 indexed appId, bytes32 indexed roleKey, bytes32 indexed actionKey, bool allowed);
 
     constructor(AVAApplicationRegistry applicationRegistry_, AVAIdentityRegistry identityRegistry_) {
-        if (address(applicationRegistry_) == address(0) || address(identityRegistry_) == address(0)) {
+        if (
+            !AVACoreTypes.hasContractCode(address(applicationRegistry_))
+                || !AVACoreTypes.hasContractCode(address(identityRegistry_))
+        ) {
             revert AVACoreTypes.EmptyValue();
         }
         if (address(identityRegistry_.APPLICATION_REGISTRY()) != address(applicationRegistry_)) {
@@ -39,18 +47,51 @@ contract AVAAuthorityMatrix {
     }
 
     function setPermissions(bytes32 appId, PermissionUpdate[] calldata updates) external {
-        if (appId == bytes32(0) || updates.length == 0) revert AVACoreTypes.EmptyValue();
+        uint256 len = updates.length;
+        if (appId == bytes32(0) || len == 0) revert AVACoreTypes.EmptyValue();
         APPLICATION_REGISTRY.requireApplicationAdmin(msg.sender, appId);
-        for (uint256 i; i < updates.length; ++i) {
+        for (uint256 i; i < len;) {
             PermissionUpdate calldata update = updates[i];
             if (update.roleKey == bytes32(0) || update.actionKey == bytes32(0)) revert AVACoreTypes.EmptyValue();
             _setPermission(appId, update.roleKey, update.actionKey, update.allowed);
+            unchecked {
+                ++i;
+            }
         }
     }
 
     function _setPermission(bytes32 appId, bytes32 roleKey, bytes32 actionKey, bool allowed) private {
-        permissions[_permissionKey(appId, roleKey, actionKey)] = allowed;
+        bytes32 key = _permissionKey(appId, roleKey, actionKey);
+        uint256 prevWord = permissionStates[key];
+        bool wasAllowed = (prevWord & ALLOWED_MASK) != 0;
+        if (wasAllowed != allowed) {
+            uint256 nextWord;
+            if (allowed) {
+                nextWord = prevWord | ALLOWED_MASK;
+            } else {
+                uint64 epoch = uint64(prevWord >> EPOCH_SHIFT);
+                if (epoch == type(uint64).max) revert AVACoreTypes.InvalidState(uint256(key));
+                unchecked {
+                    nextWord = uint256(epoch + 1) << EPOCH_SHIFT;
+                }
+            }
+            permissionStates[key] = nextWord;
+        }
         emit PermissionConfigured(appId, roleKey, actionKey, allowed);
+    }
+
+    function permissionState(bytes32 appId, bytes32 roleKey, bytes32 actionKey)
+        external
+        view
+        returns (bool allowed, uint64 revocationEpoch)
+    {
+        uint256 word = permissionStates[_permissionKey(appId, roleKey, actionKey)];
+        allowed = (word & ALLOWED_MASK) != 0;
+        revocationEpoch = uint64(word >> EPOCH_SHIFT);
+    }
+
+    function revocationEpochOf(bytes32 appId, bytes32 roleKey, bytes32 actionKey) external view returns (uint64) {
+        return uint64(permissionStates[_permissionKey(appId, roleKey, actionKey)] >> EPOCH_SHIFT);
     }
 
     function isAuthorised(address account, bytes32 appId, bytes32 roleKey, bytes32 actionKey)
@@ -58,7 +99,7 @@ contract AVAAuthorityMatrix {
         view
         returns (bool)
     {
-        return permissions[_permissionKey(appId, roleKey, actionKey)]
+        return _isPermissionAllowed(appId, roleKey, actionKey)
             && IDENTITY_REGISTRY.subjectOf(account, appId, roleKey) != bytes32(0);
     }
 
@@ -69,7 +110,7 @@ contract AVAAuthorityMatrix {
         bytes32 actionKey,
         bytes32 authorityId
     ) external view returns (bool) {
-        return authorityId != bytes32(0) && permissions[_permissionKey(appId, roleKey, actionKey)]
+        return authorityId != bytes32(0) && _isPermissionAllowed(appId, roleKey, actionKey)
             && IDENTITY_REGISTRY.subjectOf(account, appId, roleKey) == authorityId;
     }
 
@@ -78,7 +119,7 @@ contract AVAAuthorityMatrix {
         view
         returns (bytes32 subjectId)
     {
-        if (!permissions[_permissionKey(appId, roleKey, actionKey)]) {
+        if (!_isPermissionAllowed(appId, roleKey, actionKey)) {
             revert AVACoreTypes.NotAuthorised(account, actionKey);
         }
         subjectId = IDENTITY_REGISTRY.subjectOf(account, appId, roleKey);
@@ -94,6 +135,10 @@ contract AVAAuthorityMatrix {
     ) external view returns (bytes32 subjectId) {
         subjectId = requireAuthorisedCanonicalSubject(account, appId, roleKey, actionKey);
         if (subjectId != authorityId) revert AVACoreTypes.SubjectMismatch(subjectId, authorityId);
+    }
+
+    function _isPermissionAllowed(bytes32 appId, bytes32 roleKey, bytes32 actionKey) private view returns (bool) {
+        return (permissionStates[_permissionKey(appId, roleKey, actionKey)] & ALLOWED_MASK) != 0;
     }
 
     function _permissionKey(bytes32 appId, bytes32 roleKey, bytes32 actionKey) private pure returns (bytes32 key) {

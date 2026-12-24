@@ -7,18 +7,18 @@
 
 use crate::credentials::{open_vault, profile_summary, CredentialSource};
 use crate::json::{
-    canonical_size_upper_bound, has_exact_keys, has_exact_keys_with_extra, parse_unique_json,
-    write_canonical_json, zeroize_json_value, JsonValue, ZeroizingJsonGuard,
+    canonical_size_bounds, has_exact_keys, has_exact_keys_with_extra, parse_unique_json,
+    write_canonical_json_bounded, zeroize_json_value, JsonValue, ZeroizingJsonGuard,
 };
 use crate::private_files::{
-    b64_decode_zeroizing, b64_encode, b64_encode_into, b64_encoded_len, validate_hex32, ProjectRoot,
+    b64_encode, b64_encode_into, b64_encoded_len, validate_hex32, ProjectRoot,
 };
 use crate::transfer::{
     generate_recipient_key, open_transfer_core, seal_transfer_to_canonical_bytes,
     seal_transfer_with_validated_key, validate_bundle_receipt, validate_recipient_public_key,
     OpenedTransfer, ValidatedRecipientKey,
 };
-use crate::vault::deny_all;
+use crate::vault::{deny_all, Vault};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -121,10 +121,11 @@ pub fn handle_check(
         }
         Some(state) => {
             let mut summary = profile_summary(&state.generation_id, state.keys.len());
-            summary
-                .as_object_mut()
-                .unwrap()
-                .insert("writeVaultVersion".to_string(), JsonValue::int_u64(2));
+            if let Some(map) = summary.as_object_mut() {
+                map.insert("writeVaultVersion".to_string(), JsonValue::int_u64(2));
+            } else {
+                return Err(RequestError);
+            }
             Ok(summary)
         }
     }
@@ -160,28 +161,17 @@ pub fn handle_put(
         .get("payloadBase64")
         .and_then(|v| v.as_str())
         .ok_or(RequestError)?;
-    let payload = b64_decode_zeroizing(
-        payload_b64,
-        None,
-        Some(b64_encoded_len(MAX_PLAINTEXT_BYTES)),
-    )
-    .map_err(|_| RequestError)?;
-    if payload.len() > MAX_PLAINTEXT_BYTES {
-        return Err(RequestError);
-    }
     let metadata = obj.get("metadata").ok_or(RequestError)?;
-    if metadata.as_object().is_none() {
-        return Err(RequestError);
-    }
+    let plaintext = crate::vault::Vault::encode_plaintext_base64(payload_b64, metadata)
+        .map_err(|_| RequestError)?;
     let vault = load_vault(project_root, obj)?;
     vault
-        .put(
+        .put_plaintext(
             app_id,
             case_id,
             JsonValue::int_u64(DEFAULT_POLICY_ID),
             material_class,
-            &payload,
-            metadata,
+            plaintext,
             None,
         )
         .map_err(|_| RequestError)
@@ -342,13 +332,19 @@ pub fn handle_open_transfer(
     obj: &BTreeMap<String, JsonValue>,
 ) -> Result<JsonValue, RequestError> {
     let opened = execute_open_transfer(project_root, obj)?;
+    let receipt = obj
+        .get("transfer")
+        .and_then(JsonValue::as_object)
+        .and_then(|t| t.get("receipt"))
+        .cloned()
+        .ok_or(RequestError)?;
     let mut out = BTreeMap::new();
     out.insert("metadata".to_string(), opened.metadata);
     out.insert(
         "payloadBase64".to_string(),
         JsonValue::String(b64_encode(&opened.payload)),
     );
-    out.insert("receipt".to_string(), opened.receipt);
+    out.insert("receipt".to_string(), receipt);
     Ok(JsonValue::Object(out))
 }
 
@@ -377,21 +373,27 @@ fn encode_json_frame(
     max_total_bytes: usize,
 ) -> Result<Zeroizing<Vec<u8>>, RequestError> {
     let value = ZeroizingJsonGuard(value);
-    let val_bound = canonical_size_upper_bound(&value).map_err(|_| RequestError)?;
-    let cap = prefix
+    let (val_min, val_max) = canonical_size_bounds(&value).map_err(|_| RequestError)?;
+    let min_total = prefix
         .len()
-        .checked_add(val_bound)
+        .checked_add(val_min)
         .and_then(|n| n.checked_add(suffix.len()))
         .ok_or(RequestError)?;
+    if min_total > max_total_bytes {
+        return Err(RequestError);
+    }
+    let cap = prefix
+        .len()
+        .saturating_add(val_max)
+        .saturating_add(suffix.len())
+        .min(max_total_bytes);
+    let max_body_end = max_total_bytes - suffix.len();
     let mut out = Zeroizing::new(Vec::with_capacity(cap));
     out.extend_from_slice(prefix);
-    write_canonical_json(&value, &mut out).map_err(|_| RequestError)?;
+    write_canonical_json_bounded(&value, &mut out, max_body_end).map_err(|_| RequestError)?;
     out.extend_from_slice(suffix);
     debug_assert!(out.len() <= cap);
     drop(value);
-    if out.len() > max_total_bytes {
-        return Err(RequestError);
-    }
     Ok(out)
 }
 
@@ -410,22 +412,30 @@ fn encode_payload_frame(
     const RECEIPT: &[u8] = b",\"receipt\":";
 
     let metadata = ZeroizingJsonGuard(metadata);
-    let meta_bound = canonical_size_upper_bound(&metadata).map_err(|_| RequestError)?;
+    let (meta_min, meta_max) = canonical_size_bounds(&metadata).map_err(|_| RequestError)?;
     let receipt_len = receipt
         .as_ref()
         .map_or(0, |bytes| RECEIPT.len() + bytes.len());
-    let cap = prefix
+    let head_len = prefix
         .len()
-        .checked_add(METADATA.len() + PAYLOAD.len() + b"\"}".len())
-        .and_then(|n| n.checked_add(meta_bound))
-        .and_then(|n| n.checked_add(b64_encoded_len(payload.len())))
+        .checked_add(METADATA.len())
+        .ok_or(RequestError)?;
+    let tail_len = (PAYLOAD.len() + b"\"}".len())
+        .checked_add(b64_encoded_len(payload.len()))
         .and_then(|n| n.checked_add(receipt_len))
         .and_then(|n| n.checked_add(suffix.len()))
         .ok_or(RequestError)?;
+    let fixed_len = head_len.checked_add(tail_len).ok_or(RequestError)?;
+    let min_total = fixed_len.checked_add(meta_min).ok_or(RequestError)?;
+    if min_total > max_total_bytes {
+        return Err(RequestError);
+    }
+    let cap = fixed_len.saturating_add(meta_max).min(max_total_bytes);
+    let max_meta_end = max_total_bytes - tail_len;
     let mut out = Zeroizing::new(Vec::with_capacity(cap));
     out.extend_from_slice(prefix);
     out.extend_from_slice(METADATA);
-    write_canonical_json(&metadata, &mut out).map_err(|_| RequestError)?;
+    write_canonical_json_bounded(&metadata, &mut out, max_meta_end).map_err(|_| RequestError)?;
     drop(metadata);
     out.extend_from_slice(PAYLOAD);
     b64_encode_into(&payload, &mut out);
@@ -438,10 +448,78 @@ fn encode_payload_frame(
     out.push(b'}');
     out.extend_from_slice(suffix);
     debug_assert!(out.len() <= cap);
-    if out.len() > max_total_bytes {
-        return Err(RequestError);
-    }
     Ok(out)
+}
+
+fn handle_put_wire(
+    project_root: &ProjectRoot,
+    mut req: ZeroizingJsonGuard,
+    prefix: &[u8],
+    suffix: &[u8],
+    max_total_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, RequestError> {
+    let (vault, app_id, case_id, material_class, plaintext) = {
+        let obj = req.as_object_mut().ok_or(RequestError)?;
+        let cred_field = credential_field_name(obj)?;
+        if !has_exact_keys_with_extra(
+            obj,
+            &[
+                "operation",
+                "vaultPath",
+                "appId",
+                "caseId",
+                "materialClass",
+                "payloadBase64",
+                "metadata",
+            ],
+            Some(cred_field),
+        ) {
+            return Err(RequestError);
+        }
+        if obj.get("operation").and_then(|v| v.as_str()) != Some("put") {
+            return Err(RequestError);
+        }
+        let app_id = require_hex32(obj, "appId")?.to_string();
+        let case_id = require_hex32(obj, "caseId")?.to_string();
+        let material_class = require_hex32(obj, "materialClass")?.to_string();
+        let payload_b64_str = obj
+            .get("payloadBase64")
+            .and_then(|v| v.as_str())
+            .ok_or(RequestError)?;
+        let metadata_ref = obj.get("metadata").ok_or(RequestError)?;
+        if metadata_ref.as_object().is_none()
+            || payload_b64_str.len() > b64_encoded_len(MAX_PLAINTEXT_BYTES)
+            || !payload_b64_str.len().is_multiple_of(4)
+        {
+            return Err(RequestError);
+        }
+        // Validate and frame payloadBase64 + metadata before load_vault so invalid inputs
+        // never create vault directories or load master keys, then zeroize both immediately.
+        let payload_b64 = match obj.remove("payloadBase64") {
+            Some(JsonValue::String(s)) => Zeroizing::new(s),
+            _ => return Err(RequestError),
+        };
+        let metadata = ZeroizingJsonGuard(obj.remove("metadata").ok_or(RequestError)?);
+        let plaintext =
+            Vault::encode_plaintext_base64(&payload_b64, &metadata).map_err(|_| RequestError)?;
+        drop(payload_b64);
+        drop(metadata);
+        let vault = load_vault(project_root, obj)?;
+        (vault, app_id, case_id, material_class, plaintext)
+    };
+    drop(req);
+    let receipt = vault
+        .put_plaintext(
+            &app_id,
+            &case_id,
+            JsonValue::int_u64(DEFAULT_POLICY_ID),
+            &material_class,
+            plaintext,
+            None,
+        )
+        .map_err(|_| RequestError)?;
+    drop(vault);
+    encode_json_frame(receipt, prefix, suffix, max_total_bytes)
 }
 
 fn handle_seal_transfer_wire(
@@ -452,7 +530,8 @@ fn handle_seal_transfer_wire(
     max_total_bytes: usize,
 ) -> Result<Zeroizing<Vec<u8>>, RequestError> {
     let out = {
-        let prepared = prepare_seal_transfer(project_root, req.as_object().unwrap())?;
+        let obj = req.as_object().ok_or(RequestError)?;
+        let prepared = prepare_seal_transfer(project_root, obj)?;
         let auth = fixed_receipt_authorizer(prepared.receipt_val);
         seal_transfer_to_canonical_bytes(
             &prepared.vault,
@@ -482,6 +561,9 @@ fn dispatch_to_wire_bytes(
 ) -> Result<Zeroizing<Vec<u8>>, RequestError> {
     let obj = req.as_object().ok_or(RequestError)?;
     let (payload, metadata, receipt) = match obj.get("operation").and_then(JsonValue::as_str) {
+        Some("put") => {
+            return handle_put_wire(project_root, req, prefix, suffix, max_total_bytes);
+        }
         Some("read") => {
             let (payload, metadata) = execute_read(project_root, obj)?;
             (payload, metadata, None)
@@ -497,11 +579,17 @@ fn dispatch_to_wire_bytes(
         Some("seal-transfer") => {
             return handle_seal_transfer_wire(project_root, req, prefix, suffix, max_total_bytes);
         }
-        _ => {
-            let response = dispatch(project_root, obj)?;
+        Some("check") => {
+            let response = handle_check(project_root, obj)?;
             drop(req);
             return encode_json_frame(response, prefix, suffix, max_total_bytes);
         }
+        Some("generate-recipient-key") => {
+            let response = handle_generate_recipient_key(project_root, obj)?;
+            drop(req);
+            return encode_json_frame(response, prefix, suffix, max_total_bytes);
+        }
+        _ => return Err(RequestError),
     };
     drop(req);
     encode_payload_frame(payload, metadata, receipt, prefix, suffix, max_total_bytes)
@@ -611,7 +699,7 @@ where
     F: FnOnce(&BTreeMap<String, JsonValue>) -> Result<JsonValue, RequestError>,
 {
     run_stdio_raw(stdin, stdout, stderr, |req| {
-        let resp = handler(req.as_object().unwrap())?;
+        let resp = handler(req.as_object().ok_or(RequestError)?)?;
         drop(req);
         encode_json_frame(resp, b"", b"", MAX_WIRE_BYTES)
     })
@@ -753,7 +841,7 @@ where
     F: Fn(&BTreeMap<String, JsonValue>) -> Result<JsonValue, RequestError>,
 {
     run_worker_raw(stdin, stdout, |req| {
-        let resp = handler(req.as_object().unwrap())?;
+        let resp = handler(req.as_object().ok_or(RequestError)?)?;
         drop(req);
         encode_json_frame(resp, WORKER_OK_PREFIX, WORKER_OK_SUFFIX, MAX_WIRE_BYTES + 1)
     })
@@ -1143,6 +1231,239 @@ mod tests {
                 assert_eq!(&*encode(expected.len()).unwrap(), &expected);
                 assert!(encode(expected.len() - 1).is_err());
             }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_frames_reject_oversized_control_char_metadata_before_allocating() {
+        let mut meta = BTreeMap::new();
+        meta.insert(
+            "control".to_string(),
+            JsonValue::String("\x00".repeat(256)),
+        );
+        let meta_val = JsonValue::Object(meta);
+        // Escaped length is 256 * 6 = 1536+ bytes; limit 1024 must be rejected immediately.
+        assert!(encode_json_frame(meta_val.clone(), b"", b"", 1024).is_err());
+        assert!(encode_payload_frame(
+            Zeroizing::new(b"hi".to_vec()),
+            meta_val,
+            None,
+            b"",
+            b"",
+            1024
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn encode_frames_reject_float_inflated_oversized_payloads_within_bound() {
+        let mut meta = BTreeMap::new();
+        meta.insert(
+            "floats".to_string(),
+            JsonValue::Array(vec![JsonValue::Float(-1.7976931348623157e308); 64]),
+        );
+        let meta_val = JsonValue::Object(meta);
+        let (meta_min, meta_max) = canonical_size_bounds(&meta_val).unwrap();
+        let meta_actual = meta_val.to_canonical_bytes().unwrap().len();
+        assert!(meta_min < meta_actual && meta_actual <= meta_max);
+
+        // encode_json_frame: exact fit succeeds, one byte below actual rejects cleanly
+        // even though min_total < limit < actual_len <= val_max.
+        let json_exact = WORKER_OK_PREFIX.len() + meta_actual + WORKER_OK_SUFFIX.len();
+        let encoded = encode_json_frame(
+            meta_val.clone(),
+            WORKER_OK_PREFIX,
+            WORKER_OK_SUFFIX,
+            json_exact,
+        )
+        .unwrap();
+        assert_eq!(encoded.len(), json_exact);
+        assert!(encode_json_frame(
+            meta_val.clone(),
+            WORKER_OK_PREFIX,
+            WORKER_OK_SUFFIX,
+            json_exact - 1,
+        )
+        .is_err());
+
+        // encode_payload_frame: exact fit succeeds, one byte below actual rejects cleanly.
+        let payload = b"secret-payload".to_vec();
+        let payload_exact = encode_payload_frame(
+            Zeroizing::new(payload.clone()),
+            meta_val.clone(),
+            None,
+            WORKER_OK_PREFIX,
+            WORKER_OK_SUFFIX,
+            MAX_WIRE_BYTES,
+        )
+        .unwrap();
+        let exact_len = payload_exact.len();
+        assert_eq!(
+            &*encode_payload_frame(
+                Zeroizing::new(payload.clone()),
+                meta_val.clone(),
+                None,
+                WORKER_OK_PREFIX,
+                WORKER_OK_SUFFIX,
+                exact_len,
+            )
+            .unwrap(),
+            &*payload_exact
+        );
+        assert!(encode_payload_frame(
+            Zeroizing::new(payload),
+            meta_val,
+            None,
+            WORKER_OK_PREFIX,
+            WORKER_OK_SUFFIX,
+            exact_len - 1,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_fast_wire_put_padding_boundaries_and_invalid_base64() {
+        use crate::private_files::{b64_decode, random_bytes};
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ava-mc-fast-put-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = ProjectRoot::new(&dir).unwrap();
+
+        let key_path = dir.join("master.key");
+        fs::write(&key_path, random_bytes::<32>().unwrap()).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let vault_path = dir.join("vault");
+
+        let make_put_req = |payload_b64: String, meta: JsonValue| -> BTreeMap<String, JsonValue> {
+            let mut m = BTreeMap::new();
+            m.insert("operation".to_string(), JsonValue::String("put".to_string()));
+            m.insert(
+                "vaultPath".to_string(),
+                JsonValue::String(vault_path.to_string_lossy().into_owned()),
+            );
+            m.insert(
+                "masterKeyFile".to_string(),
+                JsonValue::String(key_path.to_string_lossy().into_owned()),
+            );
+            m.insert("appId".to_string(), JsonValue::String(PERSONA.to_string()));
+            m.insert("caseId".to_string(), JsonValue::String(ROLE.to_string()));
+            m.insert(
+                "materialClass".to_string(),
+                JsonValue::String(PURPOSE.to_string()),
+            );
+            m.insert(
+                "payloadBase64".to_string(),
+                JsonValue::String(payload_b64),
+            );
+            m.insert("metadata".to_string(), meta);
+            m
+        };
+
+        let empty_meta = JsonValue::Object(BTreeMap::new());
+
+        // Invalid base64 and > 2 MiB plaintext must fail BEFORE load_vault creates vault_path on disk.
+        let over_payload = vec![0x5a_u8; MAX_PLAINTEXT_BYTES - 4 - 2 + 1];
+        assert!(dispatch_to_wire_bytes(
+            &root,
+            ZeroizingJsonGuard(JsonValue::Object(make_put_req(
+                b64_encode(&over_payload),
+                empty_meta.clone(),
+            ))),
+            WORKER_OK_PREFIX,
+            WORKER_OK_SUFFIX,
+            MAX_WIRE_BYTES + 1,
+        )
+        .is_err());
+        assert!(
+            !vault_path.exists(),
+            "oversized put must not create vault directory"
+        );
+
+        for bad_b64 in ["YQ", "YR==", "====", "YWJj@@@@"] {
+            assert!(
+                dispatch_to_wire_bytes(
+                    &root,
+                    ZeroizingJsonGuard(JsonValue::Object(make_put_req(
+                        bad_b64.to_string(),
+                        empty_meta.clone(),
+                    ))),
+                    WORKER_OK_PREFIX,
+                    WORKER_OK_SUFFIX,
+                    MAX_WIRE_BYTES + 1,
+                )
+                .is_err(),
+                "expected invalid base64 {bad_b64:?} to fail"
+            );
+            assert!(
+                !vault_path.exists(),
+                "invalid base64 {bad_b64:?} must not create vault directory"
+            );
+        }
+
+        // Cover 0, 1 (==), 2 (=), and 3 (no padding) byte payloads plus exact 2 MiB boundary.
+        let max_payload = vec![0x5a_u8; MAX_PLAINTEXT_BYTES - 4 - 2];
+        for payload in [
+            b"".as_slice(),
+            b"a".as_slice(),
+            b"ab".as_slice(),
+            b"abc".as_slice(),
+            max_payload.as_slice(),
+        ] {
+            let wire = dispatch_to_wire_bytes(
+                &root,
+                ZeroizingJsonGuard(JsonValue::Object(make_put_req(
+                    b64_encode(payload),
+                    empty_meta.clone(),
+                ))),
+                WORKER_OK_PREFIX,
+                WORKER_OK_SUFFIX,
+                MAX_WIRE_BYTES + 1,
+            )
+            .unwrap();
+            assert!(wire.starts_with(WORKER_OK_PREFIX));
+            assert!(wire.ends_with(WORKER_OK_SUFFIX));
+            let parsed = parse_unique_json(&wire[..wire.len() - 1]).unwrap();
+            let receipt = parsed.as_object().unwrap()["result"].clone();
+
+            let mut read_req = BTreeMap::new();
+            read_req.insert(
+                "operation".to_string(),
+                JsonValue::String("read".to_string()),
+            );
+            read_req.insert(
+                "vaultPath".to_string(),
+                JsonValue::String(vault_path.to_string_lossy().into_owned()),
+            );
+            read_req.insert(
+                "masterKeyFile".to_string(),
+                JsonValue::String(key_path.to_string_lossy().into_owned()),
+            );
+            read_req.insert("receipt".to_string(), receipt);
+            let opened = dispatch(&root, &read_req).unwrap();
+            assert_eq!(
+                b64_decode(
+                    opened.as_object().unwrap()["payloadBase64"]
+                        .as_str()
+                        .unwrap(),
+                    None,
+                    None
+                )
+                .unwrap(),
+                payload
+            );
+            assert_eq!(opened.as_object().unwrap()["metadata"], empty_meta);
         }
 
         let _ = fs::remove_dir_all(&dir);

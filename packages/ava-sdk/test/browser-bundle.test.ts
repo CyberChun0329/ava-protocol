@@ -234,8 +234,8 @@ test('narrow browser imports tree-shake unused contract ABIs under strict size b
     ),
   ]);
 
-  // Full SDK includes Core ABIs and deduplicated coreErrorsAbi, dropping unused full extension ABIs.
-  assert.ok(fullSdkOnly.length > 80_000, `expected full AvaSdk > 80 KiB, got ${fullSdkOnly.length}`);
+  // Full SDK includes compact Core ABIs and deduplicated coreErrorsAbi, dropping unused full extension ABIs.
+  assert.ok(fullSdkOnly.length > 35_000 && fullSdkOnly.length < 65_000, `expected compact AvaSdk between 35 KiB and 65 KiB, got ${fullSdkOnly.length}`);
   assert.doesNotMatch(fullSdkOnly, /publishPolicy/, 'AvaSdk should not bundle full unused privacy extension ABI');
   assert.ok(serviceClientOnly.length < 14_000, `AvaServiceClient browser bundle bloated: ${serviceClientOnly.length} B`);
   assert.ok(txFlowOnly.length < 10_000, `AvaTransactionFlow browser bundle bloated: ${txFlowOnly.length} B`);
@@ -270,4 +270,15 @@ test('narrow browser imports tree-shake unused contract ABIs under strict size b
     assert.doesNotMatch(code, /RecognisedStateFormed/, `${name} unexpectedly retained kernel ABI`);
     assert.doesNotMatch(code, /\bnode:/, `${name} unexpectedly retained a node:* import`);
   }
+
+  // Narrow @ava-protocol/sdk/portable-rules imports must tree-shake RULE_CONFIGS and DECISION_TABLE_ENTRIES.
+  const portableRulesEntry = resolve(sdkRoot, 'src/portable-rules.ts');
+  const noticeOnly = await bundleBrowser(
+    `import { evaluateNoticeLifecycle } from ${JSON.stringify(portableRulesEntry)};
+     console.log(evaluateNoticeLifecycle);`,
+    { externalViem: true, minify: true },
+  );
+  assert.ok(noticeOnly.length < 4_000, `evaluateNoticeLifecycle bundle bloated: ${noticeOnly.length} B`);
+  assert.doesNotMatch(noticeOnly, /S_at_selection_default|DECISION_TABLE_ENTRIES|noticeObligationExtension/, 'narrow portable-rules import retained unused RULE_CONFIGS or ABI');
+  assert.doesNotMatch(noticeOnly, /\bnode:/);
 });

@@ -1,12 +1,12 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { buildRuntime, custodyBinaryOutput, rustCustodyManifest } from '../../scripts/build_runtime.mjs';
+import { buildRuntime, buildRuntimeUnlocked, buildRustCargoEnv, custodyBinaryOutput, rustCustodyManifest, withBuildLock } from '../../scripts/build_runtime.mjs';
 
 const repo = process.cwd();
 const packages = ['ava-sdk', 'ava-agent-sdk', 'ava-service'];
@@ -35,8 +35,26 @@ const STUB_RUST_MAIN = `fn main() {
 }
 `;
 
-async function execCommand(command, args, { cwd = tmpdir(), input } = {}) {
-  const child = spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+function makeFakeRustcScript(cfgMarker, rustcBin = 'rustc') {
+  return `#!/bin/sh
+set -eu
+has_crate=0
+is_probe=0
+for a in "$@"; do
+  case "$a" in
+    -vV|--version|--print|--print=*) is_probe=1 ;;
+    --crate-name) has_crate=1 ;;
+  esac
+done
+if [ "$has_crate" -eq 1 ] && [ "$is_probe" -eq 0 ]; then
+  exec ${JSON.stringify(rustcBin)} "$@" --cfg ${cfgMarker}
+fi
+exec ${JSON.stringify(rustcBin)} "$@"
+`;
+}
+
+async function execCommand(command, args, { cwd = tmpdir(), input, env } = {}) {
+  const child = spawn(command, args, { cwd, env: env ?? process.env, stdio: ['pipe', 'pipe', 'pipe'] });
   const out = [];
   const err = [];
   child.stdout.on('data', (chunk) => out.push(chunk));
@@ -47,10 +65,12 @@ async function execCommand(command, args, { cwd = tmpdir(), input } = {}) {
   return { status, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') };
 }
 
-async function fixture(t, ownCompiler = false) {
+async function fixture(t, ownCompiler = false, { nested = false } = {}) {
   await mkdir(join(repo, '.tmp'), { recursive: true });
-  const root = await mkdtemp(join(repo, '.tmp/ava-runtime-test-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const outer = await mkdtemp(join(repo, '.tmp/ava-runtime-test-'));
+  const root = nested ? join(outer, 'project') : outer;
+  if (nested) await mkdir(root, { recursive: true });
+  t.after(() => rm(outer, { recursive: true, force: true }));
   if (ownCompiler) {
     const srcTs = join(repo, 'node_modules/typescript');
     const dstTs = join(root, 'node_modules/typescript');
@@ -142,6 +162,9 @@ describe('runtime build', { concurrency: true }, () => {
     await mkdir(join(root, 'scripts'), { recursive: true });
     const script = join(root, 'scripts/build_runtime.mjs');
     await copyFile(fileURLToPath(new URL('../../scripts/build_runtime.mjs', import.meta.url)), script);
+    await copyFile(fileURLToPath(new URL('../../scripts/rustc_remap_wrapper.sh', import.meta.url)), join(root, 'scripts/rustc_remap_wrapper.sh'));
+    await chmod(join(root, 'scripts/rustc_remap_wrapper.sh'), 0o755);
+    await copyFile(fileURLToPath(new URL('../../scripts/script-helpers.mjs', import.meta.url)), join(root, 'scripts/script-helpers.mjs'));
     const run = (...args) => execCommand(process.execPath, [script, ...args]);
     const first = await run();
     assert.equal(first.status, 0, first.stderr);
@@ -207,5 +230,1383 @@ describe('runtime build', { concurrency: true }, () => {
     assert.equal((await buildRuntime(root)).status, 'built');
     assert.equal((await execCommand(binaryPath, [])).stdout.trim(), 'updated');
     assert.equal((await buildRuntime(root)).status, 'cached');
+  });
+
+  test('TS-only and Rust-only edits rebuild only their own domain and broken symlinks or concurrent builds recover cleanly', async (t) => {
+    const root = await fixture(t);
+    const tsSource = join(root, 'packages/ava-sdk/src/index.ts');
+    const tsOutput = join(root, 'packages/ava-sdk/dist/index.js');
+    const rustSource = join(root, 'rust/ava-custody/src/bin/ava-custody.rs');
+    const binaryPath = join(root, custodyBinaryOutput);
+
+    // Concurrent cold builds serialize via lockfile without corrupting dist/.
+    const [r1, r2] = await Promise.all([buildRuntime(root), buildRuntime(root)]);
+    assert.deepEqual([r1.status, r2.status].sort(), ['built', 'cached']);
+    assert.equal(r1.inputHash, r2.inputHash);
+
+    // TS-only edit preserves the compiled Rust binary inode & mtime.
+    const binBeforeTs = await stat(binaryPath, { bigint: true });
+    await writeFile(tsSource, 'export const value: number = 42;\n');
+    assert.equal((await buildRuntime(root)).status, 'built');
+    const binAfterTs = await stat(binaryPath, { bigint: true });
+    assert.equal(binAfterTs.ino, binBeforeTs.ino);
+    assert.equal(binAfterTs.mtimeNs, binBeforeTs.mtimeNs);
+    assert.match(await readFile(tsOutput, 'utf8'), /value = 42/);
+
+    // Rust-only edit preserves TS dist outputs without wiping or invoking tsc.
+    const tsBeforeRust = await stat(tsOutput, { bigint: true });
+    await writeFile(rustSource, 'fn main() {\n    println!("rust-only");\n}\n');
+    assert.equal((await buildRuntime(root)).status, 'built');
+    const tsAfterRust = await stat(tsOutput, { bigint: true });
+    assert.equal(tsAfterRust.ino, tsBeforeRust.ino);
+    assert.equal(tsAfterRust.mtimeNs, tsBeforeRust.mtimeNs);
+    assert.equal((await execCommand(binaryPath, [])).stdout.trim(), 'rust-only');
+
+    // Broken symlinks in src (non-TS) and dist do not crash buildRuntime and dist is repaired.
+    await symlink(join(root, 'does-not-exist'), join(root, 'packages/ava-sdk/src/dangling.txt'));
+    await symlink(join(root, 'does-not-exist'), join(root, 'packages/ava-sdk/dist/dangling.js'));
+    assert.equal((await buildRuntime(root)).status, 'built');
+    await assert.rejects(stat(join(root, 'packages/ava-sdk/dist/dangling.js')), { code: 'ENOENT' });
+    assert.equal((await buildRuntime(root)).status, 'cached');
+  });
+
+  test('withBuildLock recovers stale locks and verifies (dev, ino) ownership before unlinking', async (t) => {
+    await mkdir(join(repo, '.tmp'), { recursive: true });
+    const root = await mkdtemp(join(repo, '.tmp/ava-lock-test-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const lockPath = join(root, '.build/runtime-build.lock');
+    await mkdir(join(root, '.build'), { recursive: true });
+
+    // Stale lock with a non-existent PID is cleared and replaced cleanly.
+    await writeFile(lockPath, JSON.stringify({ pid: 999_999_999, startedAt: 0 }) + '\n');
+    await withBuildLock(root, async () => {
+      const content = JSON.parse(await readFile(lockPath, 'utf8'));
+      assert.equal(content.pid, process.pid);
+    });
+    await assert.rejects(stat(lockPath), { code: 'ENOENT' });
+
+    const failure = new Error('build failed');
+    await assert.rejects(withBuildLock(root, async () => { throw failure; }), error => error === failure);
+    await assert.rejects(stat(lockPath), { code: 'ENOENT' });
+
+    // A replacement must have its own inode and survive the original owner's cleanup.
+    let replacementIno;
+    await withBuildLock(root, async () => {
+      const original = await stat(lockPath);
+      await rm(lockPath);
+      await writeFile(lockPath, JSON.stringify({ pid: process.pid, startedAt: Date.now(), foreign: true }) + '\n');
+      replacementIno = (await stat(lockPath)).ino;
+      assert.notEqual(replacementIno, original.ino);
+    });
+    assert.equal((await stat(lockPath)).ino, replacementIno);
+    assert.equal(JSON.parse(await readFile(lockPath, 'utf8')).foreign, true);
+  });
+
+  test('buildRuntimeUnlocked works under withBuildLock and Rust env/cargo config changes invalidate only Rust', async (t) => {
+    const root = await fixture(t);
+    await mkdir(join(root, 'scripts'), { recursive: true });
+    const script = join(root, 'scripts/build_runtime.mjs');
+    await copyFile(fileURLToPath(new URL('../../scripts/build_runtime.mjs', import.meta.url)), script);
+    await copyFile(fileURLToPath(new URL('../../scripts/rustc_remap_wrapper.sh', import.meta.url)), join(root, 'scripts/rustc_remap_wrapper.sh'));
+    await chmod(join(root, 'scripts/rustc_remap_wrapper.sh'), 0o755);
+    await copyFile(fileURLToPath(new URL('../../scripts/script-helpers.mjs', import.meta.url)), join(root, 'scripts/script-helpers.mjs'));
+    const tsOutput = join(root, 'packages/ava-sdk/dist/index.js');
+    const wrapper = join(root, 'rustc-wrapper.sh');
+    await writeFile(wrapper, '#!/bin/sh\nexec "$@"\n');
+    await chmod(wrapper, 0o755);
+
+    const first = await withBuildLock(root, () => buildRuntimeUnlocked(root));
+    assert.equal(first.status, 'built');
+    const tsStatBefore = await stat(tsOutput, { bigint: true });
+
+    const runWithEnv = async (extraEnv) => {
+      const res = await execCommand(process.execPath, [script], { env: { ...process.env, ...extraEnv } });
+      assert.equal(res.status, 0, res.stderr);
+      return res.stdout;
+    };
+
+    assert.match(await runWithEnv({ CARGO_BUILD_RUSTFLAGS: '-C debuginfo=0' }), /Runtime built:/);
+    assert.equal((await stat(tsOutput, { bigint: true })).ino, tsStatBefore.ino);
+
+    assert.match(await runWithEnv({ CARGO_BUILD_RUSTFLAGS: '-C debuginfo=0', RUSTC_WRAPPER: wrapper }), /Runtime built:/);
+    assert.equal((await stat(tsOutput, { bigint: true })).ino, tsStatBefore.ino);
+
+    assert.match(
+      await runWithEnv({ CARGO_BUILD_RUSTFLAGS: '-C debuginfo=0', RUSTC_WRAPPER: wrapper, RUSTC_WORKSPACE_WRAPPER: wrapper }),
+      /Runtime built:/,
+    );
+    assert.equal((await stat(tsOutput, { bigint: true })).ino, tsStatBefore.ino);
+
+    await mkdir(join(root, '.cargo'), { recursive: true });
+    await writeFile(join(root, '.cargo/config.toml'), '[term]\nquiet = true\n');
+    assert.match(
+      await runWithEnv({ CARGO_BUILD_RUSTFLAGS: '-C debuginfo=0', RUSTC_WRAPPER: wrapper, RUSTC_WORKSPACE_WRAPPER: wrapper }),
+      /Runtime built:/,
+    );
+    assert.equal((await stat(tsOutput, { bigint: true })).ino, tsStatBefore.ino);
+    assert.match(
+      await runWithEnv({ CARGO_BUILD_RUSTFLAGS: '-C debuginfo=0', RUSTC_WRAPPER: wrapper, RUSTC_WORKSPACE_WRAPPER: wrapper }),
+      /Runtime cached:/,
+    );
+  });
+
+  test('resolveExecutable skips ELOOP rustc symlinks on PATH', async (t) => {
+    const root = await fixture(t);
+    await mkdir(join(root, 'scripts'), { recursive: true });
+    const script = join(root, 'scripts/build_runtime.mjs');
+    await copyFile(fileURLToPath(new URL('../../scripts/build_runtime.mjs', import.meta.url)), script);
+    await copyFile(fileURLToPath(new URL('../../scripts/rustc_remap_wrapper.sh', import.meta.url)), join(root, 'scripts/rustc_remap_wrapper.sh'));
+    await chmod(join(root, 'scripts/rustc_remap_wrapper.sh'), 0o755);
+    await copyFile(fileURLToPath(new URL('../../scripts/script-helpers.mjs', import.meta.url)), join(root, 'scripts/script-helpers.mjs'));
+    const eloopDir = join(root, 'eloop-bin');
+    await mkdir(eloopDir, { recursive: true });
+    const badRustc = join(eloopDir, 'rustc');
+    await symlink(badRustc, badRustc);
+    const res = await execCommand(process.execPath, [script], {
+      env: { ...process.env, PATH: `${eloopDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /Runtime built:/);
+  });
+
+  test('root package.json hashes only runtime/build-relevant fields', async (t) => {
+    const root = await fixture(t);
+    const pkgPath = join(root, 'package.json');
+    const binaryPath = join(root, custodyBinaryOutput);
+    assert.equal((await buildRuntime(root)).status, 'built');
+    const binBefore = await stat(binaryPath, { bigint: true });
+
+    const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
+    pkg.scripts = { ...(pkg.scripts ?? {}), unrelated: 'echo hi' };
+    await writeFile(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
+    assert.equal((await buildRuntime(root)).status, 'cached');
+
+    pkg.engines = { ...(pkg.engines ?? {}), node: '>=24.0.1' };
+    await writeFile(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
+    assert.equal((await buildRuntime(root)).status, 'built');
+    const binAfter = await stat(binaryPath, { bigint: true });
+    assert.equal(binAfter.ino, binBefore.ino);
+    assert.equal(binAfter.mtimeNs, binBefore.mtimeNs);
+  });
+
+  test('CLI SIGTERM restores preserved custody binary and removes build lock', async (t) => {
+    const root = await fixture(t, true);
+    await mkdir(join(root, 'scripts'), { recursive: true });
+    const script = join(root, 'scripts/build_runtime.mjs');
+    await copyFile(fileURLToPath(new URL('../../scripts/build_runtime.mjs', import.meta.url)), script);
+    await copyFile(fileURLToPath(new URL('../../scripts/rustc_remap_wrapper.sh', import.meta.url)), join(root, 'scripts/rustc_remap_wrapper.sh'));
+    await chmod(join(root, 'scripts/rustc_remap_wrapper.sh'), 0o755);
+    await copyFile(fileURLToPath(new URL('../../scripts/script-helpers.mjs', import.meta.url)), join(root, 'scripts/script-helpers.mjs'));
+
+    assert.equal((await buildRuntime(root)).status, 'built');
+    const binaryPath = join(root, custodyBinaryOutput);
+    const lockPath = join(root, '.build/runtime-build.lock');
+    const readyPath = join(root, '.build/tsc-ready.txt');
+
+    // Trigger a TS-only rebuild (so Rust binary is renamed to .build/ava-custody.keep.<pid>).
+    await writeFile(
+      join(root, 'node_modules/typescript/bin/tsc'),
+      `#!/usr/bin/env node\nconst fs = require('node:fs');\nprocess.on('SIGTERM', () => process.exit(143));\nfs.writeFileSync(${JSON.stringify(readyPath)}, String(process.pid));\nsetInterval(() => {}, 1000);\n`,
+    );
+    await writeFile(join(root, 'packages/ava-sdk/src/index.ts'), 'export const value: number = 9;\n');
+
+    const child = spawn(process.execPath, [script], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+    let output = '';
+    child.stdout.on('data', (c) => { output += c; });
+    child.stderr.on('data', (c) => { output += c; });
+    let started = false;
+    for (let i = 0; i < 200; i += 1) {
+      if (await stat(readyPath).then(() => true, () => false)) {
+        started = true;
+        break;
+      }
+      if (child.exitCode !== null) throw new Error(`build_runtime exited early: ${output}`);
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(started, true, 'stub tsc must start before SIGTERM');
+    const keepPath = join(root, `.build/ava-custody.keep.${child.pid}`);
+    assert.equal(await stat(keepPath).then(() => true, () => false), true, 'custody binary must be preserved during TS rebuild');
+
+    const exited = once(child, 'exit');
+    child.kill('SIGTERM');
+    const [code] = await exited;
+    assert.equal(code, 143, output);
+    await assert.rejects(stat(lockPath), { code: 'ENOENT' });
+    await assert.rejects(stat(keepPath), { code: 'ENOENT' });
+    assert.equal((await stat(binaryPath)).isFile(), true);
+  });
+
+  test('buildRuntime restores preserved custody binary if dist cleanup fails right after moving it', async (t) => {
+    if (process.getuid?.() === 0) return;
+    const root = await fixture(t);
+    const binaryPath = join(root, custodyBinaryOutput);
+    const sdkDist = join(root, 'packages/ava-sdk/dist');
+    assert.equal((await buildRuntime(root)).status, 'built');
+    const binBefore = await stat(binaryPath, { bigint: true });
+
+    // Trigger a TS-only rebuild so ava-custody is moved to .build/ava-custody.keep.<pid> before dist/ removal.
+    await writeFile(join(root, 'packages/ava-sdk/src/index.ts'), 'export const value: number = 7;\n');
+    await chmod(sdkDist, 0o555);
+    try {
+      await assert.rejects(buildRuntime(root), (error) => error?.code === 'EACCES' || error?.code === 'EPERM');
+    } finally {
+      await chmod(sdkDist, 0o755);
+    }
+
+    const keepPath = join(root, `.build/ava-custody.keep.${process.pid}`);
+    await assert.rejects(stat(keepPath), { code: 'ENOENT' });
+    const binAfter = await stat(binaryPath, { bigint: true });
+    assert.equal(binAfter.ino, binBefore.ino);
+    assert.equal(binAfter.mtimeNs, binBefore.mtimeNs);
+    assert.equal((await buildRuntime(root)).status, 'built');
+  });
+
+  test('Rust builds remap home and workspace paths while retaining existing compiler flags and cache integrity', async (t) => {
+    const root = await fixture(t, false, { nested: true });
+    await mkdir(join(root, 'scripts'), { recursive: true });
+    const script = join(root, 'scripts/build_runtime.mjs');
+    await copyFile(fileURLToPath(new URL('../../scripts/build_runtime.mjs', import.meta.url)), script);
+    await copyFile(fileURLToPath(new URL('../../scripts/rustc_remap_wrapper.sh', import.meta.url)), join(root, 'scripts/rustc_remap_wrapper.sh'));
+    await chmod(join(root, 'scripts/rustc_remap_wrapper.sh'), 0o755);
+    await copyFile(fileURLToPath(new URL('../../scripts/script-helpers.mjs', import.meta.url)), join(root, 'scripts/script-helpers.mjs'));
+
+    const depDir = join(root, 'rust/dep');
+    await mkdir(join(depDir, 'src'), { recursive: true });
+    await writeFile(
+      join(depDir, 'Cargo.toml'),
+      '[package]\nname = "ava-path-dep"\nversion = "0.1.0"\nedition = "2021"\n',
+    );
+    await writeFile(join(depDir, 'src/lib.rs'), 'pub fn loc() -> &\'static str { file!() }\n');
+    await writeFile(
+      join(root, rustCustodyManifest),
+      `[package]
+name = "ava-custody"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "ava-custody"
+path = "src/bin/ava-custody.rs"
+
+[dependencies]
+ava-path-dep = { path = ${JSON.stringify(depDir)} }
+`,
+    );
+    await writeFile(
+      join(root, 'rust/ava-custody/Cargo.lock'),
+      `# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "ava-custody"
+version = "0.1.0"
+dependencies = [
+ "ava-path-dep",
+]
+
+[[package]]
+name = "ava-path-dep"
+version = "0.1.0"
+`,
+    );
+    await writeFile(
+      join(root, 'rust/ava-custody/src/bin/ava-custody.rs'),
+      `#![allow(unexpected_cfgs)]
+fn main() {
+    let flag = if cfg!(ava_keep_flag) { "flagged" } else { "plain" };
+    let cfg_flag = if cfg!(review_project_flag) { "cfg" } else { "nocfg" };
+    let wrap_flag = if cfg!(review_wrapped) { "wrapped" } else { "nowrap" };
+    println!("{}:{}:{}:{}", flag, cfg_flag, wrap_flag, ava_path_dep::loc());
+}
+`,
+    );
+
+    const binaryPath = join(root, custodyBinaryOutput);
+    const homeBytes = Buffer.from(homedir(), 'utf8');
+    const rootBytes = Buffer.from(root, 'utf8');
+    const realRootBytes = Buffer.from(await realpath(root), 'utf8');
+    const rustcInfo = await execCommand('rustc', ['-vV']);
+    assert.equal(rustcInfo.status, 0, rustcInfo.stderr);
+    const hostTriple = rustcInfo.stdout.split('\n').find((line) => line.startsWith('host:'))?.slice(5).trim();
+    assert.ok(hostTriple, 'rustc -vV must report host triple');
+    const hostRustflagsEnv = `CARGO_TARGET_${hostTriple.toUpperCase().replace(/-/g, '_')}_RUSTFLAGS`;
+
+    const runBuildRaw = async (extraEnv = {}) => {
+      const env = { ...process.env };
+      delete env.RUSTFLAGS;
+      delete env.CARGO_BUILD_RUSTFLAGS;
+      delete env.CARGO_ENCODED_RUSTFLAGS;
+      delete env[hostRustflagsEnv];
+      delete env.RUSTC_WRAPPER;
+      delete env.CARGO_BUILD_RUSTC_WRAPPER;
+      delete env.RUSTC_WORKSPACE_WRAPPER;
+      delete env.CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER;
+      delete env.RUSTC;
+      delete env.CARGO_BUILD_RUSTC;
+      Object.assign(env, extraEnv);
+      return execCommand(process.execPath, [script], { env });
+    };
+
+    const runBuild = async (extraEnv = {}) => {
+      const res = await runBuildRaw(extraEnv);
+      assert.equal(res.status, 0, res.stderr);
+      return res.stdout;
+    };
+
+    const assertBinaryClean = async (expectedPrefix) => {
+      const run = await execCommand(binaryPath, []);
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(run.stdout.trim(), `${expectedPrefix}:ava-protocol/rust/dep/src/lib.rs`);
+      const bytes = await readFile(binaryPath);
+      assert.equal(bytes.includes(homeBytes), false, 'binary must not contain home directory path');
+      assert.equal(bytes.includes(rootBytes), false, 'binary must not contain checkout root path');
+      assert.equal(bytes.includes(realRootBytes), false, 'binary must not contain canonical checkout root path');
+    };
+
+    // 1. Default build remaps workspace/home paths; warm-cache rebuild stays cached and clean.
+    assert.match(await runBuild(), /Runtime built:/);
+    await assertBinaryClean('plain:nocfg:nowrap');
+    assert.match(await runBuild(), /Runtime cached:/);
+    await assertBinaryClean('plain:nocfg:nowrap');
+
+    // 2. Cargo config [build].rustflags, [target.<host>].rustflags, and [build].rustc-wrapper are preserved and invalidate cache.
+    const cargoConfigPath = join(root, '.cargo/config.toml');
+    await mkdir(join(root, '.cargo'), { recursive: true });
+    await writeFile(cargoConfigPath, '[build]\nrustflags = ["--cfg", "review_project_flag"]\n');
+    assert.match(await runBuild(), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:nowrap');
+    assert.match(await runBuild(), /Runtime cached:/);
+
+    // Adding only [build].rustc-wrapper in .cargo/config.toml invalidates the warm cache, runs the wrapper,
+    // keeps the binary clean, and reuses the cache on an unchanged warm rebuild.
+    const cfgWrapLog = join(root, 'cfg-wrap.log');
+    const cfgWrapper = join(root, 'cfg-wrapper.sh');
+    await writeFile(
+      cfgWrapper,
+      `#!/bin/sh
+set -eu
+rustc="$1"
+shift
+has_crate=0
+is_probe=0
+for a in "$@"; do
+  case "$a" in
+    -vV|--version|--print|--print=*) is_probe=1 ;;
+    --crate-name) has_crate=1 ;;
+  esac
+done
+if [ "$has_crate" -eq 1 ] && [ "$is_probe" -eq 0 ]; then
+  echo cfg_wrapped >> ${JSON.stringify(cfgWrapLog)}
+  exec "$rustc" "$@" --cfg review_wrapped
+fi
+exec "$rustc" "$@"
+`,
+    );
+    await chmod(cfgWrapper, 0o755);
+    await writeFile(
+      cargoConfigPath,
+      `[build]\nrustflags = ["--cfg", "review_project_flag"]\nrustc-wrapper = ${JSON.stringify(cfgWrapper)}\n`,
+    );
+    assert.match(await runBuild(), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    assert.match(await readFile(cfgWrapLog, 'utf8'), /cfg_wrapped/);
+    await rm(cfgWrapLog, { force: true });
+    assert.match(await runBuild(), /Runtime cached:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    await assert.rejects(stat(cfgWrapLog), { code: 'ENOENT' });
+
+    // Editing the configured wrapper script in place (same path, same byte length, unchanged TOML/env/Rust)
+    // must invalidate both outer and inner caches and match fresh Cargo; an unchanged rerun hits cache.
+    const oldWrapperText = await readFile(cfgWrapper, 'utf8');
+    const editedWrapperText = oldWrapperText.replace('--cfg review_wrapped', '--cfg review_changed');
+    assert.notEqual(editedWrapperText, oldWrapperText);
+    assert.equal(editedWrapperText.length, oldWrapperText.length);
+    await writeFile(cfgWrapper, editedWrapperText);
+    const directEnv = { ...process.env, CARGO_TARGET_DIR: join(root, '.build/reference') };
+    delete directEnv.RUSTFLAGS;
+    delete directEnv.CARGO_BUILD_RUSTFLAGS;
+    delete directEnv.CARGO_ENCODED_RUSTFLAGS;
+    delete directEnv[hostRustflagsEnv];
+    delete directEnv.RUSTC_WRAPPER;
+    delete directEnv.CARGO_BUILD_RUSTC_WRAPPER;
+    delete directEnv.RUSTC_WORKSPACE_WRAPPER;
+    delete directEnv.CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER;
+    delete directEnv.RUSTC;
+    delete directEnv.CARGO_BUILD_RUSTC;
+    const directRes = await execCommand(
+      'cargo',
+      ['run', '--locked', '--offline', '--quiet', '--manifest-path', join(root, rustCustodyManifest)],
+      { cwd: root, env: directEnv },
+    );
+    assert.equal(directRes.status, 0, directRes.stderr);
+    assert.equal(directRes.stdout.trim().split(':').slice(0, 3).join(':'), 'plain:cfg:nowrap');
+    const warmAfterEditOut = await runBuild();
+    assert.match(warmAfterEditOut, /Runtime built:/, 'in-place wrapper edit must invalidate outer runtime cache');
+    await assertBinaryClean('plain:cfg:nowrap');
+    assert.match(await runBuild(), /Runtime cached:/, 'unchanged build after in-place wrapper edit must hit cache');
+    await assertBinaryClean('plain:cfg:nowrap');
+
+    // Removing only the outer runtime stamp while keeping .build/rust-target warm and editing the wrapper
+    // back in place must also invalidate Cargo release outputs via the inner wrapper fingerprint.
+    await rm(join(root, '.build/runtime-build.json'), { force: true });
+    await writeFile(cfgWrapper, oldWrapperText);
+    assert.match(await runBuild(), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    assert.match(await runBuild(), /Runtime cached:/);
+
+    // Same in-place edit invalidation must work when [build] or rustc-wrapper uses quoted TOML keys.
+    await writeFile(
+      cargoConfigPath,
+      `["build"]\nrustflags = ["--cfg", "review_project_flag"]\n"rustc-wrapper" = ${JSON.stringify(cfgWrapper)}\n`,
+    );
+    assert.match(await runBuild(), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    await writeFile(cfgWrapper, editedWrapperText);
+    assert.match(await runBuild(), /Runtime built:/, 'in-place edit of quoted-key configured wrapper must rebuild');
+    await assertBinaryClean('plain:cfg:nowrap');
+
+    // Ambiguous multiline wrapper config fails closed (never reports a stale cache hit).
+    await writeFile(
+      cargoConfigPath,
+      `[build]\nrustflags = ["--cfg", "review_project_flag"]\nrustc-wrapper = """${cfgWrapper}"""\n`,
+    );
+    assert.match(await runBuild(), /Runtime built:/);
+    assert.match(await runBuild(), /Runtime built:/, 'ambiguous wrapper config must not reuse outer cache');
+
+    // Editing an env-selected RUSTC_WRAPPER in place also invalidates both cache layers.
+    await writeFile(cargoConfigPath, '[build]\nrustflags = ["--cfg", "review_project_flag"]\n');
+    await writeFile(cfgWrapper, oldWrapperText);
+    assert.match(await runBuild({ RUSTC_WRAPPER: cfgWrapper }), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    assert.match(await runBuild({ RUSTC_WRAPPER: cfgWrapper }), /Runtime cached:/);
+    await writeFile(cfgWrapper, editedWrapperText);
+    assert.match(await runBuild({ RUSTC_WRAPPER: cfgWrapper }), /Runtime built:/, 'in-place edit of env RUSTC_WRAPPER must rebuild');
+    await assertBinaryClean('plain:cfg:nowrap');
+
+    // Editing a custom env RUSTC script in place also invalidates both cache layers even when --version is unchanged.
+    const customRustcScript = join(root, 'custom-rustc-inline.sh');
+    const customRustcV1 = makeFakeRustcScript('review_wrapped');
+    const customRustcV2 = makeFakeRustcScript('review_changed');
+    await writeFile(customRustcScript, customRustcV1);
+    await chmod(customRustcScript, 0o755);
+    assert.match(await runBuild({ RUSTC: customRustcScript }), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    assert.match(await runBuild({ RUSTC: customRustcScript }), /Runtime cached:/);
+    await writeFile(customRustcScript, customRustcV2);
+    assert.match(await runBuild({ RUSTC: customRustcScript }), /Runtime built:/, 'in-place edit of custom RUSTC must rebuild');
+    await assertBinaryClean('plain:cfg:nowrap');
+
+    // Relative rustc-wrapper in a parent .cargo/config.toml resolves relative to the parent directory (not root),
+    // even when a decoy file with the same relative path exists inside root.
+    const parentRoot = dirname(root);
+    const ancestorCargoDir = join(parentRoot, '.cargo');
+    const ancestorWrapName = 'ancestor-wrap.sh';
+    const ancestorWrap = join(parentRoot, ancestorWrapName);
+    const decoyWrap = join(root, ancestorWrapName);
+    await rm(cargoConfigPath, { force: true });
+    await mkdir(ancestorCargoDir, { recursive: true });
+    await writeFile(ancestorWrap, oldWrapperText);
+    await chmod(ancestorWrap, 0o755);
+    await writeFile(decoyWrap, '#!/bin/sh\nexit 99\n');
+    await chmod(decoyWrap, 0o755);
+    await writeFile(
+      join(ancestorCargoDir, 'config.toml'),
+      `[build]\nrustflags = ["--cfg", "review_project_flag"]\nrustc-wrapper = "./${ancestorWrapName}"\n`,
+    );
+    assert.match(await runBuild(), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    assert.match(await runBuild(), /Runtime cached:/);
+    await writeFile(ancestorWrap, editedWrapperText);
+    assert.match(await runBuild(), /Runtime built:/, 'in-place edit of parent-config relative wrapper must rebuild');
+    await assertBinaryClean('plain:cfg:nowrap');
+    await rm(ancestorCargoDir, { recursive: true, force: true });
+    await rm(ancestorWrap, { force: true });
+    await rm(decoyWrap, { force: true });
+
+    // Cargo config, include, custom CARGO_HOME, and compiler-proxy parity (both outer warm cache
+    // and inner Cargo target with the outer runtime stamp removed):
+    // 1. Legacy `.cargo/config` takes precedence over `.cargo/config.toml` in the same directory.
+    const legacyConfigPath = join(root, '.cargo/config');
+    await writeFile(cfgWrapper, oldWrapperText);
+    await writeFile(cargoConfigPath, '[term]\nquiet = true\n');
+    await writeFile(
+      legacyConfigPath,
+      `[build]\nrustflags = ["--cfg", "review_project_flag"]\nrustc-wrapper = ${JSON.stringify(cfgWrapper)}\n`,
+    );
+    assert.match(await runBuild(), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    assert.match(await runBuild(), /Runtime cached:/);
+    await writeFile(cfgWrapper, editedWrapperText);
+    assert.match(await runBuild(), /Runtime built:/, 'in-place edit of legacy .cargo/config wrapper must invalidate outer cache');
+    await assertBinaryClean('plain:cfg:nowrap');
+    assert.match(await runBuild(), /Runtime cached:/, 'unchanged legacy .cargo/config rerun hits cache');
+    await rm(join(root, '.build/runtime-build.json'), { force: true });
+    await writeFile(cfgWrapper, oldWrapperText);
+    assert.match(await runBuild(), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    await rm(legacyConfigPath, { force: true });
+
+    // 2. Cargo `include`: tracks wrapper edits, included flag edits, later-include override precedence,
+    //    optional include creation, and fail-closed handling for unparsed/array-of-tables/missing/cyclic includes.
+    const sharedIncPath = join(root, '.cargo/shared.toml');
+    const optionalIncPath = join(root, '.cargo/optional-extra.toml');
+    const earlierWrapper = join(root, 'earlier-wrapper.sh');
+    await writeFile(earlierWrapper, '#!/bin/sh\nexit 97\n');
+    await chmod(earlierWrapper, 0o755);
+    await writeFile(cfgWrapper, oldWrapperText);
+    await writeFile(cargoConfigPath, 'include = [{ path = "optional-extra.toml", optional = true }, "shared.toml"]\n');
+    await writeFile(
+      sharedIncPath,
+      `[build]\nrustflags = ["--cfg", "review_project_flag"]\nrustc-wrapper = ${JSON.stringify(cfgWrapper)}\n`,
+    );
+    assert.match(await runBuild(), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    assert.match(await runBuild(), /Runtime cached:/);
+    await writeFile(cfgWrapper, editedWrapperText);
+    assert.match(await runBuild(), /Runtime built:/, 'in-place edit of included wrapper must invalidate outer cache');
+    await assertBinaryClean('plain:cfg:nowrap');
+    assert.match(await runBuild(), /Runtime cached:/, 'unchanged included-wrapper rerun hits cache');
+    await rm(join(root, '.build/runtime-build.json'), { force: true });
+    await writeFile(cfgWrapper, oldWrapperText);
+    assert.match(await runBuild(), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    await writeFile(
+      sharedIncPath,
+      `[build]\nrustflags = ["--cfg", "review_changed_flag"]\nrustc-wrapper = ${JSON.stringify(cfgWrapper)}\n`,
+    );
+    assert.match(await runBuild(), /Runtime built:/, 'editing rustflags in included file must invalidate outer cache');
+    await assertBinaryClean('plain:nocfg:wrapped');
+    // Later `include` entry (`shared.toml`) overrides earlier entry (`optional-extra.toml`) for scalar
+    // `rustc-wrapper`, while Cargo merges array `rustflags` across both and creating the optional include
+    // invalidates the outer cache.
+    await writeFile(
+      optionalIncPath,
+      `[build]\nrustflags = ["--cfg", "review_project_flag"]\nrustc-wrapper = ${JSON.stringify(earlierWrapper)}\n`,
+    );
+    assert.match(await runBuild(), /Runtime built:/, 'creating a previously missing optional include must invalidate outer cache');
+    await assertBinaryClean('plain:cfg:wrapped');
+    await writeFile(cfgWrapper, editedWrapperText);
+    assert.match(await runBuild(), /Runtime built:/, 'editing the later-include winning wrapper must invalidate outer cache');
+    await assertBinaryClean('plain:cfg:nowrap');
+    await writeFile(cfgWrapper, oldWrapperText);
+    await rm(optionalIncPath, { force: true });
+    await rm(earlierWrapper, { force: true });
+    // Unparsed multiline include, TOML `[[include]]` array-of-tables syntax, missing required include,
+    // and cyclic include all fail closed: reject without env RUSTC, and skip cache when env RUSTC is explicit.
+    const emptyHomeEnv = { ...directEnv, CARGO_HOME: join(root, 'empty-cargo-home') };
+    await writeFile(cargoConfigPath, 'include = [\n  "shared.toml",\n]\n');
+    assert.throws(
+      () => buildRustCargoEnv(root, emptyHomeEnv),
+      /include/i,
+      'multiline include without env RUSTC must fail explicitly before building',
+    );
+    assert.match(await runBuild({ RUSTC: 'rustc' }), /Runtime built:/);
+    assert.match(await runBuild({ RUSTC: 'rustc' }), /Runtime built:/, 'multiline include must not reuse outer cache');
+    await writeFile(cargoConfigPath, '[[include]]\npath = "shared.toml"\n');
+    assert.throws(
+      () => buildRustCargoEnv(root, emptyHomeEnv),
+      /include/i,
+      'array-of-tables [[include]] without env RUSTC must fail explicitly before building',
+    );
+    assert.match(await runBuild({ RUSTC: 'rustc' }), /Runtime built:/);
+    assert.match(await runBuild({ RUSTC: 'rustc' }), /Runtime built:/, '[[include]] must not reuse outer cache');
+    await writeFile(cargoConfigPath, 'include = ["missing-required.toml"]\n');
+    assert.throws(
+      () => buildRustCargoEnv(root, emptyHomeEnv),
+      /include/i,
+      'missing required include without env RUSTC must fail explicitly before building',
+    );
+    await writeFile(cargoConfigPath, 'include = ["shared.toml"]\n');
+    await writeFile(sharedIncPath, 'include = ["config.toml"]\n');
+    assert.throws(
+      () => buildRustCargoEnv(root, emptyHomeEnv),
+      /include/i,
+      'cyclic include without env RUSTC must fail explicitly before building',
+    );
+    await rm(sharedIncPath, { force: true });
+
+    // 3. Custom CARGO_HOME outside root with relative rustc-wrapper resolves relative to dirname(CARGO_HOME),
+    //    not CARGO_HOME itself and not root.
+    const customHomeBase = await mkdtemp(join(tmpdir(), 'ava-cargo-home-base-'));
+    t.after(async () => rm(customHomeBase, { recursive: true, force: true }));
+    const customCargoHome = join(customHomeBase, 'custom-cargo-home');
+    const customHomeWrapper = join(customHomeBase, 'home-wrapper.sh');
+    const decoyHomeWrapper = join(customCargoHome, 'home-wrapper.sh');
+    const decoyRootWrapper = join(root, 'home-wrapper.sh');
+    await mkdir(customCargoHome, { recursive: true });
+    await writeFile(cargoConfigPath, '[build]\nrustflags = ["--cfg", "review_project_flag"]\n');
+    await writeFile(customHomeWrapper, oldWrapperText);
+    await chmod(customHomeWrapper, 0o755);
+    await writeFile(decoyHomeWrapper, '#!/bin/sh\nexit 99\n');
+    await chmod(decoyHomeWrapper, 0o755);
+    await writeFile(decoyRootWrapper, '#!/bin/sh\nexit 98\n');
+    await chmod(decoyRootWrapper, 0o755);
+    await writeFile(join(customCargoHome, 'config.toml'), '[build]\nrustc-wrapper = "./home-wrapper.sh"\n');
+    assert.match(await runBuild({ CARGO_HOME: customCargoHome }), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    assert.match(await runBuild({ CARGO_HOME: customCargoHome }), /Runtime cached:/);
+    await writeFile(customHomeWrapper, editedWrapperText);
+    assert.match(await runBuild({ CARGO_HOME: customCargoHome }), /Runtime built:/, 'editing Cargo-selected wrapper under custom CARGO_HOME must invalidate outer cache');
+    await assertBinaryClean('plain:cfg:nowrap');
+    assert.match(await runBuild({ CARGO_HOME: customCargoHome }), /Runtime cached:/);
+    await rm(join(root, '.build/runtime-build.json'), { force: true });
+    await writeFile(customHomeWrapper, oldWrapperText);
+    assert.match(await runBuild({ CARGO_HOME: customCargoHome }), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    await rm(decoyRootWrapper, { force: true });
+    await rm(customHomeBase, { recursive: true, force: true });
+
+    // 4. Synthetic rustc proxy with fixed --version and sysroot path where sysroot/bin/rustc changes in place.
+    const simSysroot = join(root, 'selected-toolchain');
+    const simProxyDir = join(root, 'proxies');
+    await mkdir(join(simSysroot, 'bin'), { recursive: true });
+    await mkdir(simProxyDir, { recursive: true });
+    const hostSysrootRes = await execCommand('rustc', ['--print', 'sysroot']);
+    assert.equal(hostSysrootRes.status, 0, hostSysrootRes.stderr);
+    const realHostRustc = join(hostSysrootRes.stdout.trim(), 'bin', 'rustc');
+    const simTool = join(simSysroot, 'bin/rustc');
+    const simProxy = join(simProxyDir, 'rustc');
+    await writeFile(simTool, makeFakeRustcScript('review_wrapped', realHostRustc));
+    await chmod(simTool, 0o755);
+    await writeFile(
+      simProxy,
+      `#!/bin/sh\nif [ "$1" = --print ] && [ "$2" = sysroot ]; then echo ${JSON.stringify(simSysroot)}; exit 0; fi\nexec ${JSON.stringify(simTool)} "$@"\n`,
+    );
+    await chmod(simProxy, 0o755);
+    const proxyPathEnv = `${simProxyDir}${delimiter}${process.env.PATH ?? ''}`;
+    assert.match(await runBuild({ PATH: proxyPathEnv }), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    assert.match(await runBuild({ PATH: proxyPathEnv }), /Runtime cached:/);
+    await writeFile(simTool, makeFakeRustcScript('review_changed', realHostRustc));
+    assert.match(await runBuild({ PATH: proxyPathEnv }), /Runtime built:/, 'replacing sysroot/bin/rustc behind stable proxy must invalidate outer cache');
+    await assertBinaryClean('plain:cfg:nowrap');
+    assert.match(await runBuild({ PATH: proxyPathEnv }), /Runtime cached:/);
+    await rm(join(root, '.build/runtime-build.json'), { force: true });
+    await writeFile(simTool, makeFakeRustcScript('review_wrapped', realHostRustc));
+    assert.match(await runBuild({ PATH: proxyPathEnv }), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    await rm(simSysroot, { recursive: true, force: true });
+    await rm(simProxyDir, { recursive: true, force: true });
+
+    // 5. Cargo version tracking (outer Rust hash + inner release fingerprint, excluding TypeScript)
+    //    and Cargo >= 1.93.0 guard whenever active Cargo configuration uses `include`.
+    let realHostCargo = join(hostSysrootRes.stdout.trim(), 'bin', 'cargo');
+    for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+      if (!dir) continue;
+      const candidate = resolve(dir, 'cargo');
+      try {
+        const info = await stat(candidate);
+        if (info.isFile() && (info.mode & 0o111) !== 0) {
+          realHostCargo = candidate;
+          break;
+        }
+      } catch {}
+    }
+    const fakeCargoDir = join(root, 'fake-cargo-bin');
+    await mkdir(fakeCargoDir, { recursive: true });
+    const fakeCargo = join(fakeCargoDir, 'cargo');
+    await writeFile(
+      fakeCargo,
+      `#!/bin/sh
+set -eu
+if [ "\${1:-}" = "--version" ] || [ "\${1:-}" = "-V" ]; then
+  printf '%s\\n' "\${FAKE_CARGO_VERSION:?}"
+  exit 0
+fi
+exec ${JSON.stringify(realHostCargo)} "$@"
+`,
+    );
+    await chmod(fakeCargo, 0o755);
+    const fakeCargoPathEnv = `${fakeCargoDir}${delimiter}${process.env.PATH ?? ''}`;
+    const verWrapLog = join(root, 'cargo-ver-wrap.log');
+    const verWrapper = join(root, 'cargo-ver-wrap.sh');
+    await writeFile(
+      verWrapper,
+      `#!/bin/sh
+set -eu
+rustc="$1"
+shift
+has_crate=0
+is_probe=0
+for a in "$@"; do
+  case "$a" in
+    -vV|--version|--print|--print=*) is_probe=1 ;;
+    --crate-name) has_crate=1 ;;
+  esac
+done
+if [ "$has_crate" -eq 1 ] && [ "$is_probe" -eq 0 ]; then
+  echo compiled >> ${JSON.stringify(verWrapLog)}
+fi
+exec "$rustc" "$@"
+`,
+    );
+    await chmod(verWrapper, 0o755);
+
+    // Ordinary config (without `include`) works on Cargo 1.89.0 and caches normally; switching only
+    // Cargo version with fixed rustc invalidates only Rust (not TypeScript) on both cache layers.
+    await writeFile(cargoConfigPath, '[build]\nrustflags = ["--cfg", "review_project_flag"]\n');
+    const oldCargoEnv = {
+      PATH: fakeCargoPathEnv,
+      RUSTC: realHostRustc,
+      RUSTC_WRAPPER: verWrapper,
+      FAKE_CARGO_VERSION: 'cargo 1.89.0 (c24e10642 2025-06-23)',
+    };
+    const newCargoEnv = {
+      ...oldCargoEnv,
+      FAKE_CARGO_VERSION: 'cargo 1.94.1 (29ea6fb6a 2026-03-24)',
+    };
+    assert.match(await runBuild(oldCargoEnv), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:nowrap');
+    assert.match(await runBuild(oldCargoEnv), /Runtime cached:/);
+    const stampBeforeVerSwitch = JSON.parse(await readFile(join(root, '.build/runtime-build.json'), 'utf8'));
+    const sdkDistBeforeVerSwitch = await stat(join(root, 'packages/ava-sdk/dist/index.js'), { bigint: true });
+    const innerBeforeVerSwitch = JSON.parse(await readFile(join(root, '.build/rust-target/.ava-wrapper-state.json'), 'utf8'));
+
+    assert.match(await runBuild(newCargoEnv), /Runtime built:/, 'switching Cargo version with fixed rustc must invalidate outer Rust cache');
+    await assertBinaryClean('plain:cfg:nowrap');
+    const stampAfterVerSwitch = JSON.parse(await readFile(join(root, '.build/runtime-build.json'), 'utf8'));
+    const sdkDistAfterVerSwitch = await stat(join(root, 'packages/ava-sdk/dist/index.js'), { bigint: true });
+    const innerAfterVerSwitch = JSON.parse(await readFile(join(root, '.build/rust-target/.ava-wrapper-state.json'), 'utf8'));
+    assert.equal(stampAfterVerSwitch.tsInputHash, stampBeforeVerSwitch.tsInputHash, 'Cargo version must stay out of TypeScript input hash');
+    assert.equal(sdkDistAfterVerSwitch.mtimeNs, sdkDistBeforeVerSwitch.mtimeNs, 'Cargo version switch must not rebuild TypeScript');
+    assert.equal(sdkDistAfterVerSwitch.ino, sdkDistBeforeVerSwitch.ino, 'Cargo version switch must not replace TypeScript outputs');
+    assert.notEqual(stampAfterVerSwitch.rustInputHash, stampBeforeVerSwitch.rustInputHash, 'Cargo version switch must change Rust input hash');
+    assert.notEqual(innerAfterVerSwitch.wrapperFingerprint, innerBeforeVerSwitch.wrapperFingerprint, 'Cargo version switch must change inner Cargo release fingerprint');
+    assert.match(await runBuild(newCargoEnv), /Runtime cached:/);
+
+    // Removing only the outer runtime stamp while keeping .build/rust-target warm:
+    // same Cargo version preserves inner target without recompiling crates, while changing only Cargo version
+    // wipes .build/rust-target/release and triggers a real crate recompile.
+    await rm(verWrapLog, { force: true });
+    await rm(join(root, '.build/runtime-build.json'), { force: true });
+    assert.match(await runBuild(newCargoEnv), /Runtime built:/);
+    await assert.rejects(stat(verWrapLog), { code: 'ENOENT' }, 'same Cargo version with target retained must not recompile crates');
+    await rm(join(root, '.build/runtime-build.json'), { force: true });
+    assert.match(await runBuild(oldCargoEnv), /Runtime built:/);
+    assert.match(await readFile(verWrapLog, 'utf8'), /compiled/, 'Cargo version change with outer stamp removed must recompile crates');
+
+    // Active `include` requires Cargo >= 1.93.0: supported Cargo matches direct Cargo and keeps warm hits,
+    // while older or unidentifiable Cargo fails explicitly on both cache paths (even with explicit RUSTC).
+    await writeFile(cfgWrapper, oldWrapperText);
+    await writeFile(cargoConfigPath, 'include = ["shared.toml"]\n');
+    await writeFile(
+      sharedIncPath,
+      `[build]\nrustflags = ["--cfg", "review_project_flag"]\nrustc-wrapper = ${JSON.stringify(cfgWrapper)}\n`,
+    );
+    const directIncRes = await execCommand(
+      'cargo',
+      ['run', '--locked', '--offline', '--quiet', '--manifest-path', join(root, rustCustodyManifest)],
+      { cwd: root, env: { ...directEnv, CARGO_TARGET_DIR: join(root, '.build/reference-inc') } },
+    );
+    assert.equal(directIncRes.status, 0, directIncRes.stderr);
+    assert.equal(directIncRes.stdout.trim().split(':').slice(0, 3).join(':'), 'plain:cfg:wrapped');
+    const minSupportedCargoEnv = {
+      PATH: fakeCargoPathEnv,
+      RUSTC: realHostRustc,
+      FAKE_CARGO_VERSION: 'cargo 1.93.0 (abc1234 2026-01-22)',
+    };
+    assert.match(await runBuild(minSupportedCargoEnv), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:wrapped');
+    assert.match(await runBuild(minSupportedCargoEnv), /Runtime cached:/);
+
+    for (const [label, badEnv] of [
+      ['1.89.0 with explicit RUSTC and warm stamp', { PATH: fakeCargoPathEnv, RUSTC: realHostRustc, FAKE_CARGO_VERSION: 'cargo 1.89.0 (c24e10642 2025-06-23)' }],
+      ['1.89.0 without RUSTC and warm stamp', { PATH: fakeCargoPathEnv, FAKE_CARGO_VERSION: 'cargo 1.89.0 (c24e10642 2025-06-23)' }],
+      ['1.93.0-nightly prerelease with warm stamp', { PATH: fakeCargoPathEnv, RUSTC: realHostRustc, FAKE_CARGO_VERSION: 'cargo 1.93.0-nightly (abc1234 2025-11-01)' }],
+      ['unidentifiable Cargo version with warm stamp', { PATH: fakeCargoPathEnv, RUSTC: realHostRustc, FAKE_CARGO_VERSION: 'cargo custom-build' }],
+    ]) {
+      const badRes = await runBuildRaw(badEnv);
+      assert.notEqual(badRes.status, 0, `${label} must fail when active config uses include`);
+      assert.match(badRes.stderr, /Cargo 1\.93\.0/, `${label} must report Cargo >= 1.93.0 requirement`);
+    }
+    // Same rejection must hold on the inner target path when only the outer runtime stamp is removed.
+    await rm(join(root, '.build/runtime-build.json'), { force: true });
+    const badInnerRes = await runBuildRaw({
+      PATH: fakeCargoPathEnv,
+      RUSTC: realHostRustc,
+      FAKE_CARGO_VERSION: 'cargo 1.89.0 (c24e10642 2025-06-23)',
+    });
+    assert.notEqual(badInnerRes.status, 0, 'old Cargo + include with outer stamp removed must fail');
+    assert.match(badInnerRes.stderr, /Cargo 1\.93\.0/);
+
+    // Same rejection must hold when `include` is declared inside custom CARGO_HOME/config.toml.
+    const incHomeDir = join(root, 'inc-cargo-home');
+    await mkdir(incHomeDir, { recursive: true });
+    await writeFile(cargoConfigPath, '[build]\nrustflags = ["--cfg", "review_project_flag"]\n');
+    await writeFile(join(incHomeDir, 'config.toml'), 'include = ["home-shared.toml"]\n');
+    await writeFile(join(incHomeDir, 'home-shared.toml'), '[build]\nrustc-wrapper = "./cfg-wrapper.sh"\n');
+    const badHomeIncRes = await runBuildRaw({
+      PATH: fakeCargoPathEnv,
+      RUSTC: realHostRustc,
+      CARGO_HOME: incHomeDir,
+      FAKE_CARGO_VERSION: 'cargo 1.89.0 (c24e10642 2025-06-23)',
+    });
+    assert.notEqual(badHomeIncRes.status, 0, 'old Cargo + CARGO_HOME include must fail');
+    assert.match(badHomeIncRes.stderr, /Cargo 1\.93\.0/);
+    await rm(incHomeDir, { recursive: true, force: true });
+
+    // Inactive `include` in a shadowed `.cargo/config.toml` must NOT trigger the guard on Cargo 1.89.0.
+    await writeFile(cargoConfigPath, 'include = ["shared.toml"]\n');
+    await writeFile(legacyConfigPath, '[build]\nrustflags = ["--cfg", "review_project_flag"]\n');
+    assert.match(
+      await runBuild({ PATH: fakeCargoPathEnv, RUSTC: realHostRustc, FAKE_CARGO_VERSION: 'cargo 1.89.0 (c24e10642 2025-06-23)' }),
+      /Runtime built:/,
+      'inactive shadowed config.toml include must not block Cargo 1.89.0',
+    );
+    await assertBinaryClean('plain:cfg:nowrap');
+    await rm(legacyConfigPath, { force: true });
+
+    // 6. Environment-selected Cargo launcher (CARGO_TARGET_DIR-dependent): version probe must use the exact
+    //    effective Cargo build environment (including CARGO_TARGET_DIR) and keep env values out of stamp metadata.
+    const envCargoDir = join(root, 'env-cargo-bin');
+    const envCargoHome = join(root, 'env-cargo-home');
+    const envSelectLog = join(root, 'env-cargo-select.log');
+    await mkdir(envCargoDir, { recursive: true });
+    await mkdir(envCargoHome, { recursive: true });
+    await writeFile(
+      join(envCargoDir, 'cargo'),
+      `#!/bin/sh
+set -eu
+if [ "\${1:-}" = "--version" ] || [ "\${1:-}" = "-V" ]; then
+  if [ "\${FAKE_CARGO_SELECT_ON_TARGET:-0}" = "1" ] && [ -n "\${CARGO_TARGET_DIR:-}" ]; then
+    ver="cargo 1.89.0 (c24e10642 2025-06-23)"
+  else
+    ver="cargo 1.94.1 (29ea6fb6a 2026-03-24)"
+  fi
+  echo "probe:\${CARGO_TARGET_DIR:-unset}:$ver" >> ${JSON.stringify(envSelectLog)}
+  printf '%s\\n' "$ver"
+  exit 0
+fi
+exec ${JSON.stringify(realHostCargo)} "$@"
+`,
+    );
+    await chmod(join(envCargoDir, 'cargo'), 0o755);
+    await writeFile(cfgWrapper, oldWrapperText);
+    await writeFile(join(envCargoHome, 'cfg-wrapper.sh'), '#!/bin/sh\nexec "$@"\n');
+    await chmod(join(envCargoHome, 'cfg-wrapper.sh'), 0o755);
+    await writeFile(
+      cargoConfigPath,
+      'include = ["shared.toml"]\n[build]\nrustflags = ["--cfg", "review_project_flag"]\n',
+    );
+    await writeFile(join(envCargoHome, 'config.toml'), '[build]\nrustc-wrapper = "./cfg-wrapper.sh"\n');
+    await writeFile(sharedIncPath, '[build]\nrustc-wrapper = "./env-cargo-home/cfg-wrapper.sh"\n');
+    const envCargoPath = `${envCargoDir}${delimiter}${process.env.PATH ?? ''}`;
+    const envSelectBase = {
+      PATH: envCargoPath,
+      RUSTC: realHostRustc,
+      CARGO_HOME: envCargoHome,
+      CARGO_TARGET_DIR: undefined,
+    };
+    const runEnvSelectRaw = async (selectOld) => {
+      const env = { ...process.env };
+      delete env.CARGO_TARGET_DIR;
+      delete env.RUSTFLAGS;
+      delete env.CARGO_BUILD_RUSTFLAGS;
+      delete env.CARGO_ENCODED_RUSTFLAGS;
+      delete env[hostRustflagsEnv];
+      delete env.RUSTC_WRAPPER;
+      delete env.CARGO_BUILD_RUSTC_WRAPPER;
+      delete env.RUSTC_WORKSPACE_WRAPPER;
+      delete env.CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER;
+      delete env.CARGO_BUILD_RUSTC;
+      env.PATH = envSelectBase.PATH;
+      env.RUSTC = envSelectBase.RUSTC;
+      env.CARGO_HOME = envSelectBase.CARGO_HOME;
+      env.FAKE_CARGO_SELECT_ON_TARGET = selectOld ? '1' : '0';
+      return execCommand(process.execPath, [script], { env });
+    };
+    // Cold state: probe sees CARGO_TARGET_DIR -> selects 1.89.0 -> rejects active include before building.
+    await rm(join(root, '.build/runtime-build.json'), { force: true });
+    await rm(join(root, '.build/rust-target'), { recursive: true, force: true });
+    const envColdReject = await runEnvSelectRaw(true);
+    assert.notEqual(envColdReject.status, 0, 'cold env-selected 1.89.0 must reject active include');
+    assert.match(envColdReject.stderr, /Cargo 1\.93\.0/);
+    assert.match(await readFile(envSelectLog, 'utf8'), new RegExp(`probe:${join(root, '.build/rust-target').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:cargo 1\\.89\\.0`));
+    // Supported-version warm stamp present: warm with 1.94.1, verify env values stay out of persisted stamp, then reject on 1.89.0.
+    const envOk1 = await runEnvSelectRaw(false);
+    assert.equal(envOk1.status, 0, envOk1.stderr);
+    assert.match(envOk1.stdout, /Runtime built:/);
+    await assertBinaryClean('plain:cfg:nowrap');
+    const envOk2 = await runEnvSelectRaw(false);
+    assert.equal(envOk2.status, 0, envOk2.stderr);
+    assert.match(envOk2.stdout, /Runtime cached:/);
+    const persistedStamp = JSON.parse(await readFile(join(root, '.build/runtime-build.json'), 'utf8'));
+    assert.equal(persistedStamp.rust.cargoBuildEnv, undefined, 'persisted stamp must not store Cargo build environment');
+    assert.equal(persistedStamp.rust.buildConfig, undefined, 'persisted stamp must not store parsed buildConfig');
+    const envWarmReject = await runEnvSelectRaw(true);
+    assert.notEqual(envWarmReject.status, 0, 'env-selected 1.89.0 with warm 1.94.1 stamp must reject before cache reuse');
+    assert.match(envWarmReject.stderr, /Cargo 1\.93\.0/);
+    // Target-only state (outer stamp removed, .build/rust-target retained): must also reject 1.89.0.
+    await rm(join(root, '.build/runtime-build.json'), { force: true });
+    const envTargetOnlyReject = await runEnvSelectRaw(true);
+    assert.notEqual(envTargetOnlyReject.status, 0, 'env-selected 1.89.0 with target-only state must reject');
+    assert.match(envTargetOnlyReject.stderr, /Cargo 1\.93\.0/);
+    // Switching back to 1.94.1 recovers and retains ordinary warm cache hits.
+    const envRecover1 = await runEnvSelectRaw(false);
+    assert.equal(envRecover1.status, 0, envRecover1.stderr);
+    assert.match(envRecover1.stdout, /Runtime built:/);
+    await assertBinaryClean('plain:cfg:nowrap');
+    const envRecover2 = await runEnvSelectRaw(false);
+    assert.equal(envRecover2.status, 0, envRecover2.stderr);
+    assert.match(envRecover2.stdout, /Runtime cached:/);
+    await rm(envCargoDir, { recursive: true, force: true });
+    await rm(envCargoHome, { recursive: true, force: true });
+    await rm(envSelectLog, { force: true });
+
+    // 7. Multiline array value containing nested `[...]` before top-level `include` must not hijack sectionPath.
+    const arrayEmptyHome = join(root, 'array-empty-home');
+    await mkdir(arrayEmptyHome, { recursive: true });
+    const arrayConfigCases = [
+      [
+        'nested-array-before-include',
+        'custom = [\n  [1, 2]\n]\ninclude = ["shared.toml"]\n[build]\nrustflags = ["--cfg", "review_project_flag"]\n',
+      ],
+      [
+        'control-without-array',
+        'include = ["shared.toml"]\n[build]\nrustflags = ["--cfg", "review_project_flag"]\n',
+      ],
+    ];
+    for (const [label, configText] of arrayConfigCases) {
+      await writeFile(cfgWrapper, oldWrapperText);
+      await writeFile(cargoConfigPath, configText);
+      await writeFile(sharedIncPath, '[build]\nrustc-wrapper = "./cfg-wrapper.sh"\n');
+      const arrayRunEnv = { RUSTC: realHostRustc, CARGO_HOME: arrayEmptyHome };
+      assert.match(await runBuild(arrayRunEnv), /Runtime built:/, `${label}: initial build`);
+      await assertBinaryClean('plain:cfg:wrapped');
+      assert.match(await runBuild(arrayRunEnv), /Runtime cached:/, `${label}: unchanged warm hit`);
+      await writeFile(cfgWrapper, editedWrapperText);
+      const directArrRes = await execCommand(
+        'cargo',
+        ['run', '--locked', '--offline', '--quiet', '--manifest-path', join(root, rustCustodyManifest)],
+        { cwd: root, env: { ...directEnv, CARGO_HOME: arrayEmptyHome, CARGO_TARGET_DIR: join(root, `.build/direct-${label}`) } },
+      );
+      assert.equal(directArrRes.status, 0, directArrRes.stderr);
+      assert.equal(directArrRes.stdout.trim().split(':').slice(0, 3).join(':'), 'plain:cfg:nowrap', `${label}: direct Cargo control`);
+      // Both caches warm
+      assert.match(await runBuild(arrayRunEnv), /Runtime built:/, `${label}: warm build must rebuild after wrapper edit`);
+      await assertBinaryClean('plain:cfg:nowrap');
+      assert.match(await runBuild(arrayRunEnv), /Runtime cached:/, `${label}: unchanged post-edit warm hit`);
+      // Only Cargo target warm (re-warm with old wrapper, remove outer stamp, edit wrapper in place)
+      await writeFile(cfgWrapper, oldWrapperText);
+      assert.match(await runBuild(arrayRunEnv), /Runtime built:/);
+      await assertBinaryClean('plain:cfg:wrapped');
+      await rm(join(root, '.build/runtime-build.json'), { force: true });
+      await writeFile(cfgWrapper, editedWrapperText);
+      assert.match(await runBuild(arrayRunEnv), /Runtime built:/);
+      await assertBinaryClean('plain:cfg:nowrap');
+      // Both caches cold
+      await rm(join(root, '.build/runtime-build.json'), { force: true });
+      await rm(join(root, '.build/rust-target'), { recursive: true, force: true });
+      assert.match(await runBuild(arrayRunEnv), /Runtime built:/);
+      await assertBinaryClean('plain:cfg:nowrap');
+      await rm(join(root, `.build/direct-${label}`), { recursive: true, force: true });
+    }
+    await rm(arrayEmptyHome, { recursive: true, force: true });
+
+    await rm(sharedIncPath, { force: true });
+    await rm(fakeCargoDir, { recursive: true, force: true });
+    await rm(verWrapLog, { force: true });
+    await rm(verWrapper, { force: true });
+    await rm(join(root, '.build/reference'), { recursive: true, force: true });
+    await rm(join(root, '.build/reference-inc'), { recursive: true, force: true });
+
+    await writeFile(cargoConfigPath, `[target.${hostTriple}]\nrustflags = ["--cfg", "review_project_flag"]\n`);
+    assert.match(await runBuild(), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:nowrap');
+
+    // Environment RUSTFLAGS overrides config rustflags cleanly, matching plain Cargo.
+    assert.match(await runBuild({ RUSTFLAGS: '--cfg ava_keep_flag' }), /Runtime built:/);
+    await assertBinaryClean('flagged:nocfg:nowrap');
+    assert.match(await runBuild({ RUSTFLAGS: '--cfg ava_keep_flag' }), /Runtime cached:/);
+
+    // Explicit empty CARGO_ENCODED_RUSTFLAGS overrides RUSTFLAGS and config rustflags, matching plain Cargo.
+    assert.match(await runBuild({ CARGO_ENCODED_RUSTFLAGS: '', RUSTFLAGS: '--cfg ava_keep_flag' }), /Runtime built:/);
+    await assertBinaryClean('plain:nocfg:nowrap');
+
+    // CARGO_BUILD_RUSTFLAGS yields to [target.<host>].rustflags (config wins), matching plain Cargo.
+    assert.match(await runBuild({ CARGO_BUILD_RUSTFLAGS: '--cfg ava_keep_flag' }), /Runtime built:/);
+    await assertBinaryClean('plain:cfg:nowrap');
+
+    // Removing [target.<host>] leaves CARGO_BUILD_RUSTFLAGS active.
+    await rm(cargoConfigPath, { force: true });
+    assert.match(await runBuild({ CARGO_BUILD_RUSTFLAGS: '--cfg ava_keep_flag -C debuginfo=0' }), /Runtime built:/);
+    await assertBinaryClean('flagged:nocfg:nowrap');
+
+    assert.match(await runBuild({ CARGO_ENCODED_RUSTFLAGS: '--cfg\x1fava_keep_flag' }), /Runtime built:/);
+    await assertBinaryClean('flagged:nocfg:nowrap');
+
+    assert.match(await runBuild({ [hostRustflagsEnv]: '--cfg ava_keep_flag' }), /Runtime built:/);
+    await assertBinaryClean('flagged:nocfg:nowrap');
+
+    // 3. Clearing flags invalidates cache and returns to plain remapped binary.
+    assert.match(await runBuild(), /Runtime built:/);
+    await assertBinaryClean('plain:nocfg:nowrap');
+
+    // 4. Changing RUSTC_WRAPPER on a warm .build/rust-target/release MUST actually invoke the new chained wrapper,
+    //    and --force or post-failure rebuild with a changed HOME MUST recompile instead of reusing stale objects.
+    const chainLog = join(root, 'warm-chain.log');
+    const warmChainWrapper = join(root, 'warm-chain-wrapper.sh');
+    await writeFile(warmChainWrapper, `#!/bin/sh\necho invoked >> ${JSON.stringify(chainLog)}\nexec "$@"\n`);
+    await chmod(warmChainWrapper, 0o755);
+    assert.match(await runBuild({ RUSTC_WRAPPER: warmChainWrapper }), /Runtime built:/);
+    assert.match(await readFile(chainLog, 'utf8'), /invoked/, 'warm target dir must recompile through newly requested RUSTC_WRAPPER');
+
+    // Editing the wrapper script itself on a warm target dir must also trigger a real Cargo recompile.
+    const wrapperCopy = join(root, 'scripts/rustc_remap_wrapper.sh');
+    const wrapperOrig = await readFile(wrapperCopy, 'utf8');
+    const markerLog = join(root, 'wrapper-edited.log');
+    await writeFile(wrapperCopy, wrapperOrig.replace('set -eu', `set -eu\necho edited >> ${JSON.stringify(markerLog)}`));
+    await chmod(wrapperCopy, 0o755);
+    assert.match(await runBuild(), /Runtime built:/);
+    assert.match(await readFile(markerLog, 'utf8'), /edited/, 'edited wrapper script must trigger a real Cargo recompile');
+    await writeFile(wrapperCopy, wrapperOrig);
+    await chmod(wrapperCopy, 0o755);
+
+    // --force with a changed HOME remaps a dependency under that HOME (instead of silently reusing old target objects).
+    const altHome = join(root, 'alt-home');
+    const altDep = join(altHome, 'ext-dep');
+    await mkdir(join(altDep, 'src'), { recursive: true });
+    await writeFile(join(altDep, 'Cargo.toml'), '[package]\nname = "ava-path-dep"\nversion = "0.1.0"\nedition = "2021"\n');
+    await writeFile(join(altDep, 'src/lib.rs'), 'pub fn loc() -> &\'static str { file!() }\n');
+    await writeFile(
+      join(root, rustCustodyManifest),
+      `[package]\nname = "ava-custody"\nversion = "0.1.0"\nedition = "2021"\n\n[[bin]]\nname = "ava-custody"\npath = "src/bin/ava-custody.rs"\n\n[dependencies]\nava-path-dep = { path = ${JSON.stringify(altDep)} }\n`,
+    );
+    // First build with default HOME -> altDep is inside root, so remapped to ava-protocol/alt-home/ext-dep/src/lib.rs.
+    assert.match(await runBuild(), /Runtime built:/);
+    let outAlt = await execCommand(binaryPath, []);
+    assert.equal(outAlt.stdout.trim(), 'plain:nocfg:nowrap:ava-protocol/alt-home/ext-dep/src/lib.rs');
+    // Now run with --force and HOME=altHome and a different chain wrapper -> must recompile cleanly under new HOME.
+    const forceLog = join(root, 'force-chain.log');
+    const forceWrapper = join(root, 'force-chain.sh');
+    await writeFile(forceWrapper, `#!/bin/sh\necho forced >> ${JSON.stringify(forceLog)}\nexec "$@"\n`);
+    await chmod(forceWrapper, 0o755);
+    const forceEnv = {
+      ...process.env,
+      HOME: altHome,
+      RUSTUP_HOME: process.env.RUSTUP_HOME || join(homedir(), '.rustup'),
+      CARGO_HOME: process.env.CARGO_HOME || join(homedir(), '.cargo'),
+      RUSTC_WRAPPER: forceWrapper,
+    };
+    delete forceEnv.RUSTFLAGS;
+    delete forceEnv.CARGO_BUILD_RUSTFLAGS;
+    delete forceEnv.CARGO_ENCODED_RUSTFLAGS;
+    delete forceEnv[hostRustflagsEnv];
+    delete forceEnv.CARGO_BUILD_RUSTC_WRAPPER;
+    delete forceEnv.RUSTC_WORKSPACE_WRAPPER;
+    delete forceEnv.CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER;
+    delete forceEnv.RUSTC;
+    delete forceEnv.CARGO_BUILD_RUSTC;
+    const forceRes = await execCommand(process.execPath, [script, '--force'], { env: forceEnv });
+    assert.equal(forceRes.status, 0, forceRes.stderr);
+    assert.match(forceRes.stdout, /Runtime built:/);
+    assert.match(await readFile(forceLog, 'utf8'), /forced/, '--force with changed HOME/wrapper must recompile through Cargo');
+  });
+
+  test('buildRustCargoEnv matches plain Cargo flag selection across config files, env precedence, and wrapper chaining', async (t) => {
+    const crateDir = await mkdtemp(join(tmpdir(), 'ava cargo cfg parity '));
+    t.after(async () => rm(crateDir, { recursive: true, force: true }));
+    await mkdir(join(crateDir, 'src'), { recursive: true });
+    await mkdir(join(crateDir, '.cargo'), { recursive: true });
+    await writeFile(
+      join(crateDir, 'Cargo.toml'),
+      '[package]\nname = "cfg-parity"\nversion = "0.1.0"\nedition = "2021"\n',
+    );
+    await writeFile(
+      join(crateDir, 'src/main.rs'),
+      '#![allow(unexpected_cfgs)]\nfn main() { println!("config={} env={} wrapped={}", cfg!(review_project_flag), cfg!(review_env_flag), cfg!(review_wrapped)); }\n',
+    );
+    const lockRes = await execCommand('cargo', ['generate-lockfile', '--offline'], { cwd: crateDir });
+    assert.equal(lockRes.status, 0, lockRes.stderr);
+
+    const rustcInfo = await execCommand('rustc', ['-vV']);
+    assert.equal(rustcInfo.status, 0, rustcInfo.stderr);
+    const hostTriple = rustcInfo.stdout.split('\n').find((line) => line.startsWith('host:'))?.slice(5).trim();
+    assert.ok(hostTriple);
+    const hostRustflagsEnv = `CARGO_TARGET_${hostTriple.toUpperCase().replace(/-/g, '_')}_RUSTFLAGS`;
+
+    const cleanBase = { ...process.env };
+    delete cleanBase.RUSTFLAGS;
+    delete cleanBase.CARGO_ENCODED_RUSTFLAGS;
+    delete cleanBase.CARGO_BUILD_RUSTFLAGS;
+    delete cleanBase[hostRustflagsEnv];
+    delete cleanBase.RUSTC_WRAPPER;
+    delete cleanBase.CARGO_BUILD_RUSTC_WRAPPER;
+    delete cleanBase.RUSTC_WORKSPACE_WRAPPER;
+    delete cleanBase.CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER;
+    delete cleanBase.RUSTC;
+    delete cleanBase.CARGO_BUILD_RUSTC;
+
+    const wrapLog = join(crateDir, 'review-wrapper.log');
+    const reviewWrapper = join(crateDir, 'review-wrapper.sh');
+    await writeFile(
+      reviewWrapper,
+      `#!/bin/sh
+set -eu
+rustc="$1"
+shift
+has_crate=0
+is_probe=0
+for a in "$@"; do
+  case "$a" in
+    -vV|--version|--print|--print=*) is_probe=1 ;;
+    --crate-name) has_crate=1 ;;
+  esac
+done
+if [ "$has_crate" -eq 1 ] && [ "$is_probe" -eq 0 ]; then
+  echo called >> ${JSON.stringify(wrapLog)}
+  exec "$rustc" "$@" --cfg review_wrapped
+fi
+exec "$rustc" "$@"
+`,
+    );
+    await chmod(reviewWrapper, 0o755);
+
+    const wsLog = join(crateDir, 'ws-wrapper.log');
+    const wsWrapper = join(crateDir, 'ws-wrapper.sh');
+    await writeFile(
+      wsWrapper,
+      `#!/bin/sh
+set -eu
+echo ws_called >> ${JSON.stringify(wsLog)}
+exec "$@"
+`,
+    );
+    await chmod(wsWrapper, 0o755);
+
+    const cases = [
+      ['build_config', '[build]\nrustflags = ["--cfg", "review_project_flag"]\n', {}],
+      ['target_triple', `[target.${hostTriple}]\nrustflags = ["--cfg", "review_project_flag"]\n`, {}],
+      ['target_cfg', "[target.'cfg(unix)']\nrustflags = [\"--cfg\", \"review_project_flag\"]\n", {}],
+      ['env_RUSTFLAGS_over_target', `[target.${hostTriple}]\nrustflags = ["--cfg", "review_project_flag"]\n`, { RUSTFLAGS: '--cfg review_env_flag' }],
+      ['env_encoded_empty', '[build]\nrustflags = ["--cfg", "review_project_flag"]\n', { CARGO_ENCODED_RUSTFLAGS: '', RUSTFLAGS: '--cfg review_env_flag' }],
+      ['env_encoded_nonempty', '[build]\nrustflags = ["--cfg", "review_project_flag"]\n', { CARGO_ENCODED_RUSTFLAGS: '--cfg\x1freview_env_flag' }],
+      ['env_build_vs_target', `[target.${hostTriple}]\nrustflags = ["--cfg", "review_project_flag"]\n`, { CARGO_BUILD_RUSTFLAGS: '--cfg review_env_flag' }],
+      ['env_target_over_build', '[build]\nrustflags = ["--cfg", "review_project_flag"]\n', { [hostRustflagsEnv]: '--cfg review_env_flag' }],
+      ['config_rustc_wrapper', `[build]\nrustflags = ["--cfg", "review_project_flag"]\nrustc-wrapper = ${JSON.stringify(reviewWrapper)}\n`, {}],
+      ['env_rustc_wrapper', '[build]\nrustflags = ["--cfg", "review_project_flag"]\n', { RUSTC_WRAPPER: reviewWrapper }],
+      ['env_empty_disables_config_wrapper', `[build]\nrustflags = ["--cfg", "review_project_flag"]\nrustc-wrapper = ${JSON.stringify(reviewWrapper)}\n`, { RUSTC_WRAPPER: '' }],
+      ['env_build_wrapper_over_config', `[build]\nrustflags = ["--cfg", "review_project_flag"]\nrustc-wrapper = ${JSON.stringify(reviewWrapper)}\n`, { CARGO_BUILD_RUSTC_WRAPPER: '' }],
+      ['config_wrapper_with_workspace_wrapper', `[build]\nrustflags = ["--cfg", "review_project_flag"]\nrustc-wrapper = ${JSON.stringify(reviewWrapper)}\n`, { RUSTC_WORKSPACE_WRAPPER: wsWrapper }],
+    ];
+
+    for (const [name, toml, extra] of cases) {
+      await writeFile(join(crateDir, '.cargo/config.toml'), toml);
+      await rm(wrapLog, { force: true });
+      await rm(wsLog, { force: true });
+      const envPlain = { ...cleanBase, ...extra, CARGO_TARGET_DIR: join(crateDir, `target-plain-${name}`) };
+      const plain = await execCommand('cargo', ['run', '--locked', '--offline', '-q'], { cwd: crateDir, env: envPlain });
+      assert.equal(plain.status, 0, `${name} plain failed: ${plain.stderr}`);
+      const plainCalled = await stat(wrapLog).then(() => true, () => false);
+      const plainWsCalled = await stat(wsLog).then(() => true, () => false);
+
+      await rm(wrapLog, { force: true });
+      await rm(wsLog, { force: true });
+      const envHelper = { ...buildRustCargoEnv(crateDir, { ...cleanBase, ...extra }).env, CARGO_TARGET_DIR: join(crateDir, `target-helper-${name}`) };
+      const helper = await execCommand('cargo', ['run', '--locked', '--offline', '-q'], { cwd: crateDir, env: envHelper });
+      assert.equal(helper.status, 0, `${name} helper failed: ${helper.stderr}`);
+      const helperCalled = await stat(wrapLog).then(() => true, () => false);
+      const helperWsCalled = await stat(wsLog).then(() => true, () => false);
+
+      assert.equal(helper.stdout.trim(), plain.stdout.trim(), `${name} helper diverged from plain Cargo`);
+      assert.equal(helperCalled, plainCalled, `${name} wrapper invocation diverged from plain Cargo`);
+      assert.equal(helperWsCalled, plainWsCalled, `${name} workspace wrapper invocation diverged from plain Cargo`);
+    }
+
+    // Unsupported [build].rustc in .cargo/config.toml (bare, quoted key, quoted table, dotted, inline table)
+    // without an env RUSTC override fails consistently before building, while child crate .cargo/config.toml
+    // ignored by root-invoked Cargo is also ignored by AVA.
+    const nestedParent = await mkdtemp(join(tmpdir(), 'ava-cargo-rustc-parity-'));
+    t.after(async () => rm(nestedParent, { recursive: true, force: true }));
+    const nestedWorkspace = join(nestedParent, 'workspace');
+    const childCrate = join(nestedWorkspace, 'rust/ava-custody');
+    const customCargoHome = join(nestedParent, 'custom-cargo-home');
+    await mkdir(join(childCrate, 'src'), { recursive: true });
+    await mkdir(customCargoHome, { recursive: true });
+    await writeFile(
+      join(childCrate, 'Cargo.toml'),
+      '[package]\nname = "rustc-parity"\nversion = "0.1.0"\nedition = "2021"\n',
+    );
+    await writeFile(
+      join(childCrate, 'src/main.rs'),
+      '#![allow(unexpected_cfgs)]\nfn main() { println!("selected_custom={}", cfg!(custom_selected)); }\n',
+    );
+    const childLock = await execCommand('cargo', ['generate-lockfile', '--offline'], { cwd: childCrate });
+    assert.equal(childLock.status, 0, childLock.stderr);
+    const customRustc = join(nestedWorkspace, 'custom-rustc.sh');
+    await writeFile(customRustc, makeFakeRustcScript('custom_selected'));
+    await chmod(customRustc, 0o755);
+
+    const rustcCases = [
+      ['simple', [[join(nestedWorkspace, '.cargo/config.toml'), `[build]\nrustc = ${JSON.stringify(customRustc)}\n`]], {}, true, true],
+      ['quoted', [[join(nestedWorkspace, '.cargo/config.toml'), `[build]\n"rustc" = ${JSON.stringify(customRustc)}\n`]], {}, true, true],
+      ['quoted-table', [[join(nestedWorkspace, '.cargo/config.toml'), `["build"]\nrustc = ${JSON.stringify(customRustc)}\n`]], {}, true, true],
+      ['single-quoted', [[join(nestedWorkspace, '.cargo/config.toml'), `['build']\n'rustc' = '${customRustc}'\n`]], {}, true, true],
+      ['dotted-quoted', [[join(nestedWorkspace, '.cargo/config.toml'), `"build"."rustc" = ${JSON.stringify(customRustc)}\n`]], {}, true, true],
+      ['inline-quoted', [[join(nestedWorkspace, '.cargo/config.toml'), `build = { "rustc" = ${JSON.stringify(customRustc)} }\n`]], {}, true, true],
+      ['inline-after-triple-quote', [[join(nestedWorkspace, '.cargo/config.toml'), `build = { rustdoc = """rustdoc""", rustc = ${JSON.stringify(customRustc)} }\n`]], {}, true, true],
+      ['inline-after-4quote', [[join(nestedWorkspace, '.cargo/config.toml'), `build = { rustdoc = """x"""" , rustc = ${JSON.stringify(customRustc)} }\n`]], {}, true, true],
+      ['parent', [[join(nestedParent, '.cargo/config.toml'), `[build]\nrustc = ${JSON.stringify(customRustc)}\n`]], {}, true, true],
+      ['cargo-home', [[join(customCargoHome, 'config.toml'), `[build]\nrustc = ${JSON.stringify(customRustc)}\n`]], { CARGO_HOME: customCargoHome }, true, true],
+      ['legacy-active', [
+        [join(nestedWorkspace, '.cargo/config'), `[build]\nrustc = ${JSON.stringify(customRustc)}\n`],
+        [join(nestedWorkspace, '.cargo/config.toml'), '[term]\nquiet = true\n'],
+      ], {}, true, true],
+      ['toml-ignored', [
+        [join(nestedWorkspace, '.cargo/config'), '[term]\nquiet = true\n'],
+        [join(nestedWorkspace, '.cargo/config.toml'), `[build]\nrustc = ${JSON.stringify(customRustc)}\n`],
+      ], {}, false, false],
+      ['include-rustc', [
+        [join(nestedWorkspace, '.cargo/config.toml'), 'include = ["shared.toml"]\n'],
+        [join(nestedWorkspace, '.cargo/shared.toml'), `[build]\nrustc = ${JSON.stringify(customRustc)}\n`],
+      ], {}, true, true],
+      ['include-aot-rustc', [
+        [join(nestedWorkspace, '.cargo/config.toml'), '[[include]]\npath = "shared.toml"\n'],
+        [join(nestedWorkspace, '.cargo/shared.toml'), `[build]\nrustc = ${JSON.stringify(customRustc)}\n`],
+      ], {}, true, true],
+      ['child', [[join(childCrate, '.cargo/config.toml'), `[build]\nrustc = ${JSON.stringify(customRustc)}\n`]], {}, false, false],
+    ];
+    for (const [name, filesToWrite, extraEnv, plainCustom, expectReject] of rustcCases) {
+      await rm(join(nestedParent, '.cargo'), { recursive: true, force: true });
+      await rm(join(nestedWorkspace, '.cargo'), { recursive: true, force: true });
+      await rm(join(childCrate, '.cargo'), { recursive: true, force: true });
+      await rm(join(customCargoHome, 'config.toml'), { force: true });
+      await rm(join(customCargoHome, 'config'), { force: true });
+      for (const [cfgFile, toml] of filesToWrite) {
+        await mkdir(dirname(cfgFile), { recursive: true });
+        await writeFile(cfgFile, toml);
+      }
+
+      const caseBase = { ...cleanBase, ...extraEnv };
+      const plainEnv = { ...caseBase, CARGO_TARGET_DIR: join(nestedWorkspace, `.build/plain-${name}`) };
+      const plainRes = await execCommand(
+        'cargo',
+        ['run', '--locked', '--offline', '-q', '--manifest-path', join(childCrate, 'Cargo.toml')],
+        { cwd: nestedWorkspace, env: plainEnv },
+      );
+      assert.equal(plainRes.status, 0, `${name} plain failed: ${plainRes.stderr}`);
+      assert.equal(plainRes.stdout.trim(), `selected_custom=${plainCustom}`, `${name} plain Cargo selection`);
+
+      if (expectReject) {
+        assert.throws(
+          () => buildRustCargoEnv(nestedWorkspace, caseBase),
+          /\[build\]\.rustc/,
+          `${name} must consistently reject unsupported [build].rustc`,
+        );
+      } else {
+        const helperEnv = {
+          ...buildRustCargoEnv(nestedWorkspace, caseBase).env,
+          CARGO_TARGET_DIR: join(nestedWorkspace, `.build/helper-${name}`),
+        };
+        const helperRes = await execCommand(
+          'cargo',
+          ['run', '--locked', '--offline', '-q', '--manifest-path', join(childCrate, 'Cargo.toml')],
+          { cwd: nestedWorkspace, env: helperEnv },
+        );
+        assert.equal(helperRes.status, 0, `${name} helper failed: ${helperRes.stderr}`);
+        assert.equal(helperRes.stdout.trim(), plainRes.stdout.trim(), `${name} helper must match root-invoked plain Cargo`);
+      }
+    }
+
+    // An explicit env RUSTC (including relative paths) overrides [build].rustc and resolves against root.
+    await rm(join(childCrate, '.cargo'), { recursive: true, force: true });
+    await mkdir(join(crateDir, '.cargo'), { recursive: true });
+    await writeFile(join(crateDir, '.cargo/config.toml'), '[build]\nrustc = "custom-rustc"\n');
+    const relRustc = buildRustCargoEnv(crateDir, { ...cleanBase, RUSTC: './tools/custom-rustc.sh' });
+    assert.equal(relRustc.env.AVA_REAL_RUSTC, resolve(crateDir, 'tools/custom-rustc.sh'));
+    assert.equal(relRustc.env.CARGO_BUILD_RUSTC, undefined);
+    // Guard against wrapper self-recursion if RUSTC already points at the remap wrapper.
+    const selfWrapped = buildRustCargoEnv(
+      crateDir,
+      { ...cleanBase, RUSTC: relRustc.env.RUSTC },
+      { realRustc: relRustc.env.RUSTC },
+    );
+    assert.notEqual(selfWrapped.env.AVA_REAL_RUSTC, relRustc.env.RUSTC);
+  });
+
+  test('warm stat-only fast path persists input stats, stays backwards-compatible, and keeps Cargo env stripped', async (t) => {
+    const root = await fixture(t);
+    const stampPath = join(root, '.build/runtime-build.json');
+    assert.equal((await buildRuntime(root)).status, 'built');
+    const stamp = JSON.parse(await readFile(stampPath, 'utf8'));
+    assert.equal(stamp.node, process.version);
+    assert.equal(typeof stamp.tsSchema, 'number');
+    assert.equal(typeof stamp.builder, 'string');
+    assert.equal(typeof stamp.wrapperHash, 'string');
+    assert.equal(typeof stamp.rustMetaHash, 'string');
+    assert.ok(Array.isArray(stamp.tsStats) && stamp.tsStats.length > 0);
+    assert.ok(Array.isArray(stamp.rustStats) && stamp.rustStats.length > 0);
+    assert.ok(Array.isArray(stamp.builderStat) && stamp.builderStat.length === 2);
+    assert.equal(stamp.rust.cargoBuildEnv, undefined);
+    assert.equal(stamp.rust.buildConfig, undefined);
+
+    // Warm hit reuses the persisted stat-only metadata without rebuilding.
+    assert.equal((await buildRuntime(root)).status, 'cached');
+
+    // Removing the new stat-only fields simulates an older stamp and still resolves to a cache hit.
+    const legacyStamp = { ...stamp };
+    delete legacyStamp.tsStats;
+    delete legacyStamp.rustStats;
+    delete legacyStamp.builderStat;
+    delete legacyStamp.builder;
+    delete legacyStamp.wrapperHash;
+    delete legacyStamp.rustMetaHash;
+    delete legacyStamp.tsSchema;
+    delete legacyStamp.node;
+    await writeFile(stampPath, JSON.stringify(legacyStamp) + '\n');
+    assert.equal((await buildRuntime(root)).status, 'cached');
+
+    // Racy-clean guard: if a same-size in-place edit lands inside the stamp's timestamp tick
+    // (mtimeNs/ctimeNs >= stamp's mtimeNs/ctimeNs), buildRuntime must fall back to content hashing
+    // and rebuild rather than trusting equal stat tuples.
+    const { utimes } = await import('node:fs/promises');
+    const formatTuple = (key, info) => [key, String(info.size), String(info.mtimeNs), String(info.ctimeNs), String(info.ino), String(info.mode)];
+    const patchStatRow = (rows, key, info) => rows.map((row) => (row[0] === key ? formatTuple(key, info) : row));
+    const tsSource = join(root, 'packages/ava-sdk/src/index.ts');
+    const tsDist = join(root, 'packages/ava-sdk/dist/index.js');
+    const rustSource = join(root, 'rust/ava-custody/src/bin/ava-custody.rs');
+    const rustBin = join(root, custodyBinaryOutput);
+
+    // 1. Same-size TS in-place edit with matching stat tuple at racy timestamp.
+    await writeFile(tsSource, 'export const value: number = 2;\n');
+    const tsEditedStat = await stat(tsSource, { bigint: true });
+    await writeFile(
+      stampPath,
+      JSON.stringify({ ...stamp, tsStats: patchStatRow(stamp.tsStats, 'packages/ava-sdk/src/index.ts', tsEditedStat) }) + '\n',
+    );
+    const tsSec = Number(tsEditedStat.mtimeNs / 1_000_000_000n);
+    await utimes(stampPath, tsSec, tsSec);
+    assert.equal((await buildRuntime(root)).status, 'built');
+    assert.match(await readFile(tsDist, 'utf8'), /value = 2/);
+
+    // 2. Metadata guard invalidation (tsSchema, node, rustMetaHash) bypasses stat-only reuse even with matching tuples.
+    const afterTsStamp = JSON.parse(await readFile(stampPath, 'utf8'));
+    for (const [label, patch, edit] of [
+      ['tsSchema', { tsSchema: afterTsStamp.tsSchema + 1 }, async () => {
+        await writeFile(tsSource, 'export const value: number = 3;\n');
+        const info = await stat(tsSource, { bigint: true });
+        return { tsStats: patchStatRow(afterTsStamp.tsStats, 'packages/ava-sdk/src/index.ts', info) };
+      }],
+      ['node', { node: 'v0.0.0' }, async () => {
+        await writeFile(tsSource, 'export const value: number = 4;\n');
+        const cur = JSON.parse(await readFile(stampPath, 'utf8'));
+        const info = await stat(tsSource, { bigint: true });
+        return { tsStats: patchStatRow(cur.tsStats, 'packages/ava-sdk/src/index.ts', info) };
+      }],
+      ['rustMetaHash', { rustMetaHash: '0'.repeat(64) }, async () => {
+        await writeFile(rustSource, 'fn main() {\n    println!("r2");\n}\n');
+        const cur = JSON.parse(await readFile(stampPath, 'utf8'));
+        const info = await stat(rustSource, { bigint: true });
+        return { rustStats: patchStatRow(cur.rustStats, 'rust/ava-custody/src/bin/ava-custody.rs', info) };
+      }],
+    ]) {
+      const curStamp = JSON.parse(await readFile(stampPath, 'utf8'));
+      const statPatch = await edit();
+      await writeFile(stampPath, JSON.stringify({ ...curStamp, ...patch, ...statPatch }) + '\n');
+      assert.equal((await buildRuntime(root)).status, 'built', `${label} mismatch must bypass stat-only cache`);
+    }
+    assert.match(await readFile(tsDist, 'utf8'), /value = 4/);
+    assert.equal((await execCommand(rustBin, [])).stdout.trim(), 'r2');
   });
 });

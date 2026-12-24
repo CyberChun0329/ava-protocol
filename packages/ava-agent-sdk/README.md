@@ -7,7 +7,7 @@ Evaluate declared predicates, choices and scores with `AvaDecisionEvaluator`. Us
 ## Install
 
 ```sh
-npm install ./ava-protocol-sdk-0.1.0.tgz ./ava-protocol-agent-sdk-0.1.0.tgz
+npm install ./ava-protocol-sdk-0.2.0.tgz ./ava-protocol-agent-sdk-0.2.0.tgz
 ```
 
 The host application supplies credentials, chooses what to disclose and controls signing and transaction submission.

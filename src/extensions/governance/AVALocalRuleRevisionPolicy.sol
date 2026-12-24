@@ -74,7 +74,9 @@ contract AVALocalRuleRevisionPolicy is IAVARuleRevisionPolicy, RuleModuleIdentit
                 || !isAllowedSubject[context.actorAuthorityId]
         ) revert AVACoreTypes.InvalidState(context.proposalId);
         // The constructor checked the application. Subject accounts and application IDs are immutable.
-        if (IDENTITY_REGISTRY.getSubjectContext(context.actorAuthorityId).account != context.actor) {
+        AVAIdentityRegistry.SubjectContext memory subject =
+            IDENTITY_REGISTRY.getSubjectContext(context.actorAuthorityId);
+        if (!subject.active || subject.account != context.actor) {
             revert AVACoreTypes.InvalidState(context.proposalId);
         }
     }

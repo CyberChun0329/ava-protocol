@@ -8,7 +8,7 @@ const KNOWN_REJECTION_CODES: Readonly<Record<number, readonly string[]>> = {
   400: ['invalid_request', 'invalid_transaction'],
   409: ['transaction_conflict'],
   401: ['bearer_token_required'],
-  403: ['local_host_required'],
+  403: ['local_host_required', 'relay_disabled_read_only'],
   429: ['work_queue_full'],
 };
 
@@ -21,6 +21,9 @@ export function submissionFailure(error: unknown):
   }
   return { status: 'submission-uncertain', code: 'relay_unavailable' };
 }
+
+const isValidHead = (head: { hash?: unknown; number?: unknown; timestamp?: unknown } | null | undefined): head is { hash: Hex; number: bigint; timestamp: bigint } =>
+  isBlockHash(head?.hash) && typeof head.number === 'bigint' && head.number >= 0n && typeof head.timestamp === 'bigint';
 
 /** Check the candidate’s canonical inclusion against the original sender and nonce supplied by the caller. */
 export async function verifyNonceReplacement(client: PublicClient,
@@ -52,8 +55,8 @@ export async function verifyNonceReplacement(client: PublicClient,
     if (chainIdRes.status === 'rejected') throw chainIdRes.reason;
     if (chainIdRes.value !== request.chainId) throw new AvaReceiptError('chain_mismatch');
     if (headRes.status === 'rejected') throw new AvaReceiptError('rpc_unavailable');
-    const head = headRes.value;
-    if (!head?.hash || head.number === null || typeof head.timestamp !== 'bigint') {
+    let head = headRes.value;
+    if (!isValidHead(head)) {
       throw new AvaReceiptError('rpc_unavailable');
     }
     if (receiptRes.status === 'rejected') throw receiptRes.reason;
@@ -61,16 +64,21 @@ export async function verifyNonceReplacement(client: PublicClient,
     const receipt = receiptRes.value;
     const transaction = transactionRes.value;
 
+    if (!transaction || typeof transaction !== 'object') {
+      throw new AvaReceiptError('receipt_mismatch');
+    }
     if (transaction.blockNumber === null || transaction.blockHash === null || transaction.transactionIndex === null) {
       throw new AvaReceiptError('not_mined');
     }
-    if (!isBlockHash(receipt.blockHash) || typeof receipt.blockNumber !== 'bigint' || receipt.blockNumber < 0n
+    if (!receipt || typeof receipt !== 'object'
+        || !isBlockHash(receipt.blockHash) || typeof receipt.blockNumber !== 'bigint' || receipt.blockNumber < 0n
         || !Number.isSafeInteger(receipt.transactionIndex) || receipt.transactionIndex < 0
         || (receipt.status !== 'success' && receipt.status !== 'reverted')) {
       throw new AvaReceiptError('invalid_receipt');
     }
 
-    if (transaction.hash.toLowerCase() !== request.replacementHash.toLowerCase()
+    if (typeof transaction.hash !== 'string' || typeof transaction.from !== 'string'
+        || transaction.hash.toLowerCase() !== request.replacementHash.toLowerCase()
         || transaction.from.toLowerCase() !== request.account.toLowerCase()
         || transaction.nonce !== request.nonce
         || (transaction.chainId !== undefined && transaction.chainId !== request.chainId)
@@ -78,7 +86,13 @@ export async function verifyNonceReplacement(client: PublicClient,
       throw new AvaReceiptError('receipt_mismatch');
     }
 
-    if (receipt.blockNumber > head.number) throw new AvaReceiptError('not_confirmed');
+    if (receipt.blockNumber > head.number) {
+      head = await client.getBlock({ blockTag: 'latest' });
+      if (!isValidHead(head)) {
+        throw new AvaReceiptError('rpc_unavailable');
+      }
+      if (receipt.blockNumber > head.number) throw new AvaReceiptError('not_confirmed');
+    }
 
     const checkPlacement = (placement: ReturnType<typeof classifyReceiptPlacement>) => {
       if (placement === 'block_hash_unavailable' || placement === 'block_height_mismatch') {
@@ -93,11 +107,20 @@ export async function verifyNonceReplacement(client: PublicClient,
       checkPlacement(classifyReceiptPlacement(block, receipt));
       headHash = block?.hash;
     } else {
-      checkPlacement(await readReceiptPlacement(client, receipt));
-      const headBlock = await client.getBlock({ blockNumber: head.number });
-      headHash = headBlock?.hash;
+      const [placementRes, headBlockRes] = await Promise.allSettled([
+        readReceiptPlacement(client, receipt),
+        client.getBlock({ blockNumber: head.number }),
+      ]);
+      if (placementRes.status === 'rejected') throw placementRes.reason;
+      checkPlacement(placementRes.value);
+      if (headBlockRes.status === 'rejected') throw headBlockRes.reason;
+      const headBlock = headBlockRes.value;
+      if (!isBlockHash(headBlock?.hash) || headBlock.number !== head.number) {
+        throw new AvaReceiptError('rpc_unavailable');
+      }
+      headHash = headBlock.hash;
     }
-    if (!headHash) throw new AvaReceiptError('rpc_unavailable');
+    if (!isBlockHash(headHash)) throw new AvaReceiptError('rpc_unavailable');
     if (headHash.toLowerCase() !== head.hash.toLowerCase()) throw new AvaReceiptError('orphaned');
 
     return { transactionHash: receipt.transactionHash, from: transaction.from, nonce: transaction.nonce,

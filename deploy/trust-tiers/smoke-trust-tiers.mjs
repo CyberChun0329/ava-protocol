@@ -63,7 +63,7 @@ function compareSemver(a, b) {
 const MIN_BESU_VERSION = [26, 8, 1];
 const BESU_IMAGE_RE = /image:\s*\$\{BESU_IMAGE:-hyperledger\/besu:(\d+)\.(\d+)\.(\d+)\}/;
 const RPC_HTTP_API_RE = /--rpc-http-api=([^\s]+)/g;
-const QBFT_RPC_RE = /(?:^|,)QBFT(?:,|$)/i;
+const ALLOWED_RPC_APIS = new Set(['ETH', 'NET', 'WEB3']);
 const SAFE_RPC_API_RE = /--rpc-http-api=ETH,NET,WEB3(?:\s|$)/;
 const VALIDATOR_KEY_RE = /--node-private-key-file=\/opt\/besu\/keys\/node\.key/;
 const COMPOSE_REQUIRED_SERVICE_CHECKS = [
@@ -117,10 +117,13 @@ function validateComposeYaml(label, text, { expectedServices, observerService, v
     assert.equal(body.includes('--bootnodes='), false, `${label}/${name}: must not rely on --bootnodes when --discovery-enabled=false`);
 
     for (const apiMatch of body.matchAll(RPC_HTTP_API_RE)) {
-      assert.equal(
-        QBFT_RPC_RE.test(apiMatch[1]),
-        false,
-        `${label}/${name}: unauthenticated QBFT management RPC must NOT be exposed in --rpc-http-api (${apiMatch[1]})`,
+      const rawApis = apiMatch[1].replace(/^(['"])(.*)\1$/, '$2');
+      const apis = rawApis.split(',').map(api => api.trim().toUpperCase());
+      const disallowed = apis.filter(api => !api || !ALLOWED_RPC_APIS.has(api));
+      assert.deepEqual(
+        disallowed,
+        [],
+        `${label}/${name}: disallowed RPC API(s) in --rpc-http-api (${apiMatch[1]}); only ETH,NET,WEB3 are allowed`,
       );
     }
   }
@@ -272,7 +275,11 @@ async function deployAndVerifyTier(tierLabel, rpcUrl, chainId, artifacts) {
   const allowedAction = idHash('ava.action.execute-bounded-task.v1');
   const forbiddenAdminAction = idHash('ava.action.admin-governance.v1');
 
-  const sendTx = async (wallet, params) => observerClient.waitForTransactionReceipt({ hash: await wallet.writeContract(params) });
+  const sendTx = async (wallet, params) => {
+    const receipt = await observerClient.waitForTransactionReceipt({ hash: await wallet.writeContract(params) });
+    assert.equal(receipt.status, 'success', `${tierLabel}: transaction reverted for ${params.functionName}`);
+    return receipt;
+  };
   await sendTx(rootWallet, {
     address: applications, abi: applicationsAbi, functionName: 'registerApplication',
     args: [appId, idHash('ava.trust-tier-smoke.identity.v1'), idHash('ava.trust-tier-smoke.root-authority.v1'), appAdmin.address, 'urn:ava:smoke:app'],
@@ -340,10 +347,10 @@ async function main() {
     loadCoreArtifacts(),
   ]);
 
-  await withTempScope(TEMP_PREFIX, async (spawned, runDir) => {
+  await withTempScope(TEMP_PREFIX, async (spawned, runDir, signal) => {
     const [localNode, consortiumNode] = await Promise.all([
-      startEphemeralAnvil(localChainId, runDir, spawned, 'chain'),
-      startEphemeralAnvil(consortiumChainId, runDir, spawned, 'chain'),
+      startEphemeralAnvil(localChainId, runDir, spawned, 'chain', { signal }),
+      startEphemeralAnvil(consortiumChainId, runDir, spawned, 'chain', { signal }),
     ]);
     const [localTier, consortiumTier] = await Promise.all([
       deployAndVerifyTier('local-org', localNode.rpcUrl, localChainId, artifacts),

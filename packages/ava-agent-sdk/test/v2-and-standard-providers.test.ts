@@ -142,7 +142,7 @@ test('v2 canonical sorted-key hashing is invariant to property insertion order a
   const nextReceipt: AdviceReceipt = {
     ...baseReceipt,
     status: 'abstained',
-    abstentionReason: 'low_confidence',
+    abstentionReason: 'provider_abstained',
     parentReceiptHash: reasonHash,
   };
   delete nextReceipt.choice;
@@ -367,4 +367,49 @@ test('agent events exclude raw input and provider errors', async () => {
   assert.equal(abortEvents[0]!.outcome, 'error');
   assert.equal(abortEvents[0]!.errorCode, 'cancelled');
   assert.ok(!JSON.stringify(abortEvents).includes(secretInput));
+});
+
+test('parseAdvice and verifyAdviceInputCommitment reject out-of-uint256 and oversized decimal bigint fields', () => {
+  const snap = sampleSnapshot();
+  const base = {
+    status: 'unavailable' as const,
+    snapshot: snap,
+  };
+  const wire = JSON.parse(serializeAdvice(base)) as { status: 'unavailable'; snapshot: Record<string, unknown> };
+  const overMaxUint256 = (1n << 256n).toString();
+  const hugeDecimal = '9'.repeat(2000);
+
+  for (const bad of [overMaxUint256, hugeDecimal]) {
+    assert.throws(
+      () => parseAdvice(JSON.stringify({ ...wire, snapshot: { ...wire.snapshot, requestId: bad } })),
+      { code: 'invalid_advice' },
+    );
+    assert.throws(
+      () => parseAdvice(JSON.stringify({ ...wire, snapshot: { ...wire.snapshot, blockNumber: bad } })),
+      { code: 'invalid_advice' },
+    );
+  }
+  assert.equal(
+    verifyAdviceInputCommitment(
+      {
+        status: 'abstained',
+        snapshot: { ...snap, requestId: 1n << 256n },
+        receipt: {
+          version: 'ava.agent-advice.v2',
+          provider: 'test',
+          model: 'm1',
+          configurationId: 'cfg',
+          contextHash: snap.contextHash,
+          blockHash: snap.blockHash,
+          blockNumber: snap.blockNumber,
+          salt: `0x${'11'.repeat(32)}`,
+          inputCommitment: `0x${'22'.repeat(32)}`,
+          status: 'abstained',
+          abstentionReason: 'provider_abstained',
+        },
+      },
+      QUESTION,
+    ),
+    false,
+  );
 });

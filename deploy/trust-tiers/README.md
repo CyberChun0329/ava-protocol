@@ -125,7 +125,7 @@ The public profile's `recommendedConfirmations: 12` counts from the latest canon
 Install the [repository prerequisites](../../README.md) and use the default [Foundry profile](../../foundry.toml). From the repository root, build the Solidity artifacts and SDK runtime, then run the smoke script. The first Forge build may download the pinned solc 0.8.26 compiler.
 
 ```bash
-npm ci --ignore-scripts --cache .tmp/npm-cache
+npm ci --ignore-scripts
 forge build --skip test --skip script
 npm run build:runtime
 node deploy/trust-tiers/smoke-trust-tiers.mjs

@@ -40,6 +40,10 @@ contract PrivacyRegistryInvariantHandler {
     bool[2] public resourceDeactivated;
     bool public policyDeactivated;
     bool public invalidStateObserved;
+    uint256 public successfulMembershipEnables;
+    uint256 public successfulMembershipDisables;
+    uint256 public successfulGrants;
+    uint256 public successfulRevokes;
 
     constructor() {
         vm.warp(1_000);
@@ -71,7 +75,7 @@ contract PrivacyRegistryInvariantHandler {
     }
 
     function setMembership(bool enabled, uint16 ttl) public {
-        uint64 expiry = uint64(block.timestamp + (uint256(ttl) % 800) + 10);
+        uint64 expiry = enabled ? uint64(block.timestamp + (uint256(ttl) % 800) + 10) : 0;
         vm.prank(MANAGER);
         (bool ok,) = address(privacy)
             .call(
@@ -83,6 +87,15 @@ contract PrivacyRegistryInvariantHandler {
             uint256 gen = privacy.membershipGeneration(CASE_ID, PERSONA, READER);
             if (gen < lastMemberGeneration) invalidStateObserved = true;
             lastMemberGeneration = gen;
+            if (enabled) {
+                ++successfulMembershipEnables;
+            } else {
+                ++successfulMembershipDisables;
+                if (privacy.isMember(CASE_ID, PERSONA, READER)) invalidStateObserved = true;
+                for (uint256 i; i < 2; ++i) {
+                    if (privacy.canAccess(resources[i], PERSONA, READER, REVIEW)) invalidStateObserved = true;
+                }
+            }
         }
     }
 
@@ -101,6 +114,7 @@ contract PrivacyRegistryInvariantHandler {
             uint256 rev = privacy.grantRevision(resources[i], PERSONA, READER, REVIEW);
             if (rev <= lastGrantRevision[i]) invalidStateObserved = true;
             lastGrantRevision[i] = rev;
+            ++successfulGrants;
         }
     }
 
@@ -118,6 +132,7 @@ contract PrivacyRegistryInvariantHandler {
             if (rev < lastGrantRevision[i]) invalidStateObserved = true;
             lastGrantRevision[i] = rev;
             if (privacy.canAccess(resources[i], PERSONA, READER, REVIEW)) invalidStateObserved = true;
+            ++successfulRevokes;
         }
     }
 
@@ -148,6 +163,19 @@ contract PrivacyRegistryInvariantHandler {
         vm.warp(block.timestamp + (uint256(delta) % 400) + 1);
     }
 
+    function warpToDeadline(uint8 idx) public {
+        uint64 deadline = privacy.accessDeadline(resources[idx % 2], PERSONA, READER, REVIEW);
+        if (deadline > block.timestamp) vm.warp(deadline);
+    }
+
+    function isMemberNow() external view returns (bool) {
+        return privacy.isMember(CASE_ID, PERSONA, READER);
+    }
+
+    function canAccessResource(uint8 idx) external view returns (bool) {
+        return privacy.canAccess(resources[idx % 2], PERSONA, READER, REVIEW);
+    }
+
     function assertInvariants() external view {
         require(!invalidStateObserved, "privacy registry invariant violated");
         uint256 gen = privacy.membershipGeneration(CASE_ID, PERSONA, READER);
@@ -161,7 +189,7 @@ contract PrivacyRegistryInvariantHandler {
                 require(!allowed, "deactivated resource or policy granted access");
             }
             if (allowed) {
-                require(deadline >= block.timestamp, "expired grant allowed access");
+                require(deadline > block.timestamp, "expired grant allowed access");
                 require(privacy.isMember(CASE_ID, PERSONA, READER), "non-member granted access");
             }
         }
@@ -201,12 +229,41 @@ contract PrivacyRegistryInvariantTest {
     function invariantPrivacyGenerationRevisionAndNonRevival() public view {
         handler.assertInvariants();
     }
+
+    function testWitnessExplicitMembershipDisableImmediatelyRevokesActiveGrants() public {
+        handler.grant(0, 200);
+        handler.grant(1, 200);
+        require(handler.successfulGrants() == 2, "expected both grants to succeed");
+        require(handler.isMemberNow(), "expected active membership");
+        require(handler.canAccessResource(0) && handler.canAccessResource(1), "expected active access on both resources");
+
+        uint256 genBefore = handler.lastMemberGeneration();
+        handler.setMembership(false, 300);
+        require(handler.successfulMembershipDisables() == 1, "explicit membership disable did not succeed");
+        require(handler.lastMemberGeneration() == genBefore + 1, "membership disable did not advance generation");
+        require(!handler.isMemberNow(), "disabled membership still active");
+        require(!handler.canAccessResource(0) && !handler.canAccessResource(1), "active grants survived membership disable");
+
+        // Re-enabling membership advances generation again and must not revive grants from the prior generation.
+        handler.setMembership(true, 300);
+        require(handler.isMemberNow(), "membership re-enable failed");
+        require(!handler.canAccessResource(0) && !handler.canAccessResource(1), "prior-generation grants revived");
+
+        // A fresh grant is denied strictly at its exact deadline boundary (deadline == block.timestamp).
+        handler.grant(0, 100);
+        require(handler.canAccessResource(0), "fresh grant should allow access");
+        handler.warpToDeadline(0);
+        require(!handler.canAccessResource(0), "exact deadline boundary must deny access");
+        handler.assertInvariants();
+    }
 }
 
 contract DecisionInvariantHandler is RequestAllocationFixture {
     bytes32 private constant APP = keccak256("decision.inv.app");
     bytes32 private constant OPT_HOLD = keccak256("decision.inv.opt.hold");
     bytes32 private constant OPT_PAUSE = keccak256("decision.inv.opt.pause");
+    bytes32 private constant OPT_HOLD_PARAMS = keccak256("decision.inv.opt.hold.params");
+    bytes32 private constant OPT_PAUSE_PARAMS = keccak256("decision.inv.opt.pause.params");
     bytes32 private constant ACTION_OPEN = keccak256("ava.extension.decision.open.v1");
     bytes32 private constant ACTION_SUPPORT = keccak256("ava.extension.decision.update-support.v1");
     bytes32 private constant ACTION_CHOOSE = keccak256("ava.extension.decision.choose.v1");
@@ -216,8 +273,17 @@ contract DecisionInvariantHandler is RequestAllocationFixture {
     uint256[] private decisionIds;
     mapping(uint256 => uint256) private expectedLastDecision;
     mapping(uint256 => uint256) private expectedSupportRev;
+    mapping(uint256 => bool) private expectedPaused;
     mapping(uint256 => bytes32) private chosenOptionByDecision;
+    mapping(uint256 => bytes32) private chosenParamsByDecision;
+    mapping(uint256 => uint256) private expectedPrevDecisionByDecision;
+    mapping(uint256 => uint256) private expectedSupportRevByDecision;
     bool public invalidStateObserved;
+    uint256 public successfulChoices;
+    uint256 public successfulCasTransitions;
+    uint256 public successfulHoldChoices;
+    uint256 public successfulPauseChoices;
+    uint256 public rejectedStaleCasChoices;
     uint256 private seq;
 
     constructor() {
@@ -228,7 +294,7 @@ contract DecisionInvariantHandler is RequestAllocationFixture {
             key: OPT_HOLD,
             kind: IAVADecisionPolicy.Kind.Withhold,
             actionKey: ACTION_CHOOSE,
-            parametersHash: bytes32(0),
+            parametersHash: OPT_HOLD_PARAMS,
             notBefore: 0,
             conditionsHash: bytes32(0)
         });
@@ -236,7 +302,7 @@ contract DecisionInvariantHandler is RequestAllocationFixture {
             key: OPT_PAUSE,
             kind: IAVADecisionPolicy.Kind.Pause,
             actionKey: ACTION_CHOOSE,
-            parametersHash: bytes32(0),
+            parametersHash: OPT_PAUSE_PARAMS,
             notBefore: 0,
             conditionsHash: bytes32(0)
         });
@@ -307,6 +373,7 @@ contract DecisionInvariantHandler is RequestAllocationFixture {
         uint256 prev = expectedLastDecision[reqId];
         uint256 suppliedPrev = useStalePrev ? prev + 1 : prev;
         bytes32 opt = pause ? OPT_PAUSE : OPT_HOLD;
+        bytes32 expectedParams = pause ? OPT_PAUSE_PARAMS : OPT_HOLD_PARAMS;
         requestVm.prank(ALLOCATOR_ACTOR);
         (bool ok, bytes memory ret) = address(decisions)
             .call(
@@ -318,9 +385,21 @@ contract DecisionInvariantHandler is RequestAllocationFixture {
         if (ok) {
             if (useStalePrev) invalidStateObserved = true;
             uint256 decId = abi.decode(ret, (uint256));
+            if (prev != 0) ++successfulCasTransitions;
             expectedLastDecision[reqId] = decId;
+            expectedPaused[reqId] = true;
             decisionIds.push(decId);
             chosenOptionByDecision[decId] = opt;
+            chosenParamsByDecision[decId] = expectedParams;
+            expectedPrevDecisionByDecision[decId] = prev;
+            expectedSupportRevByDecision[decId] = expectedSupportRev[reqId];
+            ++successfulChoices;
+            if (pause) ++successfulPauseChoices;
+            else ++successfulHoldChoices;
+        } else if (useStalePrev) {
+            ++rejectedStaleCasChoices;
+        } else {
+            invalidStateObserved = true;
         }
     }
 
@@ -333,11 +412,15 @@ contract DecisionInvariantHandler is RequestAllocationFixture {
             AVADecisionRegistry.AtomicRequest memory r = decisions.getRequest(reqId);
             require(r.supportRevision == expectedSupportRev[reqId], "supportRevision diverged");
             require(r.lastDecisionId == expectedLastDecision[reqId], "lastDecisionId diverged");
+            require(r.paused == expectedPaused[reqId], "paused state diverged");
         }
         for (uint256 i; i < decisionIds.length; ++i) {
             uint256 decId = decisionIds[i];
             AVADecisionRegistry.DecisionRecord memory d = decisions.getDecision(decId);
             require(d.option.key == chosenOptionByDecision[decId], "chosen option mutated");
+            require(d.option.parametersHash == chosenParamsByDecision[decId], "option parametersHash mutated");
+            require(d.previousDecisionId == expectedPrevDecisionByDecision[decId], "previousDecisionId mutated");
+            require(d.supportRevision == expectedSupportRevByDecision[decId], "decision supportRevision mutated");
             require(d.actor == ALLOCATOR_ACTOR, "decision actor mutated");
         }
     }
@@ -370,6 +453,34 @@ contract DecisionRegistryInvariantTest {
     }
 
     function invariantDecisionCasMonotonicityAndImmutability() public view {
+        handler.assertInvariants();
+    }
+
+    function testWitnessChooseTransitionsCasPauseHoldAndImmutability() public {
+        AVADecisionRegistry reg = handler.decisions();
+        require(reg.nextDecisionId() == 1, "expected fresh decision counter");
+
+        // 1. Hold choice succeeds (decisionId = 1), mutating paused/hold state.
+        handler.chooseOption(0, false, false);
+        require(reg.nextDecisionId() == 2, "hold choice did not record decision");
+        require(handler.successfulHoldChoices() == 1, "hold counter missing");
+        require(reg.getRequest(1).paused, "hold choice did not enter paused/hold state");
+
+        // 2. Stale CAS previousDecisionId must be rejected without mutating state.
+        handler.chooseOption(0, true, true);
+        require(handler.rejectedStaleCasChoices() == 1, "stale CAS was not rejected");
+        require(reg.nextDecisionId() == 2, "stale CAS advanced decision counter");
+
+        // 3. Support update + Pause choice performs a real CAS transition (1 -> 2).
+        handler.updateSupport(0);
+        handler.chooseOption(0, true, false);
+        require(reg.nextDecisionId() == 3, "pause choice did not advance decision counter");
+        require(handler.successfulPauseChoices() == 1, "pause counter missing");
+        require(handler.successfulCasTransitions() == 1, "CAS transition counter missing");
+        require(reg.getDecision(2).previousDecisionId == 1, "CAS previousDecisionId link broken");
+        require(reg.getDecision(2).supportRevision == 2, "decision did not capture updated supportRevision");
+        require(reg.getRequest(1).paused, "pause state lost");
+
         handler.assertInvariants();
     }
 }

@@ -33,7 +33,7 @@ test('running check',async()=>{
   }
   assert(pid,'check must start before interruption');
   const exited=once(child,'exit');child.kill('SIGTERM');
-  assert.equal((await exited)[0],130,output);
+  assert.equal((await exited)[0],143,output);
   let gone=false;
   for(let i=0;i<100;i++){
    try{process.kill(pid,0);}catch(error){if(error.code==='ESRCH'){gone=true;break;}throw error;}

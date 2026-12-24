@@ -224,7 +224,10 @@ contract AVACoreRulePackageRegistry {
     event RulePackageCapabilityBound(uint256 indexed packageId, bytes32 indexed capabilityKey, address indexed module);
 
     constructor(AVAApplicationRegistry applicationRegistry_, AVAAuthorityMatrix authorityMatrix_) {
-        if (address(applicationRegistry_) == address(0) || address(authorityMatrix_) == address(0)) {
+        if (
+            !AVACoreTypes.hasContractCode(address(applicationRegistry_))
+                || !AVACoreTypes.hasContractCode(address(authorityMatrix_))
+        ) {
             revert AVACoreTypes.EmptyValue();
         }
         if (address(authorityMatrix_.APPLICATION_REGISTRY()) != address(applicationRegistry_)) {
@@ -264,13 +267,14 @@ contract AVACoreRulePackageRegistry {
             revert AVACoreTypes.EmptyValue();
         }
         bytes32 pointerKey = _workflowKey(input.appId, input.workflowKey);
-        GovernanceBinding memory governance = governanceByWorkflow[pointerKey];
+        GovernanceBinding storage governance = governanceByWorkflow[pointerKey];
+        address controller = governance.controller;
         BindingCommitmentBuffer memory precomputed;
-        if (governance.controller == address(0)) {
+        if (controller == address(0)) {
             _requireRegistrar(input.appId, input.roleKey, input.authorityId);
         } else {
             if (
-                msg.sender != governance.controller
+                msg.sender != controller
                     || IAVARuleGovernance(msg.sender).moduleIdentityHash() != governance.identityHash
             ) {
                 revert AVACoreTypes.NotAuthorised(msg.sender, AVACoreTypes.ACTION_REGISTER_RULE_PACKAGE);
@@ -413,6 +417,22 @@ contract AVACoreRulePackageRegistry {
         if (packageId == 0) revert AVACoreTypes.UnknownReference(uint256(workflowKey));
     }
 
+    /// @notice Returns the immutable application and workflow scope for a registered package without calling modules.
+    function getPackageScope(uint256 packageId) external view returns (bytes32 appId, bytes32 workflowKey) {
+        if (packageId == 0 || packageId >= nextPackageId) revert AVACoreTypes.UnknownReference(packageId);
+        WorkflowScope storage scope = workflowScopes[rulePackages[packageId].rootPackageId];
+        return (scope.appId, scope.workflowKey);
+    }
+
+    /// @notice Returns true iff a registered package has verified module-identity or application-ID drift.
+    /// @dev Unknown packages revert `UnknownReference(packageId)`. A failed module call bubbles its
+    ///      revert data, and a successful call returning fewer than 32 bytes causes an empty revert;
+    ///      neither failure establishes verified drift.
+    function hasVerifiedPackageDrift(uint256 packageId) external view returns (bool drifted) {
+        _verifyPackageCore(packageId);
+        return false;
+    }
+
     function getModule(uint256 packageId, bytes32 capabilityKey) external view returns (address module) {
         (,,, uint256 packedModules, uint256 modulesPtr) = _verifyPackageCore(packageId);
         module = _resolveModulePtr(packageId, packedModules, modulesPtr, capabilityKey);
@@ -479,20 +499,61 @@ contract AVACoreRulePackageRegistry {
         view
         returns (VerifiedPackageContext memory context)
     {
+        assembly ("memory-safe") {
+            if iszero(1) { pop(context) }
+        }
+        _returnVerifiedPackageContext(packageId);
+    }
+
+    /// @notice Returns fixed-size package context and registrar after one complete identity check.
+    function getVerifiedPackageContextWithRegistrar(uint256 packageId)
+        external
+        view
+        returns (VerifiedPackageContext memory context, address registeredBy)
+    {
+        assembly ("memory-safe") {
+            if iszero(1) {
+                pop(context)
+                pop(registeredBy)
+            }
+        }
+        _returnVerifiedPackageContext(packageId);
+    }
+
+    function _returnVerifiedPackageContext(uint256 packageId) private view {
         (StoredRulePackage storage stored, uint256 rootId, bytes32 appId,,) = _verifyPackageCore(packageId);
+        uint256 out = _writeVerifiedContext(packageId, stored, rootId, appId);
+        address registeredBy = stored.registeredBy;
+        bool withRegistrar = msg.sig == this.getVerifiedPackageContextWithRegistrar.selector;
+        assembly ("memory-safe") {
+            if withRegistrar {
+                mstore(add(out, 0xc0), registeredBy)
+                return(out, 0xe0)
+            }
+            return(out, 0xc0)
+        }
+    }
+
+    function _writeVerifiedContext(
+        uint256 packageId,
+        StoredRulePackage storage stored,
+        uint256 rootId,
+        bytes32 appId
+    ) private view returns (uint256 out) {
         WorkflowScope storage scope = workflowScopes[rootId];
         bytes32 workflowKey = scope.workflowKey;
         uint64 version = stored.version;
         bytes32 compatibilityKey = scope.compatibilityKey;
         bytes32 authorityId = _resolveAuthorityId(stored, rootId);
         assembly ("memory-safe") {
-            mstore(context, packageId)
-            mstore(add(context, 0x20), appId)
-            mstore(add(context, 0x40), workflowKey)
-            mstore(add(context, 0x60), version)
-            mstore(add(context, 0x80), compatibilityKey)
-            mstore(add(context, 0xa0), authorityId)
-            return(context, 0xc0)
+            out := mload(0x40)
+            mstore(out, packageId)
+            mstore(add(out, 0x20), appId)
+            mstore(add(out, 0x40), workflowKey)
+            mstore(add(out, 0x60), version)
+            mstore(add(out, 0x80), compatibilityKey)
+            mstore(add(out, 0xa0), authorityId)
+            mstore(0x40, add(out, 0xc0))
         }
     }
 
@@ -509,36 +570,25 @@ contract AVACoreRulePackageRegistry {
             uint256 packedModules,
             uint256 modulesPtr
         ) = _verifyPackageCore(packageId);
-        WorkflowScope storage scope = workflowScopes[rootId];
-        bytes32 workflowKey = scope.workflowKey;
-        uint64 version = stored.version;
-        bytes32 compatibilityKey = scope.compatibilityKey;
-        bytes32 authorityId = _resolveAuthorityId(stored, rootId);
+        uint256 out = _writeVerifiedContext(packageId, stored, rootId, appId);
         assembly ("memory-safe") {
             if iszero(1) {
                 pop(context)
                 pop(modules)
             }
-            let out := mload(0x40)
-            mstore(out, packageId)
-            mstore(add(out, 0x20), appId)
-            mstore(add(out, 0x40), workflowKey)
-            mstore(add(out, 0x60), version)
-            mstore(add(out, 0x80), compatibilityKey)
-            mstore(add(out, 0xa0), authorityId)
             // Required core profile capabilities are guaranteed non-zero; optional ones check idx.
-            mstore(add(out, 0xc0), mload(add(modulesPtr, shl(5, sub(and(shr(203, packedModules), 0x7f), 1)))))
-            mstore(add(out, 0xe0), mload(add(modulesPtr, shl(5, sub(and(shr(84, packedModules), 0x7f), 1)))))
-            mstore(add(out, 0x100), mload(add(modulesPtr, shl(5, sub(and(shr(63, packedModules), 0x7f), 1)))))
-            mstore(add(out, 0x120), mload(add(modulesPtr, shl(5, sub(and(shr(42, packedModules), 0x7f), 1)))))
-            mstore(add(out, 0x140), mload(add(modulesPtr, shl(5, sub(and(shr(77, packedModules), 0x7f), 1)))))
-            mstore(add(out, 0x160), mload(add(modulesPtr, shl(5, sub(and(shr(182, packedModules), 0x7f), 1)))))
-            mstore(add(out, 0x180), mload(add(modulesPtr, shl(5, sub(and(shr(154, packedModules), 0x7f), 1)))))
-            let idx := and(shr(147, packedModules), 0x7f)
+            mstore(add(out, 0xc0), mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_APPLICATION, packedModules), 0x7f), 1)))))
+            mstore(add(out, 0xe0), mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_VERIFICATION, packedModules), 0x7f), 1)))))
+            mstore(add(out, 0x100), mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_TRANSITION_RULE, packedModules), 0x7f), 1)))))
+            mstore(add(out, 0x120), mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_EVIDENCE_POLICY, packedModules), 0x7f), 1)))))
+            mstore(add(out, 0x140), mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_EVIDENCE_LIFECYCLE, packedModules), 0x7f), 1)))))
+            mstore(add(out, 0x160), mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_DISCLOSURE_POLICY, packedModules), 0x7f), 1)))))
+            mstore(add(out, 0x180), mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_AUTHORITY_POLICY, packedModules), 0x7f), 1)))))
+            let idx := and(shr(SHIFT_FIELD_POLICY, packedModules), 0x7f)
             let val := 0
             if idx { val := mload(add(modulesPtr, shl(5, sub(idx, 1)))) }
             mstore(add(out, 0x1a0), val)
-            idx := and(shr(98, packedModules), 0x7f)
+            idx := and(shr(SHIFT_ANTI_ABUSE, packedModules), 0x7f)
             val := 0
             if idx { val := mload(add(modulesPtr, shl(5, sub(idx, 1)))) }
             mstore(add(out, 0x1c0), val)
@@ -559,30 +609,19 @@ contract AVACoreRulePackageRegistry {
             uint256 packedModules,
             uint256 modulesPtr
         ) = _verifyPackageCore(packageId);
-        WorkflowScope storage scope = workflowScopes[rootId];
-        bytes32 workflowKey = scope.workflowKey;
-        uint64 version = stored.version;
-        bytes32 compatibilityKey = scope.compatibilityKey;
-        bytes32 authorityId = _resolveAuthorityId(stored, rootId);
+        uint256 out = _writeVerifiedContext(packageId, stored, rootId, appId);
         assembly ("memory-safe") {
             if iszero(1) {
                 pop(context)
                 pop(modules)
             }
-            let out := mload(0x40)
-            mstore(out, packageId)
-            mstore(add(out, 0x20), appId)
-            mstore(add(out, 0x40), workflowKey)
-            mstore(add(out, 0x60), version)
-            mstore(add(out, 0x80), compatibilityKey)
-            mstore(add(out, 0xa0), authorityId)
-            let idx := and(shr(140, packedModules), 0x7f)
+            let idx := and(shr(SHIFT_CHALLENGE_POLICY, packedModules), 0x7f)
             let val := 0
             if idx { val := mload(add(modulesPtr, shl(5, sub(idx, 1)))) }
             mstore(add(out, 0xc0), val)
-            mstore(add(out, 0xe0), mload(add(modulesPtr, shl(5, sub(and(shr(182, packedModules), 0x7f), 1)))))
-            mstore(add(out, 0x100), mload(add(modulesPtr, shl(5, sub(and(shr(154, packedModules), 0x7f), 1)))))
-            idx := and(shr(98, packedModules), 0x7f)
+            mstore(add(out, 0xe0), mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_DISCLOSURE_POLICY, packedModules), 0x7f), 1)))))
+            mstore(add(out, 0x100), mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_AUTHORITY_POLICY, packedModules), 0x7f), 1)))))
+            idx := and(shr(SHIFT_ANTI_ABUSE, packedModules), 0x7f)
             val := 0
             if idx { val := mload(add(modulesPtr, shl(5, sub(idx, 1)))) }
             mstore(add(out, 0x120), val)
@@ -614,6 +653,71 @@ contract AVACoreRulePackageRegistry {
             uint256 modulesPtr
         ) = _verifyPackageCore(expectedPackageId);
         _returnCompactModules(expectedPackageId, stored, rootId, verifiedAppId, packedModules, modulesPtr, capabilityKeys);
+    }
+
+    /// @notice Resolves the fixed ordinary evidence registration modules for the active verified package.
+    function getActiveVerifiedEvidenceModules(bytes32 appId, bytes32 workflowKey, uint256 expectedPackageId)
+        external
+        view
+        returns (address application, address evidencePolicy, address disclosurePolicy)
+    {
+        if (activePackageByApplicationWorkflow[_workflowKey(appId, workflowKey)] != expectedPackageId) {
+            revert AVACoreTypes.InvalidState(expectedPackageId);
+        }
+        (,,, uint256 packedModules, uint256 modulesPtr) = _verifyPackageCore(expectedPackageId);
+        assembly ("memory-safe") {
+            application := mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_APPLICATION, packedModules), 0x7f), 1))))
+            evidencePolicy := mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_EVIDENCE_POLICY, packedModules), 0x7f), 1))))
+            disclosurePolicy := mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_DISCLOSURE_POLICY, packedModules), 0x7f), 1))))
+        }
+    }
+
+    /// @notice Resolves fixed-size package context and governed-object registration modules for the active verified package.
+    function getActiveVerifiedObjectModules(bytes32 appId, bytes32 workflowKey, uint256 expectedPackageId)
+        external
+        view
+        returns (
+            VerifiedPackageContext memory context,
+            address application,
+            address attribution,
+            address fieldPolicy,
+            address antiAbusePolicy,
+            address evidencePolicy
+        )
+    {
+        if (activePackageByApplicationWorkflow[_workflowKey(appId, workflowKey)] != expectedPackageId) {
+            revert AVACoreTypes.InvalidState(expectedPackageId);
+        }
+        (
+            StoredRulePackage storage stored,
+            uint256 rootId,
+            bytes32 verifiedAppId,
+            uint256 packedModules,
+            uint256 modulesPtr
+        ) = _verifyPackageCore(expectedPackageId);
+        uint256 out = _writeVerifiedContext(expectedPackageId, stored, rootId, verifiedAppId);
+        assembly ("memory-safe") {
+            if iszero(1) {
+                pop(context)
+                pop(application)
+                pop(attribution)
+                pop(fieldPolicy)
+                pop(antiAbusePolicy)
+                pop(evidencePolicy)
+            }
+            mstore(add(out, 0xc0), mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_APPLICATION, packedModules), 0x7f), 1)))))
+            mstore(add(out, 0xe0), mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_ATTRIBUTION, packedModules), 0x7f), 1)))))
+            let idx := and(shr(SHIFT_FIELD_POLICY, packedModules), 0x7f)
+            let val := 0
+            if idx { val := mload(add(modulesPtr, shl(5, sub(idx, 1)))) }
+            mstore(add(out, 0x100), val)
+            idx := and(shr(SHIFT_ANTI_ABUSE, packedModules), 0x7f)
+            val := 0
+            if idx { val := mload(add(modulesPtr, shl(5, sub(idx, 1)))) }
+            mstore(add(out, 0x120), val)
+            mstore(add(out, 0x140), mload(add(modulesPtr, shl(5, sub(and(shr(SHIFT_EVIDENCE_POLICY, packedModules), 0x7f), 1)))))
+            return(out, 0x160)
+        }
     }
 
     function getCapabilityKeys(uint256 packageId) external view returns (bytes32[] memory keys) {
@@ -721,7 +825,7 @@ contract AVACoreRulePackageRegistry {
         uint256 packedModules;
         uint256 packedKeys0 = len;
         uint256 packedKeys1;
-        for (uint256 i; i < len; ++i) {
+        for (uint256 i; i < len;) {
             bytes32 capabilityKey = bindings[i].capabilityKey;
             IRuleModuleIdentity module = bindings[i].module;
             if (capabilityKey == bytes32(0) || !AVACoreTypes.hasContractCode(address(module))) {
@@ -763,6 +867,9 @@ contract AVACoreRulePackageRegistry {
                 packedModules |= (uniqueIndex + 1) << ((capId - 1) * 7);
             }
             emit RulePackageCapabilityBound(packageId, capabilityKey, address(module));
+            unchecked {
+                ++i;
+            }
         }
         _storeUniqueModules(packageId, buffer.uniqueModules, buffer.uniqueModuleCount);
         canonicalModuleIndicesByPackage[packageId] = packedModules;
@@ -876,10 +983,12 @@ contract AVACoreRulePackageRegistry {
                 dataSlot := keccak256(0x00, 0x20)
             }
         }
-        bytes32 fingerprint = MODULE_IDENTITY_FINGERPRINT_DOMAIN;
+        bytes32 fpDomain = MODULE_IDENTITY_FINGERPRINT_DOMAIN;
+        bytes32 fingerprint = fpDomain;
         {
             bytes4 identitySelector = IRuleModuleIdentity.moduleIdentityHash.selector;
             bytes4 invalidStateSelector = AVACoreTypes.InvalidState.selector;
+            bytes4 driftSelector = this.hasVerifiedPackageDrift.selector;
             assembly ("memory-safe") {
                 let bytesLen := shl(5, len)
                 modulesPtr := mload(0x40)
@@ -905,14 +1014,18 @@ contract AVACoreRulePackageRegistry {
                     mstore(0x00, identitySelector)
                     let ok := staticcall(gas(), module, 0x00, 0x04, 0x00, 0x20)
                     if iszero(ok) {
-                        returndatacopy(0x00, 0x00, returndatasize())
-                        revert(0x00, returndatasize())
+                        returndatacopy(endPtr, 0, returndatasize())
+                        revert(endPtr, returndatasize())
                     }
                     if lt(returndatasize(), 0x20) {
                         revert(0x00, 0x00)
                     }
                     let identity := mload(0x00)
                     if iszero(identity) {
+                        if eq(shl(224, shr(224, calldataload(0))), driftSelector) {
+                            mstore(0x00, 1)
+                            return(0x00, 0x20)
+                        }
                         mstore(0x00, invalidStateSelector)
                         mstore(0x04, packageId)
                         revert(0x00, 0x24)
@@ -920,16 +1033,24 @@ contract AVACoreRulePackageRegistry {
                     if collectIdentities {
                         mstore(add(identitiesPtr, off), identity)
                     }
-                    let sc := mload(0x40)
-                    mstore(sc, fingerprint)
-                    mstore(add(sc, 0x20), module)
-                    mstore(add(sc, 0x40), identity)
-                    fingerprint := keccak256(sc, 0x60)
+                    mstore(endPtr, fingerprint)
+                    mstore(add(endPtr, 0x20), module)
+                    mstore(add(endPtr, 0x40), identity)
+                    fingerprint := keccak256(endPtr, 0x60)
                 }
+                mstore(endPtr, fpDomain)
+                mstore(add(endPtr, 0x20), len)
+                mstore(add(endPtr, 0x40), fingerprint)
+                fingerprint := keccak256(endPtr, 0x60)
             }
         }
-        fingerprint = _hash3(MODULE_IDENTITY_FINGERPRINT_DOMAIN, bytes32(len), fingerprint);
         if (fingerprint != expectedFingerprint) {
+            if (msg.sig == this.hasVerifiedPackageDrift.selector) {
+                assembly ("memory-safe") {
+                    mstore(0x00, 1)
+                    return(0x00, 0x20)
+                }
+            }
             revert AVACoreTypes.InvalidState(packageId);
         }
         address applicationAddr = _unpackCanonicalPtr(packedModules, modulesPtr, SHIFT_APPLICATION);
@@ -939,17 +1060,23 @@ contract AVACoreRulePackageRegistry {
     function _requireApplicationId(address applicationAddr, bytes32 expectedAppId, uint256 packageId) private view {
         bytes4 selector = IAVAApplicationModule.applicationId.selector;
         bytes4 invalidStateSelector = AVACoreTypes.InvalidState.selector;
+        bytes4 driftSelector = this.hasVerifiedPackageDrift.selector;
         assembly ("memory-safe") {
             mstore(0x00, selector)
             let ok := staticcall(gas(), applicationAddr, 0x00, 0x04, 0x00, 0x20)
             if iszero(ok) {
-                returndatacopy(0x00, 0x00, returndatasize())
-                revert(0x00, returndatasize())
+                let ptr := mload(0x40)
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
             }
             if lt(returndatasize(), 0x20) {
                 revert(0x00, 0x00)
             }
             if iszero(eq(mload(0x00), expectedAppId)) {
+                if eq(shl(224, shr(224, calldataload(0))), driftSelector) {
+                    mstore(0x00, 1)
+                    return(0x00, 0x20)
+                }
                 mstore(0x00, invalidStateSelector)
                 mstore(0x04, packageId)
                 revert(0x00, 0x24)
@@ -966,22 +1093,10 @@ contract AVACoreRulePackageRegistry {
         uint256 modulesPtr,
         bytes32[] calldata capabilityKeys
     ) private view {
-        WorkflowScope storage scope = workflowScopes[rootId];
-        bytes32 workflowKey = scope.workflowKey;
-        uint64 version = stored.version;
-        bytes32 compatibilityKey = scope.compatibilityKey;
-        bytes32 authorityId = _resolveAuthorityId(stored, rootId);
+        uint256 out = _writeVerifiedContext(packageId, stored, rootId, appId);
         uint256 capLen = capabilityKeys.length;
-        uint256 out;
         assembly ("memory-safe") {
-            out := mload(0x40)
             mstore(0x40, add(out, add(0x100, shl(5, capLen))))
-            mstore(out, packageId)
-            mstore(add(out, 0x20), appId)
-            mstore(add(out, 0x40), workflowKey)
-            mstore(add(out, 0x60), version)
-            mstore(add(out, 0x80), compatibilityKey)
-            mstore(add(out, 0xa0), authorityId)
             mstore(add(out, 0xc0), 0xe0)
             mstore(add(out, 0xe0), capLen)
         }
@@ -1011,8 +1126,11 @@ contract AVACoreRulePackageRegistry {
         returns (bytes32 fingerprint)
     {
         fingerprint = MODULE_IDENTITY_FINGERPRINT_DOMAIN;
-        for (uint256 i; i < length; ++i) {
+        for (uint256 i; i < length;) {
             fingerprint = _hash3(fingerprint, bytes32(uint256(uint160(modules[i]))), identities[i]);
+            unchecked {
+                ++i;
+            }
         }
         fingerprint = _hash3(MODULE_IDENTITY_FINGERPRINT_DOMAIN, bytes32(length), fingerprint);
     }
@@ -1033,8 +1151,11 @@ contract AVACoreRulePackageRegistry {
         pure
         returns (uint256 index)
     {
-        for (uint256 i; i < length; ++i) {
+        for (uint256 i; i < length;) {
             if (modules[i] == module) return i;
+            unchecked {
+                ++i;
+            }
         }
         return type(uint256).max;
     }
@@ -1048,11 +1169,13 @@ contract AVACoreRulePackageRegistry {
         uint256 identitiesPtr,
         uint256 uniqueLen
     ) private view returns (RulePackage memory rulePackage) {
-        bytes32[] memory capabilities = _decodeCapabilityKeys(packageId);
-        uint256 len = capabilities.length;
         uint256 packed0 = packedCapabilityKeys0[packageId];
+        uint256 len = packed0 & 0x7f;
         uint256 packed1 = len > 41 ? packedCapabilityKeys1[packageId] : 0;
+        bytes32[] storage customKeys = customCapabilityKeysByPackage[packageId];
+        bytes memory capTable = CANONICAL_CAPABILITY_KEYS;
         uint256 bufPtr;
+        uint256 capDst;
         uint256 modDst;
         uint256 idTmpDst;
         uint256 totalHashBytes;
@@ -1065,16 +1188,18 @@ contract AVACoreRulePackageRegistry {
             mstore(bufPtr, 0x40)
             mstore(add(bufPtr, 0x20), add(0x60, arrBytes))
             mstore(add(bufPtr, 0x40), len)
-            let capDst := add(bufPtr, 0x60)
-            mcopy(capDst, add(capabilities, 0x20), arrBytes)
+            capDst := add(bufPtr, 0x60)
             mstore(add(capDst, arrBytes), len)
             modDst := add(capDst, add(0x20, arrBytes))
         }
+        uint256 customIdx;
         for (uint256 i; i < len;) {
             uint256 tag = i < 41 ? ((packed0 >> (7 + i * 6)) & 0x3f) : ((packed1 >> ((i - 41) * 6)) & 0x3f);
+            bytes32 capKey;
             address modAddr;
             bytes32 modIdentity;
             if (tag != 0) {
+                capKey = _canonicalCapabilityKeyFromTable(capTable, tag);
                 uint256 uniqueIdx = ((packedModules >> ((tag - 1) * 7)) & 0x7f) - 1;
                 assembly ("memory-safe") {
                     let uOff := shl(5, uniqueIdx)
@@ -1082,7 +1207,11 @@ contract AVACoreRulePackageRegistry {
                     modIdentity := mload(add(identitiesPtr, uOff))
                 }
             } else {
-                modAddr = address(moduleByPackageCapability[packageId][capabilities[i]]);
+                capKey = customKeys[customIdx];
+                unchecked {
+                    ++customIdx;
+                }
+                modAddr = address(moduleByPackageCapability[packageId][capKey]);
                 assembly ("memory-safe") {
                     for { let u := 0 } lt(u, uniqueLen) { u := add(u, 1) } {
                         let uOff := shl(5, u)
@@ -1095,6 +1224,7 @@ contract AVACoreRulePackageRegistry {
             }
             assembly ("memory-safe") {
                 let off := shl(5, i)
+                mstore(add(capDst, off), capKey)
                 mstore(add(modDst, off), modAddr)
                 mstore(add(idTmpDst, off), modIdentity)
             }

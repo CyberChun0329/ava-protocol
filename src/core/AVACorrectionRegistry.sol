@@ -6,11 +6,16 @@ import {AVACapabilityKeys} from "./AVACapabilityKeys.sol";
 import {AVAGovernanceKernel} from "./AVAGovernanceKernel.sol";
 import {AVACoreRulePackageRegistry} from "./AVACoreRulePackageRegistry.sol";
 import {AVAEvidenceRegistry} from "./AVAEvidenceRegistry.sol";
+import {IRuleModuleIdentity} from "../interfaces/IRuleModuleIdentity.sol";
 import {
     IAVACorrectionReview,
     IAVACorrectionReviewOrigin,
     IAVAProcedureCorrectionReviewOrigin
 } from "./interfaces/IAVACorrectionReview.sol";
+
+interface IAVAAllocationWithdrawalOrigin {
+    function withdrawalResolutionIdByRequest(uint256 requestId) external view returns (uint256);
+}
 
 /// @notice Separately authorised Core review path for accepted correction cases.
 /// @dev Historical domain policies cannot veto this review path.
@@ -147,6 +152,13 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
         return !requestOriginDisabled[appId][origin] && pinned != bytes32(0) && pinned == origin.codehash;
     }
 
+    function _requireSourceOriginIdentity(uint256 targetPackageId, address origin, uint256 revertId) private view {
+        bytes32 expected = GOVERNANCE_KERNEL.sourceBoundTransitionRequesterIdentityByPackage(targetPackageId);
+        if (expected == bytes32(0) || IRuleModuleIdentity(origin).moduleIdentityHash() != expected) {
+            revert AVACoreTypes.InvalidState(revertId);
+        }
+    }
+
     /// @notice Records a substantive finding after the origin's adjudication checks.
     function recordFinding(FindingFormation calldata input) external returns (uint256) {
         // Unscreened procedural exits may have no accepted review case yet.
@@ -161,11 +173,12 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
         ) {
             revert AVACoreTypes.InvalidState(input.caseId);
         }
-        if (
-            (item.kind == TargetKind.Allocation || item.kind == TargetKind.Effect)
-                && !_isEnabledRequestOrigin(packageScopes[item.packageId].appId, msg.sender)
-        ) {
-            revert AVACoreTypes.NotAuthorised(msg.sender, _formationAction(item.kind));
+        if (item.kind == TargetKind.Allocation || item.kind == TargetKind.Effect) {
+            if (!_isEnabledRequestOrigin(packageScopes[item.packageId].appId, msg.sender)) {
+                revert AVACoreTypes.NotAuthorised(msg.sender, _formationAction(item.kind));
+            }
+        } else if (item.kind == TargetKind.Source) {
+            _requireSourceOriginIdentity(item.targetPackageId, msg.sender, input.caseId);
         }
         return _recordFinding(input.caseId, item, input, false);
     }
@@ -248,7 +261,7 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
         emit FindingReferenced(id, caseId);
     }
 
-    function _requireEmptyFinding(FindingInput memory input, uint256 caseId) private pure {
+    function _requireEmptyFinding(FindingInput calldata input, uint256 caseId) private pure {
         if (
             input.existingFindingId != 0 || input.supersedesFindingId != 0 || input.claimHash != bytes32(0)
                 || input.useScopeHash != bytes32(0) || input.burdenHash != bytes32(0)
@@ -279,6 +292,8 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
     ) private view {
         if (independent) {
             _requireEvidence(caseId, item, id, authorityId);
+            GOVERNANCE_KERNEL.IDENTITY_REGISTRY()
+                .requireActiveSubjectReference(authorityId, packageScopes[item.packageId].appId);
         } else {
             uint256 packageId = item.packageId;
             PackageScope storage scope = packageScopes[packageId];
@@ -328,6 +343,7 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
                     || state.packageId != input.targetPackageId || state.appId != input.appId
                     || state.id != input.sourceStateId
             ) revert AVACoreTypes.InvalidState(input.targetId);
+            _requireSourceOriginIdentity(state.packageId, msg.sender, input.targetId);
             AVACoreTypes.RecognisedStateTransitionRecord memory occurrence =
                 GOVERNANCE_KERNEL.getRecognisedStateTransition(input.originalTargetVersion);
             if (occurrence.recognisedStateId != state.id) {
@@ -406,24 +422,26 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
             revert AVACoreTypes.InvalidState(caseId);
         }
         if (input.outcome == Outcome.TargetChanged) {
-            // Withdrawal retains the procedural head but retires its pending control.
+            // Withdrawal retains a procedural head or post-withdrawal allocation head while retiring pending control.
             if (
                 input.evidenceId != 0
                     || (targetVersion == item.originalTargetVersion
-                        && (item.kind != TargetKind.Procedure
-                            || IAVAProcedureCorrectionReviewOrigin(item.origin)
-                                .correctionTargetCurrent(item.originCaseId)))
+                        && !(item.kind == TargetKind.Procedure
+                            && !IAVAProcedureCorrectionReviewOrigin(item.origin)
+                                .correctionTargetCurrent(item.originCaseId))
+                        && !(item.kind == TargetKind.Allocation
+                            && IAVAAllocationWithdrawalOrigin(item.origin)
+                                .withdrawalResolutionIdByRequest(item.targetId) != 0))
             ) {
                 revert AVACoreTypes.InvalidState(caseId);
             }
         } else if (input.outcome == Outcome.EvidenceUnavailable) {
+            if (input.evidenceId != 0) revert AVACoreTypes.InvalidState(caseId);
             AVAEvidenceRegistry evidenceRegistry = GOVERNANCE_KERNEL.EVIDENCE_REGISTRY();
             if (
-                input.evidenceId != 0
-                    || (GOVERNANCE_KERNEL.IDENTITY_REGISTRY().getSubjectContext(item.challengerSubjectId).active
-                        && evidenceRegistry.getEvidenceReference(item.filingEvidenceId).status
-                            == AVACoreTypes.EvidenceStatus.Active
-                        && evidenceRegistry.isEvidenceAvailableForPackage(item.filingEvidenceId, item.packageId))
+                _isSubjectActive(item.challengerSubjectId)
+                    && _isEvidenceActive(evidenceRegistry, item.filingEvidenceId)
+                    && evidenceRegistry.isEvidenceAvailableForPackage(item.filingEvidenceId, item.packageId)
             ) {
                 revert AVACoreTypes.InvalidState(caseId);
             }
@@ -442,14 +460,11 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
                 item.kind != TargetKind.Effect || !AVACoreTypes.hasContractCode(input.asset)
                     || input.recipient == address(0) || input.amount == 0
             ) revert AVACoreTypes.InvalidState(caseId);
-            GOVERNANCE_KERNEL.AUTHORITY_MATRIX()
-                .requireAuthorisedSubject(
-                    msg.sender,
-                    packageScopes[item.packageId].appId,
-                    input.roleKey,
-                    AVACoreTypes.ACTION_AUTHORISE_REQUEST_REMEDY,
-                    input.authorityId
+            (bool allowed,) = GOVERNANCE_KERNEL.AUTHORITY_MATRIX()
+                .permissionState(
+                    packageScopes[item.packageId].appId, input.roleKey, AVACoreTypes.ACTION_AUTHORISE_REQUEST_REMEDY
                 );
+            if (!allowed) revert AVACoreTypes.NotAuthorised(msg.sender, AVACoreTypes.ACTION_AUTHORISE_REQUEST_REMEDY);
         } else if (input.asset != address(0) || input.recipient != address(0) || input.amount != 0) {
             revert AVACoreTypes.InvalidState(caseId);
         }
@@ -692,7 +707,8 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
             let useScopeHash
             let burdenHash
             // Outcome.EvidenceUnavailable = 5, Outcome.TargetChanged = 6
-            if and(iszero(eq(outcome, 5)), iszero(eq(outcome, 6))) {
+            switch or(eq(outcome, 5), eq(outcome, 6))
+            case 0 {
                 mstore(0x00, caseId)
                 mstore(0x20, findingIdByCase.slot)
                 let fId := sload(keccak256(0x00, 0x40))
@@ -706,9 +722,7 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
                 case 0 { authorityId := sload(add(slot, 6)) }
                 default { authorityId := sload(add(fSlot, 4)) }
             }
-            if or(eq(outcome, 5), eq(outcome, 6)) {
-                authorityId := sload(add(slot, 6))
-            }
+            default { authorityId := sload(add(slot, 6)) }
             let out := mload(0x40)
             mstore(out, id)
             mstore(add(out, 0x20), caseId)
@@ -804,22 +818,80 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
         }
     }
 
+    function _isSubjectActive(bytes32 subjectId) private view returns (bool active) {
+        address registry = address(GOVERNANCE_KERNEL.IDENTITY_REGISTRY());
+        bytes4 sel = bytes4(keccak256("getSubjectContext(bytes32)"));
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, sel)
+            mstore(add(ptr, 0x04), subjectId)
+            if iszero(staticcall(gas(), registry, ptr, 0x24, ptr, 0xa0)) {
+                let rsize := returndatasize()
+                returndatacopy(ptr, 0, rsize)
+                revert(ptr, rsize)
+            }
+            if iszero(eq(returndatasize(), 0xa0)) { revert(0, 0) }
+            active := iszero(iszero(mload(add(ptr, 0x80))))
+        }
+    }
+
+    function _fetchEvidenceContext(AVAEvidenceRegistry registry, uint256 id)
+        private
+        view
+        returns (
+            bytes32 evAppId,
+            bytes32 evWorkflowKey,
+            uint256 evPackageId,
+            bytes32 evSubjectId,
+            AVACoreTypes.EvidenceStatus evStatus,
+            bool isReview
+        )
+    {
+        bytes4 sel = AVAEvidenceRegistry.getEvidenceValidationContext.selector;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, sel)
+            mstore(add(ptr, 0x04), id)
+            if iszero(staticcall(gas(), registry, ptr, 0x24, ptr, 0x120)) {
+                let rsize := returndatasize()
+                returndatacopy(ptr, 0, rsize)
+                revert(ptr, rsize)
+            }
+            if iszero(eq(returndatasize(), 0x120)) { revert(0, 0) }
+            evAppId := mload(ptr)
+            evWorkflowKey := mload(add(ptr, 0x20))
+            evPackageId := mload(add(ptr, 0x40))
+            evSubjectId := mload(add(ptr, 0x80))
+            evStatus := mload(add(ptr, 0xc0))
+            isReview := iszero(iszero(mload(add(ptr, 0x100))))
+        }
+    }
+
+    function _isEvidenceActive(AVAEvidenceRegistry evidenceRegistry, uint256 id) private view returns (bool) {
+        (,,,, AVACoreTypes.EvidenceStatus status,) = _fetchEvidenceContext(evidenceRegistry, id);
+        return status == AVACoreTypes.EvidenceStatus.Active;
+    }
+
     function _requireEvidence(uint256 caseId, StoredCaseRecord storage item, uint256 id, bytes32 authorityId)
         private
         view
     {
         AVAEvidenceRegistry registry = GOVERNANCE_KERNEL.EVIDENCE_REGISTRY();
-        AVAEvidenceRegistry.EvidenceReference memory evidence = registry.getEvidenceReference(id);
+        (
+            bytes32 evAppId,
+            bytes32 evWorkflowKey,
+            uint256 evPackageId,
+            bytes32 evSubjectId,
+            AVACoreTypes.EvidenceStatus evStatus,
+            bool isReview
+        ) = _fetchEvidenceContext(registry, id);
         uint256 packageId = item.packageId;
         PackageScope storage scope = packageScopes[packageId];
         if (
-            registry.reviewEvidenceRegistryById(id) != address(this) || registry.reviewEvidenceCaseIdById(id) != caseId
-                || evidence.status != AVACoreTypes.EvidenceStatus.Active || evidence.subjectId != authorityId
-                || evidence.appId != scope.appId || evidence.workflowKey != scope.workflowKey
-                || evidence.packageId != packageId
+            evStatus != AVACoreTypes.EvidenceStatus.Active || !isReview || evSubjectId != authorityId
+                || evAppId != scope.appId || evWorkflowKey != scope.workflowKey || evPackageId != packageId
+                || registry.reviewEvidenceRegistryById(id) != address(this)
+                || registry.reviewEvidenceCaseIdById(id) != caseId
         ) revert AVACoreTypes.InvalidState(id);
-        GOVERNANCE_KERNEL.IDENTITY_REGISTRY().requireActiveSubjectReference(evidence.subjectId, evidence.appId);
-        GOVERNANCE_KERNEL.DISCLOSURE_REGISTRY()
-            .requireActivePolicyReference(evidence.disclosurePolicyId, evidence.appId);
     }
 }

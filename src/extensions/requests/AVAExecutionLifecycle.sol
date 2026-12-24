@@ -99,6 +99,7 @@ contract AVAExecutionLifecycle {
     }
 
     struct StoredAttempt {
+        // Packed writes in _start depend on this slot/bit layout.
         uint64 requestId;
         uint64 previousAttemptId;
         uint64 recoveryId;
@@ -111,6 +112,7 @@ contract AVAExecutionLifecycle {
     }
 
     struct StoredAttemptReport {
+        // Packed write in report depends on this slot/bit layout.
         uint48 requestId;
         uint48 attemptId;
         uint48 previousReportId;
@@ -121,6 +123,7 @@ contract AVAExecutionLifecycle {
     }
 
     struct StoredRecovery {
+        // Packed writes in authorise depend on this slot/bit layout.
         uint64 requestId;
         uint64 expectedReportId;
         uint64 decisionEvidenceId;
@@ -217,6 +220,7 @@ contract AVAExecutionLifecycle {
         ) {
             revert AVACoreTypes.InvalidState(attemptId);
         }
+        bool declarationCompleted = declaration.completed;
         id = nextReportId++;
         uint256 prevReportId = declaration.latestReportId;
         if ((id | requestId | attemptId | prevReportId) > type(uint48).max) {
@@ -224,11 +228,11 @@ contract AVAExecutionLifecycle {
         }
         uint64 nowTs = uint64(block.timestamp);
         StoredAttemptReport storage entry = reports[id];
-        entry.requestId = uint48(requestId);
-        entry.attemptId = uint48(attemptId);
-        if (prevReportId != 0) entry.previousReportId = uint48(prevReportId);
-        entry.reportedAt = nowTs;
-        entry.kind = kind;
+        uint256 repSlot0 = requestId | (attemptId << 48) | (prevReportId << 96) | (uint256(nowTs) << 144)
+            | (uint256(uint8(kind)) << 208);
+        assembly ("memory-safe") {
+            sstore(entry.slot, repSlot0)
+        }
         entry.receiptHash = receiptHash;
         declaration.latestReportId = uint64(id);
         bool completed = attempt.completed;
@@ -237,7 +241,7 @@ contract AVAExecutionLifecycle {
             attempt.endedAt = nowTs;
             declaration.liveAttemptId = 0;
         }
-        if (kind != ReportKind.FailedNoEffect || completed) {
+        if (kind != ReportKind.FailedNoEffect || declarationCompleted) {
             declaration.frozen = true;
             uint256 live = declaration.liveAttemptId;
             if (live != 0) {
@@ -275,16 +279,18 @@ contract AVAExecutionLifecycle {
             revert AVACoreTypes.InvalidState(input.requestId);
         }
         StoredRecovery storage entry = recoveries[id];
-        entry.requestId = uint64(input.requestId);
-        entry.expectedReportId = uint64(input.expectedReportId);
-        entry.decisionEvidenceId = uint64(input.decisionEvidenceId);
-        if (prevRecoveryId != 0) entry.previousRecoveryId = uint64(prevRecoveryId);
+        uint256 recSlot0 = input.requestId | (input.expectedReportId << 64) | (input.decisionEvidenceId << 128)
+            | (prevRecoveryId << 192);
+        uint256 recSlot5 = uint256(uint160(actor)) | (uint256(uint64(block.timestamp)) << 160);
+        assembly ("memory-safe") {
+            let s := entry.slot
+            sstore(s, recSlot0)
+            sstore(add(s, 5), recSlot5)
+        }
         entry.roleKey = input.roleKey;
         entry.authorityId = input.authorityId;
         entry.reasonHash = input.reasonHash;
         entry.decisionHash = decisionHash;
-        entry.actor = actor;
-        entry.authorisedAt = uint64(block.timestamp);
         declaration.latestRecoveryId = uint64(id);
         reportRecord.recoveryId = uint40(id);
         emit RecoveryAuthorised(input.requestId, id, input.expectedReportId, actor);
@@ -466,12 +472,14 @@ contract AVAExecutionLifecycle {
             revert AVACoreTypes.InvalidState(requestId);
         }
         StoredAttempt storage entry = attempts[id];
-        entry.requestId = uint64(requestId);
-        if (prevAttemptId != 0) entry.previousAttemptId = uint64(prevAttemptId);
-        if (recoveryId != 0) entry.recoveryId = uint64(recoveryId);
-        entry.startedAt = uint64(block.timestamp);
-        entry.triggeredBy = triggeredBy;
-        entry.exists = true;
+        uint256 attSlot0 = requestId | (prevAttemptId << 64) | (recoveryId << 128)
+            | (uint256(uint64(block.timestamp)) << 192);
+        uint256 attSlot1 = uint256(uint160(triggeredBy)) | (uint256(1) << 224);
+        assembly ("memory-safe") {
+            let s := entry.slot
+            sstore(s, attSlot0)
+            sstore(add(s, 1), attSlot1)
+        }
         declaration.latestAttemptId = uint64(id);
         declaration.liveAttemptId = uint64(id);
         emit AttemptStarted(requestId, id, recoveryId);

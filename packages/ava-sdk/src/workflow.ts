@@ -1,20 +1,19 @@
 import {
   encodeAbiParameters,
-  isAddress,
   keccak256,
   parseAbi,
-  zeroAddress,
   zeroHash,
   type Address,
   type Hex,
   type PublicClient,
 } from 'viem';
 import { readContractsCanonical, type CanonicalReadCall } from './canonical-batch.js';
+import { recognitionDependenciesAbi } from './dependencies-abi.js';
 import type { AvaExtensions } from './extensions.js';
 import { peekScopedHelper, storeScopedHelper } from './helper-scope.js';
 import type { AvaSdk, ReadPoint } from './index.js';
 import { AvaReadError } from './read-errors.js';
-import { assertValidReadPoint, withCanonicalSnapshot, type CanonicalSnapshot } from './read-point.js';
+import { assertValidReadPoint, withVerifiedCanonicalSnapshot, type CanonicalSnapshot } from './read-point.js';
 import {
   indexWorkflowSubstratePolicy,
   resolveActionSubstrateIndexed,
@@ -22,7 +21,15 @@ import {
   type SubstrateResolution,
   type WorkflowSubstratePolicy,
 } from './substrate-policy.js';
-import { assertPositiveBigInt, isBytes32Hex, isNonZeroBytes32, parseBigIntField } from './validation.js';
+import {
+  assertPositiveBigInt,
+  isBytes32Hex,
+  isNonZeroAddress,
+  isNonZeroBytes32,
+  isRecord,
+  MAX_UINT256,
+  parseBigIntField,
+} from './validation.js';
 
 export type WorkflowStage = 'attribution' | 'verification' | 'allocation' | 'decision' | 'handoff';
 
@@ -160,17 +167,14 @@ const ELIGIBLE_RECOGNITION_STATUSES: ReadonlySet<number> = /*#__PURE__*/ new Set
 const NODE_STRING_FIELDS = ['outcome', 'l1ReceiptDigest', 'l1Signer', 'l1ParentReceiptHash'] as const;
 const NODE_BIGINT_FIELDS = ['governedObjectId', 'recognisedStateId', 'transitionId', 'mandateId'] as const;
 
+const DEPENDENCY_BATCH_CHUNK_SIZE = 128;
+
 const workflowSyncAbi = /*#__PURE__*/ parseAbi([
   'function DEPENDENCIES() view returns (address)',
-  'function dependenciesCurrentBatch(uint256[] objectIds) view returns (bool[])',
   'function getRecognisedStateReference(uint256 id) view returns ((uint256 id, uint256 governedObjectId, bytes32 appId, bytes32 workflowKey, uint256 packageId, uint8 stage, uint8 status, bytes32 subjectId, uint256 evidenceReceiptId, uint256 disclosurePolicyId, uint256 lastTransitionId) stateRef)',
   'function isReceiptRevoked(bytes32 appId, address signer, bytes32 digest) view returns (bool)',
   'function isMandateActive(uint256 mandateId) view returns (bool)',
 ]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
 
 function isSafeIdentifier(value: unknown): value is string {
   return typeof value === 'string' && NODE_ID_RE.test(value) && !RESERVED_KEYS.has(value) && !(value in Object.prototype);
@@ -250,6 +254,16 @@ export function validateWorkflowGraph(graph: WorkflowGraph): ValidatedWorkflowGr
     if (Object.hasOwn(nodesById, node.id)) throw new Error(`Duplicate workflow node id: ${node.id}`);
     if (!VALID_STAGES.has(node.stage)) throw new Error(`Invalid workflow stage on node ${node.id}`);
     if (!isNonZeroBytes32(node.actionKey)) throw new Error(`Invalid actionKey on node ${node.id}`);
+    if (node.substrate !== undefined) {
+      if (
+        !isRecord(node.substrate)
+        || (node.substrate.multiPartyRecognisedStateChange !== undefined && typeof node.substrate.multiPartyRecognisedStateChange !== 'boolean')
+        || (node.substrate.triggersAllocationGate !== undefined && typeof node.substrate.triggersAllocationGate !== 'boolean')
+        || (node.substrate.entersDisputeOrCorrection !== undefined && typeof node.substrate.entersDisputeOrCorrection !== 'boolean')
+      ) {
+        throw new Error(`Invalid substrate configuration on node ${node.id}`);
+      }
+    }
     if (node.delegation !== undefined) {
       if (
         !isRecord(node.delegation)
@@ -382,7 +396,7 @@ function assertValidNodeState(nodeId: string, nodeState: WorkflowNodeState): voi
     }
   }
   if (nodeState.l1Signer !== undefined) {
-    if (!isAddress(nodeState.l1Signer) || nodeState.l1Signer === zeroAddress) {
+    if (!isNonZeroAddress(nodeState.l1Signer)) {
       throw new Error(`Invalid l1Signer on node ${nodeId}`);
     }
     if (nodeState.l1ReceiptDigest === undefined) {
@@ -621,8 +635,10 @@ function evaluateWorkflowSpaceValidated(
           markInvalidated(nodeId, 'dependency_invalidated', `governedObject ${nodeState.governedObjectId} dependenciesCurrent=false`);
         }
       }
-      if (!directInvalidationByNode.has(nodeId) && nodeState.l1ReceiptDigest !== undefined) {
-        if (revokedL1Set?.has(nodeState.l1ReceiptDigest.toLowerCase())) {
+      if (!directInvalidationByNode.has(nodeId) && nodeState.l1ReceiptDigest !== undefined && revokedL1Set) {
+        const digestLower = nodeState.l1ReceiptDigest.toLowerCase();
+        const scopedKey = nodeState.l1Signer !== undefined ? `${nodeState.l1Signer.toLowerCase()}:${digestLower}` : undefined;
+        if ((scopedKey !== undefined && revokedL1Set.has(scopedKey)) || revokedL1Set.has(digestLower)) {
           markInvalidated(nodeId, 'l1_receipt_revoked', `L1 receipt ${nodeState.l1ReceiptDigest} revoked`);
         }
       }
@@ -757,12 +773,17 @@ function evaluateWorkflowSpaceValidated(
     });
   }
 
+  const pickedNodes: Record<string, Record<string, unknown>> = {};
+  for (const id of validated.order) {
+    const n = state.nodes[id]!;
+    pickedNodes[id] = pickNodeState(n.status, n as unknown as Record<string, unknown>, String);
+  }
   const spaceStateHash = keccak256(
     UTF8.encode(canonicalJson({
       domain: SPACE_STATE_DOMAIN,
       spaceId: state.spaceId,
       graphHash: validated.graphHash,
-      nodes: state.nodes,
+      nodes: pickedNodes,
     })),
   );
 
@@ -792,7 +813,8 @@ export async function syncWorkflowSpace(
   options: { readonly extensions?: AvaExtensions; readonly point?: ReadPoint } = {},
 ): Promise<WorkflowSyncResult> {
   const { validated, rulesByKey } = validateWorkflowContext(graph, state, policy);
-  if (options.point !== undefined) assertValidReadPoint(options.point);
+  const requestedPoint = options.point;
+  if (requestedPoint !== undefined) assertValidReadPoint(requestedPoint);
 
   if (options.extensions) {
     const extDep = options.extensions.sdk.deployment;
@@ -838,45 +860,53 @@ export async function syncWorkflowSpace(
     throw new Error('syncWorkflowSpace requires options.extensions.addresses.delegation to verify pending mandates');
   }
 
+  const kernelAddress = sdk.deployment.addresses.kernel;
+  let verifiedDepsAddr: Address | undefined;
+
   const runAtSnapshot = async (snapshot: CanonicalSnapshot): Promise<WorkflowSyncResult> => {
+    verifiedDepsAddr = undefined;
     const point = snapshot.point;
-    const at = { blockHash: snapshot.blockHash, requireCanonical: true as const };
-    const kernelAddress = sdk.deployment.addresses.kernel;
 
     const dependencyCurrentByObjectId: Record<string, boolean> = {};
     const recognisedStateById: Record<string, { readonly status: number; readonly lastTransitionId: bigint }> = {};
     const revokedL1Digests = new Set<string>();
     const activeMandateById: Record<string, boolean> = {};
 
-    const applyDepResults = (depResults: unknown) => {
-      if (!Array.isArray(depResults) || depResults.length !== objectIds.length || !depResults.every(v => typeof v === 'boolean')) {
+    const objectIdChunks: bigint[][] = [];
+    for (let i = 0; i < objectIds.length; i += DEPENDENCY_BATCH_CHUNK_SIZE) {
+      objectIdChunks.push(objectIds.slice(i, i + DEPENDENCY_BATCH_CHUNK_SIZE));
+    }
+
+    const applyDepChunk = (chunkIds: readonly bigint[], depResults: unknown) => {
+      if (!Array.isArray(depResults) || depResults.length !== chunkIds.length || !depResults.every(v => typeof v === 'boolean')) {
         throw new AvaReadError();
       }
-      for (let i = 0; i < objectIds.length; i++) {
-        dependencyCurrentByObjectId[objectIds[i]!.toString()] = depResults[i]!;
+      for (let i = 0; i < chunkIds.length; i++) {
+        dependencyCurrentByObjectId[chunkIds[i]!.toString()] = depResults[i]!;
       }
     };
 
     try {
       let cachedDepsAddr: Address | undefined;
       if (objectIds.length > 0) {
-        const cachedPromise = peekScopedHelper(options.point, client, 'dependencies', kernelAddress)
-          ?? peekScopedHelper(options.point, client, 'workflow-dependencies', kernelAddress);
+        const cachedPromise = peekScopedHelper(requestedPoint, client, 'dependencies', kernelAddress);
         if (cachedPromise) {
           try {
             const addr = await cachedPromise;
-            if (isAddress(addr) && addr !== zeroAddress) cachedDepsAddr = addr;
+            if (isNonZeroAddress(addr)) cachedDepsAddr = addr;
           } catch { /* fall through to live DEPENDENCIES() read */ }
         }
       }
 
       const batchCalls: CanonicalReadCall[] = [];
       let depsCallIdx = -1;
-      let depsBatchIdx = -1;
+      let depsBatchOffset = -1;
       if (objectIds.length > 0) {
         if (cachedDepsAddr !== undefined) {
-          depsBatchIdx = batchCalls.length;
-          batchCalls.push({ address: cachedDepsAddr, abi: workflowSyncAbi, functionName: 'dependenciesCurrentBatch', args: [objectIds] });
+          depsBatchOffset = batchCalls.length;
+          for (const chunk of objectIdChunks) {
+            batchCalls.push({ address: cachedDepsAddr, abi: recognitionDependenciesAbi, functionName: 'dependenciesCurrentBatch', args: [chunk] });
+          }
         } else {
           depsCallIdx = batchCalls.length;
           batchCalls.push({ address: kernelAddress, abi: workflowSyncAbi, functionName: 'DEPENDENCIES' });
@@ -905,24 +935,55 @@ export async function syncWorkflowSpace(
           throw new AvaReadError();
         }
         for (let i = 0; i < recognisedStateIds.length; i++) {
-          const ref = results[recognisedOffset + i] as { status?: unknown; lastTransitionId?: unknown } | null | undefined;
+          const expectedId = recognisedStateIds[i]!;
+          const ref = results[recognisedOffset + i] as {
+            id?: unknown;
+            appId?: unknown;
+            workflowKey?: unknown;
+            status?: unknown;
+            lastTransitionId?: unknown;
+          } | null | undefined;
+          const refId = typeof ref?.id === 'bigint'
+            ? ref.id
+            : typeof ref?.id === 'number' && Number.isSafeInteger(ref.id)
+              ? BigInt(ref.id)
+              : undefined;
+          const refStatus = typeof ref?.status === 'number' && Number.isSafeInteger(ref.status) && ref.status >= 0 && ref.status <= 255
+            ? ref.status
+            : typeof ref?.status === 'bigint' && ref.status >= 0n && ref.status <= 255n
+              ? Number(ref.status)
+              : undefined;
+          const refLastTransitionId = typeof ref?.lastTransitionId === 'bigint'
+            && ref.lastTransitionId >= 0n && ref.lastTransitionId <= MAX_UINT256
+            ? ref.lastTransitionId
+            : typeof ref?.lastTransitionId === 'number' && Number.isSafeInteger(ref.lastTransitionId) && ref.lastTransitionId >= 0
+              ? BigInt(ref.lastTransitionId)
+              : undefined;
           if (
             !ref
-            || (typeof ref.status !== 'number' && typeof ref.status !== 'bigint')
-            || (typeof ref.lastTransitionId !== 'bigint' && typeof ref.lastTransitionId !== 'number')
+            || refId !== expectedId
+            || !isBytes32Hex(ref.appId)
+            || !isBytes32Hex(ref.workflowKey)
+            || refStatus === undefined
+            || refLastTransitionId === undefined
           ) {
             throw new AvaReadError();
           }
-          recognisedStateById[recognisedStateIds[i]!.toString()] = {
-            status: Number(ref.status),
-            lastTransitionId: BigInt(ref.lastTransitionId),
+          const scopeMatches = ref.appId.toLowerCase() === graph.appId.toLowerCase()
+            && ref.workflowKey.toLowerCase() === graph.workflowKey.toLowerCase();
+          recognisedStateById[expectedId.toString()] = {
+            status: scopeMatches ? refStatus : 0,
+            lastTransitionId: refLastTransitionId,
           };
         }
         if (offchainAnchorAddress) {
           for (let i = 0; i < l1Checks.length; i++) {
             const flag = results[l1Offset + i];
             if (typeof flag !== 'boolean') throw new AvaReadError();
-            if (flag) revokedL1Digests.add(l1Checks[i]!.digest.toLowerCase());
+            if (flag) {
+              const item = l1Checks[i]!;
+              revokedL1Digests.add(`${item.signer.toLowerCase()}:${item.digest.toLowerCase()}`);
+            }
           }
         }
         if (delegationAddress) {
@@ -932,23 +993,36 @@ export async function syncWorkflowSpace(
             activeMandateById[pendingMandateIds[i]!.toString()] = flag;
           }
         }
-        if (depsBatchIdx >= 0) {
-          applyDepResults(results[depsBatchIdx]);
+        if (depsBatchOffset >= 0) {
+          for (let i = 0; i < objectIdChunks.length; i++) {
+            applyDepChunk(objectIdChunks[i]!, results[depsBatchOffset + i]);
+          }
         } else if (depsCallIdx >= 0) {
           const depsAddr = results[depsCallIdx];
-          if (typeof depsAddr !== 'string' || !isAddress(depsAddr) || depsAddr === zeroAddress) {
+          if (!isNonZeroAddress(depsAddr)) {
             throw new AvaReadError();
           }
-          storeScopedHelper(options.point, client, 'workflow-dependencies', kernelAddress, depsAddr);
-          const depResults = await client.readContract({
-            address: depsAddr,
-            abi: workflowSyncAbi,
-            functionName: 'dependenciesCurrentBatch',
-            args: [objectIds],
-            ...at,
-            batch: false,
-          } as unknown as Parameters<PublicClient['readContract']>[0]);
-          applyDepResults(depResults);
+          const depCalls: CanonicalReadCall[] = [
+            { address: depsAddr, abi: recognitionDependenciesAbi, functionName: 'GOVERNANCE_KERNEL' },
+            ...objectIdChunks.map(chunk => ({
+              address: depsAddr,
+              abi: recognitionDependenciesAbi,
+              functionName: 'dependenciesCurrentBatch',
+              args: [chunk],
+            })),
+          ];
+          const depReadResults = await readContractsCanonical(client, depCalls, point, sdk.batchOptions);
+          if (!Array.isArray(depReadResults) || depReadResults.length !== depCalls.length) {
+            throw new AvaReadError();
+          }
+          const depsKernel = depReadResults[0];
+          if (!isNonZeroAddress(depsKernel) || depsKernel.toLowerCase() !== kernelAddress.toLowerCase()) {
+            throw new AvaReadError();
+          }
+          verifiedDepsAddr = depsAddr;
+          for (let i = 0; i < objectIdChunks.length; i++) {
+            applyDepChunk(objectIdChunks[i]!, depReadResults[1 + i]);
+          }
         }
       }
     } catch (error) {
@@ -967,15 +1041,11 @@ export async function syncWorkflowSpace(
   };
 
   // Check the chain ID alongside the snapshot reads and report chain errors first.
-  const [chainIdRes, syncRes] = await Promise.allSettled([
-    client.getChainId(),
-    withCanonicalSnapshot(client, runAtSnapshot, options.point),
-  ]);
-  if (chainIdRes.status === 'rejected' || chainIdRes.value !== sdk.deployment.chainId) {
-    throw new AvaReadError();
+  const result = await withVerifiedCanonicalSnapshot(client, sdk.deployment.chainId, runAtSnapshot, requestedPoint);
+  if (verifiedDepsAddr !== undefined) {
+    storeScopedHelper(requestedPoint, client, 'dependencies', kernelAddress, verifiedDepsAddr);
   }
-  if (syncRes.status === 'rejected') throw syncRes.reason;
-  return syncRes.value;
+  return result;
 }
 
 /** Serialize a WorkflowSpaceState deterministically (encoding bigint fields as decimal strings). */

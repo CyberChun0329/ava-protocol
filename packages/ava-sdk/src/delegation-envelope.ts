@@ -4,6 +4,7 @@ import {
   assertPositiveBigInt,
   isHexString,
   isNonEmptyHexBytes,
+  isNonZeroAddress,
 } from './validation.js';
 
 export const L1_ENVELOPE_PARAMS = [
@@ -70,6 +71,6 @@ export function decodeL1Envelope(
   const [mandateId, verifyingContract, kindRaw, encodedPreimage, delegateSignature] = decoded;
   if (kindRaw !== 1 && kindRaw !== 2) return null;
   if (mandateId < 1n || !isNonEmptyHexBytes(encodedPreimage) || !isNonEmptyHexBytes(delegateSignature)) return null;
-  try { assertNonZeroAddress(verifyingContract, ''); } catch { return null; }
+  if (!isNonZeroAddress(verifyingContract)) return null;
   return { mandateId, verifyingContract, kind: kindRaw, encodedPreimage, delegateSignature };
 }

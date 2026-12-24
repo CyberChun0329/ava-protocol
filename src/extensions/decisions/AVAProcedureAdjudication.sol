@@ -11,6 +11,7 @@ import {IAVACorrectionReview, IAVAProcedureCorrectionReviewOrigin} from "../../c
 import {IAVADecisionPolicy} from "../../core/interfaces/IAVADecisionPolicy.sol";
 import {IAVAProcedurePolicy} from "../../core/interfaces/IAVAProcedurePolicy.sol";
 import {RuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
+import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
 import {AVADecisionRegistry} from "./AVADecisionRegistry.sol";
 
 /// @notice Append-only review of procedural Allocations, independent of live substantive support.
@@ -55,6 +56,7 @@ contract AVAProcedureAdjudication is RuleModuleIdentity, IAVAProcedureCorrection
     }
 
     struct StoredChallenge {
+        // Packed writes in file depend on this slot/bit layout.
         uint48 decisionId;
         uint48 requestId;
         uint48 evidenceId;
@@ -67,6 +69,7 @@ contract AVAProcedureAdjudication is RuleModuleIdentity, IAVAProcedureCorrection
     }
 
     struct StoredResolution {
+        // Packed writes in _storeResolution depend on this slot/bit layout.
         uint48 challengeId;
         uint48 currentDecisionId;
         uint48 replacementDecisionId;
@@ -145,15 +148,18 @@ contract AVAProcedureAdjudication is RuleModuleIdentity, IAVAProcedureCorrection
             revert AVACoreTypes.InvalidState(decisionId);
         }
         id = nextChallengeId++;
+        // Canonical CORRECTIONS.registerCase does not read challenges[id].
+        uint256 reviewCaseId = _registerCorrectionCase(id, evidenceId, authorityId, target, request);
         StoredChallenge storage challenge = challenges[id];
-        challenge.decisionId = uint48(decisionId);
-        challenge.requestId = uint48(target.requestId);
-        challenge.evidenceId = uint48(evidenceId);
-        challenge.challenger = msg.sender;
-        challenge.filedAt = uint64(block.timestamp);
+        uint256 slot0 = decisionId | (target.requestId << 48) | (evidenceId << 96) | (reviewCaseId << 192);
+        uint256 slot1 = uint256(uint160(msg.sender)) | (uint256(uint64(block.timestamp)) << 160);
+        assembly ("memory-safe") {
+            let s := challenge.slot
+            sstore(s, slot0)
+            sstore(add(s, 1), slot1)
+        }
         challenge.challengerAuthorityId = authorityId;
         challenge.reasonHash = reasonHash;
-        _registerCorrectionCase(id, challenge, target, request);
         emit ProcedureChallengeFiled(id, decisionId, msg.sender);
     }
 
@@ -198,7 +204,7 @@ contract AVAProcedureAdjudication is RuleModuleIdentity, IAVAProcedureCorrection
             }
         } else {
             _decisionEvidence(input.decisionEvidenceId, packageId, input.authorityId);
-            if (isWithdrawOrReplace && !DECISION_REGISTRY.isProcedureCurrent(target.id)) {
+            if (!DECISION_REGISTRY.isProcedureCurrent(target.id)) {
                 revert AVACoreTypes.InvalidState(challengeId);
             }
         }
@@ -226,18 +232,22 @@ contract AVAProcedureAdjudication is RuleModuleIdentity, IAVAProcedureCorrection
                 evaluatedAt: uint64(block.timestamp)
             })
         );
-        CORRECTIONS.recordFinding(
-            IAVACorrectionReview.FindingFormation({
-                caseId: challenge.reviewCaseId,
-                targetVersion: input.expectedCurrentDecisionId,
-                evidenceId: input.decisionEvidenceId,
-                roleKey: input.roleKey,
-                authorityId: input.authorityId,
-                verifier: msg.sender,
-                substantive: outcome == IAVAProcedurePolicy.Outcome.Affirmed || isWithdrawOrReplace,
-                finding: input.finding
-            })
-        );
+        if (outcome == IAVAProcedurePolicy.Outcome.Affirmed || isWithdrawOrReplace) {
+            CORRECTIONS.recordFinding(
+                IAVACorrectionReview.FindingFormation({
+                    caseId: challenge.reviewCaseId,
+                    targetVersion: input.expectedCurrentDecisionId,
+                    evidenceId: input.decisionEvidenceId,
+                    roleKey: input.roleKey,
+                    authorityId: input.authorityId,
+                    verifier: msg.sender,
+                    substantive: true,
+                    finding: input.finding
+                })
+            );
+        } else {
+            AVAExtensionHelpers.requireEmptyFinding(input.finding, challenge.reviewCaseId);
+        }
         id = _storeResolution(
             challenge,
             challengeId,
@@ -248,6 +258,7 @@ contract AVAProcedureAdjudication is RuleModuleIdentity, IAVAProcedureCorrection
             input.decisionEvidenceId,
             input.replacementKey,
             input.reasonHash,
+            0,
             challengeId
         );
         if (isWithdrawOrReplace) {
@@ -299,6 +310,7 @@ contract AVAProcedureAdjudication is RuleModuleIdentity, IAVAProcedureCorrection
         if (review.outcome == IAVACorrectionReview.Outcome.Withdrawn) {
             outcome = IAVAProcedurePolicy.Outcome.Withdrawn;
         } else if (review.outcome == IAVACorrectionReview.Outcome.Affirmed) {
+            if (!DECISION_REGISTRY.isProcedureCurrent(decisionId)) revert AVACoreTypes.InvalidState(reviewId);
             outcome = IAVAProcedurePolicy.Outcome.Affirmed;
         } else if (review.outcome == IAVACorrectionReview.Outcome.Residual) {
             outcome = IAVAProcedurePolicy.Outcome.ReviewedResidual;
@@ -319,10 +331,9 @@ contract AVAProcedureAdjudication is RuleModuleIdentity, IAVAProcedureCorrection
             review.evidenceId,
             bytes32(0),
             review.reasonHash,
+            reviewId,
             reviewId
         );
-        if (reviewId > type(uint48).max) revert AVACoreTypes.InvalidState(reviewId);
-        resolutions[id].constitutionalReviewId = uint48(reviewId);
         if (outcome == IAVAProcedurePolicy.Outcome.Withdrawn) {
             DECISION_REGISTRY.applyCorrectionReviewWithdrawal(decisionId, reviewId);
         }
@@ -348,31 +359,36 @@ contract AVAProcedureAdjudication is RuleModuleIdentity, IAVAProcedureCorrection
         uint256 decisionEvidenceId,
         bytes32 replacementKey,
         bytes32 reasonHash,
+        uint256 constitutionalReviewId,
         uint256 revertId
     ) private returns (uint256 id) {
         id = nextResolutionId++;
-        if ((id | challengeId | currentDecisionId | decisionEvidenceId) > type(uint48).max) {
+        if ((id | challengeId | currentDecisionId | decisionEvidenceId | constitutionalReviewId) > type(uint48).max) {
             revert AVACoreTypes.InvalidState(revertId);
         }
         challenge.resolutionId = uint48(id);
         StoredResolution storage record = resolutions[id];
-        record.challengeId = uint48(challengeId);
-        record.currentDecisionId = uint48(currentDecisionId);
-        record.resolver = resolver;
-        record.outcome = outcome;
-        record.resolvedAt = uint64(block.timestamp);
+        uint256 slot0 =
+            challengeId | (currentDecisionId << 48) | (decisionEvidenceId << 144) | (constitutionalReviewId << 192);
+        uint256 slot1 = uint256(uint160(resolver)) | (uint256(uint64(block.timestamp)) << 160)
+            | (uint256(uint8(outcome)) << 224);
+        assembly ("memory-safe") {
+            let s := record.slot
+            sstore(s, slot0)
+            sstore(add(s, 1), slot1)
+        }
         record.resolverAuthorityId = authorityId;
-        if (decisionEvidenceId != 0) record.decisionEvidenceId = uint48(decisionEvidenceId);
         if (replacementKey != bytes32(0)) record.replacementKey = replacementKey;
         record.reasonHash = reasonHash;
     }
 
     function _registerCorrectionCase(
         uint256 challengeId,
-        StoredChallenge storage challenge,
+        uint256 evidenceId,
+        bytes32 authorityId,
         AVADecisionRegistry.DecisionRecord memory target,
         AVADecisionRegistry.AtomicRequest memory request
-    ) private {
+    ) private returns (uint256 id) {
         IAVACorrectionReview.CaseInput memory input;
         input.kind = IAVACorrectionReview.TargetKind.Procedure;
         input.appId = request.input.appId;
@@ -382,14 +398,13 @@ contract AVAProcedureAdjudication is RuleModuleIdentity, IAVAProcedureCorrection
         input.originCaseId = challengeId;
         input.targetId = target.id;
         input.originalTargetVersion = request.lastDecisionId;
-        input.filingEvidenceId = challenge.evidenceId;
-        input.challengerSubjectId = challenge.challengerAuthorityId;
+        input.filingEvidenceId = evidenceId;
+        input.challengerSubjectId = authorityId;
         input.originalActor = target.actor;
-        input.challenger = challenge.challenger;
+        input.challenger = msg.sender;
         input.affectedActor = request.input.executor;
-        uint256 id = CORRECTIONS.registerCase(input);
+        id = CORRECTIONS.registerCase(input);
         if (id > type(uint48).max) revert AVACoreTypes.InvalidState(challengeId);
-        challenge.reviewCaseId = uint48(id);
     }
 
     function correctionReviewCaseIdByChallenge(uint256) external view returns (uint256) {

@@ -593,3 +593,41 @@ test('legacy -32000 execution reverted errors classify as contract_reverted whil
     error => error instanceof AvaSigningError && error.stage === 'simulation' && error.code === 'rpc_error',
   );
 });
+
+test('signingStep prioritizes nested ContractFunctionRevertedError over outer wrapper data property', async () => {
+  const { BaseError } = await import('viem');
+  const { signingStep } = await import('../src/signing-errors.ts');
+  const revertHex = encodeErrorResult({ abi: avaAbis.requests, errorName: 'InvalidState', args: [9n] });
+  const inner = new ContractFunctionRevertedError({ abi: avaAbis.requests, data: revertHex, functionName: 'allocate' });
+  const outer = Object.assign(new BaseError('outer wrapper', { cause: inner }), { data: '0x12345678' });
+  await assert.rejects(
+    signingStep('simulation', avaAbis.requests, async () => { throw outer; }),
+    error => error instanceof AvaSigningError && error.code === 'contract_reverted' && error.errorName === 'InvalidState',
+  );
+
+  // Bare ContractFunctionRevertedError wrapping a non-revert RPC/transport error must NOT classify as contract_reverted.
+  const bareRpc = new ContractFunctionRevertedError({ abi: avaAbis.requests, functionName: 'allocate' });
+  Object.defineProperty(bareRpc, 'cause', { value: new HttpRequestError({ url: 'https://rpc.invalid' }) });
+  await assert.rejects(
+    signingStep('simulation', avaAbis.requests, async () => { throw new BaseError('call failed', { cause: bareRpc }); }),
+    error => error instanceof AvaSigningError && error.code === 'transport_error',
+  );
+  const nonRevertCode = Object.assign(new Error('header not found'), { code: -32000 });
+  const bareHeader = new ContractFunctionRevertedError({ abi: avaAbis.requests, functionName: 'allocate' });
+  Object.defineProperty(bareHeader, 'cause', { value: nonRevertCode });
+  await assert.rejects(
+    signingStep('simulation', avaAbis.requests, async () => { throw new BaseError('call failed', { cause: bareHeader }); }),
+    error => error instanceof AvaSigningError && error.code === 'unknown',
+  );
+
+  // ContractFunctionRevertedError directly wrapping ExecutionRevertedError (no RPC code 3 on instance) must classify as contract_reverted.
+  const { ExecutionRevertedError } = await import('viem');
+  const { readRejection } = await import('../src/read-errors.ts');
+  const wrappedExecRevert = new ContractFunctionRevertedError({ abi: avaAbis.requests, functionName: 'allocate' });
+  Object.defineProperty(wrappedExecRevert, 'cause', { value: new ExecutionRevertedError({}) });
+  assert.deepEqual(readRejection(wrappedExecRevert), { reason: 'contract_reverted' });
+  await assert.rejects(
+    signingStep('simulation', avaAbis.requests, async () => { throw wrappedExecRevert; }),
+    error => error instanceof AvaSigningError && error.code === 'contract_reverted' && error.errorName === undefined,
+  );
+});

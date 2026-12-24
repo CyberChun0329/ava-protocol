@@ -1,7 +1,16 @@
-import { isAddress, toHex, zeroAddress, type Abi, type Address, type Hex, type PublicClient } from 'viem';
+import { toHex, type Abi, type Address, type Hex, type PublicClient } from 'viem';
 import type { AvaCall, AvaSdk } from './index.js';
 import { observeBroadcastIntent } from './receipts.js';
-import { hasUrlCredentials, isAllowedHttpUrl, isBytes32Hex, isHexString, sleepUntilAborted } from './validation.js';
+import {
+  hasUrlCredentials,
+  isAllowedHttpUrl,
+  isBytes32Hex,
+  isHexString,
+  isIntInRange,
+  isNonZeroAddress,
+  isRecord as isPlainRecord,
+  sleepUntilAborted,
+} from './validation.js';
 
 export interface Eip5792WalletProvider {
   request(args: { method: string; params?: readonly unknown[] }): Promise<unknown>;
@@ -80,15 +89,12 @@ export interface WalletBatchSendResult {
   readonly capabilities?: Record<string, unknown>;
 }
 
-const HEX_QUANTITY_RE = /^0x[0-9a-fA-F]+$/;
+const HEX_QUANTITY_RE = /^0x[0-9a-fA-F]{1,64}$/;
+const MAX_TIMER_MS = 2_147_483_647;
 const isHexQuantity = (value: unknown): value is Hex => typeof value === 'string' && HEX_QUANTITY_RE.test(value);
-const isPositiveInt = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 1;
-const isNonZeroAddress = (value: unknown): value is Address => typeof value === 'string' && isAddress(value) && value !== zeroAddress;
-const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === 'object' && !Array.isArray(value);
 
-function assertPositiveInt(value: unknown, message: string, range = false): void {
-  if (!isPositiveInt(value)) throw new (range ? RangeError : Error)(message);
+function assertPositiveInt(value: unknown, message: string, max?: number): void {
+  if (!isIntInRange(value, 1, max)) throw new (max !== undefined ? RangeError : Error)(message);
 }
 
 function assertValidWalletCall(call: AvaCall, prefix: string): void {
@@ -375,9 +381,10 @@ export async function getWalletBatchStatus(
   options: GetWalletBatchStatusOptions = {},
 ): Promise<WalletBatchStatus> {
   if (typeof id !== 'string' || id.length === 0) throw new Error('Invalid batch call ID');
-  if (options.expectedChainId !== undefined) assertPositiveInt(options.expectedChainId, 'Invalid expected chain ID');
+  const { expectedChainId } = options;
+  if (expectedChainId !== undefined) assertPositiveInt(expectedChainId, 'Invalid expected chain ID');
   const raw = await wallet.request({ method: 'wallet_getCallsStatus', params: [id] });
-  return normalizeBatchStatus(raw, id, options.expectedChainId);
+  return normalizeBatchStatus(raw, id, expectedChainId);
 }
 
 /** Poll EIP-5792 wallet_getCallsStatus until the batch reaches confirmed or failed status. */
@@ -387,19 +394,20 @@ export async function waitForWalletBatchCalls(
   options: WaitForWalletBatchOptions = {},
 ): Promise<WalletBatchStatus> {
   if (typeof id !== 'string' || id.length === 0) throw new Error('Invalid batch call ID');
+  const { signal, expectedChainId } = options;
   const pollIntervalMs = options.pollIntervalMs ?? 1_000;
   const timeoutMs = options.timeoutMs ?? 60_000;
-  assertPositiveInt(pollIntervalMs, 'Invalid pollIntervalMs', true);
-  assertPositiveInt(timeoutMs, 'Invalid timeoutMs', true);
-  if (options.expectedChainId !== undefined) assertPositiveInt(options.expectedChainId, 'Invalid expected chain ID');
+  assertPositiveInt(pollIntervalMs, 'Invalid pollIntervalMs', MAX_TIMER_MS);
+  assertPositiveInt(timeoutMs, 'Invalid timeoutMs', MAX_TIMER_MS);
+  if (expectedChainId !== undefined) assertPositiveInt(expectedChainId, 'Invalid expected chain ID');
 
   const deadline = Date.now() + timeoutMs;
   while (true) {
-    if (options.signal?.aborted) throw new Error('Batch wait aborted');
-    const result = await getWalletBatchStatus(wallet, id, { expectedChainId: options.expectedChainId });
+    if (signal?.aborted) throw new Error('Batch wait aborted');
+    const result = await getWalletBatchStatus(wallet, id, { expectedChainId });
     if (result.status !== 'pending') return result;
-    if (options.signal?.aborted) throw new Error('Batch wait aborted');
+    if (signal?.aborted) throw new Error('Batch wait aborted');
     if (Date.now() >= deadline) throw new Error('Timed out waiting for EIP-5792 batch confirmation');
-    await sleepUntilAborted(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())), options.signal);
+    await sleepUntilAborted(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())), signal);
   }
 }

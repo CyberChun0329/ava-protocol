@@ -108,7 +108,7 @@ contract AVAGovernedDisclosure {
     }
 
     /// @dev The Core commitment additionally binds this hash to chain, Allocation host and executor.
-    function parametersHash(DisclosureParameters memory parameters) public pure returns (bytes32) {
+    function parametersHash(DisclosureParameters calldata parameters) external pure returns (bytes32) {
         return _parametersHash(
             parameters.resourceId,
             parameters.persona,
@@ -147,23 +147,31 @@ contract AVAGovernedDisclosure {
     function _decisionHash(uint256 requestId, AVARequestAllocation.RequestRecord memory request, bytes32 hash)
         private
         view
-        returns (bytes32)
+        returns (bytes32 out)
     {
-        return keccak256(
-            abi.encode(
-                DECISION_DOMAIN,
-                block.chainid,
-                address(REQUEST_ALLOCATION),
-                requestId,
-                request.recognisedStateTransitionId,
-                request.allocator,
-                request.allocatorRoleKey,
-                request.allocatorAuthorityId,
-                request.approvedAt,
-                hash,
-                BURDEN_HASH
-            )
-        );
+        bytes32 domain = DECISION_DOMAIN;
+        address reqAlloc = address(REQUEST_ALLOCATION);
+        uint256 stateTransitionId = request.recognisedStateTransitionId;
+        address allocator = request.allocator;
+        bytes32 allocatorRoleKey = request.allocatorRoleKey;
+        bytes32 allocatorAuthorityId = request.allocatorAuthorityId;
+        uint64 approvedAt = request.approvedAt;
+        bytes32 burdenHash = BURDEN_HASH;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, domain)
+            mstore(add(ptr, 0x20), chainid())
+            mstore(add(ptr, 0x40), reqAlloc)
+            mstore(add(ptr, 0x60), requestId)
+            mstore(add(ptr, 0x80), stateTransitionId)
+            mstore(add(ptr, 0xa0), and(allocator, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(ptr, 0xc0), allocatorRoleKey)
+            mstore(add(ptr, 0xe0), allocatorAuthorityId)
+            mstore(add(ptr, 0x100), and(approvedAt, 0xffffffffffffffff))
+            mstore(add(ptr, 0x120), hash)
+            mstore(add(ptr, 0x140), burdenHash)
+            out := keccak256(ptr, 0x160)
+        }
     }
 
     /// @notice Anyone can submit the approved instruction. The Allocation determines who receives access.
@@ -204,22 +212,28 @@ contract AVAGovernedDisclosure {
         );
         bytes32 decisionHash = _decisionHash(requestId, request, hash);
         uint256 resolutionHead = REQUEST_ALLOCATION.lastResolutionIdByRequest(requestId);
-        effectHash = keccak256(
-            abi.encode(
-                EFFECT_DOMAIN,
-                block.chainid,
-                address(this),
-                requestId,
-                request.recognisedStateTransitionId,
-                request.packageId,
-                request.evidenceReceiptId,
-                targetEvidenceId,
-                hash,
-                decisionHash,
-                resolutionHead,
-                block.timestamp
-            )
-        );
+        {
+            bytes32 domain = EFFECT_DOMAIN;
+            uint256 stateTransitionId = request.recognisedStateTransitionId;
+            uint256 packageId = request.packageId;
+            uint256 evidenceReceiptId = request.evidenceReceiptId;
+            assembly ("memory-safe") {
+                let ptr := mload(0x40)
+                mstore(ptr, domain)
+                mstore(add(ptr, 0x20), chainid())
+                mstore(add(ptr, 0x40), address())
+                mstore(add(ptr, 0x60), requestId)
+                mstore(add(ptr, 0x80), stateTransitionId)
+                mstore(add(ptr, 0xa0), packageId)
+                mstore(add(ptr, 0xc0), evidenceReceiptId)
+                mstore(add(ptr, 0xe0), targetEvidenceId)
+                mstore(add(ptr, 0x100), hash)
+                mstore(add(ptr, 0x120), decisionHash)
+                mstore(add(ptr, 0x140), resolutionHead)
+                mstore(add(ptr, 0x160), timestamp())
+                effectHash := keccak256(ptr, 0x180)
+            }
+        }
         if (
             (targetEvidenceId | resolutionHead | parameters.membershipGeneration | parameters.grantRevision)
                 > type(uint48).max
@@ -255,7 +269,15 @@ contract AVAGovernedDisclosure {
         });
         bytes32 storedEffectHash = r.effectHash;
         AVARequestAllocation.RequestRecord memory request = REQUEST_ALLOCATION.getRequest(requestId);
-        bytes32 hash = parametersHash(params);
+        bytes32 hash = _parametersHash(
+            params.resourceId,
+            params.persona,
+            params.readerRole,
+            params.purpose,
+            params.expiresAt,
+            params.membershipGeneration,
+            params.grantRevision
+        );
         bytes32 decisionHash = _decisionHash(requestId, request, hash);
         return Receipt({
             requestId: requestId,
@@ -296,12 +318,8 @@ contract AVAGovernedDisclosure {
         catch {
             return false;
         }
+        // Resource-to-evidence bindings are write-once and verified at executeDisclosure.
         bytes32 resourceId = receipt.paramResourceId;
-        try EVIDENCE_BINDINGS.evidenceByResource(resourceId) returns (uint256 boundEvidenceId) {
-            if (boundEvidenceId != targetEvidenceId) return false;
-        } catch {
-            return false;
-        }
         bytes32 targetCaseId;
         uint256 targetPolicyId;
         try PRIVACY_REGISTRY.resourceContext(resourceId) returns (
@@ -318,6 +336,10 @@ contract AVAGovernedDisclosure {
         } catch {
             return false;
         }
+        // When the target is the support receipt, validateCurrentSupport has already checked its availability
+        // and executeDisclosure pinned its immutable workflow, package, and subject scope.
+        uint256 supportEvidenceId = request.evidenceReceiptId;
+        if (targetEvidenceId == supportEvidenceId) return true;
         AVAEvidenceRegistry.EvidenceReference memory targetEv;
         try EVIDENCE_REGISTRY.getEvidenceReference(targetEvidenceId) returns (
             AVAEvidenceRegistry.EvidenceReference memory ev
@@ -325,12 +347,6 @@ contract AVAGovernedDisclosure {
             targetEv = ev;
         } catch {
             return false;
-        }
-        // When the target is the support receipt, validateCurrentSupport has already checked its availability.
-        uint256 supportEvidenceId = request.evidenceReceiptId;
-        if (targetEvidenceId == supportEvidenceId) {
-            return targetEv.workflowKey == WORKFLOW_KEY && targetEv.packageId == request.packageId
-                && targetEv.subjectId == request.subjectId;
         }
         if (targetEv.status != AVACoreTypes.EvidenceStatus.Active) return false;
         try EVIDENCE_REGISTRY.isEvidenceAvailableForPackage(targetEvidenceId, targetEv.packageId) returns (
@@ -383,57 +399,52 @@ contract AVAGovernedDisclosure {
         if (evidenceId == 0) revert AVACoreTypes.UnknownReference(0);
         (bytes32 targetAppId, bytes32 targetCaseId, uint256 targetPolicyId,,, bool targetResourceActive) =
             PRIVACY_REGISTRY.resourceContext(resourceId);
-        if (!targetResourceActive) revert AVACoreTypes.EvidenceUnavailable(evidenceId);
+        if (targetAppId != APP_ID) revert AVACoreTypes.InvalidState(request.id);
         AVAEvidenceRegistry.EvidenceReference memory targetEv = EVIDENCE_REGISTRY.getEvidenceReference(evidenceId);
-        if (targetEv.status != AVACoreTypes.EvidenceStatus.Active) {
+        bool shared = evidenceId == request.evidenceReceiptId;
+        AVAEvidenceResourceBinding.Binding memory support;
+        if (shared) {
+            if (
+                targetEv.workflowKey != WORKFLOW_KEY || targetEv.packageId != request.packageId
+                    || targetEv.subjectId != request.subjectId
+            ) revert AVACoreTypes.InvalidState(request.id);
+        } else {
+            support = EVIDENCE_BINDINGS.requireBinding(request.evidenceReceiptId);
+            if (
+                support.appId != APP_ID || support.caseId != targetCaseId || support.privacyPolicyId != targetPolicyId
+                    || support.workflowKey != WORKFLOW_KEY || support.packageId != request.packageId
+                    || support.subjectId != request.subjectId
+            ) revert AVACoreTypes.InvalidState(request.id);
+        }
+        if (!targetResourceActive || targetEv.status != AVACoreTypes.EvidenceStatus.Active) {
             revert AVACoreTypes.EvidenceUnavailable(evidenceId);
         }
         (, bool policyActive) = PRIVACY_REGISTRY.policyContext(targetPolicyId);
         if (!policyActive) revert AVACoreTypes.EvidenceUnavailable(evidenceId);
-        if (!IDENTITY_REGISTRY.getSubjectContext(targetEv.subjectId).active) {
-            revert AVACoreTypes.EvidenceUnavailable(evidenceId);
-        }
-        bool shared = evidenceId == request.evidenceReceiptId;
         if (shared) {
-            if (
-                targetAppId != APP_ID || targetEv.workflowKey != WORKFLOW_KEY
-                    || targetEv.packageId != request.packageId || targetEv.subjectId != request.subjectId
-            ) revert AVACoreTypes.InvalidState(request.id);
+            if (!IDENTITY_REGISTRY.getSubjectContext(targetEv.subjectId).active) {
+                revert AVACoreTypes.EvidenceUnavailable(evidenceId);
+            }
             return evidenceId;
         }
-        AVAEvidenceResourceBinding.Binding memory support =
-            _requireActiveBinding(request.evidenceReceiptId, targetPolicyId, targetEv.subjectId);
-        if (
-            targetAppId != APP_ID || support.appId != APP_ID || support.caseId != targetCaseId
-                || support.workflowKey != WORKFLOW_KEY || support.packageId != request.packageId
-                || support.subjectId != request.subjectId
-        ) revert AVACoreTypes.InvalidState(request.id);
         // A target may be available for correction without qualifying as ordinary support.
-        // Check the target under its own package. consume checks the evidence supporting the request.
+        // Check the target under its own package (which also checks targetEv.subjectId is active).
+        // consume checks the evidence supporting the request.
         if (!EVIDENCE_REGISTRY.isEvidenceAvailableForPackage(evidenceId, targetEv.packageId)) {
             revert AVACoreTypes.EvidenceUnavailable(evidenceId);
         }
+        (,,,,, bool supportResourceActive) = PRIVACY_REGISTRY.resourceContext(support.resourceId);
+        if (
+            !supportResourceActive
+                || EVIDENCE_REGISTRY.getEvidenceReference(request.evidenceReceiptId).status
+                    != AVACoreTypes.EvidenceStatus.Active
+        ) {
+            revert AVACoreTypes.EvidenceUnavailable(request.evidenceReceiptId);
+        }
+        if (support.subjectId != targetEv.subjectId && !IDENTITY_REGISTRY.getSubjectContext(support.subjectId).active)
+        {
+            revert AVACoreTypes.EvidenceUnavailable(request.evidenceReceiptId);
+        }
         return evidenceId;
-    }
-
-    /// @dev Use the same availability errors as requireUsableBinding. The caller checks the target package,
-    ///      and consume checks the support package.
-    function _requireActiveBinding(uint256 evidenceId, uint256 verifiedPolicyId, bytes32 verifiedSubjectId)
-        private
-        view
-        returns (AVAEvidenceResourceBinding.Binding memory binding)
-    {
-        binding = EVIDENCE_BINDINGS.requireBinding(evidenceId);
-        (,,,,, bool resourceActive) = PRIVACY_REGISTRY.resourceContext(binding.resourceId);
-        if (!resourceActive || EVIDENCE_REGISTRY.getEvidenceReference(evidenceId).status != AVACoreTypes.EvidenceStatus.Active) {
-            revert AVACoreTypes.EvidenceUnavailable(evidenceId);
-        }
-        if (binding.privacyPolicyId != verifiedPolicyId) {
-            (, bool policyActive) = PRIVACY_REGISTRY.policyContext(binding.privacyPolicyId);
-            if (!policyActive) revert AVACoreTypes.EvidenceUnavailable(evidenceId);
-        }
-        if (binding.subjectId != verifiedSubjectId && !IDENTITY_REGISTRY.getSubjectContext(binding.subjectId).active) {
-            revert AVACoreTypes.EvidenceUnavailable(evidenceId);
-        }
     }
 }

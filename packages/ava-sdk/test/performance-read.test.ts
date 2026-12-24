@@ -36,11 +36,12 @@ function boundary(overrides: Record<string, Override>, expectedPoint: ReadPoint 
     request: async ({ method, params }) => {
       if (method === 'eth_getBlockByNumber') {
         snapshots++;
-        return { number: '0x2a', hash: point.blockHash, transactions: [] };
+        const tag = (params as [string])[0];
+        return { number: tag === '0x0' ? '0x0' : '0x2a', hash: point.blockHash, transactions: [] };
       }
       assert.equal(method, 'eth_call');
       const [call, block] = params as [{ to: Address; data: Hex }, unknown];
-      assert.deepEqual(block, typeof expectedPoint === 'bigint' ? `0x${expectedPoint.toString(16)}` : expectedPoint);
+      assert.deepEqual(block, typeof expectedPoint === 'bigint' ? point : expectedPoint);
       const abi = abis[call.to.toLowerCase()];
       const { functionName: name, args = [] } = decodeFunctionData({ abi, data: call.data });
       calls.push({ name, args });
@@ -137,7 +138,7 @@ test('request reads independent record, resolution head and helper branches conc
   const result = await sdk.request(fixture.client, 1n, 0n);
   assert.equal(result.resolution?.id, 7n);
   assert.equal(result.execution, null);
-  assert.equal(fixture.snapshots(), 0);
+  assert.equal(fixture.snapshots(), 2);
   assert.ok(fixture.overlaps.some(names => ['getRequest', 'lastResolutionIdByRequest', 'EXECUTION']
     .every(name => names.includes(name))), 'independent request heads must overlap');
   assert.ok(fixture.overlaps.some(names => ['getRequestChallenge', 'isSplit']

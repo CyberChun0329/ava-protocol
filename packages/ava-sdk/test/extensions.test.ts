@@ -25,7 +25,8 @@ function rpcBoundary(entries: Record<Address, RpcEntry>, code: Record<Address, H
     if (method === 'eth_chainId') return '0x7a69';
     if (method === 'eth_getBlockByNumber') {
       beforeBlock?.();
-      assert.deepEqual(params, ['latest', false]);
+      const [tag, full] = params as [string, boolean];
+      assert.ok((tag === 'latest' || tag === '0x2a') && full === false, `Unexpected getBlock params: ${JSON.stringify(params)}`);
       return { hash: point.blockHash, number: '0x2a', transactions: [] };
     }
     if (method === 'eth_getCode') {
@@ -167,10 +168,10 @@ test('installation verification shares checks only within the same block-hash re
   await extensions.verify(client, point);
   expectCalls(2, 2, 2);
 
-  observation.at = '0x2a';
+  observation.at = point;
   calls.clear();
   await extensions.verify(client, 42n);
-  expectCalls(2, 3, 2);
+  expectCalls(1, 1, 1);
 });
 
 test('installation readiness reports scoped package, subject, permission and origin gaps without repairs', async () => {
@@ -260,10 +261,10 @@ test('installation reuses the correction registry only within one block-hash che
     assert.deepEqual((await extensions.verifyInstallation(client, requirements, point)).findings, gaps);
     assert.equal(discoveries, 1);
   }
-  const byNumber = rpcBoundary(entries, {}, undefined, {}, { at: '0x2a', record() {} });
+  const byNumber = rpcBoundary(entries, {}, undefined, {}, { at: point, record() {} });
   discoveries = 0;
   assert.deepEqual((await extensions.verifyInstallation(byNumber, requirements, 42n)).findings, gaps);
-  assert.equal(discoveries, 3);
+  assert.equal(discoveries, 1);
   discoveries = 0;
   failFirstTwoDiscoveries = true;
   assert.deepEqual((await extensions.verifyInstallation(client, requirements, point)).findings, [
@@ -706,7 +707,7 @@ test('rule proposal terms verify ordered module bindings against the sealed reco
     return client.request(request as never);
   } }, { retryCount: 0 }) });
   assert.deepEqual(await extensions.verifyRuleProposalTerms(byHeight, 2n, proposed, bindings, 42n), matching);
-  assert.equal(blockReads, 1);
+  assert.equal(blockReads, 2);
   assert.equal((await extensions.verifyRuleProposalTerms(client, 2n, { ...proposed, uri: 'local:changed' }, bindings, point)).matches, false);
   assert.equal((await extensions.verifyRuleProposalTerms(client, 2n, proposed, [...bindings].reverse(), point)).matches, false);
   entries[controller].values.moduleIdentityHash = zeroHash;
@@ -944,6 +945,37 @@ test('extension and installation verification treat empty 0x bytecode as missing
     point,
   );
   assert.ok(missingController.findings.some(f => f.check === 'governanceController:code' && f.status === 'missing'));
+
+  // Real RPCs return empty 0x data for eth_call to an address with 0x code; verifyInstallation
+  // must report governanceController:code (missing) rather than read_unavailable.
+  const emptyCallClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_getCode') {
+          const [to] = params as [Address, unknown];
+          if (to.toLowerCase() === optional.ruleGovernance.toLowerCase()) return '0x';
+        }
+        if (method === 'eth_call') {
+          const [call] = params as [{ to: Address; data: Hex }, unknown];
+          if (call.to.toLowerCase() === optional.ruleGovernance.toLowerCase()) return '0x';
+        }
+        return baseClient.transport.request({ method, params } as never);
+      },
+    }, { retryCount: 0 }),
+  });
+  const realMissingController = await new AvaExtensions(sdk, {}).verifyInstallation(
+    emptyCallClient,
+    { appId, workflowKey, activePackageId: 7n, governanceController: optional.ruleGovernance },
+    point,
+  );
+  assert.equal(realMissingController.ready, false);
+  assert.ok(realMissingController.findings.some(f => f.check === 'governanceController:code' && f.status === 'missing'));
+  assert.equal(
+    realMissingController.findings.some(f => f.status === 'unavailable'),
+    false,
+    `expected no unavailable finding, got: ${JSON.stringify(realMissingController.findings)}`,
+  );
 });
 
 test('extension and installation verification reject EIP-7702 delegation designators', async () => {
@@ -1234,4 +1266,74 @@ test('procedureChallenge reads CORRECTIONS in the first of three batches and tol
     assert.equal(batches.flat().includes('CORRECTIONS'), false);
     assert.equal(cached.correction?.finding?.id, 11n);
   });
+});
+
+test('verifyRuleProposalTerms pins bigint heights with canonical confirmation and rejects mid-read reorg', async () => {
+  const controller = optional.ruleGovernance;
+  const appId = authority.authorityId, workflowKey = authority.roleKey;
+  const proposed = {
+    appId, workflowKey, roleKey: authority.roleKey, authorityId: authority.authorityId,
+    version: 2n, compatibilityKey: point.blockHash, uri: 'local:revision-2',
+  };
+  const bindings = [{ capabilityKey: authority.roleKey, module: address(60) }];
+  const proposal = {
+    id: 2n, appId, targetWorkflowKey: workflowKey,
+    sourceStateId: 3n, sourceObjectId: 4n, sourceTransitionId: 5n, governancePackageId: 6n,
+    expectedTargetPackageId: 7n, sourceSubjectId: authority.authorityId, revisionCommitment: point.blockHash,
+    proposalCommitment: authority.roleKey, proposedVersion: 2n, proposedAuthorityId: authority.authorityId,
+    proposedRoleKey: authority.roleKey, correctionOfAppliedProposal: 1n, proposer: address(50),
+    proposerRoleKey: authority.roleKey, proposerAuthorityId: authority.authorityId,
+    recognisedBy: address(51), sourceDecisionActor: address(52), recognisedAt: 10n,
+    submittedAt: 11n, ratificationId: 0n, activationId: 0n,
+  };
+  const entries = verificationEntries();
+  entries[controller].values.getProposal = proposal;
+  entries[controller].values.moduleIdentityHash = authority.authorityId;
+  entries[addresses.packages].values.getGovernanceBinding = { controller, identityHash: authority.authorityId, bootstrapPackageId: 7n };
+  entries[addresses.packages].values.revisionCommitment = () => point.blockHash;
+  const baseClient = rpcBoundary(entries);
+  const extensions = new AvaExtensions(sdk, { ruleGovernance: controller });
+  let blockReads = 0;
+  const reorgClient = createPublicClient({ transport: custom({ request: async req => {
+    if (req.method === 'eth_getBlockByNumber') {
+      blockReads += 1;
+      const hashForCall = blockReads === 1 ? point.blockHash : `0x${'ef'.repeat(32)}`;
+      return { hash: hashForCall, number: '0x2a', transactions: [] };
+    }
+    return baseClient.request(req as never);
+  } }, { retryCount: 0 }) });
+  const { CanonicalSnapshotChanged } = await import('../src/read-point.ts');
+  await assert.rejects(extensions.verifyRuleProposalTerms(reorgClient, 2n, proposed, bindings, 42n), err =>
+    err instanceof CanonicalSnapshotChanged && err instanceof AvaReadError);
+  assert.equal(blockReads, 2);
+});
+
+test('verifyInstallation and AvaExtensions.verify reject zeroHash identities even when both expected and actual are zeroHash', async () => {
+  // 1. AvaExtensions.verify rejects procedure REVIEW_POLICY_IDENTITY when both sides return zeroHash.
+  const entries = verificationEntries();
+  entries[optional.procedure].values.REVIEW_POLICY_IDENTITY = zeroHash;
+  entries[policyAddress].values.moduleIdentityHash = zeroHash;
+  const x = new AvaExtensions(sdk, { procedure: optional.procedure });
+  await assert.rejects(x.verify(rpcBoundary(entries), point), /REVIEW_POLICY_IDENTITY mismatch/);
+
+  // 2. verifyInstallation rejects governanceController:identity when both binding.identityHash and moduleIdentityHash are zeroHash.
+  const appId = authority.authorityId, workflowKey = authority.roleKey;
+  const instEntries = verificationEntries();
+  instEntries[addresses.applications].values.getApplication = {
+    appId, applicationIdentityHash: zeroHash, authorityId: authority.authorityId, uri: 'x', registeredBy: address(60),
+  };
+  instEntries[addresses.packages].values.getActivePackageId = 7n;
+  instEntries[addresses.packages].values.getVerifiedPackageContext = {
+    packageId: 7n, appId, workflowKey, version: 1n, compatibilityKey: zeroHash, authorityId: authority.authorityId,
+  };
+  instEntries[addresses.packages].values.getGovernanceBinding = {
+    controller: optional.ruleGovernance, identityHash: zeroHash, bootstrapPackageId: 7n,
+  };
+  instEntries[optional.ruleGovernance].values.moduleIdentityHash = zeroHash;
+  const instExt = new AvaExtensions(sdk, { ruleGovernance: optional.ruleGovernance });
+  const readiness = await instExt.verifyInstallation(rpcBoundary(instEntries), {
+    appId, workflowKey, activePackageId: 7n, governanceController: optional.ruleGovernance,
+  }, point);
+  assert.equal(readiness.ready, false);
+  assert.ok(readiness.findings.some(f => f.check === 'governanceController:identity' && f.status === 'missing'));
 });

@@ -197,10 +197,12 @@ test('the OpenAI client returns typed decisions, probabilities, refusals and usa
 
 test('geminiDecisionsProvider supports noul, choice, score, multimodal PDF/media, batch, and geminiChoices bridge', async () => {
   let capturedRequest: Record<string, unknown> | undefined;
+  let capturedOptions: { signal?: AbortSignal } | undefined;
   const mockGeminiClient = {
     decisions: {
-      async create(request: unknown) {
+      async create(request: unknown, options?: { signal?: AbortSignal }) {
         capturedRequest = request as Record<string, unknown>;
+        capturedOptions = options;
         return {
           id: 'gem_dec_01',
           model: 'gemini-decision-1',
@@ -243,7 +245,8 @@ test('geminiDecisionsProvider supports noul, choice, score, multimodal PDF/media
 
   const res = await provider.evaluate(multimodalBatch, ac.signal);
   assert.equal(capturedRequest?.model, 'gemini-decision-1');
-  assert.equal((capturedRequest?.config as { abortSignal?: AbortSignal })?.abortSignal, ac.signal);
+  assert.equal(Object.hasOwn(capturedRequest ?? {}, 'config'), false);
+  assert.equal(capturedOptions?.signal, ac.signal);
   assert.deepEqual(capturedRequest?.input, [
     { type: 'text', text: 'Attached evidence PDF and slide image.' },
     { type: 'image', mime_type: 'image/png', data: 'iVBORw0KGgo=' },
@@ -1227,7 +1230,8 @@ test('providers isolate prompts and cache options across local, OpenAI and Anthr
   );
   assert.ok(Date.now() - t0 < 1000, 'AbortSignal must cancel retry sleep immediately');
 
-  // A partial probability map with keys '1' and '2' matches those declared labels when the level labels are '1', '2' and '3'.
+  // A partial numeric probability map with keys '1' and '2' is ambiguous when level labels are '1', '2' and '3'
+  // (could mean label indices [0, 1] or zero-based indices [1, 2]) and must fail closed.
   const sparseNumeric = geminiDecisionsProvider({
     create: async () => ({
       answers: {
@@ -1235,24 +1239,22 @@ test('providers isolate prompts and cache options across local, OpenAI and Anthr
       },
     }),
   });
-  const sparseRes = await sparseNumeric.evaluate({
-    input: 'ok',
-    questions: [{
-      type: 'score',
-      name: 'tier',
-      instructions: 'Rate 1..3',
-      levels: [
-        { label: '1', value: 1 },
-        { label: '2', value: 2 },
-        { label: '3', value: 3 },
-      ],
-    }],
-  });
-  assert.equal(sparseRes.answers.tier?.kind, 'score');
-  assert.deepEqual(sparseRes.answers.tier.probabilities, [
-    { label: '1', value: 1, probability: 0.8 },
-    { label: '2', value: 2, probability: 0.2 },
-  ]);
+  await assert.rejects(
+    () => sparseNumeric.evaluate({
+      input: 'ok',
+      questions: [{
+        type: 'score',
+        name: 'tier',
+        instructions: 'Rate 1..3',
+        levels: [
+          { label: '1', value: 1 },
+          { label: '2', value: 2 },
+          { label: '3', value: 3 },
+        ],
+      }],
+    }),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_response',
+  );
 
   // Mixing label keys and zero-based index keys in a single probability map yields invalid_response.
   for (const [levels, badProbs] of [
@@ -1363,7 +1365,7 @@ test('transport retries respect Retry-After and cancellation while adapters enfo
   );
   assert.equal(timeoutCalls, 2);
 
-  // A fetch that aborts ends the request on the first attempt even without an outer signal.
+  // A fetch that aborts without an outer signal fails with transport_error on the first attempt without retrying.
   let abortCalls = 0;
   const abortFetch = openAIDecisionsProvider({
     apiKey: 'sk-abort-fetch',
@@ -1376,7 +1378,7 @@ test('transport retries respect Retry-After and cancellation while adapters enfo
   });
   await assert.rejects(
     () => abortFetch.evaluate({ input: 'ok', questions: [q1] }),
-    (e: unknown) => e instanceof AvaAgentError && e.code === 'cancelled',
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'transport_error',
   );
   assert.equal(abortCalls, 1, 'fetch-internal AbortError must not retry');
 
@@ -1792,4 +1794,187 @@ test('agent SDK rejects uppercase 0X bytes32 hashes and freezes shared schema ar
   await ollama.evaluate({ input: 'ok', questions: [q1] });
   assert.equal(Object.isFrozen(ollamaProps!.probability), true);
   assert.equal(Object.isFrozen(ollamaProps!.probability!.type), true);
+});
+
+test('geminiDecisionsProvider passes AbortSignal via client options without mutating request body', async () => {
+  const calls: Array<{ req: Record<string, unknown>; options: { signal?: AbortSignal } | undefined }> = [];
+  const provider = geminiDecisionsProvider({
+    client: {
+      decisions: {
+        async create(req, options) {
+          calls.push({ req: req as unknown as Record<string, unknown>, options });
+          return {
+            id: 'gem_sig_1',
+            model: 'gemini-decision-1',
+            answers: { is_complete: { type: 'noul', noul: 0.9 } },
+          };
+        },
+      },
+    },
+  });
+
+  const q1 = SAMPLE_BATCH.questions[0]!;
+  await provider.evaluate({ input: 'no signal', questions: [q1] });
+  assert.equal(calls.length, 1);
+  assert.equal(Object.hasOwn(calls[0]!.req, 'config'), false);
+  assert.equal(calls[0]!.options, undefined);
+
+  const ac = new AbortController();
+  await provider.evaluate({ input: 'with signal', questions: [q1] }, ac.signal);
+  assert.equal(calls.length, 2);
+  assert.equal(Object.hasOwn(calls[1]!.req, 'config'), false);
+  assert.equal(calls[1]!.options?.signal, ac.signal);
+});
+
+test('geminiDecisionsProvider handles prompt_feedback blocks and preserves total_cached_tokens usage', async () => {
+  const questions = SAMPLE_BATCH.questions;
+
+  // Omitted answers + prompt_feedback.block_reason yields provider_refusal abstentions and preserves usage.
+  const omittedBlocked = geminiDecisionsProvider({
+    create: async () => ({
+      id: 'gem_block_omitted',
+      model: 'gemini-decision-1',
+      prompt_feedback: { block_reason: 'safety', block_reason_message: 'Blocked by safety filter' },
+      usage: { total_input_tokens: 240, total_cached_tokens: 180, total_tokens: 240 },
+    }),
+  });
+  const omittedRes = await omittedBlocked.evaluate({ input: 'blocked input', questions });
+  assert.equal(omittedRes.responseId, 'gem_block_omitted');
+  assert.equal(omittedRes.servedModel, 'gemini-decision-1');
+  assert.deepEqual(omittedRes.usage, { inputTokens: 240, cachedTokens: 180, totalTokens: 240 });
+  for (const q of questions) {
+    assert.deepEqual(omittedRes.answers[q.name], {
+      kind: 'abstain',
+      name: q.name,
+      reason: 'provider_refusal',
+      responseId: 'gem_block_omitted',
+      servedModel: 'gemini-decision-1',
+    });
+  }
+
+  // Empty answers: {} or null + prompt_feedback.block_reason (and camelCase promptFeedback.blockReason) yields provider_refusal.
+  for (const feedbackPayload of [
+    { answers: {}, prompt_feedback: { block_reason: 'safety' }, usage: { total_input_tokens: 100, total_cached_tokens: 60 } },
+    { answers: null, prompt_feedback: { block_reason: 'safety' }, usage: { total_input_tokens: 100, total_cached_tokens: 60 } },
+    { answers: {}, promptFeedback: { blockReason: 'PROHIBITED_CONTENT' }, usageMetadata: { totalInputTokens: 100, totalCachedTokens: 60 } },
+  ]) {
+    const emptyBlocked = geminiDecisionsProvider({
+      create: async () => ({
+        id: 'gem_block_empty',
+        model: 'gemini-decision-1',
+        ...feedbackPayload,
+      }),
+    });
+    const emptyRes = await emptyBlocked.evaluate({ input: 'blocked input', questions });
+    assert.deepEqual(emptyRes.usage, { inputTokens: 100, cachedTokens: 60 });
+    for (const q of questions) {
+      const ans = emptyRes.answers[q.name];
+      assert.equal(ans?.kind, 'abstain');
+      if (ans?.kind === 'abstain') {
+        assert.equal(ans.reason, 'provider_refusal');
+      }
+    }
+  }
+
+  // Partial non-empty answers with prompt_feedback.block_reason must NOT be treated as empty refusal.
+  const partialWithBlock = geminiDecisionsProvider({
+    create: async () => ({
+      id: 'gem_partial_block',
+      model: 'gemini-decision-1',
+      prompt_feedback: { block_reason: 'safety' },
+      answers: { is_complete: { type: 'noul', noul: 0.7 } },
+    }),
+  });
+  await assert.rejects(
+    () => partialWithBlock.evaluate({ input: 'partial', questions }),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_response',
+  );
+
+  // Non-empty complete answers with prompt_feedback.block_reason parse normally rather than becoming refusal.
+  const completeWithBlock = geminiDecisionsProvider({
+    create: async () => ({
+      id: 'gem_complete_block',
+      model: 'gemini-decision-1',
+      prompt_feedback: { block_reason: 'safety' },
+      usage: { total_input_tokens: 90, total_cached_tokens: 45, total_tokens: 90 },
+      answers: { is_complete: { type: 'noul', noul: 0.85 } },
+    }),
+  });
+  const completeRes = await completeWithBlock.evaluate({ input: 'ok', questions: [questions[0]!] });
+  assert.equal(completeRes.answers.is_complete?.kind, 'predicate');
+  assert.equal(completeRes.answers.is_complete?.probability, 0.85);
+  assert.deepEqual(completeRes.usage, { inputTokens: 90, cachedTokens: 45, totalTokens: 90 });
+
+  // Empty block_reason string does not turn missing/empty answers into a refusal.
+  const blankReason = geminiDecisionsProvider({
+    create: async () => ({
+      model: 'gemini-decision-1',
+      prompt_feedback: { block_reason: '   ' },
+      answers: {},
+    }),
+  });
+  await assert.rejects(
+    () => blankReason.evaluate({ input: 'ok', questions: [questions[0]!] }),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_response',
+  );
+});
+
+test('custom-scaled ScoreQuestion computes expected value from sparse probabilities summing to 1', async () => {
+  const score3 = {
+    type: 'score' as const,
+    name: 'risk3',
+    instructions: 'Rate risk.',
+    levels: [
+      { label: 'low', value: 0 },
+      { label: 'mid', value: 1 },
+      { label: 'high', value: 100 },
+    ],
+  };
+  const score4 = {
+    type: 'score' as const,
+    name: 'risk4',
+    instructions: 'Rate risk.',
+    levels: [
+      { label: 'l0', value: 0 },
+      { label: 'l1', value: 1 },
+      { label: 'l2', value: 2 },
+      { label: 'l3', value: 100 },
+    ],
+  };
+  const provider = openAIDecisionsProvider({
+    apiKey: 'sk-sparse-score',
+    fetch: async () => Response.json({
+      model: 'gpt-6-luna',
+      answers: [
+        {
+          type: 'score',
+          name: 'risk3',
+          score: 0.4,
+          confidence: 0.8,
+          probabilities: [
+            { label: 'low', value: 0, probability: 0.8 },
+            { label: 'high', value: 2, probability: 0.2 },
+          ],
+        },
+        {
+          type: 'score',
+          name: 'risk4',
+          score: 0.9,
+          confidence: 0.5,
+          probabilities: [
+            { label: 'l0', value: 0, probability: 0.5 },
+            { label: 'l1', value: 1, probability: 0.3 },
+            { label: 'l3', value: 3, probability: 0.2 },
+          ],
+        },
+      ],
+    }),
+  });
+  const res = await provider.evaluate({ input: 'ok', questions: [score3, score4] });
+  assert.equal(res.answers.risk3?.kind, 'score');
+  assert.equal(res.answers.risk4?.kind, 'score');
+  if (res.answers.risk3?.kind === 'score' && res.answers.risk4?.kind === 'score') {
+    assert.equal(res.answers.risk3.score, 20);
+    assert.equal(res.answers.risk4.score, 20.3);
+  }
 });

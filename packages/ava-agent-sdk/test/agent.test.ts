@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { createPublicClient, custom, decodeFunctionData, encodeFunctionResult,
   keccak256, toHex, zeroHash, type Address, type Hex } from 'viem';
 import { AvaSdk, AvaExtensions, DecisionKind, decisionsAbi, type CoreAddresses } from '@ava-protocol/sdk';
-import { AvaAgentError, AvaDecisionAgent, adviceReceiptHash, adviceSnapshotHash, canonicalJsonStringify, linkAdvice, verifyAdviceInputCommitment, type ChoiceProvider, type AgentInput, type DecisionAdvice } from '../src/index.ts';
+import { AvaAgentError, AvaDecisionAgent, adviceReceiptHash, adviceSnapshotHash, canonicalJsonStringify, linkAdvice, openAIChoices, jevChoices, parseAdvice, serializeAdvice, verifyAdviceInputCommitment, type ChoiceProvider, type AgentInput, type DecisionAdvice } from '../src/index.ts';
 
 const key = (text: string) => keccak256(toHex(text));
 const address = (n: number) => `0x${n.toString(16).padStart(40, '0')}` as Address;
@@ -186,12 +186,16 @@ test('no admissible choices never invokes a provider or invents a procedural fal
 test('invalid or private-bearing provider failures cannot return advice or leak the input', async () => {
   const { client } = rpc();
   const agent = new AvaDecisionAgent(extensions, actor);
+  const spoofedArray = Object.assign([], { kind: 'choice', choice: positive, confidence: 1 });
+  class SpoofedAnswer { kind = 'abstain' as const; }
   for (const answer of [
     { kind: 'choice', choice: key('outside-catalogue'), confidence: 1 },
     { kind: 'choice', choice: positive, confidence: NaN },
     { kind: 'choice', choice: positive, confidence: 2 },
     { kind: 'choice', choice: positive, confidence: -0.1 },
     { kind: 'unexpected', choice: positive, confidence: 1 },
+    spoofedArray,
+    new SpoofedAnswer(),
   ]) {
     await assert.rejects(agent.advise(client, 7n, { id: 'synthetic', model: 'fixture.v1',
       choose: async () => answer as never }, input), /Invalid provider/);
@@ -561,5 +565,389 @@ test('linkAdvice and verifyAdviceInputCommitment reject stripped or malformed ad
     );
     assert.equal(verifyAdviceInputCommitment(prev, question), false);
     assert.equal(verifyAdviceInputCommitment(nxt, question), false);
+  }
+});
+
+test('parseAdvice and envelope checks enforce choice membership, status invariants, and probability keys', async () => {
+  const { client } = rpc();
+  const agent = new AvaDecisionAgent(extensions, actor);
+  const question = {
+    input: input.input,
+    instructions: input.instructions,
+    choices: [
+      { value: positive, description: 'Execute the accepted allocation.' },
+      { value: pause, description: 'Pause.' },
+    ],
+  };
+
+  const recommended = await agent.advise(
+    client,
+    7n,
+    {
+      id: 'synthetic',
+      model: 'fixture.v1',
+      choose: async () => ({ kind: 'choice', choice: positive, confidence: 0.9, probabilities: { [positive]: 0.9, [pause]: 0.1 } }),
+    },
+    input,
+  );
+  if (recommended.status !== 'recommended') throw new Error('Missing recommendation');
+  assert.equal(parseAdvice(serializeAdvice(recommended)).status, 'recommended');
+
+  const lowConfAbstain = await agent.advise(
+    client,
+    7n,
+    { id: 'synthetic', model: 'fixture.v1', choose: async () => ({ kind: 'choice', choice: positive, confidence: 0.5 }) },
+    input,
+  );
+  if (lowConfAbstain.status !== 'abstained') throw new Error('Missing low_confidence abstention');
+  assert.equal(parseAdvice(serializeAdvice(lowConfAbstain)).status, 'abstained');
+
+  const providerAbstain = await agent.advise(
+    client,
+    7n,
+    { id: 'synthetic', model: 'fixture.v1', choose: async () => ({ kind: 'abstain' }) },
+    input,
+  );
+  if (providerAbstain.status !== 'abstained') throw new Error('Missing provider abstention');
+  assert.equal(parseAdvice(serializeAdvice(providerAbstain)).status, 'abstained');
+
+  // Forged out-of-snapshot choice on an abstained receipt fails parseAdvice and envelope validation.
+  const forgedAbstainChoice = structuredClone(lowConfAbstain);
+  forgedAbstainChoice.receipt.choice = key('outside-option');
+  assert.throws(() => parseAdvice(serializeAdvice(forgedAbstainChoice)), { code: 'invalid_advice' });
+  assert.equal(verifyAdviceInputCommitment(forgedAbstainChoice, question), false);
+
+  // Bogus probability keys fail parseAdvice and envelope validation for both statuses.
+  const bogusRecProbs = structuredClone(recommended);
+  bogusRecProbs.receipt.probabilities = { [positive]: 0.9, [key('bogus')]: 0.1 };
+  bogusRecProbs.reasonHash = adviceReceiptHash(bogusRecProbs.receipt);
+  assert.throws(() => parseAdvice(serializeAdvice(bogusRecProbs)), { code: 'invalid_advice' });
+  assert.equal(verifyAdviceInputCommitment(bogusRecProbs, question), false);
+
+  const bogusAbstainProbs = structuredClone(lowConfAbstain);
+  bogusAbstainProbs.receipt.probabilities = { [key('bogus')]: 0.5 };
+  assert.throws(() => parseAdvice(serializeAdvice(bogusAbstainProbs)), { code: 'invalid_advice' });
+  assert.equal(verifyAdviceInputCommitment(bogusAbstainProbs, question), false);
+
+  // Status vs choice/abstentionReason invariants are enforced by linkAdvice and verifyAdviceInputCommitment.
+  const recWithReason = structuredClone(recommended);
+  recWithReason.receipt.abstentionReason = 'low_confidence';
+  recWithReason.reasonHash = adviceReceiptHash(recWithReason.receipt);
+  assert.equal(verifyAdviceInputCommitment(recWithReason, question), false);
+
+  const recWithoutChoice = structuredClone(recommended);
+  delete recWithoutChoice.receipt.choice;
+  recWithoutChoice.reasonHash = adviceReceiptHash(recWithoutChoice.receipt);
+  assert.equal(verifyAdviceInputCommitment(recWithoutChoice, question), false);
+
+  const abstainWithoutReason = structuredClone(providerAbstain);
+  delete abstainWithoutReason.receipt.abstentionReason;
+  assert.equal(verifyAdviceInputCommitment(abstainWithoutReason, question), false);
+
+  const validFollowup = await agent.advise(
+    client,
+    7n,
+    { id: 'review', model: 'explicit.v1', choose: async () => ({ kind: 'choice', choice: positive }) },
+    { ...input, minimumConfidence: undefined, parentReceiptHash: adviceReceiptHash(forgedAbstainChoice.receipt) },
+  );
+  assert.throws(() => linkAdvice(forgedAbstainChoice, validFollowup), { code: 'invalid_advice' });
+  assert.throws(() => linkAdvice(abstainWithoutReason, validFollowup), { code: 'invalid_advice' });
+});
+
+test('legacy choice providers preserve probabilities so minimumMargin works in advise', async () => {
+  const { client } = rpc();
+  const agent = new AvaDecisionAgent(extensions, actor);
+
+  const openAI = openAIChoices({
+    model: 'fixture-openai',
+    create: async () => ({
+      answers: [{
+        type: 'choice',
+        name: 'ava_option',
+        choice: positive,
+        confidence: 0.9,
+        probabilities: [
+          { value: positive, probability: 0.85 },
+          { value: pause, probability: 0.15 },
+        ],
+      }],
+    }),
+  });
+  const recommended = await agent.advise(client, 7n, openAI, { ...input, minimumMargin: 0.5 });
+  assert.equal(recommended.status, 'recommended');
+  if (recommended.status === 'recommended') {
+    assert.deepEqual(recommended.receipt.probabilities, { [positive]: 0.85, [pause]: 0.15 });
+  }
+
+  const jev = jevChoices({
+    model: 'fixture-jev',
+    systemOne: async () => ({
+      answers: {
+        ava_option: {
+          type: 'choice',
+          choice: positive,
+          confidence: 0.9,
+          probabilities: { [positive]: 0.55, [pause]: 0.45 },
+        },
+      },
+    }),
+  });
+  const abstained = await agent.advise(client, 7n, jev, { ...input, minimumMargin: 0.2 });
+  assert.equal(abstained.status, 'abstained');
+  if (abstained.status === 'abstained') {
+    assert.equal(abstained.receipt.abstentionReason, 'low_margin');
+    assert.deepEqual(abstained.receipt.probabilities, { [positive]: 0.55, [pause]: 0.45 });
+  }
+});
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    Object.freeze(value);
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
+    }
+  }
+  return value;
+}
+
+test('adviceReceiptHash and canonicalJsonStringify reject non-finite numbers across v1 and v2', async () => {
+  const { client } = rpc();
+  const agent = new AvaDecisionAgent(extensions, actor);
+
+  for (const adviceVersion of ['ava.agent-advice.v1', 'ava.agent-advice.v2'] as const) {
+    const recommended = await agent.advise(
+      client,
+      7n,
+      { id: 'synthetic', model: 'fixture.v1', choose: async () => ({ kind: 'choice', choice: positive, confidence: 0.95 }) },
+      { ...input, adviceVersion },
+    );
+    if (recommended.status !== 'recommended') throw new Error('Missing recommendation');
+
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const badConfidence = structuredClone(recommended.receipt);
+      badConfidence.confidence = bad;
+      assert.throws(
+        () => adviceReceiptHash(badConfidence),
+        (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+      );
+      assert.throws(
+        () => canonicalJsonStringify({ confidence: bad }),
+        (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+      );
+    }
+
+    const badMinConf = structuredClone(recommended.receipt);
+    badMinConf.minimumConfidence = Number.NaN;
+    assert.throws(
+      () => adviceReceiptHash(badMinConf),
+      (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+    );
+
+    const badMinMargin = structuredClone(recommended.receipt);
+    badMinMargin.minimumMargin = Number.POSITIVE_INFINITY;
+    assert.throws(
+      () => adviceReceiptHash(badMinMargin),
+      (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+    );
+  }
+});
+
+test('verifyAdviceInputCommitment and linkAdvice enforce full parseAdvice invariants without mutating frozen advice', async () => {
+  const { client } = rpc();
+  const agent = new AvaDecisionAgent(extensions, actor);
+  const question = {
+    input: input.input,
+    instructions: input.instructions,
+    choices: [
+      { value: positive, description: 'Execute the accepted allocation.' },
+      { value: pause, description: 'Pause.' },
+    ],
+  };
+
+  const makePair = async (adviceVersion: 'ava.agent-advice.v1' | 'ava.agent-advice.v2') => {
+    const previous = await agent.advise(
+      client,
+      7n,
+      { id: 'model', model: 'fixture', choose: async () => ({ kind: 'abstain' }) },
+      { ...input, adviceVersion },
+    );
+    if (previous.status !== 'abstained') throw new Error('Missing original abstention');
+    const next = await agent.advise(
+      client,
+      7n,
+      {
+        id: 'review',
+        model: 'explicit.v1',
+        choose: async () => ({ kind: 'choice', choice: positive, confidence: 0.9, probabilities: { [positive]: 0.9, [pause]: 0.1 } }),
+      },
+      { ...input, adviceVersion, minimumConfidence: 0.8, minimumMargin: 0.1, parentReceiptHash: adviceReceiptHash(previous.receipt) },
+    );
+    if (next.status !== 'recommended') throw new Error('Missing follow-up advice');
+    return { previous, next };
+  };
+
+  const maybeHash = (receipt: Extract<DecisionAdvice, { status: 'recommended' }>['receipt']): Hex | undefined => {
+    try {
+      return adviceReceiptHash(receipt);
+    } catch {
+      return undefined;
+    }
+  };
+
+  for (const adviceVersion of ['ava.agent-advice.v1', 'ava.agent-advice.v2'] as const) {
+    const { previous, next } = await makePair(adviceVersion);
+    const frozenPrev = deepFreeze(structuredClone(previous));
+    const frozenNext = deepFreeze(structuredClone(next));
+    assert.equal(verifyAdviceInputCommitment(frozenPrev, question), true);
+    assert.equal(verifyAdviceInputCommitment(frozenNext, question), true);
+    assert.equal(linkAdvice(frozenPrev, frozenNext).nextReceiptHash, frozenNext.reasonHash);
+
+    const receiptMutations: Array<{ label: string; mutate: (rec: Record<string, unknown>) => void }> = [
+      { label: 'confidence NaN', mutate: rec => { rec.confidence = Number.NaN; } },
+      { label: 'confidence Infinity', mutate: rec => { rec.confidence = Number.POSITIVE_INFINITY; } },
+      { label: 'confidence -Infinity', mutate: rec => { rec.confidence = Number.NEGATIVE_INFINITY; } },
+      { label: 'confidence 1.5', mutate: rec => { rec.confidence = 1.5; } },
+      { label: 'confidence -0.5', mutate: rec => { rec.confidence = -0.5; } },
+      { label: 'minimumConfidence NaN', mutate: rec => { rec.minimumConfidence = Number.NaN; } },
+      { label: 'minimumMargin Infinity', mutate: rec => { rec.minimumMargin = Number.POSITIVE_INFINITY; } },
+      { label: 'responseId 123', mutate: rec => { rec.responseId = 123; } },
+      { label: 'servedModel empty', mutate: rec => { rec.servedModel = ''; } },
+      { label: 'tiers bogus', mutate: rec => { rec.tiers = [{ bogus: true }]; } },
+      { label: 'members bogus', mutate: rec => { rec.members = [{ bogus: true }]; } },
+      { label: 'receipt evilExtra', mutate: rec => { rec.evilExtra = 'injected'; } },
+      { label: 'receipt blockNumber string', mutate: rec => { rec.blockNumber = '42'; } },
+    ];
+
+    for (const { label, mutate } of receiptMutations) {
+      const badNext = structuredClone(next);
+      mutate(badNext.receipt as unknown as Record<string, unknown>);
+      const recomputed = maybeHash(badNext.receipt);
+      if (recomputed !== undefined) badNext.reasonHash = recomputed;
+      assert.equal(verifyAdviceInputCommitment(badNext, question), false, `${adviceVersion} ${label} (next verify)`);
+      assert.throws(
+        () => linkAdvice(previous, badNext),
+        (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+        `${adviceVersion} ${label} (next link)`,
+      );
+
+      const badPrev = structuredClone(previous);
+      mutate(badPrev.receipt as unknown as Record<string, unknown>);
+      const prevFollowup = structuredClone(next);
+      const prevRecomputed = maybeHash(badPrev.receipt);
+      if (prevRecomputed !== undefined) prevFollowup.receipt.parentReceiptHash = prevRecomputed;
+      prevFollowup.reasonHash = adviceReceiptHash(prevFollowup.receipt);
+      assert.equal(verifyAdviceInputCommitment(badPrev, question), false, `${adviceVersion} ${label} (prev verify)`);
+      assert.throws(
+        () => linkAdvice(badPrev, prevFollowup),
+        (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+        `${adviceVersion} ${label} (prev link)`,
+      );
+    }
+
+    // parentReceiptHash: zeroHash
+    const zeroParentNext = structuredClone(next);
+    zeroParentNext.receipt.parentReceiptHash = zeroHash;
+    zeroParentNext.reasonHash = adviceReceiptHash(zeroParentNext.receipt);
+    assert.equal(verifyAdviceInputCommitment(zeroParentNext, question), false);
+    assert.throws(() => linkAdvice(previous, zeroParentNext), { code: 'invalid_advice' });
+
+    // status: 'abstained' with forged reasonHash
+    const forgedAbstainReasonHash = structuredClone(previous) as Record<string, unknown>;
+    forgedAbstainReasonHash.reasonHash = `0x${'270f'.padStart(64, '0')}` as Hex;
+    assert.equal(verifyAdviceInputCommitment(forgedAbstainReasonHash as never, question), false);
+    assert.throws(() => linkAdvice(forgedAbstainReasonHash as never, next), { code: 'invalid_advice' });
+
+    // extra keys on advice envelope, snapshot, actor, option, and usage; plus invalid usage and snapshot fields.
+    const envelopeMutations: Array<{ label: string; mutate: (adv: Record<string, unknown>, snap: Record<string, unknown>) => void }> = [
+      { label: 'advice evilExtra', mutate: adv => { adv.evilExtra = 'injected'; } },
+      { label: 'advice usage evilExtra', mutate: adv => { adv.usage = { inputTokens: 1, evilExtra: 2 }; } },
+      { label: 'advice usage negative', mutate: adv => { adv.usage = { inputTokens: -1 }; } },
+      { label: 'snapshot evilExtra', mutate: (_adv, snap) => { snap.evilExtra = 'injected'; } },
+      { label: 'snapshot actor evilExtra', mutate: (_adv, snap) => { (snap.actor as Record<string, unknown>).evilExtra = 'injected'; } },
+      { label: 'snapshot actor invalid account', mutate: (_adv, snap) => { (snap.actor as Record<string, unknown>).account = 'not-an-address'; } },
+      { label: 'snapshot option evilExtra', mutate: (_adv, snap) => { ((snap.options as Record<string, unknown>[])[0]!).evilExtra = 'injected'; } },
+      { label: 'snapshot option negative notBefore', mutate: (_adv, snap) => { ((snap.options as Record<string, unknown>[])[0]!).notBefore = -1n; } },
+      { label: 'snapshot option negative kind', mutate: (_adv, snap) => { ((snap.options as Record<string, unknown>[])[0]!).kind = -1; } },
+      { label: 'snapshot negative packageId', mutate: (_adv, snap) => { snap.packageId = -1n; } },
+      { label: 'snapshot negative supportRevision', mutate: (_adv, snap) => { snap.supportRevision = -1n; } },
+      { label: 'snapshot negative lastDecisionId', mutate: (_adv, snap) => { snap.lastDecisionId = -1n; } },
+    ];
+
+    for (const { label, mutate } of envelopeMutations) {
+      const badNext = structuredClone(next);
+      mutate(badNext as unknown as Record<string, unknown>, badNext.snapshot as unknown as Record<string, unknown>);
+      try {
+        badNext.receipt.snapshotHash = adviceSnapshotHash(badNext.snapshot, badNext.receipt.version);
+        badNext.reasonHash = adviceReceiptHash(badNext.receipt);
+      } catch {
+        // leave hashes untouched if snapshot cannot be hashed
+      }
+      assert.equal(verifyAdviceInputCommitment(badNext, question), false, `${adviceVersion} ${label} (verify)`);
+      assert.throws(
+        () => linkAdvice(previous, badNext),
+        (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+        `${adviceVersion} ${label} (link)`,
+      );
+    }
+
+    // Stringified bigint fields in memory must be rejected (coercion only applies in parseAdvice).
+    const stringSnapNext = structuredClone(next) as unknown as {
+      snapshot: Record<string, unknown>;
+      receipt: Record<string, unknown>;
+      reasonHash: Hex;
+    };
+    stringSnapNext.snapshot.blockNumber = '42';
+    stringSnapNext.receipt.blockNumber = '42';
+    stringSnapNext.receipt.snapshotHash = adviceSnapshotHash(stringSnapNext.snapshot as never, adviceVersion);
+    stringSnapNext.reasonHash = adviceReceiptHash(stringSnapNext.receipt as never);
+    assert.equal(verifyAdviceInputCommitment(stringSnapNext as never, question), false);
+    assert.throws(() => linkAdvice(previous, stringSnapNext as never), { code: 'invalid_advice' });
+  }
+});
+
+test('in-flight mutation of advice during buildCommand snapshot RPC cannot tamper with choice or reasonHash', async () => {
+  const { client, state } = rpc();
+  const agent = new AvaDecisionAgent(extensions, actor);
+  const advice = await agent.advise(
+    client,
+    7n,
+    { id: 'synthetic', model: 'fixture.v1', choose: async () => ({ kind: 'choice', choice: positive, confidence: 0.95 }) },
+    input,
+  );
+  assert.equal(advice.status, 'recommended');
+  if (advice.status !== 'recommended') throw new Error('Missing recommendation');
+  const originalReasonHash = advice.reasonHash;
+
+  for (const field of ['choice', 'reasonHash', 'contextHash'] as const) {
+    const mutable = structuredClone(advice);
+    let release!: () => void;
+    let entered!: () => void;
+    state.hold = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    state.entered = entered;
+    try {
+      const pending = agent.buildCommand(client, mutable, 11n);
+      await started;
+      if (field === 'choice') {
+        mutable.receipt.choice = pause;
+        mutable.reasonHash = adviceReceiptHash(mutable.receipt);
+      } else if (field === 'reasonHash') {
+        mutable.reasonHash = key('tampered-reason');
+      } else {
+        mutable.snapshot.contextHash = key('tampered-context');
+      }
+      release();
+      const command = await pending;
+      assert.equal(command.to, address(20), field);
+      assert.deepEqual(
+        decodeFunctionData({ abi: decisionsAbi, data: command.data }),
+        { functionName: 'choose', args: [7n, positive, 11n, 0n, actor.roleKey, actor.authorityId, originalReasonHash] },
+        field,
+      );
+    } finally {
+      release();
+      state.hold = undefined;
+      state.entered = () => {};
+    }
   }
 });

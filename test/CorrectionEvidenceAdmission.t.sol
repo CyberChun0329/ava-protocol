@@ -7,6 +7,7 @@ import {AVACoreRulePackageRegistry} from "../src/core/AVACoreRulePackageRegistry
 import {AVAEvidenceRegistry} from "../src/core/AVAEvidenceRegistry.sol";
 import {AVAWorkflowPolicyRouter} from "../src/core/AVAWorkflowPolicyRouter.sol";
 import {AVAGovernanceKernel} from "../src/core/AVAGovernanceKernel.sol";
+import {IAVACorrectionReview} from "../src/core/interfaces/IAVACorrectionReview.sol";
 import {IAVAApplicationModule} from "../src/interfaces/IAVAApplicationModule.sol";
 import {RuleModuleIdentity} from "../src/interfaces/IRuleModuleIdentity.sol";
 import {
@@ -77,6 +78,40 @@ contract ExactCorrectionAdmissionAuthorityPolicy is IAVAAuthorityPolicyModule, R
 
     function _moduleConfigurationHash() internal view override returns (bytes32) {
         return keccak256(abi.encode(expectedAction, expectedHash));
+    }
+}
+
+error EvidenceUsePolicyReached(uint256 evidenceId);
+
+contract AlwaysVetoEvidenceUsePolicy is IAVAEvidencePolicyModule, RuleModuleIdentity {
+    function validateEvidence(IAVAApplicationModule.EvidenceContext calldata) external pure {}
+
+    function validateEvidenceUse(IAVAApplicationModule.EvidenceUseContext calldata context) external pure {
+        revert EvidenceUsePolicyReached(context.evidenceId);
+    }
+
+    function _moduleConfigurationHash() internal pure override returns (bytes32) {
+        return keccak256("always-veto-evidence-use.v1");
+    }
+}
+
+contract ActiveScopeReviewRegistryFixture {
+    bytes32 private immutable appId;
+    bytes32 private immutable workflowKey;
+    uint256 private immutable packageId;
+
+    constructor(bytes32 appId_, bytes32 workflowKey_, uint256 packageId_) {
+        appId = appId_;
+        workflowKey = workflowKey_;
+        packageId = packageId_;
+    }
+
+    function canRegisterEvidence(uint256, address, bytes32, bytes32)
+        external
+        view
+        returns (bytes32, bytes32, uint256)
+    {
+        return (appId, workflowKey, packageId);
     }
 }
 
@@ -251,21 +286,34 @@ contract CorrectionEvidenceAdmissionTest is RequestAllocationFixture {
         uint256 ordinaryReplacement = _ordinary(historical);
         uint256 admission = _upgrade(bytes32(0), address(0));
         uint256 marked = _admit(_input(historical), admission);
+        uint256 markedReplacement = _admit(_input(historical), admission);
+
+        // Cross-purpose superseding (ordinary -> correction and correction -> ordinary) is rejected.
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, marked));
         _lifecycle(filing, AVACoreTypes.EvidenceLifecycleKind.Supersede, marked);
-        require(evidenceRegistry.getEvidence(filing).replacementEvidenceId == marked, "replacement not retained");
-        requestVm.expectRevert();
-        evidenceRegistry.requireUsableCorrectionEvidenceReferenceForPackage(filing, historical);
-        requestVm.expectRevert();
-        evidenceRegistry.requireUsableEvidenceReferenceForPackage(marked, historical);
-        _assertCorrectionUsable(marked, historical);
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, ordinaryReplacement));
         _lifecycle(marked, AVACoreTypes.EvidenceLifecycleKind.Supersede, ordinaryReplacement);
+        require(evidenceRegistry.getEvidence(filing).status == AVACoreTypes.EvidenceStatus.Active, "filing mutated");
+        require(evidenceRegistry.getEvidence(marked).status == AVACoreTypes.EvidenceStatus.Active, "marked mutated");
+
+        // Same-purpose superseding succeeds and preserves purpose isolation and admission metadata.
+        _lifecycle(filing, AVACoreTypes.EvidenceLifecycleKind.Supersede, ordinaryReplacement);
+        require(evidenceRegistry.getEvidence(filing).replacementEvidenceId == ordinaryReplacement, "ordinary replacement not retained");
+        evidenceRegistry.requireUsableEvidenceReferenceForPackage(ordinaryReplacement, historical);
+
+        _lifecycle(marked, AVACoreTypes.EvidenceLifecycleKind.Supersede, markedReplacement);
+        require(evidenceRegistry.getEvidence(marked).replacementEvidenceId == markedReplacement, "correction replacement not retained");
         require(evidenceRegistry.isCorrectionEvidence(marked), "supersession erased marker");
-        require(!evidenceRegistry.isCorrectionEvidence(ordinaryReplacement), "marker transferred to replacement");
+        require(evidenceRegistry.isCorrectionEvidence(markedReplacement), "replacement missing marker");
         requestVm.expectRevert();
         evidenceRegistry.requireUsableCorrectionEvidenceReferenceForPackage(marked, historical);
         requestVm.expectRevert();
         evidenceRegistry.requireUsableEvidenceReferenceForPackage(marked, historical);
-        evidenceRegistry.requireUsableEvidenceReferenceForPackage(ordinaryReplacement, historical);
+        requestVm.expectRevert();
+        evidenceRegistry.requireUsableEvidenceReferenceForPackage(markedReplacement, historical);
+        _assertCorrectionUsable(markedReplacement, historical);
         (uint256 retainedAdmission, bytes32 retainedReason,) = evidenceRegistry.correctionEvidenceAdmissions(marked);
         require(retainedAdmission == admission && retainedReason == REASON, "supersession erased admission");
     }
@@ -410,6 +458,101 @@ contract CorrectionEvidenceAdmissionTest is RequestAllocationFixture {
         evidenceRegistry.registerCorrectionEvidence(input, active, REASON);
         input.packageId = historical;
         _assertCorrectionUsable(_admit(input, active), historical);
+    }
+
+    function testGovernedObjectValidationChecksLocalScopeAndCorrectionBeforeExternalPolicy() public {
+        AlwaysVetoEvidenceUsePolicy vetoUsePolicy = new AlwaysVetoEvidenceUsePolicy();
+        uint256 activePackage = _upgrade(AVACapabilityKeys.EVIDENCE_POLICY, address(vetoUsePolicy));
+        bytes32 sourceAuth = _authority(ROLE_SOURCE);
+        bytes32 verifierAuth = _authority(ROLE_VERIFIER);
+
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 ordinaryEvId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: activePackage,
+                roleKey: ROLE_SOURCE,
+                subjectId: sourceAuth,
+                commitment: keccak256("local.order.ordinary.ev"),
+                evidenceTypeHash: keccak256("local.order.ev.type"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: sourceAuth,
+                uri: "test:local-order-ordinary"
+            })
+        );
+
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 secondDisclosureId = disclosureRegistry.registerPolicy(
+            APP, ROLE_SOURCE, sourceAuth, keccak256("local.order.second.disclosure"), "Second", "test:second-disclosure"
+        );
+
+        // 1. Mismatched subjectId must revert with Core InvalidState before external evidencePolicy is called.
+        AVAGovernanceKernel.GovernedObjectInput memory obj = AVAGovernanceKernel.GovernedObjectInput({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: activePackage,
+            roleKey: ROLE_SOURCE,
+            objectTypeKey: keccak256("correction.admission.object"),
+            objectCommitment: keccak256("local.order.obj.subject"),
+            parentObjectId: 0,
+            subjectId: verifierAuth,
+            evidenceReceiptId: ordinaryEvId,
+            disclosurePolicyId: requestPolicyId,
+            metadataHash: keccak256("local.order.meta"),
+            authorityId: sourceAuth,
+            uri: ""
+        });
+        requestVm.prank(SOURCE_ACTOR);
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, ordinaryEvId));
+        kernel.registerGovernedObject(obj);
+
+        // 2. Mismatched disclosurePolicyId must revert with Core InvalidState before external evidencePolicy is called.
+        obj.subjectId = sourceAuth;
+        obj.objectCommitment = keccak256("local.order.obj.disclosure");
+        obj.disclosurePolicyId = secondDisclosureId;
+        requestVm.prank(SOURCE_ACTOR);
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, ordinaryEvId));
+        kernel.registerGovernedObject(obj);
+
+        // 3. Correction-marked receipt on active package must revert with Core InvalidState before external policy.
+        authorityMatrix.setPermission(APP, ROLE_SOURCE, AVACoreTypes.ACTION_REVIEW_CORRECTION, true);
+        ActiveScopeReviewRegistryFixture reviewRegistry =
+            new ActiveScopeReviewRegistryFixture(APP, REQUEST_WORKFLOW, activePackage);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 reviewEvId = evidenceRegistry.registerReviewEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: activePackage,
+                roleKey: ROLE_SOURCE,
+                subjectId: sourceAuth,
+                commitment: keccak256("local.order.review.ev"),
+                evidenceTypeHash: keccak256("local.order.ev.type"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: sourceAuth,
+                uri: "test:local-order-review"
+            }),
+            IAVACorrectionReview(address(reviewRegistry)),
+            99
+        );
+        obj.objectCommitment = keccak256("local.order.obj.correction");
+        obj.disclosurePolicyId = requestPolicyId;
+        obj.evidenceReceiptId = reviewEvId;
+        requestVm.prank(SOURCE_ACTOR);
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, reviewEvId));
+        kernel.registerGovernedObject(obj);
+
+        // 4. Positive control: matching ordinary receipt passes local checks and invokes external evidencePolicy.
+        obj.objectCommitment = keccak256("local.order.obj.valid");
+        obj.evidenceReceiptId = ordinaryEvId;
+        requestVm.prank(SOURCE_ACTOR);
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(EvidenceUsePolicyReached.selector, ordinaryEvId));
+        kernel.registerGovernedObject(obj);
     }
 
     function _lifecycle(uint256 id, AVACoreTypes.EvidenceLifecycleKind kind, uint256 replacement) private {

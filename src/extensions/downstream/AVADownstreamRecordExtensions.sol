@@ -44,6 +44,7 @@ abstract contract AVADownstreamRecordBase {
     }
 
     struct StoredDownstreamRecord {
+        // Packed writes in _storeRecord depend on this slot/bit layout.
         uint48 recognisedStateId;
         uint48 recognisedStateTransitionId;
         uint48 packageId;
@@ -59,7 +60,7 @@ abstract contract AVADownstreamRecordBase {
         int32 value;
     }
 
-    AVAGovernanceKernel public immutable GOVERNANCE_KERNEL;
+    AVAGovernanceKernel internal immutable _GOVERNANCE_KERNEL;
     AVAAuthorityMatrix public immutable AUTHORITY_MATRIX;
     AVAIdentityRegistry public immutable IDENTITY_REGISTRY;
     AVACoreRulePackageRegistry public immutable RULE_PACKAGE_REGISTRY;
@@ -87,11 +88,15 @@ abstract contract AVADownstreamRecordBase {
         ) {
             revert AVACoreTypes.InvalidState(0);
         }
-        GOVERNANCE_KERNEL = governanceKernel_;
+        _GOVERNANCE_KERNEL = governanceKernel_;
         AUTHORITY_MATRIX = authorityMatrix_;
         IDENTITY_REGISTRY = identityRegistry_;
         RULE_PACKAGE_REGISTRY = rulePackageRegistry_;
         EVIDENCE_REGISTRY = evidenceRegistry_;
+    }
+
+    function GOVERNANCE_KERNEL() external view virtual returns (AVAGovernanceKernel) {
+        return _GOVERNANCE_KERNEL;
     }
 
     function _requireContract(address target) internal view {
@@ -109,35 +114,35 @@ abstract contract AVADownstreamRecordBase {
         ) {
             revert AVACoreTypes.EmptyValue();
         }
-        state = GOVERNANCE_KERNEL.getRecognisedStateReference(input.recognisedStateId);
+        state = _GOVERNANCE_KERNEL.getRecognisedStateReference(input.recognisedStateId);
         if (state.stage != AVACoreTypes.Stage.Verification) revert AVACoreTypes.InvalidState(state.id);
         _requireDependencies(state.governedObjectId, state.appId);
         if (state.subjectId != input.subjectId) {
             revert AVACoreTypes.SubjectMismatch(state.subjectId, input.subjectId);
         }
-        IDENTITY_REGISTRY.requireActiveSubjectReference(input.subjectId, state.appId);
         AUTHORITY_MATRIX.requireAuthorisedSubject(
             msg.sender, state.appId, input.roleKey, input.actionKey, input.authorityId
         );
+        if (input.subjectId != input.authorityId) {
+            IDENTITY_REGISTRY.requireActiveSubjectReference(input.subjectId, state.appId);
+        }
         RecordModules memory modules = _verifiedRecordModules(state.packageId);
         if (modules.rulePackage.appId != state.appId || modules.rulePackage.workflowKey != state.workflowKey) {
             revert AVACoreTypes.InvalidState(state.packageId);
         }
-        AVAGovernanceKernel.GovernedObjectReference memory objectRecord =
-            GOVERNANCE_KERNEL.getGovernedObjectReference(state.governedObjectId);
-        if (
-            objectRecord.appId != state.appId || objectRecord.workflowKey != state.workflowKey
-                || objectRecord.packageId != state.packageId || objectRecord.subjectId != state.subjectId
-                || objectRecord.evidenceReceiptId != state.evidenceReceiptId
-                || objectRecord.disclosurePolicyId != state.disclosurePolicyId
-        ) {
-            revert AVACoreTypes.InvalidState(state.governedObjectId);
-        }
-        _requireEvidence(state.evidenceReceiptId, state);
-        if (input.evidenceId != state.evidenceReceiptId) {
+        // Immutable scope/subject/evidence/disclosure fields on RecognisedStateReference are inherited from the object in Core.
+        bytes32 objectTypeKey = _GOVERNANCE_KERNEL.getGovernedObjectReference(state.governedObjectId).objectTypeKey;
+        _requireAllowedStatus(state.status);
+        bool downgradedOrVoided = state.status == AVACoreTypes.RecognisedStateStatus.Downgraded
+            || state.status == AVACoreTypes.RecognisedStateStatus.Voided;
+        if (input.evidenceId == state.evidenceReceiptId) {
+            _requireEvidence(state.evidenceReceiptId, state);
+        } else {
+            if (!downgradedOrVoided) {
+                _requireEvidence(state.evidenceReceiptId, state);
+            }
             _requireEvidence(input.evidenceId, state);
         }
-        _requireAllowedStatus(state.status);
         IAVAApplicationModule.DownstreamRecordContext memory context = IAVAApplicationModule.DownstreamRecordContext({
             appId: state.appId,
             workflowKey: state.workflowKey,
@@ -146,7 +151,7 @@ abstract contract AVADownstreamRecordBase {
             roleKey: input.roleKey,
             recognisedStateId: state.id,
             governedObjectId: state.governedObjectId,
-            objectTypeKey: objectRecord.objectTypeKey,
+            objectTypeKey: objectTypeKey,
             subjectId: input.subjectId,
             evidenceReceiptId: input.evidenceId,
             recordTypeKey: input.recordTypeKey,
@@ -195,19 +200,20 @@ abstract contract AVADownstreamRecordBase {
             scope.workflowKey = state.workflowKey;
         }
         bool authEqSubject = authorityId == subjectId;
-        stored.recognisedStateId = uint48(state.id);
-        stored.recognisedStateTransitionId = uint48(state.lastTransitionId);
-        stored.packageId = uint48(state.packageId);
-        stored.evidenceId = uint48(evidenceId);
-        stored.authorityEqualsSubject = authEqSubject;
+        uint256 slot0 = state.id | (state.lastTransitionId << 48) | (state.packageId << 96) | (evidenceId << 144)
+            | (authEqSubject ? (uint256(1) << 192) : 0);
+        uint256 slot6 = uint256(uint160(msg.sender)) | (uint256(uint64(block.timestamp)) << 160)
+            | (uint256(uint32(value)) << 224);
+        assembly ("memory-safe") {
+            let s := stored.slot
+            sstore(s, slot0)
+            sstore(add(s, 6), slot6)
+        }
         stored.subjectId = subjectId;
         stored.recordTypeKey = recordTypeKey;
         if (!authEqSubject) stored.authorityId = authorityId;
         stored.reasonHash = reasonHash;
         if (bytes(uri).length != 0) stored.uri = uri;
-        stored.registeredBy = msg.sender;
-        stored.registeredAt = uint64(block.timestamp);
-        if (value != 0) stored.value = value;
     }
 
     function _buildDownstreamSource(
@@ -451,7 +457,7 @@ contract AVAStandingRecordExtension is AVADownstreamRecordBase {
     }
 }
 
-contract AVAAllocationRecordExtension is AVADownstreamRecordBase {
+contract AVAAllocationRecordExtension is AVADownstreamRecordBase, IAVADownstreamRecordSource {
     uint256 public constant MAX_ALLOCATION_UNITS = 1_000_000;
     bytes32 public constant SOURCE_TYPE_KEY = keccak256("ava.extension.allocation-record-source.v1");
     AVARecognitionDependencies private immutable DEPENDENCIES;
@@ -572,9 +578,19 @@ contract AVAAllocationRecordExtension is AVADownstreamRecordBase {
         });
     }
 
+    function GOVERNANCE_KERNEL()
+        external
+        view
+        override(AVADownstreamRecordBase, IAVADownstreamRecordSource)
+        returns (AVAGovernanceKernel)
+    {
+        return _GOVERNANCE_KERNEL;
+    }
+
     function getDownstreamSource(uint256 id)
         external
         view
+        override
         returns (IAVADownstreamRecordSource.DownstreamSourceContext memory context)
     {
         StoredDownstreamRecord storage record = allocations[id];
@@ -609,7 +625,7 @@ contract AVAAllocationRecordExtension is AVADownstreamRecordBase {
     }
 }
 
-contract AVAConsequenceRecordExtension is AVADownstreamRecordBase {
+contract AVAConsequenceRecordExtension is AVADownstreamRecordBase, IAVADownstreamRecordSource {
     bytes32 public constant SOURCE_TYPE_KEY = keccak256("ava.extension.consequence-record-source.v1");
 
     struct ConsequenceInput {
@@ -718,9 +734,19 @@ contract AVAConsequenceRecordExtension is AVADownstreamRecordBase {
         });
     }
 
+    function GOVERNANCE_KERNEL()
+        external
+        view
+        override(AVADownstreamRecordBase, IAVADownstreamRecordSource)
+        returns (AVAGovernanceKernel)
+    {
+        return _GOVERNANCE_KERNEL;
+    }
+
     function getDownstreamSource(uint256 id)
         external
         view
+        override
         returns (IAVADownstreamRecordSource.DownstreamSourceContext memory context)
     {
         context = _buildDownstreamSource(consequences[id], id, SOURCE_TYPE_KEY, 0);

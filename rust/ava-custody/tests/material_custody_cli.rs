@@ -1032,3 +1032,32 @@ fn test_open_transfer_cli_rejects_legacy_v1_by_default_and_non_bool_flag() {
         v1_payload
     );
 }
+
+#[test]
+fn test_export_profile_rejects_master_key_file_without_creating_vault_dir() {
+    let tmp = TempDir::new("export-profile-no-mkdir");
+    let master_key_file = tmp.write_key("mk");
+    let missing_vault = tmp.dir.join("missing-vault");
+    assert!(!missing_vault.exists());
+
+    let (rc, out, err) = run_oneshot(
+        &tmp.dir,
+        "custody-operator",
+        &canonical_json(&json_obj(vec![
+            ("operation", JsonValue::String("export-profile".to_string())),
+            (
+                "vaultPath",
+                JsonValue::String(missing_vault.to_string_lossy().into_owned()),
+            ),
+            (
+                "masterKeyFile",
+                JsonValue::String(master_key_file.to_string_lossy().into_owned()),
+            ),
+        ]))
+        .unwrap(),
+    );
+    assert_eq!(rc, 1);
+    assert!(out.is_empty());
+    assert_eq!(err, b"E_CUSTODY\n");
+    assert!(!missing_vault.exists());
+}

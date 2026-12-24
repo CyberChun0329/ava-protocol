@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.24;
 
+import {AVAApplicationRegistry} from "../AVAApplicationRegistry.sol";
 import {IAVAApplicationModule} from "../interfaces/IAVAApplicationModule.sol";
 import {AVAAuthorityMatrix} from "./AVAAuthorityMatrix.sol";
-import {AVACapabilityKeys} from "./AVACapabilityKeys.sol";
 import {AVACoreTypes} from "./AVACoreTypes.sol";
 import {AVAGovernedObjectValidation} from "./AVAGovernedObjectValidation.sol";
 import {AVACorrectionRegistry} from "./AVACorrectionRegistry.sol";
@@ -156,6 +156,7 @@ contract AVAGovernanceKernel {
         IAVAEvidencePolicyModule evidencePolicy;
     }
 
+    AVAApplicationRegistry private immutable APPLICATION_REGISTRY;
     AVAAuthorityMatrix public immutable AUTHORITY_MATRIX;
     AVAIdentityRegistry public immutable IDENTITY_REGISTRY;
     AVACoreRulePackageRegistry public immutable RULE_PACKAGE_REGISTRY;
@@ -247,6 +248,7 @@ contract AVAGovernanceKernel {
         bytes32 reasonHash;
         string reasonURI;
         address createdBy;
+        uint40 previousStateTransitionId;
     }
 
     mapping(uint256 => StoredTransition) private transitions;
@@ -305,18 +307,21 @@ contract AVAGovernanceKernel {
         AVAWorkflowPolicyRouter policyRouter_
     ) {
         if (
-            address(authorityMatrix_) == address(0) || address(identityRegistry_) == address(0)
-                || address(rulePackageRegistry_) == address(0) || address(evidenceRegistry_) == address(0)
-                || address(disclosureRegistry_) == address(0) || address(policyRouter_) == address(0)
+            !AVACoreTypes.hasContractCode(address(authorityMatrix_))
+                || !AVACoreTypes.hasContractCode(address(identityRegistry_))
+                || !AVACoreTypes.hasContractCode(address(rulePackageRegistry_))
+                || !AVACoreTypes.hasContractCode(address(evidenceRegistry_))
+                || !AVACoreTypes.hasContractCode(address(disclosureRegistry_))
+                || !AVACoreTypes.hasContractCode(address(policyRouter_))
         ) {
             revert AVACoreTypes.EmptyValue();
         }
-        address appRegistry = address(rulePackageRegistry_.APPLICATION_REGISTRY());
+        AVAApplicationRegistry appRegistry = rulePackageRegistry_.APPLICATION_REGISTRY();
         if (
             address(authorityMatrix_.IDENTITY_REGISTRY()) != address(identityRegistry_)
-                || address(authorityMatrix_.APPLICATION_REGISTRY()) != appRegistry
-                || address(identityRegistry_.APPLICATION_REGISTRY()) != appRegistry
-                || address(disclosureRegistry_.APPLICATION_REGISTRY()) != appRegistry
+                || address(authorityMatrix_.APPLICATION_REGISTRY()) != address(appRegistry)
+                || address(identityRegistry_.APPLICATION_REGISTRY()) != address(appRegistry)
+                || address(disclosureRegistry_.APPLICATION_REGISTRY()) != address(appRegistry)
                 || address(rulePackageRegistry_.AUTHORITY_MATRIX()) != address(authorityMatrix_)
                 || address(disclosureRegistry_.AUTHORITY_MATRIX()) != address(authorityMatrix_)
                 || address(evidenceRegistry_.RULE_PACKAGE_REGISTRY()) != address(rulePackageRegistry_)
@@ -327,6 +332,7 @@ contract AVAGovernanceKernel {
         ) {
             revert AVACoreTypes.InvalidState(0);
         }
+        APPLICATION_REGISTRY = appRegistry;
         AUTHORITY_MATRIX = authorityMatrix_;
         IDENTITY_REGISTRY = identityRegistry_;
         RULE_PACKAGE_REGISTRY = rulePackageRegistry_;
@@ -465,8 +471,8 @@ contract AVAGovernanceKernel {
     function inheritGovernedPackageBindings(uint256 previousId, uint256 replacementId) external {
         AVACoreRulePackageRegistry.VerifiedPackageContext memory previous =
             RULE_PACKAGE_REGISTRY.getVerifiedPackageContext(previousId);
-        AVACoreRulePackageRegistry.RulePackage memory replacement =
-            RULE_PACKAGE_REGISTRY.getRulePackageById(replacementId);
+        (AVACoreRulePackageRegistry.VerifiedPackageContext memory replacement, address replacementRegistrar) =
+            RULE_PACKAGE_REGISTRY.getVerifiedPackageContextWithRegistrar(replacementId);
         AVACoreRulePackageRegistry.GovernanceBinding memory binding =
             RULE_PACKAGE_REGISTRY.getGovernanceBinding(previous.appId, previous.workflowKey);
         StoredPackageBindings storage replB = packageBindings[replacementId];
@@ -474,7 +480,7 @@ contract AVAGovernanceKernel {
             (previousId | replacementId) > type(uint40).max || binding.controller != msg.sender
                 || binding.identityHash != IRuleModuleIdentity(msg.sender).moduleIdentityHash()
                 || previous.appId != replacement.appId || previous.workflowKey != replacement.workflowKey
-                || replacement.version != previous.version + 1 || replacement.registeredBy != msg.sender
+                || replacement.version != previous.version + 1 || replacementRegistrar != msg.sender
                 || RULE_PACKAGE_REGISTRY.getActivePackageId(previous.appId, previous.workflowKey) != replacementId
                 || replB.useStarted || replB.inheritedFrom != 0 || replB.requester != address(0)
                 || replB.guardEqRequester || replB.guard != address(0) || replB.hook != address(0)
@@ -511,7 +517,7 @@ contract AVAGovernanceKernel {
     function _requirePackageAdmin(uint256 packageId) private view {
         AVACoreRulePackageRegistry.VerifiedPackageContext memory context =
             RULE_PACKAGE_REGISTRY.getVerifiedPackageContext(packageId);
-        RULE_PACKAGE_REGISTRY.APPLICATION_REGISTRY().requireApplicationAdmin(msg.sender, context.appId);
+        APPLICATION_REGISTRY.requireApplicationAdmin(msg.sender, context.appId);
         if (RULE_PACKAGE_REGISTRY.governanceController(context.appId, context.workflowKey) != address(0)) {
             revert AVACoreTypes.InvalidState(packageId);
         }
@@ -548,7 +554,6 @@ contract AVAGovernanceKernel {
         if (input.subjectId != input.authorityId) {
             IDENTITY_REGISTRY.requireActiveSubjectReference(input.subjectId, input.appId);
         }
-        DISCLOSURE_REGISTRY.requireActivePolicyReference(input.disclosurePolicyId, input.appId);
 
         ParentObjectContext memory parent = _parentObjectContext(input.parentObjectId, input.appId, modules.rulePackage);
 
@@ -644,9 +649,7 @@ contract AVAGovernanceKernel {
         StoredRecognisedState storage state = recognisedStates[repair.stateId];
         if (
             state.governedObjectId == 0 || state.lastTransitionId != repair.expectedTransitionId
-                || (state.status != AVACoreTypes.RecognisedStateStatus.Challengeable
-                    && state.status != AVACoreTypes.RecognisedStateStatus.Vested
-                    && state.status != AVACoreTypes.RecognisedStateStatus.Restored)
+                || !AVACoreTransitionRules.isChallengeTarget(state.status)
         ) {
             revert AVACoreTypes.InvalidState(repair.stateId);
         }
@@ -658,7 +661,7 @@ contract AVAGovernanceKernel {
             governedObjects[state.governedObjectId],
             TransitionWriteInput(
                 fromStatus,
-                state.status,
+                AVACoreTypes.RecognisedStateStatus.Voided,
                 AVACoreTypes.TransitionKind.AuthorisedRepair,
                 repair.decisionPackageId,
                 reviewId,
@@ -691,14 +694,12 @@ contract AVAGovernanceKernel {
         }
         id = _formRecognisedState(input);
         _genericTransition(
-            RecognisedStateTransitionInput(
-                id,
-                input.roleKey,
-                input.authorityId,
-                AVACoreTypes.RecognisedStateStatus.Challengeable,
-                challengeableReasonHash,
-                challengeableReasonURI
-            )
+            id,
+            input.roleKey,
+            input.authorityId,
+            AVACoreTypes.RecognisedStateStatus.Challengeable,
+            challengeableReasonHash,
+            challengeableReasonURI
         );
     }
 
@@ -795,15 +796,29 @@ contract AVAGovernanceKernel {
         nonReentrantTransition
         returns (uint256 transitionId)
     {
-        return _genericTransition(input);
+        return _genericTransition(
+            input.recognisedStateId,
+            input.roleKey,
+            input.authorityId,
+            input.toStatus,
+            input.reasonHash,
+            input.reasonURI
+        );
     }
 
-    function _genericTransition(RecognisedStateTransitionInput memory input) private returns (uint256 transitionId) {
-        StoredRecognisedState storage state = _recognisedStateStorage(input.recognisedStateId);
-        if (!AVACoreTransitionRules.isGenericTransition(state.status, input.toStatus)) {
-            revert AVACoreTypes.InvalidState(input.recognisedStateId);
+    function _genericTransition(
+        uint256 stateId,
+        bytes32 roleKey,
+        bytes32 authorityId,
+        AVACoreTypes.RecognisedStateStatus toStatus,
+        bytes32 reasonHash,
+        string calldata reasonURI
+    ) private returns (uint256 transitionId) {
+        StoredRecognisedState storage state = _recognisedStateStorage(stateId);
+        if (!AVACoreTransitionRules.isGenericTransition(state.status, toStatus)) {
+            revert AVACoreTypes.InvalidState(stateId);
         }
-        transitionId = _transition(input.recognisedStateId, state, input);
+        transitionId = _transition(stateId, state, roleKey, authorityId, toStatus, reasonHash, reasonURI);
     }
 
     function vestRecognisedState(RecognisedStateTransitionInput calldata input)
@@ -818,7 +833,15 @@ contract AVAGovernanceKernel {
         ) {
             revert AVACoreTypes.InvalidState(input.recognisedStateId);
         }
-        transitionId = _transition(input.recognisedStateId, state, input);
+        transitionId = _transition(
+            input.recognisedStateId,
+            state,
+            input.roleKey,
+            input.authorityId,
+            input.toStatus,
+            input.reasonHash,
+            input.reasonURI
+        );
     }
 
     function requestSourceBoundTransition(SourceBoundTransitionInput calldata input)
@@ -852,12 +875,10 @@ contract AVAGovernanceKernel {
         AVAIdentityRegistry.SubjectContext memory authoritySubject =
             IDENTITY_REGISTRY.requireActiveSubjectContext(input.authorityId, appId);
         if (authoritySubject.roleKey != input.roleKey) {
-            revert AVACoreTypes.SubjectMismatch(authoritySubject.subjectId, input.authorityId);
+            revert AVACoreTypes.SubjectMismatch(authoritySubject.roleKey, input.roleKey);
         }
         bytes32 authorityAction = input.actionKey;
-        if (!AUTHORITY_MATRIX.isAuthorised(authoritySubject.account, appId, input.roleKey, authorityAction)) {
-            revert AVACoreTypes.NotAuthorised(authoritySubject.account, authorityAction);
-        }
+        _requirePermission(appId, input.roleKey, authorityAction, authoritySubject.account);
 
         if (input.kind != AVACoreTypes.TransitionKind.ChallengeCorrection) {
             // A correction can target an old occurrence even when its original support is no longer usable;
@@ -891,7 +912,37 @@ contract AVAGovernanceKernel {
     }
 
     function getGovernedObject(uint256 id) external view returns (AVACoreTypes.GovernedObjectRecord memory) {
+        _returnGovernedObject(id);
+    }
+
+    function getGovernedObjectReference(uint256 id) external view returns (GovernedObjectReference memory objectRef) {
+        assembly ("memory-safe") {
+            if iszero(1) { pop(objectRef) }
+        }
+        _returnGovernedObject(id);
+    }
+
+    /// @notice Fixed-size object context and commitments, without URI or audit metadata.
+    /// @dev Historical references do not establish current evidence or execution eligibility.
+    function getGovernedObjectCommitmentReference(uint256 id)
+        external
+        view
+        returns (GovernedObjectReference memory objectRef, bytes32 objectCommitment, bytes32 metadataHash)
+    {
+        assembly ("memory-safe") {
+            if iszero(1) {
+                pop(objectRef)
+                pop(objectCommitment)
+                pop(metadataHash)
+            }
+        }
+        _returnGovernedObject(id);
+    }
+
+    function _returnGovernedObject(uint256 id) private view {
         bytes4 unknownRefSelector = AVACoreTypes.UnknownReference.selector;
+        bool full = msg.sig == this.getGovernedObject.selector;
+        bool withCommitments = msg.sig == this.getGovernedObjectCommitmentReference.selector;
         uint256 out;
         uint256 strSlot;
         uint256 strDst;
@@ -913,26 +964,46 @@ contract AVAGovernanceKernel {
             switch and(shr(224, s0), 0xff)
             case 0 { objType := sload(add(objSlot, 1)) }
             default { objType := sload(add(scopeSlot, 2)) }
-            let commitment := sload(add(objSlot, 2))
             let subjectId := sload(add(objSlot, 3))
-            let meta := commitment
-            if iszero(and(shr(208, s0), 0xff)) { meta := sload(add(objSlot, 4)) }
-            let auth := subjectId
-            if iszero(and(shr(200, s0), 0xff)) { auth := sload(add(objSlot, 6)) }
-            let s7 := sload(add(objSlot, 7))
+            let parentObjectId := and(shr(40, s0), 0xffffffffff)
+            let evidenceReceiptId := and(shr(80, s0), 0xffffffffff)
+            let disclosurePolicyId := and(shr(120, s0), 0xffffffffff)
+            let commitment
+            let meta
+            if or(full, withCommitments) {
+                commitment := sload(add(objSlot, 2))
+                meta := commitment
+                if iszero(and(shr(208, s0), 0xff)) { meta := sload(add(objSlot, 4)) }
+            }
             out := mload(0x40)
-            mstore(out, 0x20)
-            let b := add(out, 0x20)
+            let b := out
+            if full {
+                mstore(out, 0x20)
+                b := add(out, 0x20)
+            }
             mstore(b, id)
             mstore(add(b, 0x20), sload(scopeSlot))
             mstore(add(b, 0x40), sload(add(scopeSlot, 1)))
             mstore(add(b, 0x60), packageId)
             mstore(add(b, 0x80), objType)
+            if iszero(full) {
+                mstore(add(b, 0xa0), subjectId)
+                mstore(add(b, 0xc0), parentObjectId)
+                mstore(add(b, 0xe0), evidenceReceiptId)
+                mstore(add(b, 0x100), disclosurePolicyId)
+                if iszero(withCommitments) { return(out, 0x120) }
+                mstore(add(b, 0x120), commitment)
+                mstore(add(b, 0x140), meta)
+                return(out, 0x160)
+            }
+            let auth := subjectId
+            if iszero(and(shr(200, s0), 0xff)) { auth := sload(add(objSlot, 6)) }
+            let s7 := sload(add(objSlot, 7))
             mstore(add(b, 0xa0), commitment)
-            mstore(add(b, 0xc0), and(shr(40, s0), 0xffffffffff))
+            mstore(add(b, 0xc0), parentObjectId)
             mstore(add(b, 0xe0), subjectId)
-            mstore(add(b, 0x100), and(shr(80, s0), 0xffffffffff))
-            mstore(add(b, 0x120), and(shr(120, s0), 0xffffffffff))
+            mstore(add(b, 0x100), evidenceReceiptId)
+            mstore(add(b, 0x120), disclosurePolicyId)
             mstore(add(b, 0x140), meta)
             mstore(add(b, 0x160), 0x1e0)
             mstore(add(b, 0x180), auth)
@@ -945,76 +1016,6 @@ contract AVAGovernanceKernel {
         _writeStorageStringAndReturn(out, strSlot, strDst);
     }
 
-    function getGovernedObjectReference(uint256 id) external view returns (GovernedObjectReference memory objectRef) {
-        (uint256 out, uint256 size) = _loadGovernedObjectRef(id);
-        assembly ("memory-safe") {
-            if iszero(1) { pop(objectRef) }
-            return(out, size)
-        }
-    }
-
-    /// @notice Fixed-size object context and commitments, without URI or audit metadata.
-    /// @dev Historical references do not establish current evidence or execution eligibility.
-    function getGovernedObjectCommitmentReference(uint256 id)
-        external
-        view
-        returns (GovernedObjectReference memory objectRef, bytes32 objectCommitment, bytes32 metadataHash)
-    {
-        (uint256 out, uint256 size) = _loadGovernedObjectRef(id);
-        assembly ("memory-safe") {
-            if iszero(1) {
-                pop(objectRef)
-                pop(objectCommitment)
-                pop(metadataHash)
-            }
-            return(out, size)
-        }
-    }
-
-    function _loadGovernedObjectRef(uint256 id) private view returns (uint256 out, uint256 size) {
-        bytes4 unknownRefSelector = AVACoreTypes.UnknownReference.selector;
-        bool withCommitments = msg.sig == this.getGovernedObjectCommitmentReference.selector;
-        assembly ("memory-safe") {
-            mstore(0x00, id)
-            mstore(0x20, governedObjects.slot)
-            let objSlot := keccak256(0x00, 0x40)
-            let slot0 := sload(objSlot)
-            let packageId := and(slot0, 0xffffffffff)
-            if iszero(packageId) {
-                mstore(0x00, unknownRefSelector)
-                mstore(0x04, id)
-                revert(0x00, 0x24)
-            }
-            mstore(0x00, packageId)
-            mstore(0x20, packageScopes.slot)
-            let scopeSlot := keccak256(0x00, 0x40)
-            let objectTypeKey
-            switch and(shr(224, slot0), 0xff)
-            case 0 { objectTypeKey := sload(add(objSlot, 1)) }
-            default { objectTypeKey := sload(add(scopeSlot, 2)) }
-            out := mload(0x40)
-            mstore(out, id)
-            mstore(add(out, 0x20), sload(scopeSlot))
-            mstore(add(out, 0x40), sload(add(scopeSlot, 1)))
-            mstore(add(out, 0x60), packageId)
-            mstore(add(out, 0x80), objectTypeKey)
-            mstore(add(out, 0xa0), sload(add(objSlot, 3)))
-            mstore(add(out, 0xc0), and(shr(40, slot0), 0xffffffffff))
-            mstore(add(out, 0xe0), and(shr(80, slot0), 0xffffffffff))
-            mstore(add(out, 0x100), and(shr(120, slot0), 0xffffffffff))
-            size := 0x120
-            if withCommitments {
-                let c := sload(add(objSlot, 2))
-                let m := c
-                if iszero(and(shr(208, slot0), 0xff)) { m := sload(add(objSlot, 4)) }
-                mstore(add(out, 0x120), c)
-                mstore(add(out, 0x140), m)
-                size := 0x160
-            }
-            mstore(0x40, add(out, size))
-        }
-    }
-
     function getGovernedObjectId(bytes32 appId, bytes32 objectCommitment) external view returns (uint256 id) {
         if (appId == bytes32(0) || objectCommitment == bytes32(0)) revert AVACoreTypes.EmptyValue();
         id = governedObjectIdByApplicationCommitment[_hash2(appId, objectCommitment)];
@@ -1024,7 +1025,19 @@ contract AVAGovernanceKernel {
     /// @notice Return the occurrence record at its current transition head.
     /// @dev authorityId is the latest transition's authority; earlier authorities are in the transition records.
     function getRecognisedState(uint256 id) external view returns (AVACoreTypes.RecognisedStateRecord memory) {
+        _returnRecognisedState(id);
+    }
+
+    function getRecognisedStateReference(uint256 id) external view returns (RecognisedStateReference memory stateRef) {
+        assembly ("memory-safe") {
+            if iszero(1) { pop(stateRef) }
+        }
+        _returnRecognisedState(id);
+    }
+
+    function _returnRecognisedState(uint256 id) private view {
         bytes4 unknownRefSelector = AVACoreTypes.UnknownReference.selector;
+        bool full = msg.sig == this.getRecognisedState.selector;
         assembly ("memory-safe") {
             mstore(0x00, id)
             mstore(0x20, recognisedStates.slot)
@@ -1035,7 +1048,6 @@ contract AVAGovernanceKernel {
                 mstore(0x04, id)
                 revert(0x00, 0x24)
             }
-            let firstTransitionId := and(shr(40, stateWord), 0xffffffffff)
             let lastTransitionId := and(shr(80, stateWord), 0xffffffffff)
             let packageId := and(shr(120, stateWord), 0xffffffffff)
             mstore(0x00, packageId)
@@ -1044,6 +1056,22 @@ contract AVAGovernanceKernel {
             mstore(0x00, governedObjectId)
             mstore(0x20, governedObjects.slot)
             let objSlot := keccak256(0x00, 0x40)
+            let out := mload(0x40)
+            mstore(out, id)
+            mstore(add(out, 0x20), governedObjectId)
+            mstore(add(out, 0x40), sload(scopeSlot))
+            mstore(add(out, 0x60), sload(add(scopeSlot, 1)))
+            mstore(add(out, 0x80), packageId)
+            mstore(add(out, 0xa0), and(shr(240, stateWord), 0xff))
+            mstore(add(out, 0xc0), and(shr(248, stateWord), 0xff))
+            mstore(add(out, 0xe0), sload(add(objSlot, 3)))
+            mstore(add(out, 0x100), and(shr(160, stateWord), 0xffffffffff))
+            mstore(add(out, 0x120), and(shr(200, stateWord), 0xffffffffff))
+            if iszero(full) {
+                mstore(add(out, 0x140), lastTransitionId)
+                return(out, 0x160)
+            }
+            let firstTransitionId := and(shr(40, stateWord), 0xffffffffff)
             mstore(0x00, firstTransitionId)
             mstore(0x20, transitions.slot)
             let firstSlot := keccak256(0x00, 0x40)
@@ -1057,58 +1085,11 @@ contract AVAGovernanceKernel {
                     authSlot := lastSlot
                 }
             }
-            let out := mload(0x40)
-            mstore(out, id)
-            mstore(add(out, 0x20), governedObjectId)
-            mstore(add(out, 0x40), sload(scopeSlot))
-            mstore(add(out, 0x60), sload(add(scopeSlot, 1)))
-            mstore(add(out, 0x80), packageId)
-            mstore(add(out, 0xa0), and(shr(240, stateWord), 0xff))
-            mstore(add(out, 0xc0), and(shr(248, stateWord), 0xff))
-            mstore(add(out, 0xe0), sload(add(objSlot, 3)))
-            mstore(add(out, 0x100), and(shr(160, stateWord), 0xffffffffff))
-            mstore(add(out, 0x120), and(shr(200, stateWord), 0xffffffffff))
             mstore(add(out, 0x140), sload(add(authSlot, 2)))
             mstore(add(out, 0x160), lastTransitionId)
             mstore(add(out, 0x180), and(sload(add(firstSlot, 5)), 0xffffffffffffffffffffffffffffffffffffffff))
             mstore(add(out, 0x1a0), and(shr(144, first0), 0xffffffffffff))
             return(out, 0x1c0)
-        }
-    }
-
-    function getRecognisedStateReference(uint256 id) external view returns (RecognisedStateReference memory stateRef) {
-        bytes4 unknownRefSelector = AVACoreTypes.UnknownReference.selector;
-        assembly ("memory-safe") {
-            if iszero(1) { pop(stateRef) }
-            mstore(0x00, id)
-            mstore(0x20, recognisedStates.slot)
-            let stateWord := sload(keccak256(0x00, 0x40))
-            let governedObjectId := and(stateWord, 0xffffffffff)
-            if iszero(governedObjectId) {
-                mstore(0x00, unknownRefSelector)
-                mstore(0x04, id)
-                revert(0x00, 0x24)
-            }
-            let packageId := and(shr(120, stateWord), 0xffffffffff)
-            mstore(0x00, governedObjectId)
-            mstore(0x20, governedObjects.slot)
-            let objSlot := keccak256(0x00, 0x40)
-            mstore(0x00, packageId)
-            mstore(0x20, packageScopes.slot)
-            let scopeSlot := keccak256(0x00, 0x40)
-            let out := mload(0x40)
-            mstore(out, id)
-            mstore(add(out, 0x20), governedObjectId)
-            mstore(add(out, 0x40), sload(scopeSlot))
-            mstore(add(out, 0x60), sload(add(scopeSlot, 1)))
-            mstore(add(out, 0x80), packageId)
-            mstore(add(out, 0xa0), and(shr(240, stateWord), 0xff))
-            mstore(add(out, 0xc0), and(shr(248, stateWord), 0xff))
-            mstore(add(out, 0xe0), sload(add(objSlot, 3)))
-            mstore(add(out, 0x100), and(shr(160, stateWord), 0xffffffffff))
-            mstore(add(out, 0x120), and(shr(200, stateWord), 0xffffffffff))
-            mstore(add(out, 0x140), and(shr(80, stateWord), 0xffffffffff))
-            return(out, 0x160)
         }
     }
 
@@ -1185,7 +1166,44 @@ contract AVAGovernanceKernel {
         view
         returns (AVACoreTypes.RecognisedStateTransitionRecord memory)
     {
+        _returnRecognisedStateTransition(id);
+    }
+
+    function getRecognisedStateTransitionReference(uint256 id)
+        external
+        view
+        returns (RecognisedStateTransitionReference memory transitionRef)
+    {
+        assembly ("memory-safe") {
+            if iszero(1) { pop(transitionRef) }
+        }
+        _returnRecognisedStateTransition(id);
+    }
+
+    /// @notice Return the compact per-state chain link for a recorded transition without dynamic strings.
+    function getRecognisedStateTransitionLink(uint256 id)
+        external
+        view
+        returns (
+            uint256 recognisedStateId,
+            uint256 previousStateTransitionId,
+            AVACoreTypes.RecognisedStateStatus fromStatus,
+            AVACoreTypes.RecognisedStateStatus toStatus,
+            uint64 createdAt
+        )
+    {
+        StoredTransition storage stored = transitions[id];
+        recognisedStateId = stored.recognisedStateId;
+        if (recognisedStateId == 0) revert AVACoreTypes.UnknownReference(id);
+        previousStateTransitionId = stored.previousStateTransitionId;
+        fromStatus = stored.fromStatus;
+        toStatus = stored.toStatus;
+        createdAt = stored.createdAt;
+    }
+
+    function _returnRecognisedStateTransition(uint256 id) private view {
         bytes4 unknownRefSelector = AVACoreTypes.UnknownReference.selector;
+        bool full = msg.sig == this.getRecognisedStateTransition.selector;
         uint256 out;
         uint256 strSlot;
         uint256 strDst;
@@ -1208,7 +1226,7 @@ contract AVAGovernanceKernel {
             mstore(0x20, packageScopes.slot)
             let scopeSlot := keccak256(0x00, 0x40)
             let sameAuth := and(shr(216, tr0), 0xff)
-            let sameActor := and(shr(224, tr0), 0xff)
+            let sameActor := and(full, and(shr(224, tr0), 0xff))
             let firstSlot := 0
             if or(sameAuth, sameActor) {
                 mstore(0x00, and(shr(40, stateWord), 0xffffffffff))
@@ -1217,11 +1235,12 @@ contract AVAGovernanceKernel {
             }
             let authSlot := trSlot
             if sameAuth { authSlot := firstSlot }
-            let actorSlot := trSlot
-            if sameActor { actorSlot := firstSlot }
             out := mload(0x40)
-            mstore(out, 0x20)
-            let b := add(out, 0x20)
+            let b := out
+            if full {
+                mstore(out, 0x20)
+                b := add(out, 0x20)
+            }
             mstore(b, id)
             mstore(add(b, 0x20), recognisedStateId)
             mstore(add(b, 0x40), and(stateWord, 0xffffffffff))
@@ -1237,6 +1256,9 @@ contract AVAGovernanceKernel {
             mstore(add(b, 0x180), and(shr(96, tr0), 0xffffffffffff))
             mstore(add(b, 0x1a0), sload(add(authSlot, 2)))
             mstore(add(b, 0x1c0), sload(add(trSlot, 3)))
+            if iszero(full) { return(out, 0x1e0) }
+            let actorSlot := trSlot
+            if sameActor { actorSlot := firstSlot }
             mstore(add(b, 0x1e0), 0x240)
             mstore(add(b, 0x200), and(sload(add(actorSlot, 5)), 0xffffffffffffffffffffffffffffffffffffffff))
             mstore(add(b, 0x220), and(shr(144, tr0), 0xffffffffffff))
@@ -1282,60 +1304,6 @@ contract AVAGovernanceKernel {
         }
     }
 
-    function getRecognisedStateTransitionReference(uint256 id)
-        external
-        view
-        returns (RecognisedStateTransitionReference memory transitionRef)
-    {
-        bytes4 unknownRefSelector = AVACoreTypes.UnknownReference.selector;
-        assembly ("memory-safe") {
-            if iszero(1) { pop(transitionRef) }
-            mstore(0x00, id)
-            mstore(0x20, transitions.slot)
-            let trSlot := keccak256(0x00, 0x40)
-            let tr0 := sload(trSlot)
-            let recognisedStateId := and(tr0, 0xffffffffffff)
-            if iszero(recognisedStateId) {
-                mstore(0x00, unknownRefSelector)
-                mstore(0x04, id)
-                revert(0x00, 0x24)
-            }
-            mstore(0x00, recognisedStateId)
-            mstore(0x20, recognisedStates.slot)
-            let stateWord := sload(keccak256(0x00, 0x40))
-            let governedObjectId := and(stateWord, 0xffffffffff)
-            let packageId := and(shr(120, stateWord), 0xffffffffff)
-            mstore(0x00, packageId)
-            mstore(0x20, packageScopes.slot)
-            let scopeSlot := keccak256(0x00, 0x40)
-            let authorityId
-            switch and(shr(216, tr0), 0xff)
-            case 0 { authorityId := sload(add(trSlot, 2)) }
-            default {
-                mstore(0x00, and(shr(40, stateWord), 0xffffffffff))
-                mstore(0x20, transitions.slot)
-                authorityId := sload(add(keccak256(0x00, 0x40), 2))
-            }
-            let out := mload(0x40)
-            mstore(out, id)
-            mstore(add(out, 0x20), recognisedStateId)
-            mstore(add(out, 0x40), governedObjectId)
-            mstore(add(out, 0x60), sload(scopeSlot))
-            mstore(add(out, 0x80), sload(add(scopeSlot, 1)))
-            mstore(add(out, 0xa0), packageId)
-            mstore(add(out, 0xc0), and(shr(48, tr0), 0xffffffffffff))
-            mstore(add(out, 0xe0), sload(add(trSlot, 1)))
-            mstore(add(out, 0x100), and(shr(192, tr0), 0xff))
-            mstore(add(out, 0x120), and(shr(200, tr0), 0xff))
-            mstore(add(out, 0x140), and(shr(208, tr0), 0xff))
-            mstore(add(out, 0x160), and(shr(160, stateWord), 0xffffffffff))
-            mstore(add(out, 0x180), and(shr(96, tr0), 0xffffffffffff))
-            mstore(add(out, 0x1a0), authorityId)
-            mstore(add(out, 0x1c0), sload(add(trSlot, 3)))
-            return(out, 0x1e0)
-        }
-    }
-
     struct TransitionExecution {
         bytes32 roleKey;
         AVACoreTypes.RecognisedStateStatus toStatus;
@@ -1357,24 +1325,30 @@ contract AVAGovernanceKernel {
     function _transition(
         uint256 stateId,
         StoredRecognisedState storage state,
-        RecognisedStateTransitionInput memory input
+        bytes32 roleKey,
+        bytes32 authorityId,
+        AVACoreTypes.RecognisedStateStatus toStatus,
+        bytes32 reasonHash,
+        string calldata reasonURI
     ) private returns (uint256 transitionId) {
         bool isVesting = msg.sig == this.vestRecognisedState.selector;
         AVACoreTypes.TransitionKind kind =
             isVesting ? AVACoreTypes.TransitionKind.Vesting : AVACoreTypes.TransitionKind.Generic;
         bytes32 actionKey =
             isVesting ? AVACoreTypes.ACTION_VEST_RECOGNISED_STATE : AVACoreTypes.ACTION_TRANSITION_RECOGNISED_STATE;
-        if (input.roleKey == bytes32(0) || input.authorityId == bytes32(0) || input.reasonHash == bytes32(0)) {
+        if (roleKey == bytes32(0) || authorityId == bytes32(0) || reasonHash == bytes32(0)) {
             revert AVACoreTypes.EmptyValue();
         }
         uint256 governedObjectId = state.governedObjectId;
         StoredGovernedObject storage obj = governedObjects[governedObjectId];
         uint256 packageId = state.packageId;
         bytes32 appId = packageScopes[packageId].appId;
-        _requireAuthority(appId, input.roleKey, actionKey, input.authorityId);
-        if (msg.sig != this.formChallengeableState.selector || _resolvedBindings(packageId).hook != address(0)) {
+        if (msg.sig == this.formChallengeableState.selector && _resolvedBindings(packageId).hook == address(0)) {
+            _requirePermission(appId, roleKey, actionKey, msg.sender);
+        } else {
+            _requireAuthority(appId, roleKey, actionKey, authorityId);
             _requireObjectSubjectAndDependencies(
-                governedObjectId, appId, obj.subjectId, obj.hasDependencies, input.authorityId
+                governedObjectId, appId, obj.subjectId, obj.hasDependencies, authorityId
             );
         }
 
@@ -1383,8 +1357,8 @@ contract AVAGovernanceKernel {
             state,
             obj,
             TransitionExecution({
-                roleKey: input.roleKey,
-                toStatus: input.toStatus,
+                roleKey: roleKey,
+                toStatus: toStatus,
                 kind: kind,
                 actionKey: actionKey,
                 targetVersionId: state.lastTransitionId,
@@ -1392,12 +1366,12 @@ contract AVAGovernanceKernel {
                 decisionEvidenceId: state.evidenceReceiptId,
                 sourceRecordId: 0,
                 disclosureTargetId: 0,
-                authorityId: input.authorityId,
+                authorityId: authorityId,
                 actor: msg.sender,
-                reasonHash: input.reasonHash,
+                reasonHash: reasonHash,
                 decisionHash: bytes32(0),
                 allowInactiveEvidence: false,
-                reasonURI: input.reasonURI
+                reasonURI: reasonURI
             })
         );
     }
@@ -1480,6 +1454,7 @@ contract AVAGovernanceKernel {
             revert AVACoreTypes.InvalidState(transitionId);
         }
         uint256 firstTransitionId = state.firstTransitionId;
+        uint256 prevTransitionId = state.lastTransitionId;
         bool sameAuthority;
         bool sameActor;
         if (firstTransitionId == 0) {
@@ -1531,6 +1506,7 @@ contract AVAGovernanceKernel {
         if (reasonURISlot != 0) transitionRecord.reasonURISlot = reasonURISlot;
         if (!sameAuthority) transitionRecord.authorityId = input.authorityId;
         if (!sameActor) transitionRecord.createdBy = input.actor;
+        if (prevTransitionId != 0) transitionRecord.previousStateTransitionId = uint40(prevTransitionId);
         if (input.sourceRecordId != 0) transitionRecord.sourceRecordId = input.sourceRecordId;
         transitionRecord.reasonHash = input.reasonHash;
         if (reasonURILen != 0 && reasonURISlot == 0) transitionRecord.reasonURI = input.reasonURI;
@@ -1597,26 +1573,31 @@ contract AVAGovernanceKernel {
         AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender, appId, roleKey, actionKey, authorityId);
     }
 
+    function _requirePermission(bytes32 appId, bytes32 roleKey, bytes32 actionKey, address account) private view {
+        (bool allowed,) = AUTHORITY_MATRIX.permissionState(appId, roleKey, actionKey);
+        if (!allowed) revert AVACoreTypes.NotAuthorised(account, actionKey);
+    }
+
     function _verifiedGovernedObjectModules(GovernedObjectInput calldata input)
         private
         view
         returns (GovernedObjectModules memory modules)
     {
-        bytes32[] memory keys = new bytes32[](5);
-        keys[0] = AVACapabilityKeys.APPLICATION;
-        keys[1] = AVACapabilityKeys.ATTRIBUTION;
-        keys[2] = AVACapabilityKeys.FIELD_POLICY;
-        keys[3] = AVACapabilityKeys.ANTI_ABUSE;
-        keys[4] = AVACapabilityKeys.EVIDENCE_POLICY;
-        (AVACoreRulePackageRegistry.VerifiedPackageContext memory rulePackage, address[] memory addresses) =
-            RULE_PACKAGE_REGISTRY.getActiveVerifiedModulesCompact(input.appId, input.workflowKey, input.packageId, keys);
+        (
+            AVACoreRulePackageRegistry.VerifiedPackageContext memory rulePackage,
+            address application,
+            address attribution,
+            address fieldPolicy,
+            address antiAbuse,
+            address evidencePolicy
+        ) = RULE_PACKAGE_REGISTRY.getActiveVerifiedObjectModules(input.appId, input.workflowKey, input.packageId);
         modules = GovernedObjectModules({
             rulePackage: rulePackage,
-            application: IAVAApplicationModule(addresses[0]),
-            attribution: IAVAAttributionModule(addresses[1]),
-            fieldPolicy: IAVAFieldPolicyModule(addresses[2]),
-            antiAbuse: IAVAAntiAbusePolicyModule(addresses[3]),
-            evidencePolicy: IAVAEvidencePolicyModule(addresses[4])
+            application: IAVAApplicationModule(application),
+            attribution: IAVAAttributionModule(attribution),
+            fieldPolicy: IAVAFieldPolicyModule(fieldPolicy),
+            antiAbuse: IAVAAntiAbusePolicyModule(antiAbuse),
+            evidencePolicy: IAVAEvidencePolicyModule(evidencePolicy)
         });
     }
 
@@ -1645,7 +1626,9 @@ contract AVAGovernanceKernel {
         StoredPackageBindings storage b = _resolvedBindings(packageId);
         address guard = b.guardEqRequester ? b.requester : b.guard;
         if (guard == address(0)) return;
-        _requireStableModule(guard, b.guardEqRequester ? b.requesterIdentity : b.guardIdentity);
+        if (!(b.guardEqRequester && msg.sig == this.requestSourceBoundTransition.selector)) {
+            _requireStableModule(guard, b.guardEqRequester ? b.requesterIdentity : b.guardIdentity);
+        }
         IAVATransitionGuard(guard).validateTransition(packageId, stateId, fromStatus, toStatus, kind);
     }
 
@@ -1655,7 +1638,10 @@ contract AVAGovernanceKernel {
     }
 
     function _requireStableModule(address module, bytes32 expectedIdentityHash) private view {
-        if (expectedIdentityHash == bytes32(0) || _moduleIdentity(module) != expectedIdentityHash) {
+        if (
+            expectedIdentityHash == bytes32(0)
+                || IRuleModuleIdentity(module).moduleIdentityHash() != expectedIdentityHash
+        ) {
             revert AVACoreTypes.InvalidState(0);
         }
     }

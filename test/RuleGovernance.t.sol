@@ -7,6 +7,7 @@ import {AVACoreRulePackageRegistry} from "../src/core/AVACoreRulePackageRegistry
 import {AVAEvidenceRegistry} from "../src/core/AVAEvidenceRegistry.sol";
 import {AVAGovernanceKernel} from "../src/core/AVAGovernanceKernel.sol";
 import {IAVARuleGovernance} from "../src/core/interfaces/IAVARuleGovernance.sol";
+import {IAVARuleRevisionPolicy} from "../src/core/interfaces/IAVARuleRevisionPolicy.sol";
 import {IAVAPostTransitionHook} from "../src/core/interfaces/IAVAPostTransitionHook.sol";
 import {RuleModuleIdentity} from "../src/interfaces/IRuleModuleIdentity.sol";
 import {AVARecognisedRuleGovernance} from "../src/extensions/governance/AVARecognisedRuleGovernance.sol";
@@ -1381,5 +1382,47 @@ contract RuleGovernanceTest is RequestAllocationFixture {
         zeroAuth.authorityId = bytes32(0);
         uint256 id2 = _recogniseAndRegister(zeroAuth, bindings, businessPackageId, 0);
         _expectExecutionFailure(id2, zeroAuth, bindings, ALLOCATOR_ACTOR, ROLE_ALLOCATOR, _authority(ROLE_ALLOCATOR));
+    }
+
+    function testLocalRuleRevisionPolicyRejectsDeactivatedSubjectDirectly() public {
+        bytes32[] memory roster = new bytes32[](1);
+        roster[0] = BACKUP_SUBJECT;
+        AVALocalRuleRevisionPolicy localPolicy = _policy(DELAY, true, true, roster);
+
+        IAVARuleRevisionPolicy.RuleRevisionContext memory ctx = IAVARuleRevisionPolicy.RuleRevisionContext({
+            appId: APP,
+            governingWorkflowKey: REQUEST_WORKFLOW,
+            targetWorkflowKey: BUSINESS,
+            governancePackageId: requestPackageId,
+            targetPackageId: businessPackageId,
+            oldGovernanceAuthorityId: _authority(ROLE_PACKAGE),
+            oldTargetAuthorityId: _authority(ROLE_PACKAGE),
+            proposalId: 42,
+            sourceStateId: 1,
+            sourceObjectId: 1,
+            sourceTransitionId: 1,
+            sourceSubjectId: _authority(ROLE_SOURCE),
+            revisionCommitment: keccak256("rev"),
+            proposalCommitment: keccak256("prop"),
+            proposedVersion: 2,
+            proposedAuthorityId: _authority(ROLE_PACKAGE),
+            proposedRoleKey: ROLE_PACKAGE,
+            correctionOfAppliedProposal: 0,
+            proposer: SOURCE_ACTOR,
+            proposerAuthorityId: _authority(ROLE_SOURCE),
+            recognisedBy: VERIFIER_ACTOR,
+            sourceDecisionActor: VERIFIER_ACTOR,
+            actor: BACKUP_REVISER,
+            actorRoleKey: ROLE_ALLOCATOR,
+            actorAuthorityId: BACKUP_SUBJECT,
+            recognisedAt: uint64(block.timestamp),
+            submittedAt: uint64(block.timestamp),
+            evaluatedAt: uint64(block.timestamp + DELAY)
+        });
+        localPolicy.validateRuleRevision(ctx);
+
+        identityRegistry.deactivateSubject(BACKUP_SUBJECT);
+        requestVm.expectRevert();
+        localPolicy.validateRuleRevision(ctx);
     }
 }

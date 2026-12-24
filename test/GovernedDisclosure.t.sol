@@ -255,7 +255,11 @@ contract GovernedDisclosureTest is RequestAllocationFixture {
         requestVm.startPrank(SOURCE_ACTOR);
         privacy.registerResource(forgedResource, CASE_ID, MATERIAL, forgedDigest, ROLE_SOURCE, _authority(ROLE_SOURCE));
 
-        uint256 forgedForeignReviewEvidenceId = evidenceRegistry.registerReviewEvidence(
+        bytes32 envelopeType = bindings.SHA256_ENCRYPTED_ENVELOPE();
+        string memory forgedUri = bindings.uriFor(forgedResource);
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(777)));
+        evidenceRegistry.registerReviewEvidence(
             AVAEvidenceRegistry.EvidenceRegistrationInput({
                 appId: APP,
                 workflowKey: REQUEST_WORKFLOW,
@@ -263,26 +267,14 @@ contract GovernedDisclosureTest is RequestAllocationFixture {
                 roleKey: ROLE_SOURCE,
                 subjectId: _authority(ROLE_SOURCE),
                 commitment: forgedDigest,
-                evidenceTypeHash: bindings.SHA256_ENCRYPTED_ENVELOPE(),
+                evidenceTypeHash: envelopeType,
                 disclosurePolicyId: requestPolicyId,
                 authorityId: _authority(ROLE_SOURCE),
-                uri: bindings.uriFor(forgedResource)
+                uri: forgedUri
             }),
             IAVACorrectionReview(address(mockForeignReview)),
             777
         );
-        require(
-            evidenceRegistry.reviewEvidenceRegistryById(forgedForeignReviewEvidenceId) == address(mockForeignReview),
-            "mock foreign review receipt missing"
-        );
-        require(
-            evidenceRegistry.getEvidence(forgedForeignReviewEvidenceId).packageId == foreignPackageId,
-            "foreign package not paired on review receipt"
-        );
-
-        EvidenceBindingVm(address(requestVm))
-            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, forgedForeignReviewEvidenceId));
-        bindings.bindEvidence(forgedForeignReviewEvidenceId, forgedResource, ROLE_SOURCE, _authority(ROLE_SOURCE));
         require(bindings.evidenceByResource(forgedResource) == 0, "foreign review receipt bound to resource");
 
         uint256 sameAppReviewEvidenceId = evidenceRegistry.registerReviewEvidence(
@@ -1069,6 +1061,94 @@ contract GovernedDisclosureTest is RequestAllocationFixture {
                 reasonURI: "test:source-correction"
             })
         );
+    }
+
+    function testRetiredCrossAppAndCrossCaseTargetsRevertInvalidStateBeforeEvidenceUnavailable() public {
+        // 1. Cross-case retired target in the same app must revert InvalidState(requestId), not EvidenceUnavailable.
+        bytes32 otherCase = keccak256("disclosure.test.other-case");
+        bytes32 otherCaseResource = keccak256("disclosure.test.other-case.resource");
+        bytes32 otherCaseCiphertext = keccak256("disclosure.test.other-case.ciphertext");
+        requestVm.startPrank(SOURCE_ACTOR);
+        privacy.openCase(otherCase, APP, privacyPolicyId, ROLE_SOURCE, _authority(ROLE_SOURCE));
+        privacy.registerResource(
+            otherCaseResource, otherCase, MATERIAL, otherCaseCiphertext, ROLE_SOURCE, _authority(ROLE_SOURCE)
+        );
+        uint256 otherCaseEv = _evidence(otherCaseResource, otherCaseCiphertext);
+        bindings.bindEvidence(otherCaseEv, otherCaseResource, ROLE_SOURCE, _authority(ROLE_SOURCE));
+        privacy.deactivateResource(otherCaseResource, ROLE_SOURCE, _authority(ROLE_SOURCE));
+        requestVm.stopPrank();
+
+        AVAGovernedDisclosure.DisclosureParameters memory crossCaseParams = _parameters();
+        crossCaseParams.resourceId = otherCaseResource;
+        uint256 crossCaseReqId = _requestDisclosure(crossCaseParams);
+        _approveRequest(crossCaseReqId);
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, crossCaseReqId));
+        executor.executeDisclosure(crossCaseReqId, crossCaseParams);
+
+        // 2. Cross-app retired target must revert InvalidState(requestId), not EvidenceUnavailable.
+        bytes32 foreignApp = keccak256("disclosure.test.foreign-retired-app");
+        bytes32 foreignCase = keccak256("disclosure.test.foreign-retired-case");
+        bytes32 foreignResource = keccak256("disclosure.test.foreign-retired-resource");
+        bytes32 foreignCiphertext = keccak256("disclosure.test.foreign-retired-ciphertext");
+        bytes32 foreignAuth = keccak256("disclosure.test.foreign-retired-auth");
+        applicationRegistry.registerApplication(
+            foreignApp, keccak256("foreign.retired"), keccak256("foreign.retired.auth"), address(this), "test:foreign-ret"
+        );
+        identityRegistry.assignSubject(address(this), foreignApp, ROLE_PACKAGE, foreignAuth, "test:foreign-ret-pkg");
+        authorityMatrix.setPermission(foreignApp, ROLE_PACKAGE, AVACoreTypes.ACTION_REGISTER_RULE_PACKAGE, true);
+        authorityMatrix.setPermission(foreignApp, ROLE_PACKAGE, AVACoreTypes.ACTION_REGISTER_DISCLOSURE_POLICY, true);
+        authorityMatrix.setPermission(foreignApp, ROLE_PACKAGE, AVACoreTypes.ACTION_REGISTER_EVIDENCE, true);
+        authorityMatrix.setPermission(foreignApp, ROLE_PACKAGE, privacy.MANAGE_POLICY(), true);
+        authorityMatrix.setPermission(foreignApp, ROLE_PACKAGE, privacy.MANAGE_CASE(), true);
+        authorityMatrix.setPermission(foreignApp, ROLE_PACKAGE, privacy.REGISTER_RESOURCE(), true);
+        authorityMatrix.setPermission(foreignApp, ROLE_PACKAGE, bindings.BIND_EVIDENCE(), true);
+        uint256 foreignPkg = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                foreignApp,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                foreignAuth,
+                1,
+                keccak256("foreign.ret.compat"),
+                "test:foreign-ret-rules"
+            ),
+            _coreBindings(new PermissiveApplicationModule(foreignApp))
+        );
+        uint256 foreignDiscId = disclosureRegistry.registerPolicy(
+            foreignApp, ROLE_PACKAGE, foreignAuth, keccak256("foreign.ret.disc"), "foreign", "test:foreign-ret-disc"
+        );
+        AVAPrivacyRegistry.Rule[] memory rules = new AVAPrivacyRegistry.Rule[](1);
+        rules[0] = AVAPrivacyRegistry.Rule(MATERIAL, READER, PURPOSE, 1, 1000, address(executor));
+        uint256 foreignPrivPol = privacy.publishPolicy(foreignApp, ROLE_PACKAGE, foreignAuth, rules);
+        privacy.openCase(foreignCase, foreignApp, foreignPrivPol, ROLE_PACKAGE, foreignAuth);
+        privacy.registerResource(
+            foreignResource, foreignCase, MATERIAL, foreignCiphertext, ROLE_PACKAGE, foreignAuth
+        );
+        uint256 foreignEv = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: foreignApp,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: foreignPkg,
+                roleKey: ROLE_PACKAGE,
+                subjectId: foreignAuth,
+                commitment: foreignCiphertext,
+                evidenceTypeHash: bindings.SHA256_ENCRYPTED_ENVELOPE(),
+                disclosurePolicyId: foreignDiscId,
+                authorityId: foreignAuth,
+                uri: bindings.uriFor(foreignResource)
+            })
+        );
+        bindings.bindEvidence(foreignEv, foreignResource, ROLE_PACKAGE, foreignAuth);
+        privacy.deactivateResource(foreignResource, ROLE_PACKAGE, foreignAuth);
+
+        AVAGovernedDisclosure.DisclosureParameters memory crossAppParams = _parameters();
+        crossAppParams.resourceId = foreignResource;
+        uint256 crossAppReqId = _requestDisclosure(crossAppParams);
+        _approveRequest(crossAppReqId);
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, crossAppReqId));
+        executor.executeDisclosure(crossAppReqId, crossAppParams);
     }
 
     function _evidence(bytes32 resourceId, bytes32 commitment) private returns (uint256) {

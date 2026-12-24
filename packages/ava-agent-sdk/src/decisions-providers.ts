@@ -12,6 +12,7 @@ import {
   createJsonPostTransport,
   extractDecisionUsage,
   extractResponseMeta,
+  findCapabilityViolation,
   hasOnlyKeys,
   invalidResponse,
   invokeUntrusted,
@@ -20,7 +21,6 @@ import {
   isNonEmptyString,
   isPlainObject,
   isSafeIntInRange,
-  isSafeRecordKey,
   isSharedValidatedBatch,
   isValidConfidence,
   keySet,
@@ -29,9 +29,11 @@ import {
   markTrustedInternalProvider,
   parseValidatedDataImageUrl,
   scoreLevelValue,
+  validateChoiceAndProbabilities,
   validateDecisionAnswer,
   validateDecisionBatchRequest,
   validateTimeoutMs,
+  type ProviderSkipHook,
 } from './decisions-common.js';
 import type {
   ChoiceProvider,
@@ -191,6 +193,8 @@ function createInternalDecisionProvider<TRequest>(config: {
   model: string;
   timeoutMs: number | undefined;
   capabilities: DecisionProviderCapabilities & { maxQuestionsPerBatch: number };
+  skipHook?: ProviderSkipHook;
+  isCallback: boolean;
   invoke: (request: TRequest, signal?: AbortSignal) => PromiseLike<unknown>;
   buildRequest: (
     parts: readonly DecisionInputPart[],
@@ -203,7 +207,20 @@ function createInternalDecisionProvider<TRequest>(config: {
     questions: readonly DecisionQuestion[],
   ) => DecisionBatchResult;
 }): DecisionProvider {
-  const { capabilities } = config;
+  const { capabilities, skipHook } = config;
+  const fullSkipHook: ProviderSkipHook | undefined = skipHook
+    ? (parts, systemInstructions, questionCount) => {
+        if (findCapabilityViolation(config.id, parts, capabilities, systemInstructions) !== undefined) {
+          return 'unsupported_modality';
+        }
+        const extra = skipHook(parts, systemInstructions, questionCount);
+        if (extra !== undefined) return extra;
+        if (questionCount !== undefined && questionCount > capabilities.maxQuestionsPerBatch) {
+          return 'batch_limit_exceeded';
+        }
+        return undefined;
+      }
+    : undefined;
   return markTrustedInternalProvider({
     id: config.id,
     model: config.model,
@@ -215,10 +232,16 @@ function createInternalDecisionProvider<TRequest>(config: {
         support: capabilities,
       });
       const payload = config.buildRequest(parts, questions, systemInstructions, isSharedValidatedBatch(request));
-      const response = await invokeUntrusted(config.displayName, signal, config.timeoutMs, effectiveSignal => config.invoke(payload, effectiveSignal));
+      const response = await invokeUntrusted(
+        config.displayName,
+        signal,
+        config.isCallback ? config.timeoutMs : undefined,
+        effectiveSignal => config.invoke(payload, effectiveSignal),
+        !config.isCallback,
+      );
       return config.parseResponse(response, questions);
     },
-  });
+  }, fullSkipHook);
 }
 
 function buildRefusalBatch(
@@ -280,7 +303,7 @@ function buildStructuredSystemPrompt(
 }
 
 /* -------------------------------------------------------------------------- */
-/* 1. OpenAI Decisions API (gpt-6-luna, 1..400 questions, text/json/image)    */
+/* 1. OpenAI Decisions API (1..400 questions, text/json/image)                */
 /* -------------------------------------------------------------------------- */
 
 export interface OpenAIPromptCacheBreakpoint {
@@ -418,30 +441,20 @@ function parseOpenAIAnswer(
     };
   }
   if (question.type === 'choice') {
-    if (raw.type !== 'choice' || typeof raw.choice !== 'string' || !isValidConfidence(raw.confidence)) {
+    if (raw.type !== 'choice' || !isValidConfidence(raw.confidence)) {
       fail('returned invalid choice answer');
     }
-    let probabilities: Readonly<Record<string, number>> | undefined;
-    if (raw.probabilities !== undefined) {
-      const allowed = new Set(question.choices.map(c => c.value));
-      if (!allowed.has(raw.choice)) fail('returned invalid choice answer');
-      if (!Array.isArray(raw.probabilities) || raw.probabilities.length === 0) fail('returned invalid probabilities');
-      const map: Record<string, number> = {};
-      for (const entry of raw.probabilities) {
-        if (!isPlainObject(entry) || !isSafeRecordKey(entry.value) || !allowed.has(entry.value)
-          || Object.hasOwn(map, entry.value) || !isValidConfidence(entry.probability)) {
-          fail('returned duplicate or invalid probability');
-        }
-        map[entry.value] = entry.probability;
-      }
-      probabilities = map;
-    } else if (!question.choices.some(c => c.value === raw.choice)) {
-      fail('returned invalid choice answer');
-    }
+    const allowed = new Set(question.choices.map(c => c.value));
+    const { choice, probabilities } = validateChoiceAndProbabilities(raw.choice, raw.probabilities, allowed, {
+      format: 'array',
+      invalidChoiceMessage: `OpenAI Decisions provider returned invalid choice answer for question "${question.name}"`,
+      invalidProbabilitiesMessage: `OpenAI Decisions provider returned duplicate or invalid probability for question "${question.name}"`,
+      contradictoryMessage: `OpenAI Decisions provider returned contradictory choice and probabilities for question "${question.name}"`,
+    });
     return {
       kind: 'choice',
       name: question.name,
-      choice: raw.choice,
+      choice,
       confidence: raw.confidence,
       ...(probabilities !== undefined ? { probabilities } : {}),
       ...meta,
@@ -487,7 +500,7 @@ export function openAIDecisionsProvider(options: OpenAIDecisionsProviderOptions)
     options.create,
     options.client,
     'decisions',
-    (client, req, signal) => client.decisions.create(req, { signal }),
+    (client, req, signal) => client.decisions.create(req, signal ? { signal } : undefined),
   );
   const { invoke, isCallback } = resolveProviderInvoke<OpenAIDecisionCreateRequest>({
     provider: 'OpenAI Decisions',
@@ -507,6 +520,7 @@ export function openAIDecisionsProvider(options: OpenAIDecisionsProviderOptions)
     model,
     timeoutMs,
     capabilities: OPENAI_CAPS,
+    isCallback,
     invoke,
     buildRequest: (parts, questions, systemInstructions, isSharedBatch) => ({
       model,
@@ -521,10 +535,24 @@ export function openAIDecisionsProvider(options: OpenAIDecisionsProviderOptions)
         invalid('OpenAI Decisions', 'returned unexpected answers array length');
       }
       const meta = extractResponseMeta('OpenAI Decisions', response);
+      const expectedNames = new Set(questions.map(q => q.name));
+      const byName = new Map<string, Record<string, unknown>>();
+      for (let i = 0; i < response.answers.length; i++) {
+        const raw: unknown = response.answers[i];
+        if (!isPlainObject(raw) || typeof raw.name !== 'string') {
+          invalid('OpenAI Decisions', 'returned invalid answer entry');
+        }
+        if (!expectedNames.has(raw.name)) {
+          invalid('OpenAI Decisions', 'returned unknown answer name');
+        }
+        if (byName.has(raw.name)) {
+          invalidQ('OpenAI Decisions', 'returned duplicate answer', raw.name);
+        }
+        byName.set(raw.name, raw);
+      }
       const answers: Record<string, DecisionAnswer> = {};
-      for (let i = 0; i < questions.length; i++) {
-        const q = questions[i]!;
-        answers[q.name] = parseOpenAIAnswer(q, response.answers[i], meta);
+      for (const q of questions) {
+        answers[q.name] = parseOpenAIAnswer(q, byName.get(q.name), meta);
       }
       return finishBatchResult('openai-decisions', model, answers, meta, extractDecisionUsage(response.usage));
     },
@@ -532,10 +560,10 @@ export function openAIDecisionsProvider(options: OpenAIDecisionsProviderOptions)
 }
 
 /* -------------------------------------------------------------------------- */
-/* Shared Keyed-Map Parser (Gemini Decisions API + Jev / Local Engine)        */
+/* Shared Keyed-Map Parser (Gemini Decisions API + Structured / Local Engine) */
 /* -------------------------------------------------------------------------- */
 
-/** Wire question payload for Gemini Decisions API and TypeSafe Jev (`noul` is the wire name for `predicate`). */
+/** Wire question payload for keyed decision engines (`noul` is the wire name for `predicate`). */
 export type KeyedEngineQuestion =
   | { type: 'noul'; instructions: string; criteria?: { true_description?: string; false_description?: string } }
   | { type: 'choice'; instructions: string; criteria: Record<string, string> }
@@ -611,6 +639,9 @@ function parseScoreProbabilitiesFromKeyed(
         else numericIndices.push(parsed);
       }
       if (!allKnownLabels && !allZeroBasedIndices) fail('returned mixed or unknown score level keys');
+    }
+    if (allKnownLabels && allZeroBasedIndices && labelIndices.some((idx, i) => idx !== numericIndices[i])) {
+      fail('returned ambiguous numeric score probability keys');
     }
     const indices = allKnownLabels ? labelIndices : numericIndices;
     return entries.map(([, value], i) => {
@@ -691,7 +722,7 @@ function parseKeyedEngineResponse(
 }
 
 /* -------------------------------------------------------------------------- */
-/* 2. Google Gemini Decisions API (gemini-decision-1, multimodal, 1..1000)    */
+/* 2. Google Gemini Decisions API (multimodal, 1..1000 questions)             */
 /* -------------------------------------------------------------------------- */
 
 export type GeminiDecisionMediaBlockType = 'image' | 'document' | 'audio' | 'video';
@@ -705,14 +736,13 @@ export interface GeminiDecisionCreateRequest {
   model: string;
   input: string | GeminiDecisionInputPart[];
   questions: Record<string, KeyedEngineQuestion>;
-  config?: { abortSignal?: AbortSignal };
 }
 
 export interface GeminiDecisionsProviderOptions extends DecisionHttpTransportOptions {
   model?: string;
   client?: {
     decisions: {
-      create: (request: GeminiDecisionCreateRequest) => PromiseLike<unknown>;
+      create: (request: GeminiDecisionCreateRequest, options?: { signal?: AbortSignal }) => PromiseLike<unknown>;
     };
   };
   create?: (request: GeminiDecisionCreateRequest, signal?: AbortSignal) => Promise<unknown>;
@@ -726,7 +756,7 @@ const IMAGE_EXTENSION_MIME: Readonly<Record<string, string>> = {
   '.gif': 'image/gif',
 };
 
-function inferImageMimeType(url: string, explicit?: string): string {
+function resolveGeminiImageMimeType(url: string, explicit?: string): string | undefined {
   if (explicit) return explicit;
   try {
     const pathname = new URL(url).pathname.toLowerCase();
@@ -736,13 +766,19 @@ function inferImageMimeType(url: string, explicit?: string): string {
       if (Object.hasOwn(IMAGE_EXTENSION_MIME, ext)) return IMAGE_EXTENSION_MIME[ext]!;
     }
   } catch { /* fall through */ }
-  configError('Gemini Decisions requires an explicit image mimeType when the HTTPS URL has no recognized image extension');
+  return undefined;
+}
+
+function inferImageMimeType(url: string, explicit?: string): string {
+  return resolveGeminiImageMimeType(url, explicit)
+    ?? configError('Gemini Decisions requires an explicit image mimeType when the HTTPS URL has no recognized image extension');
 }
 
 function geminiMediaType(mimeType: string): GeminiDecisionMediaBlockType {
-  if (mimeType.startsWith('image/')) return 'image';
-  if (mimeType.startsWith('audio/')) return 'audio';
-  if (mimeType.startsWith('video/')) return 'video';
+  const lower = mimeType.toLowerCase();
+  if (lower.startsWith('image/')) return 'image';
+  if (lower.startsWith('audio/')) return 'audio';
+  if (lower.startsWith('video/')) return 'video';
   return 'document';
 }
 
@@ -777,12 +813,9 @@ export function geminiDecisionsProvider(options: GeminiDecisionsProviderOptions)
     options.create,
     options.client,
     'decisions',
-    (client, req, signal) => client.decisions.create({
-      ...req,
-      ...(signal !== undefined ? { config: { abortSignal: signal } } : {}),
-    }),
+    (client, req, signal) => client.decisions.create(req, signal ? { signal } : undefined),
   );
-  const { invoke } = resolveProviderInvoke<GeminiDecisionCreateRequest>({
+  const { invoke, isCallback } = resolveProviderInvoke<GeminiDecisionCreateRequest>({
     provider: 'Gemini Decisions',
     options,
     timeoutMs,
@@ -801,13 +834,50 @@ export function geminiDecisionsProvider(options: GeminiDecisionsProviderOptions)
     model,
     timeoutMs,
     capabilities: GEMINI_CAPS,
+    skipHook: (parts) => {
+      for (const part of parts) {
+        if (part.type === 'image' && !parseValidatedDataImageUrl(part.url) && resolveGeminiImageMimeType(part.url, part.mimeType) === undefined) {
+          return 'unsupported_modality';
+        }
+      }
+      return undefined;
+    },
+    isCallback,
     invoke,
     buildRequest: (parts, questions) => ({
       model,
       input: toGeminiInput(parts),
       questions: toKeyedEngineQuestions(questions),
     }),
-    parseResponse: (response, questions) => parseKeyedEngineResponse('Gemini Decisions', 'gemini-decisions', model, questions, response),
+    parseResponse(response, questions) {
+      if (isPlainObject(response)) {
+        const feedback = isPlainObject(response.prompt_feedback)
+          ? response.prompt_feedback
+          : isPlainObject(response.promptFeedback)
+            ? response.promptFeedback
+            : undefined;
+        const blockReason = feedback
+          ? (isNonEmptyString(feedback.block_reason)
+            ? feedback.block_reason
+            : isNonEmptyString(feedback.blockReason)
+              ? feedback.blockReason
+              : undefined)
+          : undefined;
+        const answersEmpty = response.answers === undefined
+          || response.answers === null
+          || (isPlainObject(response.answers) && Object.keys(response.answers).length === 0);
+        if (blockReason !== undefined && answersEmpty) {
+          return buildRefusalBatch(
+            'gemini-decisions',
+            model,
+            questions,
+            extractResponseMeta('Gemini Decisions', response),
+            extractDecisionUsage(response.usage ?? response.usageMetadata),
+          );
+        }
+      }
+      return parseKeyedEngineResponse('Gemini Decisions', 'gemini-decisions', model, questions, response);
+    },
   });
 }
 
@@ -817,7 +887,7 @@ export function geminiChoices(options: GeminiDecisionsProviderOptions): ChoicePr
 }
 
 /* -------------------------------------------------------------------------- */
-/* 3. TypeSafe Jev & Structured Decision Engines (native JSON state)          */
+/* 3. Structured Decision Engines (native JSON state)                         */
 /* -------------------------------------------------------------------------- */
 
 export interface StructuredEngineDecisionRequest {
@@ -866,6 +936,7 @@ function createStructuredKeyedProvider(config: {
     model: config.model,
     timeoutMs: config.timeoutMs,
     capabilities: STRUCTURED_ENGINE_CAPS,
+    isCallback: config.isCallback,
     invoke: ({ state, questions }, effectiveSignal) => config.invoke(state, questions, effectiveSignal),
     buildRequest: (parts, questions, _systemInstructions, isSharedBatch) => ({
       state: toStructuredState(parts, config.isCallback && isSharedBatch),
@@ -915,7 +986,7 @@ export function structuredEngineDecisions(options: StructuredEngineDecisionsOpti
   });
 }
 
-/** TypeSafe Jev adapter with JSON state and batched predicates (wire type `noul`), choices and scores. */
+/** Legacy Jev structured-engine adapter with JSON state and batched predicates (wire type `noul`), choices and scores. */
 export function jevDecisions(options: JevDecisionsOptions): DecisionProvider {
   requireOptionsObject('Jev provider', options);
   if (options.systemOne !== undefined && typeof options.systemOne !== 'function') {
@@ -1001,7 +1072,8 @@ function parseSchemaBatchObject(
       if (typeof entry.outcome !== 'boolean') fail('returned non-boolean outcome');
       const rawProb = entry.probability ?? undefined;
       if (rawProb !== undefined && !isValidConfidence(rawProb)) fail('returned invalid probability');
-      if (isContradictoryPredicate(entry.outcome, rawProb)) {
+      const prob = rawProb === 0 ? 0 : rawProb;
+      if (isContradictoryPredicate(entry.outcome, prob)) {
         fail('returned contradictory predicate outcome and probability');
       }
       // Preserve missing probability so evaluation can abstain when the predicate policy requires it.
@@ -1009,13 +1081,14 @@ function parseSchemaBatchObject(
         kind: 'predicate',
         name: q.name,
         outcome: entry.outcome,
-        ...(rawProb !== undefined ? { probability: rawProb, confidence: buildPredicateDefaultConfidence(rawProb) } : {}),
+        ...(prob !== undefined ? { probability: prob, confidence: buildPredicateDefaultConfidence(prob) } : {}),
         ...meta,
       };
       continue;
     }
-    const conf = entry.confidence ?? undefined;
-    if (conf !== undefined && !isValidConfidence(conf)) fail('returned invalid confidence');
+    const rawConf = entry.confidence ?? undefined;
+    if (rawConf !== undefined && !isValidConfidence(rawConf)) fail('returned invalid confidence');
+    const conf = rawConf === 0 ? 0 : rawConf;
     if (q.type === 'choice') {
       if (typeof entry.choice !== 'string' || !(q as MultiChoiceQuestion).choices.some(c => c.value === entry.choice)) {
         fail('returned invalid choice');
@@ -1027,10 +1100,11 @@ function parseSchemaBatchObject(
     if (typeof entry.level !== 'string') fail('returned non-string level');
     const levelIndex = sq.levels.findIndex(l => l.label === entry.level);
     if (levelIndex < 0) fail('returned unknown level');
+    const levelScore = scoreLevelValue(sq, levelIndex);
     answers[q.name] = {
       kind: 'score',
       name: sq.name,
-      score: scoreLevelValue(sq, levelIndex),
+      score: levelScore === 0 ? 0 : levelScore,
       levelIndex,
       label: entry.level,
       ...(conf !== undefined ? { confidence: conf } : {}),
@@ -1046,6 +1120,7 @@ function createSchemaBatchProvider<TRequest>(config: {
   model: string;
   timeoutMs: number | undefined;
   capabilities: DecisionProviderCapabilities & { maxQuestionsPerBatch: number };
+  isCallback: boolean;
   invoke: (request: TRequest, signal?: AbortSignal) => PromiseLike<unknown>;
   buildRequest: (
     parts: readonly DecisionInputPart[],
@@ -1065,6 +1140,7 @@ function createSchemaBatchProvider<TRequest>(config: {
     model: config.model,
     timeoutMs: config.timeoutMs,
     capabilities: config.capabilities,
+    isCallback: config.isCallback,
     invoke: config.invoke,
     buildRequest: (parts, questions, systemInstructions) => config.buildRequest(parts, questions, systemInstructions),
     parseResponse(response, questions) {
@@ -1106,9 +1182,9 @@ export function ollamaDecisions(opts: OllamaDecisionsOptions): DecisionProvider 
   const timeoutMs = validateTimeoutMs(opts.timeoutMs);
   if (think !== undefined && typeof think !== 'boolean') configError('Ollama think option must be a boolean');
   if (options !== undefined && !isPlainObject(options)) configError('Ollama options must be a plain object');
-  const copiedOptions = options ? { ...options } : undefined;
+  const copiedOptions = options ? cloneJsonValue(options, new Set()) as Record<string, unknown> : undefined;
 
-  const { invoke } = resolveProviderInvoke<OllamaDecisionChatRequest>({
+  const { invoke, isCallback } = resolveProviderInvoke<OllamaDecisionChatRequest>({
     provider: 'Ollama',
     options: opts,
     timeoutMs,
@@ -1126,6 +1202,7 @@ export function ollamaDecisions(opts: OllamaDecisionsOptions): DecisionProvider 
     model,
     timeoutMs,
     capabilities: OLLAMA_CAPS,
+    isCallback,
     invoke,
     buildRequest(parts, questions, systemInstructions) {
       const images: string[] = [];
@@ -1151,7 +1228,10 @@ export function ollamaDecisions(opts: OllamaDecisionsOptions): DecisionProvider 
         stream: false,
         format: buildBatchJsonSchema(questions, 'ollama'),
         ...(think !== undefined ? { think } : {}),
-        options: { temperature: 0, ...copiedOptions },
+        options: {
+          temperature: 0,
+          ...(copiedOptions ? (isCallback ? cloneJsonValue(copiedOptions, new Set()) as Record<string, unknown> : copiedOptions) : undefined),
+        },
       };
     },
     extractJsonText(response) {
@@ -1230,7 +1310,7 @@ export function openAICompatibleDecisions(opts: OpenAICompatibleDecisionsOptions
   }
   const timeoutMs = validateTimeoutMs(opts.timeoutMs);
 
-  const { invoke } = resolveProviderInvoke<OpenAICompatibleDecisionRequest>({
+  const { invoke, isCallback } = resolveProviderInvoke<OpenAICompatibleDecisionRequest>({
     provider: 'OpenAI Compatible',
     options: opts,
     timeoutMs,
@@ -1246,6 +1326,7 @@ export function openAICompatibleDecisions(opts: OpenAICompatibleDecisionsOptions
     model,
     timeoutMs,
     capabilities: OPENAI_COMPAT_CAPS,
+    isCallback,
     invoke,
     buildRequest(parts, questions, systemInstructions) {
       const hasImages = parts.some(p => p.type === 'image');
@@ -1407,7 +1488,7 @@ export function anthropicDecisions(opts: AnthropicDecisionsOptions): DecisionPro
     'messages',
     (c, req, signal) => c.messages.create(req, signal ? { signal } : undefined),
   );
-  const { invoke } = resolveProviderInvoke<AnthropicDecisionRequest>({
+  const { invoke, isCallback } = resolveProviderInvoke<AnthropicDecisionRequest>({
     provider: 'Anthropic Decisions',
     options: opts,
     timeoutMs,
@@ -1429,6 +1510,7 @@ export function anthropicDecisions(opts: AnthropicDecisionsOptions): DecisionPro
     model,
     timeoutMs,
     capabilities: ANTHROPIC_CAPS,
+    isCallback,
     invoke,
     buildRequest(parts, questions, systemInstructions) {
       const contentBlocks = toAnthropicContentBlocks(parts);

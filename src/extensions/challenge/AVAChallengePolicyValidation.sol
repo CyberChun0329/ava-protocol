@@ -8,7 +8,13 @@ import {AVACoreTypes} from "../../core/AVACoreTypes.sol";
 import {AVAGovernanceKernel} from "../../core/AVAGovernanceKernel.sol";
 import {AVAIdentityRegistry} from "../../core/AVAIdentityRegistry.sol";
 import {AVAWorkflowPolicyRouter} from "../../core/AVAWorkflowPolicyRouter.sol";
+import {IRuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
 import {AVAChallengeExtension} from "./AVAChallengeExtension.sol";
+
+interface IAVATransitionGuardWrapper {
+    function INNER_TRANSITION_GUARD() external view returns (address);
+    function INNER_TRANSITION_GUARD_IDENTITY() external view returns (bytes32);
+}
 
 /// @notice Challenge policy checks that run in the context of AVAChallengeExtension.
 library AVAChallengePolicyValidation {
@@ -26,8 +32,6 @@ library AVAChallengePolicyValidation {
         bytes32 targetSubjectId;
         bytes32 outcomeKey;
         AVACoreTypes.RecognisedStateStatus targetStatus;
-        uint256 evidenceId;
-        uint256 disclosurePolicyId;
         bytes32 authorityId;
         bytes32 decisionHash;
         address actor;
@@ -60,21 +64,16 @@ library AVAChallengePolicyValidation {
                 || !AVACoreTransitionRules.isChallengeTarget(target.status)
         ) revert AVACoreTypes.InvalidState(input.challengeRecognisedStateId);
         challengeObject = kernel.getGovernedObjectReference(challengeState.governedObjectId);
-        if (
-            challengeObject.id == target.governedObjectId || challengeObject.parentObjectId != target.governedObjectId
-                || challengeObject.appId != challengeState.appId
-                || challengeObject.packageId != challengeState.packageId
-                || challengeObject.subjectId != challengeState.subjectId
-                || challengeObject.evidenceReceiptId != challengeState.evidenceReceiptId
-                || challengeObject.disclosurePolicyId != challengeState.disclosurePolicyId
-        ) revert AVACoreTypes.InvalidState(input.challengeRecognisedStateId);
+        if (challengeObject.id == target.governedObjectId || challengeObject.parentObjectId != target.governedObjectId) {
+            revert AVACoreTypes.InvalidState(input.challengeRecognisedStateId);
+        }
 
         authorityMatrix.requireAuthorisedSubject(
             msg.sender, input.appId, input.roleKey, AVACoreTypes.ACTION_FILE_CHALLENGE, challengeState.subjectId
         );
         if (
             kernel.sourceBoundTransitionRequesterByPackage(input.packageId) != address(this)
-                || address(kernel.transitionGuardByPackage(input.packageId)) != address(this)
+                || !_isBoundGuardOrWrapper(kernel, input.packageId, address(this))
         ) revert AVACoreTypes.InvalidState(input.packageId);
 
         bool crossPackage = target.packageId != input.packageId;
@@ -88,7 +87,7 @@ library AVAChallengePolicyValidation {
                     || targetPackage.appId != input.appId
                     || challengePackage.compatibilityKey != targetPackage.compatibilityKey
                     || kernel.sourceBoundTransitionRequesterByPackage(target.packageId) != address(this)
-                    || address(kernel.transitionGuardByPackage(target.packageId)) != address(this)
+                    || !_isBoundGuardOrWrapper(kernel, target.packageId, address(this))
             ) revert AVACoreTypes.InvalidState(input.packageId);
         }
 
@@ -116,8 +115,6 @@ library AVAChallengePolicyValidation {
                 targetSubjectId: target.subjectId,
                 outcomeKey: bytes32(0),
                 targetStatus: target.status,
-                evidenceId: challengeState.evidenceReceiptId,
-                disclosurePolicyId: challengeState.disclosurePolicyId,
                 authorityId: challengeState.subjectId,
                 decisionHash: bytes32(0),
                 actor: msg.sender,
@@ -164,10 +161,6 @@ library AVAChallengePolicyValidation {
             mstore(add(ptr, 0x100), decisionEvidenceReceiptId)
             decisionHash := keccak256(ptr, 0x120)
         }
-        uint256 policyEvidenceId = actionKey == AVACoreTypes.ACTION_RESOLVE_CHALLENGE
-            || challenge.outcome != AVAChallengeExtension.ChallengeOutcome.None
-            ? decisionEvidenceReceiptId
-            : evidenceReceiptId;
         _callRouterChallengePolicies(
             address(router),
             RouterPolicyArgs({
@@ -184,8 +177,6 @@ library AVAChallengePolicyValidation {
                 targetSubjectId: target.subjectId,
                 outcomeKey: bytes32(outcomeVal),
                 targetStatus: target.status,
-                evidenceId: policyEvidenceId,
-                disclosurePolicyId: 0,
                 authorityId: input.authorityId,
                 decisionHash: decisionHash,
                 actor: input.authorityActor,
@@ -198,6 +189,34 @@ library AVAChallengePolicyValidation {
             target.stage,
             objectTypeKey
         );
+    }
+
+    function _isBoundGuardOrWrapper(AVAGovernanceKernel kernel, uint256 packageId, address requester)
+        private
+        view
+        returns (bool)
+    {
+        address guard = address(kernel.transitionGuardByPackage(packageId));
+        if (guard == requester) return true;
+        if (guard == address(0)) return false;
+        bytes32 expectedGuardIdentity = kernel.transitionGuardIdentityByPackage(packageId);
+        bytes32 expectedReqIdentity = kernel.sourceBoundTransitionRequesterIdentityByPackage(packageId);
+        if (expectedGuardIdentity == bytes32(0) || expectedReqIdentity == bytes32(0)) return false;
+        try IRuleModuleIdentity(guard).moduleIdentityHash() returns (bytes32 guardIdentity) {
+            if (guardIdentity != expectedGuardIdentity) return false;
+        } catch {
+            return false;
+        }
+        try IAVATransitionGuardWrapper(guard).INNER_TRANSITION_GUARD() returns (address innerGuard) {
+            if (innerGuard != requester) return false;
+        } catch {
+            return false;
+        }
+        try IAVATransitionGuardWrapper(guard).INNER_TRANSITION_GUARD_IDENTITY() returns (bytes32 innerIdentity) {
+            return innerIdentity == expectedReqIdentity;
+        } catch {
+            return false;
+        }
     }
 
     function _callRouterChallengePolicies(
@@ -214,10 +233,13 @@ library AVAChallengePolicyValidation {
         assembly ("memory-safe") {
             let ptr := mload(0x40)
             mstore(ptr, sel)
-            // RouterPolicyArgs and ChallengePolicyInput share the first 18 ABI words.
-            mcopy(add(ptr, 0x04), a, 0x240)
+            // RouterPolicyArgs omits evidenceId/disclosurePolicyId because validateDisclosure is always 0.
+            mcopy(add(ptr, 0x04), a, 0x1a0)
+            mstore(add(ptr, 0x1a4), 0)
+            mstore(add(ptr, 0x1c4), 0)
+            mcopy(add(ptr, 0x1e4), add(a, 0x1a0), 0x60)
             mstore(add(ptr, 0x244), 0)
-            mstore(add(ptr, 0x264), mload(add(a, 0x240)))
+            mstore(add(ptr, 0x264), mload(add(a, 0x200)))
             if iszero(extcodesize(router)) { revert(0, 0) }
             if iszero(staticcall(gas(), router, ptr, 0x284, 0, 0)) {
                 returndatacopy(ptr, 0, returndatasize())
@@ -229,8 +251,6 @@ library AVAChallengePolicyValidation {
                 mstore(add(ptr, 0x44), targetPackageId)
                 mstore(add(ptr, 0xa4), targetStage)
                 mstore(add(ptr, 0xc4), targetObjectTypeKey)
-                mstore(add(ptr, 0x1a4), 0)
-                mstore(add(ptr, 0x1c4), 0)
                 if iszero(staticcall(gas(), router, ptr, 0x284, 0, 0)) {
                     returndatacopy(ptr, 0, returndatasize())
                     revert(ptr, returndatasize())

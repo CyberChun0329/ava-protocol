@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.24;
 
+import {AVACapabilityKeys} from "../AVACapabilityKeys.sol";
 import {IAVARequestPolicy} from "../interfaces/IAVARequestPolicy.sol";
 import {IAVAApplicationModule} from "../../interfaces/IAVAApplicationModule.sol";
 import {RuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
@@ -23,6 +24,16 @@ import {
 /// @notice Structural exact-request checks only; no institutional sufficiency judgment.
 interface IAVARequestSupportOwner {
     function SUPPORT() external view returns (address);
+    function RULE_PACKAGE_REGISTRY() external view returns (address);
+}
+
+interface IAVACoreRulePackageAllocationLookup {
+    function getPackageScope(uint256 packageId) external view returns (bytes32 appId, bytes32 workflowKey);
+    function getModule(uint256 packageId, bytes32 capabilityKey) external view returns (address);
+}
+
+interface IAVARequestPolicyWrapper {
+    function INNER_REQUEST_POLICY() external view returns (address);
 }
 
 abstract contract DefaultCoreExactRequestPolicy is IAVARequestPolicy {
@@ -45,13 +56,62 @@ abstract contract DefaultCoreExactRequestPolicy is IAVARequestPolicy {
         ) revert InvalidRequestPolicyContext(request.requestId);
     }
 
-    function _isRequestCaller(address extension) private view returns (bool) {
-        if (msg.sender == extension) return true;
-        try IAVARequestSupportOwner(extension).SUPPORT() returns (address support) {
-            return support != address(0) && msg.sender == support;
-        } catch {
-            return false;
+    function _readAddress(address target, bytes4 selector) private view returns (bool ok, address value) {
+        uint256 word;
+        assembly ("memory-safe") {
+            mstore(0x00, selector)
+            ok := staticcall(gas(), target, 0x00, 0x04, 0x00, 0x20)
+            if ok {
+                ok := eq(returndatasize(), 0x20)
+                word := mload(0x00)
+            }
         }
+        if (!ok || word >> 160 != 0) return (false, address(0));
+        return (true, address(uint160(word)));
+    }
+
+    function _isBoundAllocationInScope(address registry, uint256 packageId, bytes32 appId, bytes32 workflowKey)
+        private
+        view
+        returns (bool ok)
+    {
+        bytes4 scopeSel = IAVACoreRulePackageAllocationLookup.getPackageScope.selector;
+        bytes4 moduleSel = IAVACoreRulePackageAllocationLookup.getModule.selector;
+        bytes32 allocKey = AVACapabilityKeys.ALLOCATION;
+        assembly ("memory-safe") {
+            mstore(0x00, scopeSel)
+            mstore(0x04, packageId)
+            ok := staticcall(gas(), registry, 0x00, 0x24, 0x00, 0x40)
+            if ok {
+                ok := and(eq(returndatasize(), 0x40), and(eq(mload(0x00), appId), eq(mload(0x20), workflowKey)))
+            }
+            if ok {
+                let ptr := mload(0x40)
+                mstore(ptr, moduleSel)
+                mstore(add(ptr, 0x04), packageId)
+                mstore(add(ptr, 0x24), allocKey)
+                ok := staticcall(gas(), registry, ptr, 0x44, 0x00, 0x20)
+                if ok { ok := and(eq(returndatasize(), 0x20), eq(mload(0x00), caller())) }
+            }
+        }
+    }
+
+    function _isRequestCaller(address extension, bytes32 appId, bytes32 workflowKey, uint256 packageId)
+        private
+        view
+        returns (bool)
+    {
+        if (msg.sender == extension) return true;
+        (bool ok, address support) = _readAddress(extension, IAVARequestSupportOwner.SUPPORT.selector);
+        if (!ok) return false;
+        if (support != address(0) && msg.sender == support) return true;
+        address inner;
+        (ok, inner) = _readAddress(msg.sender, IAVARequestPolicyWrapper.INNER_REQUEST_POLICY.selector);
+        if (!ok || inner != address(this)) return false;
+        address registry;
+        (ok, registry) = _readAddress(extension, IAVARequestSupportOwner.RULE_PACKAGE_REGISTRY.selector);
+        if (!ok || registry == address(0)) return false;
+        return _isBoundAllocationInScope(registry, packageId, appId, workflowKey);
     }
 
     function _validateResponseSupport(RequestContext calldata request, Witness[] calldata witness)
@@ -60,9 +120,10 @@ abstract contract DefaultCoreExactRequestPolicy is IAVARequestPolicy {
         virtual
     {
         if (
-            request.requestAllocation == address(0) || !_isRequestCaller(request.requestAllocation)
-                || request.requestId == 0 || request.appId == bytes32(0) || request.workflowKey == bytes32(0)
-                || request.packageId == 0 || request.primaryRecognisedStateId == 0 || request.executor == address(0)
+            request.requestAllocation == address(0) || request.requestId == 0 || request.appId == bytes32(0)
+                || request.workflowKey == bytes32(0) || request.packageId == 0
+                || !_isRequestCaller(request.requestAllocation, request.appId, request.workflowKey, request.packageId)
+                || request.primaryRecognisedStateId == 0 || request.executor == address(0)
                 || request.responseClass == bytes32(0) || request.parametersHash == bytes32(0)
                 || request.burdenHash == bytes32(0) || request.validUntil <= block.timestamp || !request.exactCommitment
                 || witness.length != 1

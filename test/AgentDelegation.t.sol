@@ -9,12 +9,16 @@ import {AVAGovernanceKernel} from "../src/core/AVAGovernanceKernel.sol";
 import {DefaultCoreAllocationPolicyModule} from "../src/core/modules/DefaultAVACoreRuleModules.sol";
 import {IAVADecisionPolicy} from "../src/core/interfaces/IAVADecisionPolicy.sol";
 import {IAVARequestPolicy} from "../src/core/interfaces/IAVARequestPolicy.sol";
+import {IAVARuleGovernance} from "../src/core/interfaces/IAVARuleGovernance.sol";
 import {AVADecisionRegistry} from "../src/extensions/decisions/AVADecisionRegistry.sol";
 import {AVAFiniteDecisionPolicy} from "../src/extensions/decisions/AVAFiniteDecisionPolicy.sol";
 import {AVAResolvedDecisionPolicy} from "../src/extensions/decisions/AVAResolvedDecisionPolicy.sol";
 import {AVADelegatedAccount} from "../src/extensions/delegation/AVADelegatedAccount.sol";
 import {AVADelegationRegistry} from "../src/extensions/delegation/AVADelegationRegistry.sol";
+import {AVAHierarchicalDelegatedAccount} from "../src/extensions/delegation/AVAHierarchicalDelegatedAccount.sol";
+import {AVAHierarchicalDelegation} from "../src/extensions/delegation/AVAHierarchicalDelegation.sol";
 import {IAVADelegationPolicy} from "../src/extensions/delegation/IAVADelegationPolicy.sol";
+import {AVARecognisedRuleGovernance} from "../src/extensions/governance/AVARecognisedRuleGovernance.sol";
 import {AVAOffchainAnchorExtension} from "../src/extensions/offchain/AVAOffchainAnchorExtension.sol";
 import {AVARequestAllocation} from "../src/extensions/requests/AVARequestAllocation.sol";
 import {RuleModuleIdentity} from "../src/interfaces/IRuleModuleIdentity.sol";
@@ -51,6 +55,28 @@ contract MockCustomTarget {
     }
 }
 
+contract MockCustomGovernanceController is IAVARuleGovernance, RuleModuleIdentity {
+    address public immutable override RULE_PACKAGE_REGISTRY;
+    uint256 public calls;
+
+    constructor(address rulePackageRegistry_) {
+        RULE_PACKAGE_REGISTRY = rulePackageRegistry_;
+    }
+
+    function validateGovernanceEnrollment(bytes32, bytes32, uint256) external pure override {}
+
+    function validateRuleRevision(bytes32) external pure override {}
+
+    function ping(uint256 value) external returns (uint256) {
+        calls++;
+        return value * 2;
+    }
+
+    function _moduleConfigurationHash() internal view override returns (bytes32) {
+        return keccak256(abi.encode(RULE_PACKAGE_REGISTRY));
+    }
+}
+
 contract ReentrantTarget {
     AVADelegatedAccount private immutable account;
     uint256 public targetMandateId;
@@ -65,6 +91,52 @@ contract ReentrantTarget {
 
     function attack() external {
         account.executeDelegated(targetMandateId, address(this), abi.encodeCall(this.attack, ()));
+    }
+}
+
+contract ReentrantSmartOwner is IERC1271 {
+    AVADelegatedAccount public account;
+    uint256 public revokeId;
+    uint8 public mode;
+    AVADelegationRegistry.MandateInput public nextGrant;
+
+    function setAccount(AVADelegatedAccount account_) external {
+        account = account_;
+    }
+
+    function configure(uint256 revokeId_, AVADelegationRegistry.MandateInput calldata input_) external {
+        revokeId = revokeId_;
+        nextGrant = input_;
+    }
+
+    function setMode(uint8 mode_) external {
+        mode = mode_;
+    }
+
+    function grantFromOwner(AVADelegationRegistry.MandateInput calldata input_) external returns (uint256) {
+        return account.grantMandate(input_);
+    }
+
+    function revokeFromOwner(uint256 mandateId, bytes32 reasonHash) external {
+        account.revokeMandate(mandateId, reasonHash);
+    }
+
+    function bumpFromOwner() external returns (uint64) {
+        return account.bumpPrincipalEpoch();
+    }
+
+    function reenter() external {
+        if (mode == 1) {
+            account.grantMandate(nextGrant);
+        } else if (mode == 2) {
+            account.revokeMandate(revokeId, keccak256("reentrant.revoke"));
+        } else {
+            account.bumpPrincipalEpoch();
+        }
+    }
+
+    function isValidSignature(bytes32, bytes memory) external pure returns (bytes4) {
+        return IERC1271.isValidSignature.selector;
     }
 }
 
@@ -1137,6 +1209,72 @@ contract AgentDelegationTest is RequestAllocationFixture {
         require(address(principalAccount).code.length < 8_000, "AVADelegatedAccount size budget");
     }
 
+    function testRejectsSealedGovernanceControllerAndCrossDelegationTargets() public {
+        AVARecognisedRuleGovernance ruleGov = new AVARecognisedRuleGovernance(kernel, keccak256("delegation.rule.gov"));
+        AVADelegationRegistry secondDelegation = new AVADelegationRegistry(kernel);
+        AVADelegatedAccount secondAccount = new AVADelegatedAccount(ownerAddr, delegation);
+        AVAHierarchicalDelegation hierarchical = new AVAHierarchicalDelegation(kernel, address(delegation), address(ruleGov));
+        AVAHierarchicalDelegatedAccount hierarchicalAccount = new AVAHierarchicalDelegatedAccount(ownerAddr, hierarchical);
+
+        address[5] memory forbiddenTargets = [
+            address(ruleGov),
+            address(secondDelegation),
+            address(secondAccount),
+            address(hierarchical),
+            address(hierarchicalAccount)
+        ];
+        bytes4[5] memory selectors = [
+            AVARecognisedRuleGovernance.executeProposal.selector,
+            AVADelegationRegistry.grantMandate.selector,
+            secondAccount.executeDelegated.selector,
+            AVAHierarchicalDelegation.grantRootMandate.selector,
+            hierarchicalAccount.executeDelegated.selector
+        ];
+        for (uint256 i; i < forbiddenTargets.length; ++i) {
+            dvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, 0));
+            _configureL2(ROLE_SOURCE, ACTION_CUSTOM, forbiddenTargets[i], selectors[i], 2 hours, 1);
+        }
+
+        // A plain target configured before sealGovernance must become non-delegable once sealed as controller.
+        MockCustomGovernanceController customController = new MockCustomGovernanceController(address(packageRegistry));
+        bytes4 pingSel = MockCustomGovernanceController.ping.selector;
+        bytes memory pingCall = abi.encodeCall(MockCustomGovernanceController.ping, (11));
+        _configureL2(ROLE_SOURCE, ACTION_CUSTOM, address(customController), pingSel, 2 hours, 3);
+        uint256 preSealMandate = _grantL2(
+            ACTION_CUSTOM, address(customController), pingSel, bytes32(0), keccak256(pingCall), address(0), 2
+        );
+        require(delegation.isMandateActive(preSealMandate), "mandate must be active before sealGovernance");
+
+        packageRegistry.sealGovernance(APP, REQUEST_WORKFLOW, requestPackageId, customController);
+
+        require(!delegation.isMandateActive(preSealMandate), "sealed governance controller must invalidate existing mandate");
+        requestVm.prank(agentAddr);
+        dvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, preSealMandate));
+        principalAccount.executeDelegated(preSealMandate, address(customController), pingCall);
+
+        uint64 nowTs = uint64(block.timestamp);
+        AVADelegationRegistry.MandateInput memory sealedInput = AVADelegationRegistry.MandateInput({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            roleKey: ROLE_SOURCE,
+            actionKey: ACTION_CUSTOM,
+            principalSubjectId: principalSubjectId,
+            delegate: agentAddr,
+            target: address(customController),
+            selector: pingSel,
+            scopeHash: bytes32(0),
+            exactCallHash: keccak256(pingCall),
+            policyModule: address(0),
+            validAfter: nowTs,
+            validUntil: nowTs + 1 hours,
+            maxUses: 1,
+            allowOffchainReceipts: false
+        });
+        requestVm.prank(ownerAddr);
+        dvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, 0));
+        principalAccount.grantMandate(sealedInput);
+    }
+
     function testFuzzQuotaBoundsNeverExceeded(uint8 rawCap, uint8 rawMaxUses) public {
         uint32 cap = uint32(rawCap % 10) + 1;
         uint32 maxUses = uint32(rawMaxUses % 15);
@@ -1181,5 +1319,317 @@ contract AgentDelegationTest is RequestAllocationFixture {
         requestVm.prank(agentAddr);
         dvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, mId));
         principalAccount.executeDelegated(mId, address(custom), pingCall);
+    }
+
+    function testSmartContractOwnerCannotReenterOwnerActionsDuringExecuteDelegated() public {
+        ReentrantSmartOwner smartOwner = new ReentrantSmartOwner();
+        AVADelegatedAccount smartAccount = new AVADelegatedAccount(address(smartOwner), delegation);
+        bytes32 smartSubject = keccak256("delegation.reentrant.smart.owner");
+        identityRegistry.assignSubject(address(smartAccount), APP, ROLE_SOURCE, smartSubject, "test:smart-owner");
+
+        bytes4 reenterSel = ReentrantSmartOwner.reenter.selector;
+        bytes memory reenterCall = abi.encodeCall(ReentrantSmartOwner.reenter, ());
+        _configureL2(ROLE_SOURCE, ACTION_CUSTOM, address(smartOwner), reenterSel, 2 hours, 5);
+
+        uint64 nowTs = uint64(block.timestamp);
+        AVADelegationRegistry.MandateInput memory mandateInput = AVADelegationRegistry.MandateInput({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            roleKey: ROLE_SOURCE,
+            actionKey: ACTION_CUSTOM,
+            principalSubjectId: smartSubject,
+            delegate: agentAddr,
+            target: address(smartOwner),
+            selector: reenterSel,
+            scopeHash: bytes32(0),
+            exactCallHash: keccak256(reenterCall),
+            policyModule: address(0),
+            validAfter: nowTs,
+            validUntil: nowTs + 1 hours,
+            maxUses: 5,
+            allowOffchainReceipts: false
+        });
+        smartOwner.setAccount(smartAccount);
+        uint256 mId = smartOwner.grantFromOwner(mandateInput);
+        smartOwner.configure(mId, mandateInput);
+
+        for (uint8 mode = 1; mode <= 3; ++mode) {
+            smartOwner.setMode(mode);
+            requestVm.prank(agentAddr);
+            dvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, 0));
+            smartAccount.executeDelegated(mId, address(smartOwner), reenterCall);
+        }
+
+        // Outside delegated execution, the smart-contract owner retains full control.
+        uint256 secondId = smartOwner.grantFromOwner(mandateInput);
+        smartOwner.revokeFromOwner(secondId, keccak256("owner.revoke"));
+        require(smartOwner.bumpFromOwner() == 1, "owner epoch bump should succeed outside delegated lock");
+    }
+
+    function testIsMandateActiveReturnsFalseAfterPolicyModuleIdentityTamper() public {
+        MockCustomTarget custom = new MockCustomTarget();
+        bytes4 pingSel = MockCustomTarget.ping.selector;
+        bytes memory pingCall = abi.encodeCall(MockCustomTarget.ping, (5));
+        _configureL2(ROLE_SOURCE, ACTION_CUSTOM, address(custom), pingSel, 2 hours, 2);
+
+        MutableIdentityDelegationPolicy policy =
+            new MutableIdentityDelegationPolicy(10, keccak256("delegation.policy.v1"));
+        uint256 mId =
+            _grantL2(ACTION_CUSTOM, address(custom), pingSel, bytes32(0), keccak256(pingCall), address(policy), 2);
+        require(delegation.isMandateActive(mId), "mandate must be active before tamper");
+
+        policy.tamperIdentity(keccak256("delegation.policy.tampered"));
+        require(!delegation.isMandateActive(mId), "mandate must report inactive after policy identity drift");
+    }
+
+    function testHighGasProxyForbiddenTargetRejectedByProbe() public {
+        HighGasProxyRuleGovTarget proxyTarget = new HighGasProxyRuleGovTarget();
+        dvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, 0));
+        _configureL2(ROLE_SOURCE, ACTION_CUSTOM, address(proxyTarget), HighGasProxyRuleGovTarget.ping.selector, 2 hours, 2);
+    }
+
+    function testDecisionChooseTruncatedCalldataFailsClosedBeforeExternalCalls() public {
+        IAVADecisionPolicy.Option[] memory options = new IAVADecisionPolicy.Option[](2);
+        IAVADecisionPolicy.Option memory substantiveOpt = IAVADecisionPolicy.Option({
+            key: OPTION_SUBSTANTIVE,
+            kind: IAVADecisionPolicy.Kind.Substantive,
+            actionKey: AVACoreTypes.ACTION_RECORD_ALLOCATION,
+            parametersHash: PARAMETERS,
+            notBefore: 0,
+            conditionsHash: bytes32(0)
+        });
+        IAVADecisionPolicy.Option memory procedureOpt = IAVADecisionPolicy.Option({
+            key: OPTION_PROCEDURE,
+            kind: IAVADecisionPolicy.Kind.SeekEvidence,
+            actionKey: ACTION_PROCEDURE,
+            parametersHash: keccak256("delegation.proc.truncated.params"),
+            notBefore: 0,
+            conditionsHash: bytes32(0)
+        });
+        if (OPTION_PROCEDURE < OPTION_SUBSTANTIVE) {
+            options[0] = procedureOpt;
+            options[1] = substantiveOpt;
+        } else {
+            options[0] = substantiveOpt;
+            options[1] = procedureOpt;
+        }
+        AVAFiniteDecisionPolicy decPolicy = new AVAFiniteDecisionPolicy(APP, REQUEST_WORKFLOW, options);
+        AVAResolvedDecisionPolicy bridge = new AVAResolvedDecisionPolicy(decisions);
+
+        AVACoreRulePackageRegistry.ModuleBinding[] memory base = _coreBindings(appModule);
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindings = new AVACoreRulePackageRegistry.ModuleBinding[](20);
+        for (uint256 i; i < base.length; ++i) {
+            bindings[i] = base[i];
+        }
+        bindings[9] = _coreBinding(AVACapabilityKeys.ALLOCATION, address(bridge));
+        bindings[19] = _coreBinding(AVACapabilityKeys.DECISION_SET, address(decPolicy));
+        requestPackageId = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                APP,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                2,
+                keccak256("request.compatibility"),
+                "test:delegation-truncated-choose-pkg"
+            ),
+            requestPackageId,
+            bindings
+        );
+
+        uint64 expiry = uint64(block.timestamp + 2 days);
+        bytes32 reqHash = keccak256("delegation.decision.truncated.req.1");
+        IAVARequestPolicy.RecognitionScope memory scope = IAVARequestPolicy.RecognitionScope({
+            claimHash: reqHash,
+            useHash: RESPONSE_CLASS,
+            burdenHash: BURDEN
+        });
+        uint256 stateId = _createStateForCommitment(requestAllocation.recognitionScopeHash(scope));
+        uint256 transitionId = kernel.getRecognisedState(stateId).lastTransitionId;
+        IAVARequestPolicy.WitnessInput[] memory pool = new IAVARequestPolicy.WitnessInput[](1);
+        pool[0] = IAVARequestPolicy.WitnessInput({recognisedStateId: stateId, transitionId: transitionId, scope: scope});
+
+        bytes memory openCall = abi.encodeCall(
+            AVADecisionRegistry.openRequest,
+            (
+                IAVADecisionPolicy.Request({
+                    appId: APP,
+                    workflowKey: REQUEST_WORKFLOW,
+                    packageId: requestPackageId,
+                    requestHash: reqHash,
+                    executor: address(dummyExecutor),
+                    responseClass: RESPONSE_CLASS,
+                    burdenHash: BURDEN,
+                    validUntil: expiry
+                }),
+                pool,
+                ROLE_SOURCE,
+                principalSubjectId
+            )
+        );
+        requestVm.prank(ownerAddr);
+        uint256 decRequestId = abi.decode(principalAccount.execute(address(decisions), openCall), (uint256));
+
+        bytes4 chooseSel = delegation.SELECTOR_DECISION_CHOOSE();
+        _configureL2(ROLE_SOURCE, ACTION_PROCEDURE, address(decisions), chooseSel, 2 hours, 2);
+        uint256 mandateId = _grantL2(
+            ACTION_PROCEDURE,
+            address(decisions),
+            chooseSel,
+            delegation.decisionRequestScopeHash(decRequestId),
+            bytes32(0),
+            address(0),
+            2
+        );
+
+        // 6-word truncated choose calldata (4 + 6*32 = 196 bytes, missing reasonHash) targeting
+        // OPTION_SUBSTANTIVE on an open request must fail closed at extractDecisionChooseCalldata with
+        // InvalidState(mandateId) rather than reaching findAdmissibleOptionActionKey (NotAuthorised).
+        bytes memory truncatedChoose = abi.encodeWithSelector(
+            chooseSel, decRequestId, OPTION_SUBSTANTIVE, uint256(0), uint256(0), ROLE_SOURCE, principalSubjectId
+        );
+        require(truncatedChoose.length == 4 + 6 * 32, "expected 6-word truncated choose payload");
+
+        requestVm.prank(agentAddr);
+        dvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, mandateId));
+        principalAccount.executeDelegated(mandateId, address(decisions), truncatedChoose);
+    }
+
+    function testVerifyDelegatedL1SignatureReturnsFalseOnMalformedPreimage() public {
+        bytes4 receiptSel = delegation.SELECTOR_OFFCHAIN_RECEIPT();
+        bytes4 evidenceSel = delegation.SELECTOR_SIGNED_EVIDENCE();
+        _configureL1(ROLE_SOURCE, ACTION_ATTEST, address(anchor), receiptSel, 2 hours);
+        _configureL1(ROLE_SOURCE, AVACoreTypes.ACTION_REGISTER_EVIDENCE, address(evidenceRegistry), evidenceSel, 2 hours);
+
+        uint256 receiptMandate = _grantL1(ACTION_ATTEST, address(anchor), receiptSel, bytes32(0));
+        uint256 evidenceMandate =
+            _grantL1(AVACoreTypes.ACTION_REGISTER_EVIDENCE, address(evidenceRegistry), evidenceSel, bytes32(0));
+
+        bytes32 digest = keccak256("delegation.malformed.l1.digest");
+        bytes memory dummySig = _signEoa(AGENT_PK, delegation.delegatedL1Digest(address(principalAccount), receiptMandate, digest));
+
+        // Truncated receipt preimage returns false cleanly rather than reverting.
+        bytes memory payloadShortReceipt = abi.encode(
+            receiptMandate,
+            address(anchor),
+            AVADelegationRegistry.L1PreimageKind.OffchainReceipt,
+            hex"1234",
+            dummySig
+        );
+        require(
+            !delegation.verifyDelegatedL1Signature(address(principalAccount), digest, payloadShortReceipt),
+            "truncated receipt preimage must return false"
+        );
+
+        // Out-of-bounds offset in receipt preimage returns false cleanly.
+        bytes memory payloadBadOffset = abi.encode(
+            receiptMandate,
+            address(anchor),
+            AVADelegationRegistry.L1PreimageKind.OffchainReceipt,
+            abi.encode(uint256(9999)),
+            dummySig
+        );
+        require(
+            !delegation.verifyDelegatedL1Signature(address(principalAccount), digest, payloadBadOffset),
+            "oob offset receipt preimage must return false"
+        );
+
+        // Truncated signed-evidence preimage returns false cleanly.
+        bytes memory evidenceSig =
+            _signEoa(AGENT_PK, delegation.delegatedL1Digest(address(principalAccount), evidenceMandate, digest));
+        bytes memory payloadShortEvidence = abi.encode(
+            evidenceMandate,
+            address(evidenceRegistry),
+            AVADelegationRegistry.L1PreimageKind.SignedEvidenceRegistration,
+            hex"deadbeef",
+            evidenceSig
+        );
+        require(
+            !delegation.verifyDelegatedL1Signature(address(principalAccount), digest, payloadShortEvidence),
+            "truncated evidence preimage must return false"
+        );
+
+        // Out-of-bounds offset in signed-evidence preimage (len >= 128) returns false cleanly.
+        bytes memory payloadOobEvidence = abi.encode(
+            evidenceMandate,
+            address(evidenceRegistry),
+            AVADelegationRegistry.L1PreimageKind.SignedEvidenceRegistration,
+            abi.encode(uint256(9999), address(principalAccount), uint64(block.timestamp + 100), bytes32(uint256(1))),
+            evidenceSig
+        );
+        require(
+            !delegation.verifyDelegatedL1Signature(address(principalAccount), digest, payloadOobEvidence),
+            "oob offset evidence preimage must return false"
+        );
+
+        // Valid signed-evidence header/scope/signer/timestamp with corrupted string uri offset exercises
+        // verifyL1Digest's reverted staticcall -> false path cleanly.
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory evIn = AVAEvidenceRegistry.EvidenceRegistrationInput({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: requestPackageId,
+            roleKey: ROLE_SOURCE,
+            subjectId: principalSubjectId,
+            commitment: keccak256("delegation.malformed.uri"),
+            evidenceTypeHash: EVIDENCE_TYPE,
+            disclosurePolicyId: requestPolicyId,
+            authorityId: principalSubjectId,
+            uri: "ava://delegation-uri"
+        });
+        uint64 deadline = uint64(block.timestamp + 100);
+        bytes32 nonce = keccak256("delegation.malformed.uri.nonce");
+        bytes32 validEvDigest = evidenceRegistry.signedEvidenceDigest(evIn, address(principalAccount), deadline, nonce);
+        bytes memory validEvSig =
+            _signEoa(AGENT_PK, delegation.delegatedL1Digest(address(principalAccount), evidenceMandate, validEvDigest));
+        bytes memory validEvPreimage = abi.encode(evIn, address(principalAccount), deadline, nonce);
+        require(
+            delegation.verifyDelegatedL1Signature(
+                address(principalAccount),
+                validEvDigest,
+                abi.encode(
+                    evidenceMandate,
+                    address(evidenceRegistry),
+                    AVADelegationRegistry.L1PreimageKind.SignedEvidenceRegistration,
+                    validEvPreimage,
+                    validEvSig
+                )
+            ),
+            "uncorrupted signed-evidence preimage must verify"
+        );
+        // Overwrite struct word 9 (relative offset to `string uri` inside EvidenceRegistrationInput at 0x80 + 9*32 = 0x1a0).
+        assembly {
+            mstore(add(validEvPreimage, add(0x20, 0x1a0)), 0xffff)
+        }
+        require(
+            !delegation.verifyDelegatedL1Signature(
+                address(principalAccount),
+                validEvDigest,
+                abi.encode(
+                    evidenceMandate,
+                    address(evidenceRegistry),
+                    AVADelegationRegistry.L1PreimageKind.SignedEvidenceRegistration,
+                    validEvPreimage,
+                    validEvSig
+                )
+            ),
+            "corrupted uri offset evidence preimage must return false"
+        );
+    }
+}
+
+contract HighGasProxyRuleGovTarget {
+    bytes32 private constant REVISE_MARKER = keccak256("ava.extension.rule-governance.revise.v1");
+
+    function ACTION_REVISE_RULE() external pure returns (bytes32) {
+        bytes32 acc = REVISE_MARKER;
+        for (uint256 i; i < 40; ++i) {
+            acc = keccak256(abi.encodePacked(acc, i));
+        }
+        require(acc != bytes32(0), "keep burn");
+        return REVISE_MARKER;
+    }
+
+    function ping(uint256 v) external pure returns (uint256) {
+        return v;
     }
 }

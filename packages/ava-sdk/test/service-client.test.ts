@@ -72,9 +72,9 @@ test('successful pages retain their own snapshot and raw JSON wire records', asy
     assert.equal(url.pathname, '/v1/events');
     assert.equal(url.searchParams.get('after'), 'opaque+cursor/=');
     return Response.json({ asOf: { status: 'synced', confirmations: 2, indexedBlock: '12',
-      indexedBlockHash: '0x1234' }, items: [{ source: 'custom', address: '0xabcd', event: 'ApplicationEvent',
+      indexedBlockHash: `0x${'12'.repeat(32)}` }, items: [{ source: 'custom', address: `0x${'ab'.repeat(20)}`, event: 'ApplicationEvent',
       args: { value: '9007199254740993', custom: { enabled: true } }, blockNumber: '12',
-      blockHash: '0x1234', parentHash: '0x1122', transactionHash: '0x3344', logIndex: 3 }], nextCursor: 'next' });
+      blockHash: `0x${'12'.repeat(32)}`, parentHash: `0x${'11'.repeat(32)}`, transactionHash: `0x${'33'.repeat(32)}`, logIndex: 3 }], nextCursor: 'next' });
   });
   const page = await client.events('after=opaque%2Bcursor%2F%3D');
   assert.equal(page.asOf.indexedBlock, '12');
@@ -241,12 +241,18 @@ test('raw requests, transaction commands, health, sync and raw events forward th
   t.mock.method(globalThis, 'fetch', async (url: URL, request: RequestInit) => {
     assert.equal(request.signal, controller.signal);
     assert.equal(url.searchParams.has('signal'), false);
-    const tx = { key: 'operation', hash: '0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a' };
-    if (url.pathname === '/v1/transactions') return Response.json(tx);
-    if (url.pathname === '/v1/transactions/operation') return Response.json({
-      ...tx, from: '0x1111111111111111111111111111111111111111', to: '0x2222222222222222222222222222222222222222',
-      nonce: '0', status: 'pending', confirmations: 0, updatedAt: '2026-10-25T00:00:00Z',
-    });
+    const tx = {
+      key: 'operation',
+      hash: '0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a',
+      from: '0x1111111111111111111111111111111111111111',
+      to: '0x2222222222222222222222222222222222222222',
+      nonce: '0',
+      status: 'pending',
+      confirmations: 0,
+      updatedAt: '2026-10-25T00:00:00Z',
+    };
+    if (url.pathname === '/v1/transactions' || url.pathname === '/v1/transactions/operation') return Response.json(tx);
+    if (url.pathname === '/v1/events') return Response.json({ asOf: { status: 'not_synced', confirmations: 2 }, items: [] });
     return Response.json({});
   });
   const service = new AvaServiceClient('http://localhost:3000');
@@ -808,4 +814,366 @@ test('service client rejects dot-segment and empty transaction keys before issui
     await assert.rejects(() => client.observeTransaction({ key: badKey, hash: validHash }), TypeError);
   }
   assert.equal(calls, 0);
+});
+
+test('events validates string/default wire replies and query bounds, and prepareOffchainBatch validates inputs before POSTing', async t => {
+  let fetchCalls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    fetchCalls += 1;
+    return Response.json({ invalid: true });
+  });
+  const client = new AvaServiceClient('http://localhost:3000');
+  const validHash = `0x${'11'.repeat(32)}` as const;
+
+  // 1. events() default/string path runs eventPage wire validation.
+  await assert.rejects(
+    () => client.events(),
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'malformed_response',
+  );
+  await assert.rejects(
+    () => client.events('limit=10'),
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'malformed_response',
+  );
+  assert.equal(fetchCalls, 2);
+
+  // 2. events(query) and delegationExecutions(filter) reject invalid bounds BEFORE issuing GET.
+  fetchCalls = 0;
+  for (const badQuery of [
+    { limit: NaN },
+    { limit: 0 },
+    { limit: 101 },
+    { fromBlock: 'not-a-block' },
+    { at: { blockNumber: 'bad', blockHash: validHash } },
+    { before: { blockNumber: 'bad', logIndex: 0 } },
+  ] as const) {
+    await assert.rejects(() => client.events(badQuery as never), (err: unknown) => err instanceof TypeError || err instanceof RangeError);
+  }
+  for (const badLimit of [NaN, -1, 0, 101, 1.5] as const) {
+    await assert.rejects(
+      () => client.delegationExecutions({ limit: badLimit }),
+      (err: unknown) => err instanceof RangeError && err.message === 'Invalid limit',
+    );
+  }
+  assert.equal(fetchCalls, 0);
+
+  // 3. prepareOffchainBatch validates inputs BEFORE sending mutating POST.
+  for (const badInput of [
+    { appId: validHash, workflowKey: validHash, packageId: 0n, roleKey: validHash, authorityId: validHash },
+    { appId: validHash, workflowKey: validHash, packageId: '0', roleKey: validHash, authorityId: validHash },
+    { appId: validHash, workflowKey: validHash, packageId: 'abc', roleKey: validHash, authorityId: validHash },
+    { appId: '0x1234', workflowKey: validHash, packageId: 1n, roleKey: validHash, authorityId: validHash },
+    { appId: validHash, workflowKey: '0x1234', packageId: 1n, roleKey: validHash, authorityId: validHash },
+  ] as const) {
+    await assert.rejects(() => client.prepareOffchainBatch(badInput as never), TypeError);
+  }
+  assert.equal(fetchCalls, 0);
+
+  // 4. submit/recoverSubmit/replaceTransaction validate non-empty hex bytes BEFORE issuing POST.
+  for (const badRaw of ['', '0x', '0x123', 'not-hex', null] as const) {
+    await assert.rejects(() => client.submit('op-1', badRaw as never), TypeError);
+    await assert.rejects(() => client.recoverSubmit('op-1', badRaw as never), TypeError);
+    await assert.rejects(() => client.replaceTransaction('op-1', badRaw as never), TypeError);
+  }
+  assert.equal(fetchCalls, 0);
+
+  // 5. events(queryString) strips a leading '?' cleanly without producing double '??'.
+  const seenUrls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    seenUrls.push(`${url.pathname}${url.search}`);
+    return Response.json({ asOf: { status: 'synced', confirmations: 1 }, items: [] });
+  });
+  await client.events('?limit=5&order=asc');
+  await client.events('?');
+  assert.deepEqual(seenUrls, ['/v1/events?limit=5&order=asc', '/v1/events']);
+});
+
+test('cached events and delegation queries accept unavailable asOf snapshots while pinned events reject them', async t => {
+  const client = new AvaServiceClient('http://localhost:3000');
+  const appId = `0x${'ab'.repeat(32)}` as const;
+  const delegate = `0x${'22'.repeat(20)}` as const;
+  const delegationAddr = `0x${'33'.repeat(20)}` as const;
+  const blockHash = `0x${'cd'.repeat(32)}` as const;
+  const txHash = `0x${'ef'.repeat(32)}` as const;
+  const asOf = {
+    status: 'unavailable' as const,
+    confirmations: 1,
+    indexedBlock: '10',
+    indexedBlockHash: blockHash,
+    error: 'chain_or_query_unavailable',
+  };
+  const execItem = {
+    source: 'delegation',
+    address: delegationAddr,
+    event: 'DelegatedActionExecuted',
+    args: { appId, mandateId: '1', delegate },
+    blockNumber: '10',
+    blockHash,
+    parentHash: zeroHash,
+    transactionHash: txHash,
+    logIndex: 0,
+  };
+
+  t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    if (url.pathname === '/v1/delegation/mandates/1') {
+      return Response.json({
+        asOf,
+        mandate: { id: '1', appId, delegate },
+        active: true,
+        currentPrincipalEpoch: '0',
+        events: [execItem],
+      });
+    }
+    return Response.json({ asOf, items: [execItem] });
+  });
+
+  const eventsPage = await client.events();
+  assert.equal(eventsPage.asOf.status, 'unavailable');
+  assert.equal(eventsPage.asOf.error, 'chain_or_query_unavailable');
+  assert.equal(eventsPage.asOf.indexedBlock, '10');
+  assert.equal(eventsPage.asOf.indexedBlockHash, blockHash);
+  assert.equal(eventsPage.items.length, 1);
+
+  const executionsPage = await client.delegationExecutions({ appId, mandateId: 1n });
+  assert.equal(executionsPage.asOf.status, 'unavailable');
+  assert.equal(executionsPage.asOf.error, 'chain_or_query_unavailable');
+  assert.equal(executionsPage.items.length, 1);
+
+  const mandate = await client.delegationMandate(1n);
+  assert.equal(mandate.asOf.status, 'unavailable');
+  assert.equal(mandate.asOf.error, 'chain_or_query_unavailable');
+  assert.equal(mandate.mandate.id, '1');
+  assert.equal(mandate.events.length, 1);
+
+  await assert.rejects(
+    () => client.events({ at: { blockNumber: '10', blockHash } }),
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'malformed_response' && err.code === 'malformed_response',
+  );
+});
+
+test('events(queryString) enforces all parsed query bounds and rejects duplicate keys or inherited arg names', async t => {
+  const client = new AvaServiceClient('http://localhost:3000');
+  const sourceAddr = `0x${'33'.repeat(20)}` as const;
+  const appId = `0x${'ab'.repeat(32)}` as const;
+  const blockHash = `0x${'cd'.repeat(32)}` as const;
+  const txHash = `0x${'ef'.repeat(32)}` as const;
+  const validItem = {
+    source: 'delegation',
+    address: sourceAddr,
+    event: 'DelegatedActionExecuted',
+    args: { appId, assetId: '7' },
+    blockNumber: '10',
+    blockHash,
+    parentHash: zeroHash,
+    transactionHash: txHash,
+    logIndex: 1,
+  };
+  const validPage = {
+    asOf: { status: 'synced', confirmations: 1, indexedBlock: '10', indexedBlockHash: blockHash },
+    items: [validItem],
+  };
+
+  // Duplicate or half-specified query string keys fail locally before HTTP.
+  let fetchCalls = 0;
+  t.mock.method(globalThis, 'fetch', async () => { fetchCalls++; return Response.json(validPage); });
+  for (const badQs of [
+    'source=a&source=b',
+    'argName=assetId',
+    'argValue=7',
+    'atBlock=10',
+    'atHash=' + blockHash,
+    'beforeBlock=10',
+    'beforeLogIndex=2',
+    'fromBlock=-1',
+    'order=sideways',
+    '??limit=10&fromBlock=5',
+    `source=delegation#&atBlock=10&atHash=${blockHash}`,
+    'source=delegation\t&limit=10',
+    'fromblock=5',
+    'beforeBlock=10&beforeLogIndex=9007199254740993',
+  ]) {
+    await assert.rejects(() => client.events(badQs), TypeError, badQs);
+  }
+  assert.equal(fetchCalls, 0);
+
+  // Full string query parses every bound and rejects mismatched server rows.
+  const qs = `source=delegation&expectedSourceAddress=${sourceAddr}&event=DelegatedActionExecuted&appId=${appId}&fromBlock=5&argName=assetId&argValue=7&beforeBlock=10&beforeLogIndex=2&atBlock=10&atHash=${blockHash}`;
+  let response: unknown = validPage;
+  t.mock.method(globalThis, 'fetch', async () => Response.json(response));
+  assert.equal((await client.events(qs)).items.length, 1);
+
+  for (const mutated of [
+    { ...validPage, items: [{ ...validItem, source: 'other' }] },
+    { ...validPage, items: [{ ...validItem, address: `0x${'44'.repeat(20)}` }] },
+    { ...validPage, items: [{ ...validItem, event: 'OtherEvent' }] },
+    { ...validPage, items: [{ ...validItem, args: { appId: `0x${'11'.repeat(32)}`, assetId: '7' } }] },
+    { ...validPage, items: [{ ...validItem, blockNumber: '4' }] },
+    { ...validPage, items: [{ ...validItem, args: { appId, assetId: '8' } }] },
+    { ...validPage, items: [{ ...validItem, logIndex: 2 }] },
+    { ...validPage, items: [{ ...validItem, blockHash: `0x${'99'.repeat(32)}` }] },
+  ]) {
+    response = mutated;
+    await assert.rejects(() => client.events(qs), error => error instanceof AvaServiceError && error.kind === 'malformed_response');
+  }
+
+  // Prototype-chain arg names such as toString/constructor cannot satisfy arg matching.
+  response = validPage;
+  for (const protoKey of ['toString', 'constructor', 'valueOf']) {
+    const protoValue = String((Object.prototype as Record<string, unknown>)[protoKey]);
+    await assert.rejects(
+      () => client.events({ arg: { name: protoKey, value: protoValue } }),
+      error => error instanceof AvaServiceError && error.kind === 'malformed_response',
+      protoKey,
+    );
+    await assert.rejects(
+      () => client.events(`argName=${protoKey}&argValue=${encodeURIComponent(protoValue)}`),
+      error => error instanceof AvaServiceError && error.kind === 'malformed_response',
+      `qs:${protoKey}`,
+    );
+  }
+});
+
+test('replaceTransaction accepts promoted sibling hashes in acceptedHashes and rejects unlisted or omitted hashes', async t => {
+  const client = new AvaServiceClient('http://localhost:3000', 'synthetic-local-token');
+  const replacementRaw = '0xabcd' as const;
+  // Keccak-256 of 0xabcd.
+  const replacementHash = '0xdbe576b4818846aa77e82f4ed5fa78f92766b141f282d36703886d196df39322' as const;
+  const originalHash = `0x${'ab'.repeat(32)}` as const;
+  const originalHashUpper = `0x${'AB'.repeat(32)}` as const;
+  const unrelatedHash = `0x${'33'.repeat(32)}` as const;
+  const blockHash = `0x${'aa'.repeat(32)}` as const;
+  const baseRecord = {
+    key: 'op:replace',
+    from: '0x1111111111111111111111111111111111111111',
+    to: '0x2222222222222222222222222222222222222222',
+    nonce: '7',
+    updatedAt: '2026-10-25T00:00:00Z',
+  } as const;
+  const promotedOriginal = {
+    ...baseRecord,
+    hash: originalHash,
+    status: 'confirmed' as const,
+    blockNumber: '12',
+    blockHash,
+    confirmations: 1,
+  };
+
+  // Accepts a 200 OK promoted sibling hash H1 when listed in options.acceptedHashes (case-insensitive & snapshotted before await).
+  const acceptedHashes: `0x${string}`[] = [originalHashUpper];
+  let postedUrl = '';
+  let postedMethod = '';
+  let postedBody = '';
+  t.mock.method(globalThis, 'fetch', async (url: URL, init?: RequestInit) => {
+    postedUrl = url.pathname;
+    postedMethod = init?.method ?? '';
+    postedBody = String(init?.body ?? '');
+    acceptedHashes.length = 0;
+    return Response.json(promotedOriginal);
+  });
+  const promoted = await client.replaceTransaction('op:replace', replacementRaw, { acceptedHashes });
+  assert.deepEqual(promoted, promotedOriginal);
+  assert.equal(postedUrl, '/v1/transactions/op%3Areplace/replace');
+  assert.equal(postedMethod, 'POST');
+  assert.equal(postedBody, JSON.stringify({ serializedTransaction: replacementRaw }));
+
+  // Also accepts the replacement's own hash H2 without needing acceptedHashes (or with an empty list).
+  const pendingReplacement = {
+    ...baseRecord,
+    hash: replacementHash,
+    status: 'pending' as const,
+    confirmations: 0,
+  };
+  t.mock.method(globalThis, 'fetch', async () => Response.json(pendingReplacement));
+  assert.deepEqual(await client.replaceTransaction('op:replace', replacementRaw), pendingReplacement);
+  assert.deepEqual(await client.replaceTransaction('op:replace', replacementRaw, { acceptedHashes: [] }), pendingReplacement);
+
+  // Rejects a promoted hash H1 when acceptedHashes is omitted or empty.
+  t.mock.method(globalThis, 'fetch', async () => Response.json(promotedOriginal));
+  await assert.rejects(
+    () => client.replaceTransaction('op:replace', replacementRaw),
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'malformed_response' && err.code === 'transaction_identity_mismatch',
+  );
+  await assert.rejects(
+    () => client.replaceTransaction('op:replace', replacementRaw, { acceptedHashes: [] }),
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'malformed_response' && err.code === 'transaction_identity_mismatch',
+  );
+
+  // Rejects an unlisted hash H3 even when acceptedHashes: [H1] is supplied.
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ...promotedOriginal, hash: unrelatedHash }));
+  await assert.rejects(
+    () => client.replaceTransaction('op:replace', replacementRaw, { acceptedHashes: [originalHash] }),
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'malformed_response' && err.code === 'transaction_identity_mismatch',
+  );
+
+  // Invalid or non-array acceptedHashes fail upfront with TypeError before issuing fetch.
+  let badCalls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    badCalls += 1;
+    return Response.json(promotedOriginal);
+  });
+  await assert.rejects(
+    () => client.replaceTransaction('op:replace', replacementRaw, { acceptedHashes: ['0x1234'] }),
+    TypeError,
+  );
+  await assert.rejects(
+    () => client.replaceTransaction('op:replace', replacementRaw, { acceptedHashes: originalHash as unknown as readonly `0x${string}`[] }),
+    TypeError,
+  );
+  assert.equal(badCalls, 0);
+});
+
+test('service client cancels stalled response bodies on timeout/abort instead of hanging or reporting malformed_response', async t => {
+  const client = new AvaServiceClient('http://localhost:3000');
+
+  // Stream ignores fetch signal; readBoundedText must wire effectiveSignal to cancel the reader and classify timeout.
+  let cancelledTimeoutStream = false;
+  t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"partial":'));
+    },
+    cancel() {
+      cancelledTimeoutStream = true;
+    },
+  }), { status: 200 }));
+  await assert.rejects(
+    () => client.health({ timeoutMs: 25 }),
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'cancelled'
+      && err.code === 'request_timeout' && err.status === 200,
+  );
+  assert.equal(cancelledTimeoutStream, true);
+
+  // Caller abort on a stalled stream cancels reader and reports request_cancelled (not malformed_response).
+  const ac = new AbortController();
+  let streamStarted!: () => void;
+  const started = new Promise<void>(resolve => { streamStarted = resolve; });
+  let cancelledAbortStream = false;
+  t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream<Uint8Array>({
+    start() { streamStarted(); },
+    cancel() { cancelledAbortStream = true; },
+  }), { status: 200 }));
+  const pending = client.health({ signal: ac.signal });
+  await started;
+  ac.abort();
+  await assert.rejects(
+    () => pending,
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'cancelled'
+      && err.code === 'request_cancelled' && err.status === 200,
+  );
+  assert.equal(cancelledAbortStream, true);
+
+  // A 503 response arriving after timeoutMs has elapsed must fail with request_timeout instead of retrying.
+  let attempts = 0;
+  t.mock.method(globalThis, 'fetch', async (_url: URL, init?: RequestInit) => {
+    attempts += 1;
+    await new Promise<void>(resolve => {
+      if (init?.signal?.aborted) resolve();
+      else init?.signal?.addEventListener('abort', () => resolve(), { once: true });
+    });
+    return Response.json({ error: 'chain_or_query_unavailable' }, { status: 503 });
+  });
+  await assert.rejects(
+    () => client.health({ timeoutMs: 15, maxRetries: 2, retryBaseDelayMs: 5 }),
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'cancelled'
+      && err.code === 'request_timeout' && err.status === 503,
+  );
+  assert.equal(attempts, 1);
 });

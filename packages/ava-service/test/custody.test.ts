@@ -297,8 +297,8 @@ test('legacy version 1 records on disk remain readable alongside version 2 recor
   assert.deepEqual(readV1.metadata, metadata);
 
   // Stage a fresh v2 record alongside the v1 record, rotate credentials, and verify both still read
-  const v2Payload = Buffer.from('Fresh version 2 CMT-4 Vault record payload.');
-  const v2Receipt = await store.stage(caseId, materialClass, v2Payload, { origin: 'v2-cmt4' });
+  const v2Payload = Buffer.from('Fresh version 2 key-committing Vault record payload.');
+  const v2Receipt = await store.stage(caseId, materialClass, v2Payload, { origin: 'vault-v2' });
   const v2Disk = JSON.parse(await readFile(join(options.vaultPath, `${v2Receipt.resourceId.slice(2)}.json`), 'utf8'));
   assert.equal(v2Disk.version, 2);
   assert.equal(typeof v2Disk.keyCommitment, 'string');
@@ -486,7 +486,106 @@ rl.on('line', (line) => {
   );
 
   const recordedOps = (await readFile(opsLogFile, 'utf8')).trim().split('\n');
-  assert.deepEqual(recordedOps, ['spawn:1:check', 'spawn:1:read', 'spawn:2:check']);
+  assert.deepEqual(recordedOps, ['spawn:1:check', 'spawn:1:read', 'spawn:2:check', 'spawn:2:check']);
+  assert.equal(recordedOps.some(op => op.endsWith(':put')), false, 'downgraded generation 2 must never receive a put frame');
+});
+
+test('queued stage re-verifies once and succeeds when a concurrent read recycles the worker to a valid v2 generation', async t => {
+  const options = await fixture();
+  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
+
+  const spawnCountFile = join(options.rootDirectory, 'recycle-spawn-count.txt');
+  const opsLogFile = join(options.rootDirectory, 'recycle-ops.log');
+  const mockBin = join(options.rootDirectory, 'recycle-v2-custody.mjs');
+  await writeFile(
+    mockBin,
+    `#!${process.execPath}
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const spawnCountFile = ${JSON.stringify(spawnCountFile)};
+const opsLogFile = ${JSON.stringify(opsLogFile)};
+const spawnId = existsSync(spawnCountFile) ? Number(readFileSync(spawnCountFile, 'utf8').trim()) + 1 : 1;
+writeFileSync(spawnCountFile, String(spawnId), 'utf8');
+let putCounter = 0;
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  appendFileSync(opsLogFile, \`spawn:\${spawnId}:\${req.operation}\\n\`, 'utf8');
+  if (req.operation === 'check') {
+    process.stdout.write('{"ok":true,"result":{"mode":"legacy","writeVaultVersion":2}}\\n');
+    return;
+  }
+  if (req.operation === 'read' && spawnId === 1) {
+    // Crash worker generation 1 while a verified put is queued behind this read.
+    process.exit(1);
+  }
+  if (req.operation === 'put') {
+    if (req.metadata?.crashAfterDispatch === true) {
+      // Simulate a post-dispatch crash during put; stage must NOT retry after stdin.write.
+      process.exit(1);
+    }
+    putCounter += 1;
+    const resourceId = '0x' + (0xb00 + putCounter).toString(16).padStart(64, '0');
+    const receipt = {
+      appId: req.appId,
+      caseId: req.caseId,
+      ciphertextHash: '0x' + (0xc00 + putCounter).toString(16).padStart(64, '0'),
+      materialClass: req.materialClass,
+      policyId: 1,
+      resourceId,
+      uri: \`ava-private:v1:\${resourceId.slice(2)}\`,
+    };
+    process.stdout.write(JSON.stringify({ ok: true, result: receipt }) + '\\n');
+    return;
+  }
+  process.stdout.write('{"ok":false}\\n');
+});
+`,
+    { mode: 0o700 },
+  );
+
+  const store = new LocalMaterialCustody({ ...options, custodyBin: mockBin });
+  const initialStatus = await store.verifyConfiguration();
+  assert.equal(initialStatus.writeVaultVersion, 2);
+
+  const dummyResourceId = id(0x811);
+  const dummyReceipt: MaterialReceipt = {
+    appId: options.appId,
+    caseId: id(2),
+    ciphertextHash: id(0x812),
+    materialClass: id(3),
+    policyId: 1,
+    resourceId: dummyResourceId,
+    uri: `ava-private:v1:${dummyResourceId.slice(2)}`,
+  };
+
+  const payload = Buffer.from('Queued behind crashing read on valid v2 replacement');
+  const [readResult, stageResult] = await Promise.allSettled([
+    store.read(dummyReceipt),
+    store.stage(id(2), id(3), payload, { label: 'queued-stage' }),
+  ]);
+  assert.equal(readResult.status, 'rejected');
+  assert(readResult.reason instanceof MaterialCustodyUnavailableError);
+  assert.equal(stageResult.status, 'fulfilled', 'queued stage should re-verify and succeed on generation 2');
+  assert.equal(stageResult.value.caseId, id(2));
+  assert.equal(stageResult.value.materialClass, id(3));
+
+  // A post-dispatch crash during put must fail closed without retrying.
+  await assert.rejects(
+    store.stage(id(2), id(3), Buffer.from('Crash after dispatch'), { crashAfterDispatch: true }),
+    MaterialCustodyUnavailableError,
+  );
+
+  const recordedOps = (await readFile(opsLogFile, 'utf8')).trim().split('\n');
+  assert.deepEqual(recordedOps, [
+    'spawn:1:check',
+    'spawn:1:read',
+    'spawn:2:check',
+    'spawn:2:put',
+    'spawn:2:put',
+  ]);
 });
 
 test('concurrent writes share one capability check and recover from a worker crash without unhandled rejections', async t => {
@@ -694,4 +793,27 @@ process.exitCode = 1;
     MaterialCustodyUnavailableError,
   );
   await assert.rejects(stat(spyLogFile), { code: 'ENOENT' });
+});
+
+test('runCustodyOperator rejects non-string mode values', async t => {
+  const options = await fixture();
+  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
+  const stubBin = join(options.rootDirectory, 'non-string-mode.mjs');
+  await writeFile(
+    stubBin,
+    `#!${process.execPath}
+process.stdin.resume();
+process.stdin.on('end', () => {
+  process.stdout.write(JSON.stringify({ mode: ['legacy'] }));
+});
+`,
+    { mode: 0o700 },
+  );
+  await assert.rejects(
+    runCustodyOperator(
+      { vaultPath: options.vaultPath, rootDirectory: options.rootDirectory, custodyBin: stubBin },
+      { operation: 'inspect' },
+    ),
+    MaterialCustodyUnavailableError,
+  );
 });

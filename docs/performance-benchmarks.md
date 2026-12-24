@@ -1,170 +1,180 @@
 # AVA Protocol performance and deployment costs
 
-The [request contract](../src/extensions/requests/AVARequestAllocation.sol) now packs up to four request IDs per slot and reuses terms read during execution. Together these changes saved **1,301,500 gas** in 100 workflows on consecutive recognised states, or **1,279,879 gas** including deployment and setup. In a sparse workload with nine requests, the extra deployment cost exceeded the savings by **18,372 gas**. Each workflow still used **7 transactions** and **2,204 bytes of calldata**.
+On local Anvil (Cancun), deploying Core and the standard extensions uses **51,050,965 gas** across 16 transactions. Application and rule-package setup uses **1,881,423 gas** across 9 transactions. Each full workflow uses **7 transactions** and **2,204 bytes of calldata**, costing **2,207,120 gas** on the first run and a median of **1,910,218 gas** across subsequent runs on consecutive recognised states with stable package terms.
 
 ## Benchmark the current build
 
-Build the Solidity fixtures and SDK runtime from the same checkout with the [default compiler profile](../foundry.toml).
+Build the production contracts, `PackingExecutorFixture` (`test/RuntimeSizeAndStoragePacking.t.sol`), and SDK runtime from the same checkout with the [default compiler profile](../foundry.toml).
 
 ```sh
-npm run test:sol
+forge build src script test/helpers/PermissiveApplicationModule.sol test/RequestAllocation.t.sol test/RuntimeSizeAndStoragePacking.t.sol
 npm run build:runtime
 node scripts/benchmark_trust_tiers.mjs --json --iterations 100 --crypto-iterations 100
 ```
 
-The [benchmark](../scripts/benchmark_trust_tiers.mjs) runs on local Anvil. Check `evm.executorMode` and `evm.firstLoop` before comparing runs. `PackingExecutorFixture` consumes and completes in one call. Without it the first workflow takes eight writes and 2,240 bytes.
+The [benchmark](../scripts/benchmark_trust_tiers.mjs) runs on local Anvil. Check `evm.executorMode` and `evm.firstLoop` before comparing runs. `PackingExecutorFixture` consumes and completes in one call; without it, the workflow takes eight writes and 2,240 bytes of calldata.
 
-The paired measurements used an Apple M4 Pro, macOS arm64, Node v24.12.0, solc 0.8.26 and Cancun on chain 313379. For identical calldata on fresh chains, the comparison fixed `baseValidUntil` at `2_000_000_000n`. The command above uses the latest block time plus one day, so zero bytes in the encoded deadline can change the gas charge.
+The deployment, workflow-stage, and [Rust custody](#rust-custody) tables below come from one 100-iteration `benchmark_trust_tiers.mjs` run against the `0.2.0` sources (2026-12-24, git tree `src` `762360958c3312f431e6ba03b5968e8bc5617b9f`, `rust/ava-custody` `e693e551c9122e8335c9a6d08a1065f3f012ff15`, Apple M4 Pro, macOS arm64, Node v24.12.0, solc 0.8.26, default Foundry profile, Cancun on chain `313379`, `PackingExecutorFixture`, 7 transactions / 2,204 bytes calldata on `firstLoop`), using the default deadline offset (latest block timestamp plus one day). Zero bytes in the encoded timestamp or deadline can slightly change calldata gas (for example, ±12 gas per zero byte). Later sections note their own fixtures and measurement runs.
 
 ## Deployment and daily use
 
-The reference build stored the latest exact request ID in a separate slot for every recognised state. The new index groups states by `stateId / 4` and uses `stateId % 4` to select a 64-bit request ID. The full state ID still determines the lookup. Both builds share matching package terms and check [authority after approval](governance.md#authority-after-approval). The new layout requires a [fresh deployment](migration-guide.md#move-to-a-new-kernel).
+The [request contract](../src/extensions/requests/AVARequestAllocation.sol) packs four 64-bit request IDs per storage slot by `stateId / 4` (with `stateId % 4` selecting the lane), inherits matching package defaults for `responseClass` and `burdenHash`, reuses loaded terms during execution, and checks [authority after approval](governance.md#authority-after-approval).
 
-| Cost in gas | Transactions | Separate slots | Packed index | Change |
-| --- | ---: | ---: | ---: | ---: |
-| Core and standard extensions | 16 | 52,518,886 | 52,540,507 | +21,621 |
-| Application and rule setup | 9 | 1,880,001 | 1,880,001 | 0 |
-| First workflow | 7 | 2,234,625 | 2,234,264 | −361 |
-| Workflows 2–100, median | 7 each | 1,954,822 | 1,937,361 | −17,461 |
-| Deployment, setup and all 100 workflows | 725 | 250,159,234 | 248,879,355 | −1,279,879 |
+| Operation | Transactions | Gas |
+| --- | ---: | ---: |
+| Core and standard extensions | 16 | 51,050,965 |
+| Application and rule setup | 9 | 1,881,423 |
+| First workflow | 7 | 2,207,120 |
+| Workflows 2–100, median | 7 each | 1,910,218 |
 
-The totals sum individual receipts and exclude deployment of the example policies and executor. Setup registers the application, assigns four subjects, grants permissions in one batch, registers the package, binds the request origin and registers a disclosure policy.
+The deployment figures exclude the example policies, executor and optional commitment extensions. Each median describes one workflow. The benchmark reports distributions rather than a sum across all 100 runs. Setup registers the application, assigns four subjects, grants permissions in one batch, registers the rule package, binds the request origin, and registers a disclosure policy.
 
-The benchmark uses `DefaultAVACorePolicyBundle`, `DefaultAVAExtensionPolicyModule` and `PermissiveApplicationModule`. The creator and allocator keep separate, stable authority IDs. Each workflow has distinct parameters and ends with a [canonical explanation](../packages/ava-sdk/src/explain.ts) that verifies consumption and completion.
+The benchmark uses `DefaultAVACorePolicyBundle`, `DefaultAVAExtensionPolicyModule`, and `PermissiveApplicationModule`. The creator and allocator keep separate, stable authority IDs. Each workflow uses distinct parameters and ends with a [canonical explanation](../packages/ava-sdk/src/explain.ts) verifying consumption and completion.
 
 | Stage | First gas | Later median gas | Local p50 ms | Local p95 ms |
 | --- | ---: | ---: | ---: | ---: |
-| Register evidence | 280,995 | 198,951 | 13.21 | 14.53 |
-| Register governed object | 332,226 | 270,117 | 13.59 | 14.85 |
-| Form Challengeable state | 425,822 | 410,642 | 15.26 | 16.62 |
-| Vest recognised state | 233,785 | 233,797 | 13.84 | 14.96 |
-| Create request | 421,509 | 303,973 | 14.20 | 15.39 |
-| Approve Allocation | 260,875 | 240,817 | 14.49 | 16.28 |
-| Consume and complete | 279,052 | 279,064 | 14.72 | 16.47 |
-| Explain request | — | — | 2.70 | 4.02 |
-| Full workflow | 2,234,264 | 1,937,361 | 102.37 | 109.08 |
+| Register evidence | 269,937 | 187,882 | 14.22 | 15.05 |
+| Register governed object | 315,886 | 253,777 | 13.58 | 15.32 |
+| Form Challengeable state | 433,420 | 418,252 | 15.85 | 17.31 |
+| Vest recognised state | 245,977 | 245,989 | 14.16 | 15.75 |
+| Create request | 414,751 | 297,215 | 14.78 | 16.63 |
+| Approve Allocation | 254,426 | 234,368 | 15.17 | 16.76 |
+| Consume and complete | 272,723 | 272,735 | 15.28 | 17.12 |
+| Explain request | — | — | 3.01 | 5.25 |
+| Full workflow | 2,207,120 | 1,910,218 | 107.22 | 113.40 |
 
-Latency includes RPC and receipt observation across all 100 workflows, with a 10 ms polling interval. The reference p50 was 107.75 ms and p95 was 121.23 ms. The transaction count stayed the same. These local timings cannot predict a change in network inclusion or finality.
+Latency includes RPC and receipt observation across all 100 workflows with a 10 ms polling interval. Local Anvil timings reflect single-host execution and do not predict network inclusion or finality.
 
-### When neighbouring IDs save gas
+### Slot packing and term defaults
 
-With stable terms, creating the first request in a slot costs 311 gas more. Creating another request in that slot saves 16,789 gas. Approval saves one gas and execution saves 671 in both cases. Starting at state 1, the third completed workflow covers the deployment increase. If every request starts a new slot, the measured saving of 361 per workflow would take 60 workflows to cover it.
+Two storage choices govern per-request gas in `AVARequestAllocation`:
 
-| State IDs and terms | Workflows per build | Mean change per later workflow | Total change including deployment and setup |
-| --- | ---: | ---: | ---: |
-| Consecutive, both terms unchanged | 100 | −13,143 | −1,279,879 |
-| Consecutive, only `responseClass` changes | 16 | −12,714 | −169,450 |
-| Consecutive, only `burdenHash` changes | 16 | −12,901 | −172,255 |
-| Consecutive, both change each time | 16 | −12,714 | −169,450 |
-| Consecutive, alternate between two pairs | 16 | −12,801 | −170,759 |
-| States 1, 5, …, 33, both unchanged | 9 | −361 | +18,372 |
-
-Every corresponding write matched on target, calldata length and hash across 173 completed workflows per build. For the sparse case, the driver created three intervening states without requests between workflows. The totals exclude those identical setup writes. The varying cases hashed `response.i` or `burden.i` with `benchId`, using the one-based iteration number `i` or `i % 2` for alternating pairs. Means round to the nearest gas unit.
-
-Package defaults matter independently. An earlier comparison against per-request terms saved 37,616 gas on the median later workflow with stable terms and cost an extra 5,432 when both terms changed each time. Both columns above already include that design.
+- **Packed request index.** Because four consecutive state IDs share one storage slot (`stateId / 4`), creating a request in a populated slot avoids a cold zero-to-nonzero `SSTORE` (~17,100 gas lower than opening a new slot). Sparse workloads where each request lands in a distinct slot pay the cold slot allocation on every request.
+- **Package term defaults.** Requests whose `responseClass` or `burdenHash` matches the package default omit per-request term writes. Varying either term per request stores the non-default value on the request record.
 
 ### WorkOrder
 
-The default [WorkOrder](../examples/independent-app/check.ts) run made 12 business transactions. Only the three request operations changed in cost.
+The [WorkOrder consumer](../examples/independent-app/check.ts) installed the 0.2.0 archives and ran on local Anvil on 2026-12-24 (chain `31337`, default automining). The table excludes deployment, installation and the admin handover. The encoded deadline can slightly change calldata gas between runs.
 
-| Default run | Transactions | Calldata B | Reference gas | Current gas | Change |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Register the inspection, recognise completion, approve and close | 7 | 2,140 | 2,429,103 | 2,428,742 | −361 |
-| Revoke and restore the manager role’s Allocation permission | 2 | 264 | 88,856 | 88,856 | 0 |
-| Register correction evidence, challenge the effect and record a limited finding | 3 | 1,100 | 1,330,051 | 1,330,051 | 0 |
+| Default run | Transactions | Calldata B | Gas |
+| --- | ---: | ---: | ---: |
+| Register inspection, recognise completion, approve and close | 7 | 2,140 | 2,405,051 |
+| Revoke and restore manager role Allocation permission | 2 | 264 | 76,975 |
+| Register correction evidence, challenge effect and record limited finding | 3 | 1,100 | 1,295,735 |
 
-A separate run approved a second order under the same package and executed it after the successor took effect. The 19-transaction `rule-lifecycle` phase used 6,805,491 gas, down from 6,822,952. The second request shared an index slot with the first.
+Together these 12 transactions used **3,777,761 gas** and **3,504 bytes** of calldata. In a separate run (`AVA_WORK_ORDER_RULE_LIFECYCLE=1`), the manager approved a second order under the original package. The executor closed it after the successor took effect. The `rule-lifecycle` phase alone used **6,726,491 gas** and **11,340 bytes** across 19 transactions.
 
-Both runs used fresh local builds, a genesis timestamp of `1_900_000_000` and one second per block. Each pair matched on target and calldata hash except for deployment of the request contract, which added 100 input bytes and 21,621 gas. Application installation cost the same.
+### Optional batch costs
+
+A [commitment batch](commitment-fulfillment.md) encodes an 8-byte `AVAB` v1 header (`0x415641420101` + `itemCount`) and 312 bytes per slot (3,128 bytes for ten slots before signature, authorisation fields, handoff epochs and ABI framing). The 256-slot wire format limit is **not** a measured safe settlement size for a 30M-gas block, and `MAX_AUTO_NOTICE_ORIGINS` (16 distinct origins) neither caps total notices at 16 (shared origins fan out across all matching slots) nor sets a fixed gas ceiling (per-state chain length up to 64 hops and per-origin fan-out both add gas).
+
+Measured standalone `settleBatch` transaction receipt gas (completely isolated from setup; prior `0.2.0` measurement; Apple M4 Pro, macOS arm64, Node v24.12.0, solc 0.8.26 via-IR optimizer 200, local Anvil Cancun with block gas limit raised to 60M so oversize batches complete; `S_at_selection_default`, downgraded origins with inline notice materialization enabled):
+
+| Scenario | Slots | Distinct origins | Hops/origin | Tx calldata B | `settleBatch` gas | Fits 30M block | Inline notices | Deferred / recovery |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| Repeated-origin fan-out (16) | 16 | 1 | 1 | 5,988 | 2,503,645 | Yes | 16 | None |
+| Repeated-origin fan-out (64) | 64 | 1 | 1 | 22,500 | 9,174,102 | Yes | 64 | None |
+| Repeated-origin fan-out (128) | 128 | 1 | 1 | 44,516 | 18,094,406 | Yes | 128 | None |
+| Repeated-origin fan-out (256) | 256 | 1 | 1 | 88,548 | 36,026,541 | **No** | 256 | Exceeds 30M block |
+| 18 short-chain origins (16/2 split) | 18 | 18 | 1 | 6,660 | 3,101,346 | Yes | 16 | 2 `BatchNoticeMaterializationDeferred`; resumed via `tryMaterializeNoticesForOrigin` at 137,665 gas/origin (275,330 total) |
+| Single 64-hop origin (1 slot) | 1 | 1 | 64 | 804 | 813,767 | Yes | 1 | None |
+| Repeated 64-hop origin (64 slots) | 64 | 1 | 64 | 22,500 | 9,565,962 | Yes | 64 | None (single 64-hop scan amortized) |
+| 16 distinct 64-hop origins (16 slots) | 16 | 16 | 64 | 5,988 | 9,212,041 | Yes | 16 | None (1,024 link reads inline) |
+| Single 65-hop origin (`UNKNOWN`) | 1 | 1 | 65 | 804 | 741,332 | Yes | 0 | `DERIVATION_UNKNOWN`; explicit `materializeNoticeForTransition` recovers in 135,766 gas |
+
+Budget separately for any later item review (`materializeLeaf`), deferred notice materialization, notice delivery and external effect.
 
 ### Recovery and correction
 
-`npm run test:sol:gas` checks the [Foundry snapshot](../.gas-snapshot) of 701 deterministic tests. One request test now exercises five neighbouring IDs and a large lookup. Of the 700 comparable tests, 212 cost less, 57 cost more and 431 were unchanged. The figures include test setup and assertions. Use transaction receipts for fee estimates.
+`npm run test:sol:gas` verifies the [Foundry gas snapshot](../.gas-snapshot) covering **796** deterministic tests across 63 suites. Whole-test figures include test setup and assertions; use transaction receipts above for fee estimates.
 
-| Whole-test gas | Separate slots | Packed index | Change |
-| --- | ---: | ---: | ---: |
-| `testRestoredSourceRequiresFreshAllocationAndPreservesOldDecision` | 2,252,651 | 2,252,214 | −437 |
-| `testNoEffectFailureRecoversOnceAndAppliesOneRealEffect` | 2,633,018 | 2,632,656 | −362 |
-| `testIndependentWithdrawalSurvivesOrdinaryVetoAndHistoricalInputLoss` | 1,580,929 | 1,580,929 | 0 |
+| Whole-test gas | Gas |
+| --- | ---: |
+| `testRestoredSourceRequiresFreshAllocationAndPreservesOldDecision` | 2,292,326 |
+| `testNoEffectFailureRecoversOnceAndAppliesOneRealEffect` | 2,612,096 |
+| `testIndependentWithdrawalSurvivesOrdinaryVetoAndHistoricalInputLoss` | 1,569,984 |
 
 ## Contract sizes
 
-Runtime headroom is relative to the 24,576-byte limit. Creation size excludes constructor arguments. The request contract grew by 100 bytes in both runtime and creation code. See [release checks](versioning-and-stability.md#2-release-checks) for the required margins.
+Runtime headroom is relative to the 24,576-byte EIP-170 limit. Creation size excludes constructor arguments. Measured with `forge build --sizes --skip test --skip script --offline` against the same `src` tree (`762360958c3312f431e6ba03b5968e8bc5617b9f`). See [release checks](versioning-and-stability.md#2-release-checks) for required margins.
 
 | Contract | Runtime B | Headroom B | Creation B |
 | --- | ---: | ---: | ---: |
-| `AVAGovernanceKernel` | 22,267 | 2,309 | 36,655 |
-| `AVADecisionRegistry` | 22,246 | 2,330 | 24,250 |
-| `AVAEvidenceRegistry` | 22,213 | 2,363 | 23,327 |
-| `AVARequestAllocation` | 21,961 | 2,615 | 30,586 |
-| `AVADecisionWitnessValidation` | 21,634 | 2,942 | 21,667 |
-| `AVAHierarchicalDelegation` | 20,689 | 3,887 | 22,130 |
-| `AVAChallengeExtension` | 19,824 | 4,752 | 21,394 |
-| `AVARequestSupport` | 19,186 | 5,390 | 20,001 |
-| `AVACoreRulePackageRegistry` | 18,296 | 6,280 | 18,709 |
-| `AVACorrectionRegistry` | 17,671 | 6,905 | 17,890 |
-| `AVACrossKernelEvidencePolicy` | 15,087 | 9,489 | 16,442 |
-| `AVACrossKernelAnchor` | 14,782 | 9,794 | 15,364 |
-| `AVARecognitionDependencies` | 11,779 | 12,797 | 12,056 |
-| `AVAOffchainAnchorExtension` | 9,243 | 15,333 | 9,895 |
-| `AVAWorkflowPolicyRouter` | 9,031 | 15,545 | 9,667 |
-| `AVALeasePolicy` | 8,382 | 16,194 | 9,319 |
-| `AVALivenessGuard` | 8,122 | 16,454 | 9,235 |
-| `AVAKeeperGateway` | 7,151 | 17,425 | 8,054 |
-| `AVAExecutionLifecycle` | 7,059 | 17,517 | 7,134 |
-| `AVAChallengePolicyValidation` | 4,716 | 19,860 | 4,746 |
-| `AVAApplicationRegistry` | 3,307 | 21,269 | 3,518 |
-| `AVADisclosurePolicyRegistry` | 3,104 | 21,472 | 3,502 |
-| `AVAIdentityRegistry` | 2,917 | 21,659 | 3,079 |
-| `AVAAuthorityMatrix` | 2,086 | 22,490 | 2,500 |
+| `AVABatchCommitmentExtension` | 22,319 | 2,257 | 25,446 |
+| `AVAEvidenceRegistry` | 21,797 | 2,779 | 23,150 |
+| `AVAGovernanceKernel` | 21,031 | 3,545 | 35,774 |
+| `AVARequestAllocation` | 20,972 | 3,604 | 29,110 |
+| `AVADecisionRegistry` | 20,582 | 3,994 | 22,677 |
+| `AVAHierarchicalDelegation` | 20,562 | 4,014 | 22,161 |
+| `AVADecisionWitnessValidation` | 20,223 | 4,353 | 20,256 |
+| `AVACoreRulePackageRegistry` | 19,030 | 5,546 | 19,516 |
+| `AVAChallengeExtension` | 18,081 | 6,495 | 19,623 |
+| `AVARequestSupport` | 17,874 | 6,702 | 18,675 |
+| `AVACorrectionRegistry` | 17,849 | 6,727 | 18,082 |
+| `AVACrossKernelEvidencePolicy` | 15,581 | 8,995 | 17,045 |
+| `AVACrossKernelAnchor` | 14,401 | 10,175 | 15,140 |
+| `AVANoticeObligationExtension` | 13,734 | 10,842 | 14,735 |
+| `AVARecognitionDependencies` | 12,021 | 12,555 | 12,298 |
+| `AVAOffchainAnchorExtension` | 9,380 | 15,196 | 10,190 |
+| `AVALivenessGuard` | 8,564 | 16,012 | 9,691 |
+| `AVAWorkflowPolicyRouter` | 8,475 | 16,101 | 9,164 |
+| `AVALeasePolicy` | 8,238 | 16,338 | 9,175 |
+| `AVAKeeperGateway` | 7,253 | 17,323 | 8,156 |
+| `AVAExecutionLifecycle` | 6,572 | 18,004 | 6,647 |
+| `AVADispatchTrackGuard` | 6,561 | 18,015 | 7,141 |
+| `AVAChallengePolicyValidation` | 4,968 | 19,608 | 4,998 |
+| `AVAApplicationRegistry` | 3,350 | 21,226 | 3,561 |
+| `AVADisclosurePolicyRegistry` | 3,085 | 21,491 | 3,556 |
+| `AVAIdentityRegistry` | 2,873 | 21,703 | 3,105 |
+| `AVAAuthorityMatrix` | 2,399 | 22,177 | 2,886 |
+
+`AVAAuthorityMatrix` packs each `(appId, roleKey, actionKey)` permission flag and monotonic `uint64 revocationEpoch` in one storage slot. On local Anvil (Cancun, `rootAdmin` path; `appAdmin` adds `2,212` gas and calldata varies by `±12` gas per zero byte), standalone `setPermission` receipts measure **55,563 gas** for an initial `false -> true` grant, **38,512 gas** for a `true -> false` revocation, **38,463 gas** for a subsequent `false -> true` restore (**76,975 gas** for a revoke-and-restore cycle), and **35,433** / **35,445 gas** for `false -> false` / `true -> true` no-op writes that skip redundant `SSTORE`s (132 B calldata with 32 zero bytes for `false` and 31 for `true`).
 
 ## SDK and service reads
 
-The [installation test](../packages/ava-sdk/test/verification-and-helper-pinning.test.ts) checks three rule packages, two with module requirements. Reading the package and its modules together reduced simulated `eth_call` requests from 83 to 81 and serialised parameters plus results from 30,440 to 29,176 bytes. Both runs returned `ready: true` with no findings in four rounds. These figures exclude transport framing. If the combined read fails, the verifier checks individual requirements so the report can identify the failure.
+- The [installation test](../packages/ava-sdk/test/verification-and-helper-pinning.test.ts) checks three rule packages (two with module requirements) and asserts at most **10 RPC waves** with at least **10 concurrent reads**; an instrumented run of the same fixture measured **81 simulated `eth_call` requests** and **29,176 bytes** of serialised parameters and results across four rounds, excluding transport framing. If a combined package-and-module read fails, the verifier falls back to individual checks to pinpoint the failure.
+- [Index recovery](../packages/ava-service/test/query-checkpoint.test.ts) preserves the checkpoint on read failure for clean retry and treats equivalent block hashes case-insensitively without replaying logs.
+- The [300-request impact case](../packages/ava-service/test/batch-and-impact-concurrency.test.ts) issues **345 support subcalls** (85 exact-only, 85 scoped-only, 130 both); batching determines RPC call count.
+- The [one-hop explanation](../packages/ava-sdk/test/explain.test.ts) reuses state and evidence reads at one pinned block across three sequential batches and checks each transition ID separately.
 
-- [Index recovery](../packages/ava-service/test/query-checkpoint.test.ts) preserves the checkpoint when a read fails and allows a retry. Different hex casing of the same block hash no longer triggers a log replay.
-- The [300-request impact case](../packages/ava-service/test/batch-and-impact-concurrency.test.ts) uses 345 support subcalls. Of those requests, 85 need only exact support, 85 only scoped support and 130 need both. Batching determines the number of RPC calls.
-- The [one-hop explanation](../packages/ava-sdk/test/explain.test.ts) reuses state and evidence reads at one block. It takes three sequential batches and checks each transition ID separately.
+Minified ES2022 browser bundle sizes below are measured with `esbuild` (`viem` external; prior `0.2.0` build). [Browser bundle tests](../packages/ava-sdk/test/browser-bundle.test.ts) enforce upper size caps on the main entry points and narrow `evaluateNoticeLifecycle` (while `Request and effect explanations` is checked for non-emptiness and tree-shaking without an upper cap), and [portable-rules tests](../packages/ava-sdk/test/portable-rules.test.ts) enforce the full and evaluator-only `portable-rules` caps; the standalone `readPermissionState`, standalone `evaluatePortableRuleV1`, and combined `AvaServiceClient` + `AvaTransactionFlow` rows are direct `esbuild` measurements (the combined row counts shared code once).
 
-The [browser tests](../packages/ava-sdk/test/browser-bundle.test.ts) measure minified ES2022 imports with `viem` external. The combined row measures both imports in the same entry point. Adding the individual sizes would count shared code twice.
-
-| Import | Reference B | Current B | Change |
-| --- | ---: | ---: | ---: |
-| `AvaSdk` | 125,173 | 125,173 | 0 |
-| Request and effect explanations | 25,615 | 25,615 | 0 |
-| Optional extension verifier and names | 7,373 | 7,373 | 0 |
-| `AvaServiceClient` | 13,790 | 13,835 | +45 |
-| `AvaTransactionFlow` | 9,921 | 9,921 | 0 |
-| Service client and transaction flow together | 22,320 | 22,362 | +42 |
-| External effect helpers and adapter | 7,990 | 7,989 | −1 |
+| Import | Minified B |
+| --- | ---: |
+| `AvaSdk` | 56,197 |
+| `readPermissionState` (standalone narrow import) | 3,794 |
+| Request and effect explanations | 29,069 |
+| Optional extension verifier and names | 7,702 |
+| `evaluatePortableRuleV1` (portable rules) | 6,371 |
+| `evaluateNoticeLifecycle` (portable rules, narrow import) | 3,822 |
+| `AvaServiceClient` | 13,847 |
+| `AvaTransactionFlow` | 9,826 |
+| Service client and transaction flow together | 22,345 |
+| External effect helpers and adapter | 7,951 |
 
 ## Rust custody
 
-The first request to a newly installed worker can include executable startup. In one local run, launching the worker and checking the Vault took 2,245.06 ms. The first `put` took 1.42 ms. The receipt arrived 2,246.72 ms after launch. Across four runs with 100 writes each, the slowest `put` after the check took 11.09 ms.
-
-The [benchmark](../scripts/benchmark_trust_tiers.mjs) follows [LocalMaterialCustody](../packages/ava-service/src/custody.ts) by sending `check` before the first `put`. Read the three `rustCustody` fields together.
+The [benchmark](../scripts/benchmark_trust_tiers.mjs) mirrors [`LocalMaterialCustody`](../packages/ava-service/src/custody.ts) by sending `check` before the first `put`, separating executable startup from write latency across three `rustCustody` fields:
 
 | Field | Interval |
 | --- | --- |
-| `startupAndCheckMs` | From just before spawning the worker until the worker loads its credentials and confirms v2 write support. This can include creating the Vault directory. |
-| `firstPutMs` | First `put` request to response, including encryption, file sync, exclusive publication and directory sync. This sample also counts in `operations.vaultPutAes256Gcm`. |
-| `timeToFirstPutMs` | From launch through the first write receipt, including both intervals and caller overhead. |
+| `startupAndCheckMs` | From spawning the worker until it loads credentials and confirms v2 write support (including Vault directory creation if needed). |
+| `firstPutMs` | First `put` request to response, including encryption, file sync, exclusive publication, and directory sync. Also included in `operations.vaultPutAes256Gcm`. |
+| `timeToFirstPutMs` | End-to-end time from launch through the first write receipt, including both intervals and caller overhead. |
 
-Older reports counted startup waits after spawn in the first `put`. They cannot isolate write latency. In four instrumented runs on macOS arm64, we started a fresh executable copy and sent `put` first. Reaching Rust `main` took 233–615 ms. Preparing the first response after entry took 1.07–2.41 ms, measured before the worker wrote to stdout. The original 1.56 s sample had no such trace.
-
-The following local run used one fresh copy of the release worker for 100 iterations, a 4,096-byte payload and a 10,522-byte sealed bundle. Startup and the check took 182.71 ms. The first write took 0.93 ms, with 183.67 ms from launch to receipt.
+Measured with a release build (700,528 bytes, `x25519-mlkem768`) over 100 iterations (4,096-byte plaintext payload, 10,522-byte sealed bundle) on a persistent `--worker` process (`startupAndCheckMs`: 2.75 ms, `firstPutMs`: 0.54 ms, `timeToFirstPutMs`: 3.32 ms):
 
 | Operation | Local p50 ms | Local p95 ms | Local max ms |
 | --- | ---: | ---: | ---: |
-| Vault write (AES-256-GCM) | 0.42 | 0.82 | 1.17 |
-| Generate transfer key | 0.23 | 0.60 | 1.84 |
-| Seal transfer | 0.38 | 0.84 | 2.39 |
-| Open transfer | 0.18 | 0.71 | 1.10 |
+| Vault write (AES-256-GCM) | 0.32 | 0.43 | 1.94 |
+| Generate transfer key | 0.19 | 0.26 | 0.30 |
+| Seal transfer | 0.31 | 0.41 | 0.49 |
+| Open transfer | 0.14 | 0.17 | 0.19 |
 
-For latency-sensitive uploads, [verify the configuration before admitting writes](../packages/ava-service/README.md#custody-startup). For backup capacity, use the [encrypted archive limit](versioning-and-stability.md#axis-5--rust-custody-and-stored-formats).
+The first launch of a newly installed binary can include OS executable verification (observed up to ~2.25 s on macOS arm64 before Rust `main`, while the first `put` itself remained 1–2 ms). For latency-sensitive uploads, [verify the configuration before admitting writes](../packages/ava-service/README.md#custody-startup). For backup capacity, see the [encrypted archive limit](versioning-and-stability.md#rust-custody-and-stored-formats).
 
 ## Estimating network fees
 
-Multiply receipt gas by the effective gas price in wei and divide by `10^18` for the execution fee in ETH. At an assumed 0.01 gwei, a 1,937,361-gas workflow costs 0.00001937361 ETH for execution. Add any network-specific data and operator fees. A permissioned chain may charge zero fees while enforcing gas limits.
+Multiply receipt gas by the effective gas price in wei and divide by `10^18` for the execution fee in ETH. At an assumed 0.01 gwei, a 1,910,218-gas workflow costs `0.00001910218 ETH` in execution gas. Add any network-specific data and operator fees; permissioned chains may charge zero fees while still enforcing gas limits.
 
-The generated report includes price scenarios. See [Trust tiers](trust-tiers.md) for finality assumptions and [Off-chain receipts](offchain-substrate.md) for anchoring costs.
+The benchmark report includes fee projections across deployment tiers. See [Trust tiers](trust-tiers.md) for finality assumptions and [Off-chain receipts](offchain-substrate.md) for anchoring costs.

@@ -1,6 +1,6 @@
 import { createStructuredEngineChoices, type StructuredEngineChoiceRequest } from './providers.js';
 import type { ChoiceProvider } from './types.js';
-import { configError, invalidResponse, isNonEmptyString } from './decisions-common.js';
+import { configError, invalidResponse, isNonEmptyString, isPlainObject } from './decisions-common.js';
 
 /** Local structured-choice engines accept plain text state and return the caller's AVA option keys. */
 export interface LocalChoiceEngineRequest {
@@ -25,8 +25,7 @@ function createLocalChoiceEngine(
   if (!isNonEmptyString(model) || typeof evaluate !== 'function') configError(callbackError);
   return createStructuredEngineChoices(id, displayName, model, async (request, signal) => {
     const response = await evaluate({ state: request.state.input, questions: request.questions }, signal);
-    if (typeof response !== 'object' || response === null || !('model' in response)
-      || response.model !== servedModel) {
+    if (!isPlainObject(response) || !Object.hasOwn(response, 'model') || response.model !== servedModel) {
       invalidResponse('Unexpected local served model');
     }
     return response;

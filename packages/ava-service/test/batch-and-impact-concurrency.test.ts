@@ -1,18 +1,24 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
+import Fastify from 'fastify';
 import {
   createPublicClient, custom, decodeFunctionData, encodeAbiParameters, encodeErrorResult, encodeEventTopics,
-  encodeFunctionResult, keccak256, multicall3Abi, toHex, zeroAddress, zeroHash,
-  type Abi, type AbiParameter, type Address, type Hex,
+  encodeFunctionResult, keccak256, multicall3Abi, toFunctionSelector, toHex, zeroAddress, zeroHash,
+  type Abi, type AbiFunction, type AbiParameter, type Address, type Hex,
 } from 'viem';
 import {
-  AvaSdk, AvaExtensions, DELEGATION_SELECTORS, avaAbis, avaExtensionAbis, correctionsAbi, executionAbi, explainDependenciesAbi,
+  AvaSdk, AvaExtensions, DELEGATION_SELECTORS, avaAbis, avaExtensionAbis, correctionsAbi, executionAbi,
+  explainDependenciesAbi, requestsAbi,
   type CoreAddresses,
 } from '@ava-protocol/sdk';
+import { createBatchReaders } from '../src/batch-readers.ts';
+import { registerExplainRoute, resolveIndexedStateHistory } from '../src/explain-route.ts';
 import { buildAvaService } from '../src/server.ts';
+import { WorkQueue, WorkQueueCancelledError } from '../src/work-queue.ts';
 
 const address = (n: number) => `0x${n.toString(16).padStart(40, '0')}` as Address;
 const addresses = Object.fromEntries(Object.keys(avaAbis).map((name, i) => [name, address(i + 1)])) as CoreAddresses;
@@ -106,6 +112,9 @@ test('unified batchCoreRequests covers matching/mismatched EXECUTION, support fa
     else if (functionName === 'EXECUTION') res = reportedExecution;
     else if (functionName === 'DECISION_REGISTRY') res = optional.decisions;
     else if (functionName === 'REVIEW_POLICY') res = reviewPolicyAddress;
+    else if (functionName === 'REVIEW_POLICY_IDENTITY' || functionName === 'moduleIdentityHash') {
+      res = keccak256(toHex('ava.test.review-policy.v1'));
+    }
     else if (functionName === 'getRequest') {
       misreportHeight = misreportHeightAfterHydration;
       res = { ...(base as object), id: args[0], appId, workflowKey, packageId: 1n };
@@ -973,7 +982,7 @@ test('request explanations read the delegated decision concurrently, reuse its I
     } else if (functionName === 'getSubject') {
       res = { ...(base as object), subjectId: args[0], appId, account: allocatorAddr, active: true };
     } else if (functionName === 'getMandate') {
-      res = { ...(base as object), id: args[0], principalSubjectId: allocatorAuth, principalAccount: allocatorAddr, delegate: address(70), maxUses: 5 };
+      res = { ...(base as object), id: args[0], appId, workflowKey, roleKey: keccak256(toHex('role.allocator')), principalSubjectId: allocatorAuth, principalAccount: allocatorAddr, delegate: address(70), maxUses: 5 };
     } else if (functionName === 'isMandateActive') {
       res = true;
     } else if (functionName === 'isProcedureCurrent') {
@@ -1153,6 +1162,7 @@ test('mandate reads batch a known principal epoch and fall back when the hint is
   let tracking = false;
   const waves: string[][] = [];
 
+  let principalEpochMode: 'ok' | 'revert' | 'decode-error' = 'ok';
   const handleCall = (to: Address, data: Hex): { ok: true; data: Hex } | { ok: false; data: Hex } => {
     const abi = localAbis[to.toLowerCase()];
     assert.ok(abi, `unknown target ${to}`);
@@ -1187,6 +1197,15 @@ test('mandate reads batch a known principal epoch and fall back when the hint is
       res = true;
     } else if (functionName === 'principalEpoch') {
       const acct = (args[0] as Address).toLowerCase();
+      if (principalEpochMode === 'revert' && acct === principalA.toLowerCase()) {
+        return {
+          ok: false,
+          data: encodeErrorResult({ abi: avaExtensionAbis.delegation, errorName: 'UnknownReference', args: [1n] }),
+        };
+      }
+      if (principalEpochMode === 'decode-error' && acct === principalA.toLowerCase()) {
+        return { ok: true, data: '0x01' };
+      }
       res = acct === principalA.toLowerCase() ? 7n
         : acct === principalB.toLowerCase() ? 9n
           : acct === principalC.toLowerCase() ? 11n
@@ -1292,6 +1311,21 @@ test('mandate reads batch a known principal epoch and fall back when the hint is
     const notFoundEmpty = await service.app.inject('/v1/delegation/mandates/405');
     assert.equal(notFoundEmpty.statusCode, 404, notFoundEmpty.body);
     assert.deepEqual(notFoundEmpty.json(), { error: 'mandate_not_found' });
+
+    // A matching-hint principalEpoch revert or RPC error must NOT trigger a redundant direct retry.
+    principalEpochMode = 'revert';
+    waves.length = 0;
+    const epochRevertRes = await service.app.inject('/v1/delegation/mandates/1');
+    assert.equal(epochRevertRes.statusCode, 404, epochRevertRes.body);
+    assert.deepEqual(epochRevertRes.json(), { error: 'mandate_not_found' });
+    assert.deepEqual(waves, [['getMandate', 'isMandateActive', 'principalEpoch']]);
+
+    principalEpochMode = 'decode-error';
+    waves.length = 0;
+    const epochOutageRes = await service.app.inject('/v1/delegation/mandates/1');
+    assert.equal(epochOutageRes.statusCode, 503, epochOutageRes.body);
+    assert.deepEqual(waves, [['getMandate', 'isMandateActive', 'principalEpoch']]);
+    principalEpochMode = 'ok';
   } finally {
     await service.app.close();
     await rm(dir, { recursive: true, force: true });
@@ -1714,6 +1748,712 @@ test('explain and impact drain all pending RPCs before a 503 and leave no unhand
   } finally {
     process.off('unhandledRejection', onUnhandled);
     await service.app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('createBatchReaders short-circuits empty arrays with 0 RPC calls and aborts split execution waves cleanly', async () => {
+  const pinned = { blockHash: block1, requireCanonical: true as const };
+  let reportedExecution: Address = altExecutionAddress;
+  const calledFunctions: string[] = [];
+  let totalRpcCalls = 0;
+  let onFunctionCall: ((fn: string) => void) | undefined;
+
+  const handleCall = (to: Address, data: Hex): { ok: true; data: Hex } => {
+    const abi = abis[to.toLowerCase()];
+    assert.ok(abi, `unknown target ${to}`);
+    const { functionName, args = [] } = decodeFunctionData({ abi, data });
+    calledFunctions.push(functionName);
+    onFunctionCall?.(functionName);
+    const base = defaultReturn(abi, functionName);
+    let res: unknown = base;
+    if (functionName === 'EXECUTION') res = reportedExecution;
+    else if (functionName === 'CORRECTIONS') res = correctionAddress;
+    else if (functionName === 'getRequest') res = { ...(base as object), id: args[0], appId, workflowKey, packageId: 1n };
+    else if (functionName === 'lastResolutionIdByRequest') res = 0n;
+    else if (functionName === 'isSplit') res = true;
+    else if (functionName === 'getDeclaration') {
+      res = {
+        ...(base as object),
+        requestId: args[0],
+        latestAttemptId: 101n,
+        liveAttemptId: 101n,
+        latestReportId: 202n,
+        latestRecoveryId: 303n,
+      };
+    } else if (functionName === 'getAttempt' || functionName === 'getReport' || functionName === 'getRecovery') {
+      res = { ...(base as object), id: args[0], requestId: 1n };
+    }
+    return { ok: true, data: encodeFunctionResult({ abi, functionName, result: res }) };
+  };
+
+  const client = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        totalRpcCalls += 1;
+        assert.equal(method, 'eth_call');
+        const [{ to, data }] = params as [{ to: Address; data: Hex }];
+        if (to.toLowerCase() === multicallAddress.toLowerCase()) {
+          const { args } = decodeFunctionData({ abi: multicall3Abi, data });
+          const calls = args[0] as readonly { target: Address; allowFailure: boolean; callData: Hex }[];
+          const results = calls.map(c => {
+            const out = handleCall(c.target, c.callData);
+            return { success: out.ok, returnData: out.data };
+          });
+          return encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result: results });
+        }
+        return handleCall(to, data).data;
+      },
+    }, { retryCount: 0 }),
+  });
+
+  const sdk = new AvaSdk({ chainId: 31337, addresses }, { multicallAddress });
+  const readers = createBatchReaders({
+    client,
+    sdk,
+    coreContracts: sdk.contracts(client),
+    correctionsAddress: correctionAddress,
+    executionAddress,
+  });
+
+  // 1. Empty arrays must return [] with 0 RPC calls.
+  assert.deepEqual(await readers.batchCoreRequests([], pinned), []);
+  assert.deepEqual(await readers.batchCoreRequests([], pinned, true), []);
+  assert.deepEqual(await readers.batchRequests([], pinned), []);
+  assert.deepEqual(await readers.batchCorrections([], appId, pinned), []);
+  assert.equal(totalRpcCalls, 0, 'empty batch reader calls must issue 0 RPC calls');
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(readers.batchCoreRequests([], pinned, false, preAborted.signal), WorkQueueCancelledError);
+  await assert.rejects(readers.batchCorrections([], appId, pinned, preAborted.signal), WorkQueueCancelledError);
+  assert.equal(totalRpcCalls, 0);
+
+  // 2. Mismatched EXECUTION path (readSplitExecutions): abort during getDeclaration must prevent getAttempt/getReport/getRecovery wave.
+  reportedExecution = altExecutionAddress;
+  calledFunctions.length = 0;
+  const mismatchController = new AbortController();
+  onFunctionCall = fn => {
+    if (fn === 'getDeclaration') mismatchController.abort();
+  };
+  await assert.rejects(
+    readers.batchCoreRequests([1n], pinned, false, mismatchController.signal),
+    WorkQueueCancelledError,
+  );
+  assert.ok(calledFunctions.includes('getDeclaration'));
+  assert.equal(calledFunctions.includes('getAttempt'), false, 'aborted readSplitExecutions must not issue follow-up getAttempt wave');
+  assert.equal(calledFunctions.includes('getReport'), false, 'aborted readSplitExecutions must not issue follow-up getReport wave');
+  assert.equal(calledFunctions.includes('getRecovery'), false, 'aborted readSplitExecutions must not issue follow-up getRecovery wave');
+
+  // 3. Matching EXECUTION path (readSplitExecutionDetails): abort during getAttempt wave must throw WorkQueueCancelledError.
+  reportedExecution = executionAddress;
+  calledFunctions.length = 0;
+  const detailController = new AbortController();
+  onFunctionCall = fn => {
+    if (fn === 'getAttempt') detailController.abort();
+  };
+  await assert.rejects(
+    readers.batchCoreRequests([1n], pinned, false, detailController.signal),
+    WorkQueueCancelledError,
+  );
+  assert.ok(calledFunctions.includes('getAttempt'));
+});
+
+test('explain resolves approve delegation cleanly on decisionRequestId=0 requests despite unrelated decisions.choose logs', async () => {
+  const dir = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'explain-dec0-delegation-'));
+  const delegationAddress = address(24);
+  const extAddrs = { decisions: optional.decisions, delegation: delegationAddress };
+  const localAbis: Record<string, Abi> = {
+    ...abis,
+    [delegationAddress.toLowerCase()]: avaExtensionAbis.delegation,
+  };
+  const creatorAddr = address(50);
+  const allocatorAddr = address(51);
+  const creatorAuth = keccak256(toHex('dec0.auth.creator'));
+  const allocatorAuth = keccak256(toHex('dec0.auth.allocator'));
+  const txHash = `0x${'ab'.repeat(32)}` as Hex;
+  const approveFn = (requestsAbi as Abi).find(
+    (item): item is AbiFunction => item.type === 'function' && item.name === 'approve',
+  )!;
+  const approveSelector = toFunctionSelector(approveFn).toLowerCase() as Hex;
+
+  const encodeEventLog = (
+    addr: Address,
+    abi: Abi,
+    eventName: string,
+    overrides: Record<string, unknown>,
+    logIndex: number,
+  ) => {
+    const ev = abi.find(i => i.type === 'event' && i.name === eventName);
+    assert.ok(ev && ev.type === 'event', `missing event ${eventName}`);
+    const indexedArgs: Record<string, unknown> = {};
+    const nonIndexedParams: AbiParameter[] = [];
+    const nonIndexedValues: unknown[] = [];
+    for (const input of ev.inputs) {
+      const name = input.name ?? '';
+      const value = Object.hasOwn(overrides, name) ? overrides[name] : empty(input);
+      if (input.indexed) indexedArgs[name] = value;
+      else {
+        nonIndexedParams.push(input);
+        nonIndexedValues.push(value);
+      }
+    }
+    return {
+      address: addr,
+      topics: encodeEventTopics({ abi: [ev], eventName, args: indexedArgs }),
+      data: nonIndexedParams.length > 0 ? encodeAbiParameters(nonIndexedParams, nonIndexedValues) : '0x',
+      blockNumber: '0x1',
+      blockHash: block1,
+      transactionHash: txHash,
+      transactionIndex: '0x0',
+      logIndex: `0x${logIndex.toString(16)}`,
+      removed: false,
+    };
+  };
+
+  const makeMockClient = (
+    logs: unknown[],
+    opts: {
+      delayGetDecisionMs?: number;
+      failGetDecision?: boolean;
+      onIsSplit?: () => void;
+      onGetDecisionStart?: () => void;
+      onGetDecisionEnd?: () => void;
+    } = {},
+  ) => {
+    const handleCall = (to: Address, data: Hex): { ok: true; data: Hex } | { ok: false; data: Hex } => {
+      const abi = localAbis[to.toLowerCase()];
+      assert.ok(abi, `unknown target ${to}`);
+      const { functionName, args = [] } = decodeFunctionData({ abi, data });
+      const base = defaultReturn(abi, functionName);
+      let res: unknown = base;
+
+      if (functionName === 'APPLICATION_REGISTRY') res = addresses.applications;
+      else if (functionName === 'IDENTITY_REGISTRY') res = addresses.identities;
+      else if (functionName === 'AUTHORITY_MATRIX') res = addresses.authority;
+      else if (functionName === 'RULE_PACKAGE_REGISTRY') res = addresses.packages;
+      else if (functionName === 'EVIDENCE_REGISTRY') res = addresses.evidence;
+      else if (functionName === 'DISCLOSURE_REGISTRY') res = addresses.disclosure;
+      else if (functionName === 'GOVERNANCE_KERNEL') res = addresses.kernel;
+      else if (functionName === 'REQUEST_ALLOCATION') res = addresses.requests;
+      else if (functionName === 'CORRECTIONS') res = correctionAddress;
+      else if (functionName === 'EXECUTION') res = executionAddress;
+      else if (functionName === 'DEPENDENCIES') res = dependenciesAddress;
+      else if (functionName === 'decisionRequestIdByExecution') res = 0n;
+      else if (functionName === 'getRequest' && to.toLowerCase() === addresses.requests.toLowerCase()) {
+        res = {
+          ...(base as object),
+          id: 1n,
+          input: { ...(base as any).input, recognisedStateId: 1n, executor: address(60) },
+          recognisedStateTransitionId: 10n,
+          appId,
+          workflowKey,
+          packageId: 1n,
+          subjectId: creatorAuth,
+          evidenceReceiptId: 1n,
+          creator: creatorAddr,
+          creatorRoleKey: keccak256(toHex('role.creator')),
+          creatorAuthorityId: creatorAuth,
+          allocator: allocatorAddr,
+          allocatorRoleKey: keccak256(toHex('role.allocator')),
+          allocatorAuthorityId: allocatorAuth,
+        };
+      } else if (functionName === 'getRecognisedState') {
+        res = {
+          ...(base as object),
+          id: 1n,
+          governedObjectId: 1n,
+          appId,
+          workflowKey,
+          packageId: 1n,
+          stage: 2,
+          status: 5,
+          subjectId: creatorAuth,
+          evidenceReceiptId: 1n,
+          lastTransitionId: 10n,
+        };
+      } else if (functionName === 'getRecognisedStateTransition') {
+        res = { ...(base as object), id: 10n, recognisedStateId: 1n, governedObjectId: 1n, appId, workflowKey, packageId: 1n, decisionPackageId: 1n };
+      } else if (functionName === 'getEvidenceReference') {
+        res = { ...(base as object), id: 1n, appId, workflowKey, packageId: 1n, status: 1 };
+      } else if (functionName === 'dependenciesCurrentBatch' || functionName === 'areEvidenceAvailableForPackages') {
+        res = (args[0] as readonly bigint[]).map(() => true);
+      } else if (functionName === 'getRulePackageById') {
+        res = { ...(base as object), packageId: 1n, appId, workflowKey, version: 1n, active: true };
+      } else if (functionName === 'getActivePackageId') {
+        res = 1n;
+      } else if (functionName === 'getSubject') {
+        res = { ...(base as object), subjectId: args[0], appId, account: allocatorAddr, active: true };
+      } else if (functionName === 'getMandate') {
+        res = { ...(base as object), id: args[0], appId, workflowKey, roleKey: keccak256(toHex('role.allocator')), principalSubjectId: allocatorAuth, principalAccount: allocatorAddr, delegate: address(70), maxUses: 5 };
+      } else if (functionName === 'isMandateActive') {
+        res = true;
+      }
+      return { ok: true, data: encodeFunctionResult({ abi, functionName, result: res }) };
+    };
+
+    return createPublicClient({
+      cacheTime: 0,
+      transport: custom({
+        request: async ({ method, params }) => {
+          if (method === 'eth_chainId') return '0x7a69';
+          if (method === 'eth_getCode') return '0x6000';
+          if (method === 'eth_blockNumber') return '0x1';
+          if (method === 'eth_getBlockByNumber') {
+            const [num] = params as [string];
+            return num === '0x0'
+              ? { number: '0x0', hash: genesis, parentHash: zeroHash, timestamp: '0x0', transactions: [] }
+              : { number: '0x1', hash: block1, parentHash: genesis, timestamp: '0x1', transactions: [] };
+          }
+          if (method === 'eth_getBlockByHash') {
+            const [hash] = params as [Hex];
+            return hash === genesis
+              ? { number: '0x0', hash: genesis, parentHash: zeroHash, timestamp: '0x0', transactions: [] }
+              : { number: '0x1', hash: block1, parentHash: genesis, timestamp: '0x1', transactions: [] };
+          }
+          if (method === 'eth_getLogs') {
+            const [filter] = params as [{ blockHash?: Hex }];
+            return filter.blockHash === block1 ? logs : [];
+          }
+          assert.equal(method, 'eth_call');
+          const [{ to, data }] = params as [{ to: Address; data: Hex }];
+          if (to.toLowerCase() === multicallAddress.toLowerCase()) {
+            const { args } = decodeFunctionData({ abi: multicall3Abi, data });
+            const calls = args[0] as readonly { target: Address; allowFailure: boolean; callData: Hex }[];
+            const fnNames = calls.map(c => decodeFunctionData({ abi: localAbis[c.target.toLowerCase()]!, data: c.callData }).functionName);
+            if (fnNames.includes('isSplit')) opts.onIsSplit?.();
+            const results = calls.map(c => {
+              const out = handleCall(c.target, c.callData);
+              return { success: out.ok, returnData: out.data };
+            });
+            return encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result: results });
+          }
+          const { functionName } = decodeFunctionData({ abi: localAbis[to.toLowerCase()]!, data });
+          if (functionName === 'isSplit') opts.onIsSplit?.();
+          if (functionName === 'getDecision') {
+            opts.onGetDecisionStart?.();
+            try {
+              if (opts.delayGetDecisionMs) await delay(opts.delayGetDecisionMs);
+              if (opts.failGetDecision) throw new Error('speculative_getDecision_failure');
+            } finally {
+              opts.onGetDecisionEnd?.();
+            }
+          }
+          const out = handleCall(to, data);
+          if (!out.ok) throw { code: 3, message: 'execution reverted', data: out.data };
+          return out.data;
+        },
+      }, { retryCount: 0 }),
+    });
+  };
+
+  const unhandledRejections: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandledRejections.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+
+  let multiDecisionSvc: Awaited<ReturnType<typeof buildAvaService>> | undefined;
+  let speculativeDrainSvc: Awaited<ReturnType<typeof buildAvaService>> | undefined;
+  let unindexedApp: ReturnType<typeof Fastify> | undefined;
+  try {
+    const sdk = new AvaSdk({ chainId: 31337, addresses }, { multicallAddress });
+    const extensions = new AvaExtensions(sdk, extAddrs);
+
+    // Case 1: Batched tx with unrelated delegated decisions.choose + multiple DecisionChosen logs
+    // before delegated requests.approve on a decisionRequestId === 0n request.
+    const multiLogs = [
+      encodeEventLog(delegationAddress, avaExtensionAbis.delegation, 'DelegatedActionExecuted', {
+        mandateId: 1n, appId, principalSubjectId: allocatorAuth, target: optional.decisions, selector: DELEGATION_SELECTORS.decisionChoose,
+      }, 0),
+      encodeEventLog(optional.decisions, avaExtensionAbis.decisions, 'DecisionChosen', {
+        decisionId: 1n, requestId: 99n, optionKey: keccak256(toHex('dec0.opt.1')),
+      }, 1),
+      encodeEventLog(optional.decisions, avaExtensionAbis.decisions, 'DecisionChosen', {
+        decisionId: 2n, requestId: 100n, optionKey: keccak256(toHex('dec0.opt.2')),
+      }, 2),
+      encodeEventLog(delegationAddress, avaExtensionAbis.delegation, 'DelegatedActionExecuted', {
+        mandateId: 2n, appId, principalSubjectId: allocatorAuth, target: addresses.requests, selector: approveSelector,
+      }, 3),
+      encodeEventLog(addresses.requests, avaAbis.requests, 'RequestApproved', {
+        requestId: 1n,
+      }, 4),
+    ];
+    multiDecisionSvc = await buildAvaService({
+      client: makeMockClient(multiLogs),
+      sdk,
+      extensions,
+      confirmations: 1,
+      databasePath: resolve(dir, 'multi-decision.sqlite'),
+      token,
+      readFreshness: 'cached',
+    });
+    await multiDecisionSvc.sync();
+    const multiRes = await multiDecisionSvc.app.inject('/v1/requests/1/explain');
+    assert.equal(multiRes.statusCode, 200, multiRes.body);
+    const multiBody = multiRes.json();
+    assert.equal(multiBody.truncated, false);
+    assert.equal(multiBody.authorityChain[1].role, 'allocator');
+    assert.equal(multiBody.authorityChain[1].delegation?.mandateId, '2');
+    assert.equal(
+      multiBody.limitations.some((note: string) => /could not be uniquely determined|not indexed/i.test(note)),
+      false,
+      `Unexpected false ambiguity limitation: ${JSON.stringify(multiBody.limitations)}`,
+    );
+
+    // Case 2: Unrelated delegated decisions.choose with a unique DecisionChosen launches speculative
+    // pendingDecisionRead, which must NOT block Wave 2 or fail the request when decisionRequestId === 0n,
+    // yet must still be drained in finally before returning.
+    let getDecisionInFlight = 0;
+    let getDecisionCalls = 0;
+    let isSplitRanWhileGetDecisionInFlight = false;
+    const speculativeLogs = [
+      encodeEventLog(delegationAddress, avaExtensionAbis.delegation, 'DelegatedActionExecuted', {
+        mandateId: 1n, appId, principalSubjectId: allocatorAuth, target: optional.decisions, selector: DELEGATION_SELECTORS.decisionChoose,
+      }, 0),
+      encodeEventLog(optional.decisions, avaExtensionAbis.decisions, 'DecisionChosen', {
+        decisionId: 1n, requestId: 99n, optionKey: keccak256(toHex('dec0.opt.unique')),
+      }, 1),
+      encodeEventLog(delegationAddress, avaExtensionAbis.delegation, 'DelegatedActionExecuted', {
+        mandateId: 2n, appId, principalSubjectId: allocatorAuth, target: addresses.requests, selector: approveSelector,
+      }, 2),
+      encodeEventLog(addresses.requests, avaAbis.requests, 'RequestApproved', {
+        requestId: 1n,
+      }, 3),
+    ];
+    speculativeDrainSvc = await buildAvaService({
+      client: makeMockClient(speculativeLogs, {
+        delayGetDecisionMs: 30,
+        failGetDecision: true,
+        onGetDecisionStart: () => { getDecisionCalls += 1; getDecisionInFlight += 1; },
+        onGetDecisionEnd: () => { getDecisionInFlight -= 1; },
+        onIsSplit: () => { if (getDecisionInFlight > 0) isSplitRanWhileGetDecisionInFlight = true; },
+      }),
+      sdk,
+      extensions,
+      confirmations: 1,
+      databasePath: resolve(dir, 'speculative-drain.sqlite'),
+      token,
+      readFreshness: 'cached',
+    });
+    await speculativeDrainSvc.sync();
+    const specRes = await speculativeDrainSvc.app.inject('/v1/requests/1/explain');
+    assert.equal(specRes.statusCode, 200, specRes.body);
+    const specBody = specRes.json();
+    assert.equal(specBody.truncated, false);
+    assert.equal(specBody.authorityChain[1].role, 'allocator');
+    assert.equal(specBody.authorityChain[1].delegation?.mandateId, '2');
+    assert.equal(getDecisionCalls, 1, 'speculative getDecision launched');
+    assert.equal(isSplitRanWhileGetDecisionInFlight, true, 'decisionRequestId=0 must not stall Wave 2 awaiting pendingDecisionRead');
+    assert.equal(getDecisionInFlight, 0, 'finally must drain pendingDecisionRead before HTTP response returns');
+    assert.deepEqual(unhandledRejections, []);
+
+    // Case 3: Unindexed decisions source (hasDecisionsSource=false) with extensions.addresses.decisions set
+    // must still resolve delegated requests.approve cleanly on a decisionRequestId === 0n request.
+    unindexedApp = Fastify();
+    const queue = new WorkQueue(2, 8);
+    registerExplainRoute({
+      app: unindexedApp,
+      client: makeMockClient(multiLogs),
+      sdk,
+      extensions,
+      query: multiDecisionSvc.query,
+      hasDecisionsSource: false,
+      recordQueryWork: queue,
+      positiveIdParamsSchema: { params: { type: 'object', required: ['id'], properties: { id: { type: 'string' } } } },
+      admittedQuery: async (_req, _reply, _queue, fn) => fn(new AbortController().signal),
+      readSnapshot: async fn => fn(),
+    });
+    const unindexedRes = await unindexedApp.inject('/v1/requests/1/explain');
+    assert.equal(unindexedRes.statusCode, 200, unindexedRes.body);
+    const unindexedBody = unindexedRes.json();
+    assert.equal(unindexedBody.truncated, false);
+    assert.equal(unindexedBody.authorityChain[1].role, 'allocator');
+    assert.equal(unindexedBody.authorityChain[1].delegation?.mandateId, '2');
+    assert.equal(
+      unindexedBody.limitations.some((note: string) => /could not be uniquely determined|not indexed/i.test(note)),
+      false,
+      `Unexpected false limitation with hasDecisionsSource=false: ${JSON.stringify(unindexedBody.limitations)}`,
+    );
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    await unindexedApp?.close();
+    await speculativeDrainSvc?.app.close();
+    await multiDecisionSvc?.app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveIndexedStateHistory skips transition queries and avoids false truncation when includeTransitions is false', async () => {
+  const dir = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'explain-state-history-opt-'));
+  const dbPath = resolve(dir, 'service.sqlite');
+  const client = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getCode') return '0x6000';
+        if (method === 'eth_blockNumber') return '0x1';
+        if (method === 'eth_getBlockByNumber') {
+          const [num] = params as [string];
+          return num === '0x0'
+            ? { number: '0x0', hash: genesis, parentHash: zeroHash, timestamp: '0x0', transactions: [] }
+            : { number: '0x1', hash: block1, parentHash: genesis, timestamp: '0x1', transactions: [] };
+        }
+        if (method === 'eth_getBlockByHash') {
+          const [hash] = params as [Hex];
+          return hash === genesis
+            ? { number: '0x0', hash: genesis, parentHash: zeroHash, timestamp: '0x0', transactions: [] }
+            : { number: '0x1', hash: block1, parentHash: genesis, timestamp: '0x1', transactions: [] };
+        }
+        if (method === 'eth_getLogs') return [];
+        const [{ to, data }] = params as [{ to: Address; data: Hex }];
+        const handleStateHistoryCall = (target: Address, callData: Hex): Hex => {
+          const abi = abis[target.toLowerCase()];
+          assert.ok(abi, `unknown target ${target}`);
+          const { functionName, args = [] } = decodeFunctionData({ abi, data: callData });
+          const base = defaultReturn(abi, functionName);
+          let res: unknown = base;
+          if (functionName === 'APPLICATION_REGISTRY') res = addresses.applications;
+          else if (functionName === 'IDENTITY_REGISTRY') res = addresses.identities;
+          else if (functionName === 'AUTHORITY_MATRIX') res = addresses.authority;
+          else if (functionName === 'RULE_PACKAGE_REGISTRY') res = addresses.packages;
+          else if (functionName === 'EVIDENCE_REGISTRY') res = addresses.evidence;
+          else if (functionName === 'DISCLOSURE_REGISTRY') res = addresses.disclosure;
+          else if (functionName === 'GOVERNANCE_KERNEL') res = addresses.kernel;
+          else if (functionName === 'REQUEST_ALLOCATION') res = addresses.requests;
+          else if (functionName === 'CORRECTIONS') res = correctionAddress;
+          else if (functionName === 'EXECUTION') res = executionAddress;
+          else if (functionName === 'DEPENDENCIES') res = dependenciesAddress;
+          else if (functionName === 'getRequest' && target.toLowerCase() === addresses.requests.toLowerCase()) {
+            res = {
+              ...(base as object),
+              id: 1n,
+              input: { ...(base as any).input, recognisedStateId: 3n, executor: address(60) },
+              recognisedStateTransitionId: 10n,
+              appId,
+              workflowKey,
+              packageId: 1n,
+              subjectId: keccak256(toHex('state-history.creator')),
+              evidenceReceiptId: 1n,
+              creator: address(50),
+              creatorAuthorityId: keccak256(toHex('state-history.creator')),
+            };
+          } else if (functionName === 'getRecognisedState') {
+            const stateId = args[0] as bigint;
+            res = {
+              ...(base as object),
+              id: stateId,
+              governedObjectId: stateId,
+              appId,
+              workflowKey,
+              packageId: 1n,
+              stage: 2,
+              status: 5,
+              evidenceReceiptId: 1n,
+              lastTransitionId: 10n,
+            };
+          } else if (functionName === 'getDependencies') {
+            const objId = args[0] as bigint;
+            res = objId === 3n ? [{ recognisedStateId: 1n, transitionId: 10n }] : [];
+          } else if (functionName === 'getRecognisedStateTransition') {
+            res = { ...(base as object), id: args[0], recognisedStateId: 3n, governedObjectId: 3n, appId, workflowKey, packageId: 1n, decisionPackageId: 1n };
+          } else if (functionName === 'getEvidenceReference') {
+            res = { ...(base as object), id: 1n, appId, workflowKey, packageId: 1n, status: 1 };
+          } else if (functionName === 'dependenciesCurrentBatch' || functionName === 'areEvidenceAvailableForPackages') {
+            res = (args[0] as readonly bigint[]).map(() => true);
+          } else if (functionName === 'getRulePackageById') {
+            res = { ...(base as object), packageId: 1n, appId, workflowKey, version: 1n, active: true };
+          } else if (functionName === 'getActivePackageId') {
+            res = 1n;
+          } else if (functionName === 'getSubject') {
+            res = { ...(base as object), subjectId: args[0], appId, account: address(50), active: true };
+          } else if (functionName === 'getChallenge') {
+            res = { ...(base as object), id: args[0], challengedRecognisedStateId: 1n, challengeRecognisedStateId: 4n };
+          }
+          return encodeFunctionResult({ abi, functionName, result: res });
+        };
+        if (to.toLowerCase() === multicallAddress.toLowerCase()) {
+          const { args } = decodeFunctionData({ abi: multicall3Abi, data });
+          const calls = args[0] as readonly { target: Address; allowFailure: boolean; callData: Hex }[];
+          const results = calls.map(c => ({ success: true, returnData: handleStateHistoryCall(c.target, c.callData) }));
+          return encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result: results });
+        }
+        return handleStateHistoryCall(to, data);
+      },
+    }, { retryCount: 0 }),
+  });
+
+  const sdk = new AvaSdk({ chainId: 31337, addresses }, { multicallAddress });
+  let service: Awaited<ReturnType<typeof buildAvaService>> | undefined;
+  try {
+    const seed = await buildAvaService({
+      client,
+      sdk,
+      confirmations: 1,
+      databasePath: dbPath,
+      token,
+      readFreshness: 'cached',
+    });
+    await seed.sync();
+    await seed.app.close();
+
+    // Seed state #1 with 201 RecognisedStateTransitioned rows + 1 ChallengeFiled row,
+    // and state #2 with 101 ChallengeFiled rows.
+    const db = new DatabaseSync(dbPath);
+    try {
+      const tipRow = db.prepare('SELECT height FROM q_blocks ORDER BY height DESC LIMIT 1').get() as { height: string };
+      const insertEv = db.prepare('INSERT OR IGNORE INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
+      const txHash = keccak256(toHex('explain.state-history.opt.tx'));
+      insertEv.run(
+        tipRow.height,
+        1,
+        'kernel',
+        addresses.kernel.toLowerCase(),
+        'RecognisedStateFormed',
+        JSON.stringify({ id: '1', governedObjectId: '1', transitionId: '10' }),
+        txHash,
+      );
+      for (let i = 0; i < 201; i++) {
+        insertEv.run(
+          tipRow.height,
+          100 + i,
+          'kernel',
+          addresses.kernel.toLowerCase(),
+          'RecognisedStateTransitioned',
+          JSON.stringify({ recognisedStateId: '1', transitionId: String(20 + i) }),
+          txHash,
+        );
+      }
+      insertEv.run(
+        tipRow.height,
+        500,
+        'challenges',
+        addresses.challenges.toLowerCase(),
+        'ChallengeFiled',
+        JSON.stringify({ challengedRecognisedStateId: '1', challengeId: '7' }),
+        txHash,
+      );
+      for (let i = 0; i < 101; i++) {
+        insertEv.run(
+          tipRow.height,
+          1000 + i,
+          'challenges',
+          addresses.challenges.toLowerCase(),
+          'ChallengeFiled',
+          JSON.stringify({ challengedRecognisedStateId: '2', challengeId: String(100 + i) }),
+          txHash,
+        );
+      }
+    } finally {
+      db.close();
+    }
+
+    service = await buildAvaService({
+      client,
+      sdk,
+      confirmations: 1,
+      databasePath: dbPath,
+      token,
+      readFreshness: 'cached',
+    });
+
+    let singleFormedCalls = 0;
+    let singleTransitionCalls = 0;
+    let singleChallengeCalls = 0;
+    let batchedFormedCalls = 0;
+    let batchedTransitionCalls = 0;
+    let batchedChallengeCalls = 0;
+    const baseQuery = service.query;
+    const spiedQuery = Object.assign(Object.create(baseQuery), {
+      recognisedStateFormedMeta: (...args: Parameters<typeof baseQuery.recognisedStateFormedMeta>) => {
+        singleFormedCalls += 1;
+        return baseQuery.recognisedStateFormedMeta(...args);
+      },
+      recognisedStateFormedMetaForStates: (...args: Parameters<typeof baseQuery.recognisedStateFormedMetaForStates>) => {
+        batchedFormedCalls += 1;
+        return baseQuery.recognisedStateFormedMetaForStates(...args);
+      },
+      recognisedStateTransitionIds: (...args: Parameters<typeof baseQuery.recognisedStateTransitionIds>) => {
+        singleTransitionCalls += 1;
+        return baseQuery.recognisedStateTransitionIds(...args);
+      },
+      recognisedStateTransitionIdsForStates: (...args: Parameters<typeof baseQuery.recognisedStateTransitionIdsForStates>) => {
+        batchedTransitionCalls += 1;
+        return baseQuery.recognisedStateTransitionIdsForStates(...args);
+      },
+      coreChallengeIdsForState: (...args: Parameters<typeof baseQuery.coreChallengeIdsForState>) => {
+        singleChallengeCalls += 1;
+        return baseQuery.coreChallengeIdsForState(...args);
+      },
+      coreChallengeIdsForStates: (...args: Parameters<typeof baseQuery.coreChallengeIdsForStates>) => {
+        batchedChallengeCalls += 1;
+        return baseQuery.coreChallengeIdsForStates(...args);
+      },
+    });
+
+    // Upstream state lookup with includeTransitions: false skips both transition SQLite queries,
+    // batches coreChallengeIdsForStates into 1 query, and does NOT falsely truncate or emit transition cap limitations.
+    const upstreamRes = resolveIndexedStateHistory(spiedQuery, 1n, [1n], { includeTransitions: false });
+    assert.equal(singleFormedCalls, 0, 'resolveIndexedStateHistory must not call single-state recognisedStateFormedMeta');
+    assert.equal(singleTransitionCalls, 0, 'resolveIndexedStateHistory must not call single-state recognisedStateTransitionIds');
+    assert.equal(batchedFormedCalls, 0, 'includeTransitions: false must skip recognisedStateFormedMetaForStates');
+    assert.equal(batchedTransitionCalls, 0, 'includeTransitions: false must skip recognisedStateTransitionIdsForStates');
+    assert.equal(singleChallengeCalls, 0, 'resolveIndexedStateHistory must use batched coreChallengeIdsForStates');
+    assert.equal(batchedChallengeCalls, 1, 'includeTransitions: false must run one batched coreChallengeIdsForStates');
+    assert.equal(upstreamRes.transitionIdsByStateId.size, 0);
+    assert.deepEqual(upstreamRes.coreChallengeIds, [7n]);
+    assert.equal(upstreamRes.truncated, false, 'upstream state with >200 transitions must not set truncated when includeTransitions is false');
+    assert.deepEqual(upstreamRes.limitations, []);
+
+    // Default (omitted options) batches formation meta, transitions, and challenges into 3 constant queries even for multiple states.
+    const defaultRes = resolveIndexedStateHistory(spiedQuery, 1n, [1n, 2n]);
+    assert.equal(singleFormedCalls, 0);
+    assert.equal(singleTransitionCalls, 0);
+    assert.equal(singleChallengeCalls, 0);
+    assert.equal(batchedFormedCalls, 1);
+    assert.equal(batchedTransitionCalls, 1);
+    assert.equal(batchedChallengeCalls, 2);
+    assert.equal(defaultRes.truncated, true);
+    assert.equal(defaultRes.transitionIdsByStateId.get(1n)?.length, 201);
+    assert.equal(defaultRes.coreChallengeIds.length, 101);
+    assert.equal(defaultRes.coreChallengeIds[0], 7n);
+    assert.ok(
+      defaultRes.limitations.some(note => note.includes('RecognisedStateTransitioned lookup for state #1 reached cap (200)')),
+      `Expected transition cap limitation, got: ${JSON.stringify(defaultRes.limitations)}`,
+    );
+
+    // Core challenge cap (>100) still truncates even when includeTransitions is false, and multiple states still use 1 batched query.
+    batchedFormedCalls = 0;
+    batchedTransitionCalls = 0;
+    batchedChallengeCalls = 0;
+    const cappedChallengeRes = resolveIndexedStateHistory(spiedQuery, 1n, [1n, 2n], { includeTransitions: false });
+    assert.equal(batchedFormedCalls, 0);
+    assert.equal(batchedTransitionCalls, 0);
+    assert.equal(singleChallengeCalls, 0);
+    assert.equal(batchedChallengeCalls, 1, 'multiple stateIds must execute a single batched challenge query');
+    assert.equal(cappedChallengeRes.truncated, true);
+    assert.equal(cappedChallengeRes.coreChallengeIds.length, 101);
+    assert.equal(cappedChallengeRes.coreChallengeIds[0], 7n);
+    assert.ok(
+      cappedChallengeRes.limitations.some(note => note.includes('ChallengeFiled lookup for state #2 reached cap (100)')),
+      `Expected challenge cap limitation, got: ${JSON.stringify(cappedChallengeRes.limitations)}`,
+    );
+
+    // End-to-end /v1/requests/1/explain where primary state #3 depends on upstream state #1 (>200 transitions + challenge #7):
+    // must NOT falsely truncate or emit transition cap limitations for upstream state #1, while still returning coreChallenge #7.
+    const explainRes = await service.app.inject('/v1/requests/1/explain');
+    assert.equal(explainRes.statusCode, 200, explainRes.body);
+    const explainBody = explainRes.json();
+    assert.equal(explainBody.truncated, false, `upstream state with >200 transitions must not truncate /explain: ${JSON.stringify(explainBody.limitations)}`);
+    assert.deepEqual(explainBody.upstreamDependencies.map((n: { recognisedStateId: string }) => n.recognisedStateId), ['1']);
+    assert.deepEqual(explainBody.challengesAndCorrections.coreChallenges.map((c: { challengeId: string }) => c.challengeId), ['7']);
+    assert.equal(
+      explainBody.limitations.some((note: string) => note.includes('RecognisedStateTransitioned lookup for state #1')),
+      false,
+      `Unexpected upstream transition cap limitation: ${JSON.stringify(explainBody.limitations)}`,
+    );
+  } finally {
+    await service?.app.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

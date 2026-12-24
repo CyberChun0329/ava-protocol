@@ -3,13 +3,16 @@
 //! Active and historical keys are zeroized on drop. Filesystem access follows each path
 //! component through an open directory descriptor using `O_NOFOLLOW`.
 
-use crate::json::{append_canonical_json, has_exact_keys, has_exact_keys_with_extra, JsonValue};
+use crate::json::{
+    append_canonical_json, has_exact_keys, has_exact_keys_with_extra, json_obj, JsonValue,
+};
 use crate::private_files::{
     b64_decode, b64_decode_array, b64_encode, check_private_dir_fd, ct_eq, entry_exists_at, fchmod,
     fstat, fsync, hex_encode, is_lower_hex_len, is_mode_dir_0700, is_mode_reg_0600_unique, mkdirat,
     open_dir_fd, open_dir_fd_parts, open_parent_dir_fd, openat_dir, openat_file_ro, project_path,
-    project_relative_parts, random_bytes, read_private_at, readdir_fd, relative_path_string,
-    renameat, sha256_hex, unlinkat, write_private_at, DirFlock, OwnedFd, PrivateFileError,
+    project_relative_parts, random_bytes, read_fd_once, read_private_at, readdir_fd,
+    relative_path_string, renameat, sha256_hex, sha256_hex_0x_buf, sha256_hex_scrubbed,
+    unlink_if_same_dir_at, unlinkat, write_private_at, DirFlock, OwnedFd, PrivateFileError,
     ProjectRoot, TempName, RECEIPT_FIELDS,
 };
 use crate::vault::{
@@ -49,7 +52,8 @@ fn is_valid_hash(s: &str) -> bool {
 }
 
 fn is_valid_record_name(s: &str) -> bool {
-    s.len() == 69 && s.ends_with(".json") && is_lower_hex_len(&s[..64], 64)
+    s.strip_suffix(".json")
+        .is_some_and(|hex| is_lower_hex_len(hex, 64))
 }
 
 fn is_valid_temp_name(s: &str, prefix: &str) -> bool {
@@ -73,7 +77,7 @@ fn lock_vault_shared(fd: OwnedFd) -> Result<DirFlock, CustodyError> {
 }
 
 fn key_id(key: &[u8; 32]) -> String {
-    sha256_hex(key)
+    sha256_hex_scrubbed(key)
 }
 
 fn confined_path(
@@ -87,24 +91,11 @@ fn read_exact_32_zeroizing(fd: RawFd) -> io::Result<Option<KeyBytes>> {
     let mut buf = Zeroizing::new([0u8; 33]);
     let mut len = 0usize;
     while len < buf.len() {
-        let n = unsafe {
-            libc::read(
-                fd,
-                buf.as_mut_ptr().add(len) as *mut libc::c_void,
-                buf.len() - len,
-            )
-        };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
+        let n = read_fd_once(fd, &mut buf[len..])?;
         if n == 0 {
             break;
         }
-        len += n as usize;
+        len += n;
     }
     if len != 32 {
         return Ok(None);
@@ -184,12 +175,15 @@ fn open_private_subdir_at(parent_fd: RawFd, name: &str) -> Result<OwnedFd, Custo
         .map_err(|_| CustodyError::vault("Unsafe credential directory"))
 }
 
-fn parse_canonical_object(data: &[u8]) -> Result<JsonValue, CustodyError> {
+fn parse_canonical_object(data: &[u8]) -> Result<BTreeMap<String, JsonValue>, CustodyError> {
     let obj = parse_record_json(data)?;
     if obj.as_object().is_none() || encode_canonical_json(&obj)? != data {
         return Err(CustodyError::vault("Invalid credential material"));
     }
-    Ok(obj)
+    match obj {
+        JsonValue::Object(map) => Ok(map),
+        _ => Err(CustodyError::vault("Invalid credential material")),
+    }
 }
 
 fn write_cred_file_at(dir_fd: RawFd, name: &str, data: &[u8]) -> Result<(), CustodyError> {
@@ -213,28 +207,20 @@ fn sync_dir_fd(fd: RawFd) -> Result<(), CustodyError> {
 }
 
 pub(crate) fn profile_summary(gen_id: &str, key_count: usize) -> JsonValue {
-    let mut out = BTreeMap::new();
-    out.insert(
-        "generationId".to_string(),
-        JsonValue::String(gen_id.to_string()),
-    );
-    out.insert("keyCount".to_string(), JsonValue::int_usize(key_count));
-    out.insert("mode".to_string(), JsonValue::String("profile".to_string()));
-    JsonValue::Object(out)
+    json_obj! {
+        "generationId" => JsonValue::String(gen_id.to_string()),
+        "keyCount" => JsonValue::int_usize(key_count),
+        "mode" => JsonValue::String("profile".to_string()),
+    }
 }
 
 fn encode_selector(gen_id: &str, encoded_generation: &[u8]) -> Result<Vec<u8>, CustodyError> {
-    let mut sel_map = BTreeMap::new();
-    sel_map.insert(
-        "generationHash".to_string(),
-        JsonValue::String(sha256_hex(encoded_generation)),
-    );
-    sel_map.insert(
-        "generationId".to_string(),
-        JsonValue::String(gen_id.to_string()),
-    );
-    sel_map.insert("version".to_string(), JsonValue::int_u64(1));
-    encode_canonical_json(&JsonValue::Object(sel_map))
+    let sel = json_obj! {
+        "generationHash" => JsonValue::String(sha256_hex(encoded_generation)),
+        "generationId" => JsonValue::String(gen_id.to_string()),
+        "version" => JsonValue::int_u64(1),
+    };
+    encode_canonical_json(&sel)
 }
 
 fn sync_key(
@@ -266,7 +252,13 @@ fn require_managed_marker_at(root_fd: RawFd) -> Result<(), CustodyError> {
     Ok(())
 }
 
-fn read_selector_at(root_fd: RawFd) -> Result<Option<(JsonValue, Vec<u8>)>, CustodyError> {
+struct ParsedSelector {
+    generation_id: String,
+    generation_hash: String,
+    bytes: Vec<u8>,
+}
+
+fn read_selector_at(root_fd: RawFd) -> Result<Option<ParsedSelector>, CustodyError> {
     let encoded = match read_private_at(root_fd, OsStr::new(SELECTOR), 4096) {
         Ok(bytes) => bytes,
         Err(PrivateFileError::NotFound) => return Ok(None),
@@ -278,23 +270,36 @@ fn read_selector_at(root_fd: RawFd) -> Result<Option<(JsonValue, Vec<u8>)>, Cust
     };
     require_managed_marker_at(root_fd)?;
 
-    let value = parse_canonical_object(&encoded)?;
-    let obj = value.as_object().unwrap();
-    if !has_exact_keys(obj, &["generationHash", "generationId", "version"])
-        || !obj["version"].is_int_eq("1")
-        || !obj["generationId"].as_str().is_some_and(is_valid_gen_id)
-        || !obj["generationHash"].as_str().is_some_and(is_valid_hash)
+    let obj = parse_canonical_object(&encoded)?;
+    if !has_exact_keys(&obj, &["generationHash", "generationId", "version"])
+        || !obj.get("version").is_some_and(|v| v.is_int_eq("1"))
     {
         return Err(CustodyError::vault("Invalid credential selector"));
     }
-    Ok(Some((value, encoded)))
+    let generation_id = obj
+        .get("generationId")
+        .and_then(JsonValue::as_str)
+        .filter(|s| is_valid_gen_id(s))
+        .ok_or(CustodyError::vault("Invalid credential selector"))?
+        .to_string();
+    let generation_hash = obj
+        .get("generationHash")
+        .and_then(JsonValue::as_str)
+        .filter(|s| is_valid_hash(s))
+        .ok_or(CustodyError::vault("Invalid credential selector"))?
+        .to_string();
+    Ok(Some(ParsedSelector {
+        generation_id,
+        generation_hash,
+        bytes: encoded,
+    }))
 }
 
 #[cfg(test)]
 fn read_selector(
     project_root: &ProjectRoot,
     root: &Path,
-) -> Result<Option<(JsonValue, Vec<u8>)>, CustodyError> {
+) -> Result<Option<ParsedSelector>, CustodyError> {
     let root_fd = match open_dir_fd(project_root, root) {
         Ok(fd) => fd,
         Err(PrivateFileError::NotFound) => return Ok(None),
@@ -343,13 +348,19 @@ fn validate_portable_map(
             obj,
             &PORTABLE_FIELDS,
             expect_active_key_file.then_some("activeKeyFile"),
-        ) || !obj["version"].is_int_eq("1")
-            || !obj["generationId"].as_str().is_some_and(is_valid_gen_id)
-            || !obj["manifestHash"].as_str().is_some_and(is_valid_hash)
+        ) || !obj.get("version").is_some_and(|v| v.is_int_eq("1"))
+            || !obj
+                .get("generationId")
+                .and_then(JsonValue::as_str)
+                .is_some_and(is_valid_gen_id)
+            || !obj
+                .get("manifestHash")
+                .and_then(JsonValue::as_str)
+                .is_some_and(is_valid_hash)
         {
             return Err(());
         }
-        let key_ids_arr = obj["keyIds"].as_array().ok_or(())?;
+        let key_ids_arr = obj.get("keyIds").and_then(JsonValue::as_array).ok_or(())?;
         if key_ids_arr.is_empty() || key_ids_arr.len() > MAX_KEYS {
             return Err(());
         }
@@ -370,8 +381,11 @@ fn validate_portable_map(
     .map_err(|()| CustodyError::vault("Invalid credential profile"))?;
 
     let (nonce, sealed) = (|| -> Result<([u8; 12], Vec<u8>), ()> {
-        let nonce_str = obj["nonce"].as_str().ok_or(())?;
-        let sealed_str = obj["sealedHistory"].as_str().ok_or(())?;
+        let nonce_str = obj.get("nonce").and_then(JsonValue::as_str).ok_or(())?;
+        let sealed_str = obj
+            .get("sealedHistory")
+            .and_then(JsonValue::as_str)
+            .ok_or(())?;
         let nonce = b64_decode_array::<12>(nonce_str).map_err(|_| ())?;
         let sealed = b64_decode(sealed_str, None, Some(4096)).map_err(|_| ())?;
         Ok((nonce, sealed))
@@ -408,12 +422,20 @@ fn validate_portable(value: &JsonValue, active: &KeyBytes) -> Result<Vec<KeyByte
     validate_portable_map(obj, active, false)
 }
 
+struct LoadedGeneration {
+    generation: JsonValue,
+    active_key_file: String,
+    manifest_hash: String,
+    encoded: Vec<u8>,
+    keys: Vec<KeyBytes>,
+}
+
 fn load_generation_from_dir(
     project_root: &ProjectRoot,
     generation_dir_fd: RawFd,
     generation_id: &str,
     expected_hash: Option<&str>,
-) -> Result<(JsonValue, Vec<u8>, Vec<KeyBytes>), CustodyError> {
+) -> Result<LoadedGeneration, CustodyError> {
     let encoded = read_private_at(generation_dir_fd, OsStr::new("generation.json"), 16384)
         .map_err(|_| CustodyError::vault("Credential material unavailable or unsafe"))?;
     if let Some(exp) = expected_hash {
@@ -421,15 +443,15 @@ fn load_generation_from_dir(
             return Err(CustodyError::vault("Credential generation mismatch"));
         }
     }
-    let value = parse_canonical_object(&encoded)?;
-    let obj = value.as_object().unwrap();
-    if !has_exact_keys_with_extra(obj, &PORTABLE_FIELDS, Some("activeKeyFile"))
-        || obj["generationId"].as_str() != Some(generation_id)
+    let obj = parse_canonical_object(&encoded)?;
+    if !has_exact_keys_with_extra(&obj, &PORTABLE_FIELDS, Some("activeKeyFile"))
+        || obj.get("generationId").and_then(JsonValue::as_str) != Some(generation_id)
     {
         return Err(CustodyError::vault("Invalid credential generation"));
     }
-    let active_key_str = obj["activeKeyFile"]
-        .as_str()
+    let active_key_str = obj
+        .get("activeKeyFile")
+        .and_then(JsonValue::as_str)
         .ok_or(CustodyError::vault("Invalid credential generation"))?;
     let active_path = Path::new(active_key_str);
     if active_path.is_absolute()
@@ -446,8 +468,20 @@ fn load_generation_from_dir(
         None,
         "Invalid private credential file",
     )?;
-    let keys = validate_portable_map(obj, &active, true)?;
-    Ok((value, encoded, keys))
+    let keys = validate_portable_map(&obj, &active, true)?;
+    let manifest_hash = obj
+        .get("manifestHash")
+        .and_then(JsonValue::as_str)
+        .ok_or(CustodyError::vault("Invalid credential profile"))?
+        .to_string();
+    let active_key_file = active_key_str.to_string();
+    Ok(LoadedGeneration {
+        generation: JsonValue::Object(obj),
+        active_key_file,
+        manifest_hash,
+        encoded,
+        keys,
+    })
 }
 
 fn load_generation_at(
@@ -455,7 +489,7 @@ fn load_generation_at(
     root_fd: RawFd,
     generation_id: &str,
     expected_hash: Option<&str>,
-) -> Result<(JsonValue, Vec<u8>, Vec<KeyBytes>), CustodyError> {
+) -> Result<LoadedGeneration, CustodyError> {
     let generation_dir_fd = open_generation_dir_at(root_fd, generation_id)?;
     load_generation_from_dir(
         project_root,
@@ -465,10 +499,16 @@ fn load_generation_at(
     )
 }
 
+struct LoadedManifest {
+    baseline: JsonValue,
+    expected_receipts: JsonValue,
+    inventory: JsonValue,
+}
+
 fn load_manifest_from_dir(
     generation_dir_fd: RawFd,
     expected_hash: &str,
-) -> Result<JsonValue, CustodyError> {
+) -> Result<LoadedManifest, CustodyError> {
     let manifest_bytes = read_private_at(
         generation_dir_fd,
         OsStr::new("manifest.json"),
@@ -478,19 +518,31 @@ fn load_manifest_from_dir(
     if sha256_hex(&manifest_bytes) != expected_hash {
         return Err(CustodyError::vault("Credential preparation mismatch"));
     }
-    let manifest = parse_record_json(&manifest_bytes)?;
-    let obj = manifest
-        .as_object()
-        .ok_or(CustodyError::vault("Invalid credential preparation"))?;
+    let JsonValue::Object(mut obj) = parse_record_json(&manifest_bytes)? else {
+        return Err(CustodyError::vault("Invalid credential preparation"));
+    };
     if !has_exact_keys(
-        obj,
+        &obj,
         &["baseline", "expectedReceipts", "inventory", "version"],
-    ) || !obj["version"].is_int_eq("1")
-        || obj["inventory"].as_object().is_none()
+    ) || !obj.get("version").is_some_and(|v| v.is_int_eq("1"))
     {
         return Err(CustodyError::vault("Invalid credential preparation"));
     }
-    Ok(manifest)
+    let inventory = obj
+        .remove("inventory")
+        .filter(|v| v.as_object().is_some())
+        .ok_or(CustodyError::vault("Invalid credential preparation"))?;
+    let baseline = obj
+        .remove("baseline")
+        .ok_or(CustodyError::vault("Invalid credential preparation"))?;
+    let expected_receipts = obj
+        .remove("expectedReceipts")
+        .ok_or(CustodyError::vault("Invalid credential preparation"))?;
+    Ok(LoadedManifest {
+        baseline,
+        expected_receipts,
+        inventory,
+    })
 }
 
 #[derive(Clone)]
@@ -513,14 +565,14 @@ impl CredentialState {
             ));
         }
 
-        let owned_fd = match dir_fd {
-            Some(_) => None,
-            None => Some(open_private_resolved_dir_fd(
-                &self.project_root,
-                &self.root,
-            )?),
+        let (owned_fd, root_raw) = match dir_fd {
+            Some(fd) => (None, fd),
+            None => {
+                let fd = open_private_resolved_dir_fd(&self.project_root, &self.root)?;
+                let raw = fd.as_raw_fd();
+                (Some(fd), raw)
+            }
         };
-        let root_raw = dir_fd.unwrap_or_else(|| owned_fd.as_ref().unwrap().as_raw_fd());
 
         require_managed_marker_at(root_raw)?;
 
@@ -554,7 +606,11 @@ impl CredentialState {
             None,
             "Invalid private credential file",
         )?;
-        if !ct_eq(&*current_key, &*self.keys[0]) {
+        let active_key = self
+            .keys
+            .first()
+            .ok_or(CustodyError::vault("Invalid credential profile"))?;
+        if !ct_eq(&*current_key, &**active_key) {
             return Err(CustodyError::vault(
                 "Selected credential generation changed",
             ));
@@ -573,30 +629,29 @@ fn open_profile_vault_at(
     project_root: &ProjectRoot,
     root: &Path,
     root_fd: RawFd,
-    selector: JsonValue,
-    selector_bytes: Vec<u8>,
+    selector: ParsedSelector,
     authorizer: AuthorizerFn,
 ) -> Result<Vault, CustodyError> {
-    let sel_obj = selector.as_object().unwrap();
-    let gen_id = sel_obj["generationId"].as_str().unwrap();
-    let gen_hash = sel_obj["generationHash"].as_str().unwrap();
-    let (generation, encoded, keys) =
-        load_generation_at(project_root, root_fd, gen_id, Some(gen_hash))?;
-    let active_path = PathBuf::from(
-        generation.as_object().unwrap()["activeKeyFile"]
-            .as_str()
-            .unwrap(),
-    );
-    let active_key = keys[0].clone();
+    let loaded = load_generation_at(
+        project_root,
+        root_fd,
+        &selector.generation_id,
+        Some(&selector.generation_hash),
+    )?;
+    let active_key = loaded
+        .keys
+        .first()
+        .ok_or(CustodyError::vault("Invalid credential profile"))?
+        .clone();
     let state = CredentialState {
         project_root: project_root.clone(),
         root: root.to_path_buf(),
-        generation_id: gen_id.to_string(),
-        selector_bytes,
-        generation,
-        encoded,
-        active_path,
-        keys,
+        generation_id: selector.generation_id,
+        selector_bytes: selector.bytes,
+        generation: loaded.generation,
+        encoded: loaded.encoded,
+        active_path: PathBuf::from(loaded.active_key_file),
+        keys: loaded.keys,
     };
     Vault::new_internal(root, &*active_key, authorizer, Some(state), true)
 }
@@ -629,14 +684,13 @@ pub fn open_vault(
                 ));
             }
             let root_fd = open_private_resolved_dir_fd(project_root, &root)?;
-            let (selector, selector_bytes) = read_selector_at(root_fd.as_raw_fd())?
+            let selector = read_selector_at(root_fd.as_raw_fd())?
                 .ok_or(CustodyError::vault("Credential profile unavailable"))?;
             open_profile_vault_at(
                 project_root,
                 &root,
                 root_fd.as_raw_fd(),
                 selector,
-                selector_bytes,
                 authorizer,
             )
         }
@@ -672,6 +726,34 @@ fn check_inventory_temp_entry_at(dir_fd: RawFd, name: &str) -> Result<bool, Cust
     Ok(false)
 }
 
+fn list_inventory_record_names_at(dir_fd: RawFd) -> Result<Vec<String>, CustodyError> {
+    let names =
+        readdir_fd(dir_fd).map_err(|_| CustodyError::vault("Vault inventory unavailable"))?;
+    let mut records = Vec::with_capacity(names.len());
+    for name in names {
+        if name == SELECTOR || name == GENERATIONS || name == MANAGED {
+            continue;
+        }
+        if check_inventory_temp_entry_at(dir_fd, &name)? {
+            continue;
+        }
+        if !is_valid_record_name(&name) {
+            return Err(CustodyError::vault("Unexpected vault inventory entry"));
+        }
+        records.push(name);
+    }
+    Ok(records)
+}
+
+#[inline]
+fn resource_id_buf(record_name: &str) -> [u8; 66] {
+    let mut buf = [0u8; 66];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    buf[2..].copy_from_slice(&record_name.as_bytes()[..64]);
+    buf
+}
+
 fn verify_inventory_at(
     check: InventoryCheck<'_>,
     dir_fd: RawFd,
@@ -698,39 +780,34 @@ fn verify_inventory_at(
         if !has_exact_keys(obj, &RECEIPT_FIELDS) {
             return Err(CustodyError::vault("Invalid expected receipt"));
         }
-        let resource = obj["resourceId"]
-            .as_str()
+        let resource = obj
+            .get("resourceId")
+            .and_then(JsonValue::as_str)
             .ok_or(CustodyError::vault("Invalid expected receipt"))?;
         if expected.insert(resource, receipt).is_some() {
             return Err(CustodyError::vault("Duplicate expected receipt"));
         }
     }
 
-    let names =
-        readdir_fd(dir_fd).map_err(|_| CustodyError::vault("Vault inventory unavailable"))?;
+    let record_names = list_inventory_record_names_at(dir_fd)?;
     let mut inventory: BTreeMap<String, JsonValue> = BTreeMap::new();
     let mut key_cache = KeyScheduleCache::new(keys);
-    for name in names {
-        if name == SELECTOR || name == GENERATIONS || name == MANAGED {
-            continue;
-        }
-        if check_inventory_temp_entry_at(dir_fd, &name)? {
-            continue;
-        }
-        if !is_valid_record_name(&name) {
-            return Err(CustodyError::vault("Unexpected vault inventory entry"));
-        }
-        let resource = format!("0x{}", &name[..64]);
-        let (encoded, decoded) = Vault::load_decoded_at(dir_fd, &resource)?;
-        let digest_hex = sha256_hex(&encoded);
-        if let Some(exp) = expected.get(resource.as_str()) {
-            let receipt = decoded.build_receipt_with_hash(format!("0x{digest_hex}"));
-            if **exp != receipt {
+    for name in record_names {
+        let res_buf = resource_id_buf(&name);
+        let resource = std::str::from_utf8(&res_buf).unwrap();
+        let (encoded, decoded) = Vault::load_decoded_at(dir_fd, resource)?;
+        let digest_0x_buf = sha256_hex_0x_buf(&encoded);
+        let digest_0x = std::str::from_utf8(&digest_0x_buf).unwrap();
+        if let Some(exp) = expected.get(resource) {
+            if !decoded.matches_receipt(exp, digest_0x) {
                 return Err(CustodyError::vault("Expected receipt mismatch"));
             }
         }
         let _dek = Vault::verify_record_cached(decoded, &mut key_cache)?;
-        inventory.insert(resource, JsonValue::String(digest_hex));
+        inventory.insert(
+            resource.to_string(),
+            JsonValue::String(digest_0x[2..].to_string()),
+        );
     }
     drop(key_cache);
     for &req_res in expected.keys() {
@@ -754,26 +831,17 @@ fn verify_inventory_hashes_unchanged_at(
     if read_selector_at(dir_fd)?.is_some() {
         return Err(CustodyError::vault("Credential baseline changed"));
     }
-    let names =
-        readdir_fd(dir_fd).map_err(|_| CustodyError::vault("Vault inventory unavailable"))?;
+    let record_names = list_inventory_record_names_at(dir_fd)?;
     let mut seen: HashSet<&str> = HashSet::with_capacity(expected_inventory.len());
-    for name in names {
-        if name == SELECTOR || name == GENERATIONS || name == MANAGED {
-            continue;
-        }
-        if check_inventory_temp_entry_at(dir_fd, &name)? {
-            continue;
-        }
-        if !is_valid_record_name(&name) {
-            return Err(CustodyError::vault("Unexpected vault inventory entry"));
-        }
-        let resource = format!("0x{}", &name[..64]);
+    for name in record_names {
+        let res_buf = resource_id_buf(&name);
+        let resource = std::str::from_utf8(&res_buf).unwrap();
         let encoded =
             read_private_at(dir_fd, OsStr::new(&name), MAX_RECORD_BYTES).map_err(|e| match e {
                 PrivateFileError::TooLarge => CustodyError::vault("Encrypted record too large"),
                 _ => CustodyError::vault("Encrypted record unavailable or unsafe"),
             })?;
-        let Some((key, expected_hash)) = expected_inventory.get_key_value(&resource) else {
+        let Some((key, expected_hash)) = expected_inventory.get_key_value(resource) else {
             return Err(CustodyError::vault("Vault inventory changed"));
         };
         if expected_hash.as_str() != Some(sha256_hex(&encoded).as_str()) {
@@ -787,27 +855,41 @@ fn verify_inventory_hashes_unchanged_at(
     Ok(())
 }
 
-fn mkdir_0700_at(parent_fd: RawFd, name: &str) -> Result<OwnedFd, CustodyError> {
+fn mkdir_0700_with_identity_at(
+    parent_fd: RawFd,
+    name: &str,
+) -> Result<(OwnedFd, (libc::dev_t, libc::ino_t)), CustodyError> {
     let os_name = OsStr::new(name);
     mkdirat(parent_fd, os_name, 0o700)
         .map_err(|_| CustodyError::vault("Cannot create credential generation"))?;
-    let res = (|| -> Result<OwnedFd, ()> {
+    let mut identity: Option<(libc::dev_t, libc::ino_t)> = None;
+    let res = (|| -> Result<(OwnedFd, (libc::dev_t, libc::ino_t)), ()> {
         let child_fd = openat_dir(parent_fd, os_name, true).map_err(|_| ())?;
+        let initial = fstat(child_fd.as_raw_fd()).map_err(|_| ())?;
+        identity = Some((initial.st_dev, initial.st_ino));
         fchmod(child_fd.as_raw_fd(), 0o700).map_err(|_| ())?;
         let info = fstat(child_fd.as_raw_fd()).map_err(|_| ())?;
         if !is_mode_dir_0700(&info) {
             return Err(());
         }
-        Ok(child_fd)
+        Ok((child_fd, (info.st_dev, info.st_ino)))
     })();
     match res {
-        Ok(child_fd) => Ok(child_fd),
+        Ok(pair) => Ok(pair),
         Err(()) => {
-            let _ = unlinkat(parent_fd, os_name, true);
-            let _ = fsync(parent_fd);
+            if let Some((dev, ino)) = identity {
+                unlink_if_same_dir_at(parent_fd, os_name, dev, ino, true);
+            } else {
+                let _ = unlinkat(parent_fd, os_name, true);
+                let _ = fsync(parent_fd);
+            }
             Err(CustodyError::vault("Cannot create credential generation"))
         }
     }
+}
+
+fn mkdir_0700_at(parent_fd: RawFd, name: &str) -> Result<OwnedFd, CustodyError> {
+    mkdir_0700_with_identity_at(parent_fd, name).map(|(fd, _)| fd)
 }
 
 fn publish_cred_atomic_at(
@@ -823,15 +905,22 @@ fn publish_cred_atomic_at(
     let temp_os = temp_name.as_os_str();
     write_cred_file_at(dir_fd, temp_name.as_str(), data)?;
 
+    let mut renamed = false;
     let replace_res = (if check_dir {
         check_private_dir_fd(dir_fd).map_err(|_| io::Error::other("unsafe credential directory"))
     } else {
         Ok(())
     })
-    .and_then(|()| renameat(dir_fd, temp_os, dir_fd, OsStr::new(target)))
-    .and_then(|()| fsync(dir_fd));
+    .and_then(|()| {
+        renameat(dir_fd, temp_os, dir_fd, OsStr::new(target))?;
+        renamed = true;
+        fsync(dir_fd)
+    });
 
-    let _ = unlinkat(dir_fd, temp_os, false);
+    if !renamed {
+        let _ = unlinkat(dir_fd, temp_os, false);
+        let _ = fsync(dir_fd);
+    }
 
     if replace_res.is_err() {
         return Err(CustodyError::vault(err_msg));
@@ -880,7 +969,7 @@ pub fn prepare_rotation(
     credential: Option<CredentialSource<'_>>,
 ) -> Result<JsonValue, CustodyError> {
     let root = confined_path(project_root, root)?;
-    let mut root_lock = match open_dir_fd(project_root, &root) {
+    let root_lock = match open_dir_fd(project_root, &root) {
         Ok(fd) => {
             check_private_dir_fd(fd.as_raw_fd())
                 .map_err(|_| CustodyError::vault("Unsafe credential directory"))?;
@@ -890,11 +979,13 @@ pub fn prepare_rotation(
         Err(_) => return Err(CustodyError::vault("Unsafe credential directory")),
     };
     let vault = open_vault(project_root, &root, deny_all(), credential)?;
-    if root_lock.is_none() {
-        let fd = open_private_resolved_dir_fd(project_root, &root)?;
-        root_lock = Some(lock_vault_exclusive(fd)?);
-    }
-    let root_lock = root_lock.unwrap();
+    let root_lock = match root_lock {
+        Some(lock) => lock,
+        None => {
+            let fd = open_private_resolved_dir_fd(project_root, &root)?;
+            lock_vault_exclusive(fd)?
+        }
+    };
     let old_keys = vault.key_ring_slice();
     let active_path = confined_path(project_root, new_master_key_file)?;
     let new_key = read_key_file(
@@ -917,12 +1008,12 @@ pub fn prepare_rotation(
     let inventory = verify_inventory_at(
         InventoryCheck::Vault(&vault),
         root_raw,
-        &keys,
+        old_keys,
         expected_receipts,
     )?;
     let selector_bytes = match vault.credential_state() {
         Some(st) => Some(st.selector_bytes.clone()),
-        None => read_selector_at(root_raw)?.map(|(_, b)| b),
+        None => read_selector_at(root_raw)?.map(|sel| sel.bytes),
     };
 
     // Write the manifest in sorted key order (`baseline`, `expectedReceipts`, `inventory`,
@@ -950,17 +1041,8 @@ pub fn prepare_rotation(
 
     let generation_id =
         hex_encode(&random_bytes::<16>().map_err(|_| CustodyError::vault("CSPRNG failure"))?);
-    check_private_dir_fd(root_raw)
-        .map_err(|_| CustodyError::vault("Unsafe credential directory"))?;
-    let generations_dir_fd = if !entry_present_at(root_raw, GENERATIONS)? {
-        let fd = mkdir_0700_at(root_raw, GENERATIONS)?;
-        sync_dir_fd(root_raw)?;
-        fd
-    } else {
-        open_private_subdir_at(root_raw, GENERATIONS)?
-    };
-    let generation_dir_fd = mkdir_0700_at(generations_dir_fd.as_raw_fd(), &generation_id)?;
-
+    let rel_active = relative_path_string(project_root, &active_path)
+        .map_err(|_| CustodyError::vault("Invalid custody path"))?;
     let nonce = random_bytes::<12>().map_err(|_| CustodyError::vault("CSPRNG failure"))?;
     let mut portable_map = BTreeMap::new();
     portable_map.insert(
@@ -992,37 +1074,83 @@ pub fn prepare_rotation(
         JsonValue::String(b64_encode(&sealed)),
     );
 
-    let rel_active = relative_path_string(project_root, &active_path)
-        .map_err(|_| CustodyError::vault("Invalid custody path"))?;
     let mut gen_map = portable_map;
     gen_map.insert("activeKeyFile".to_string(), JsonValue::String(rel_active));
     let generation_bytes = encode_canonical_json(&JsonValue::Object(gen_map))?;
 
-    write_cred_file_at(
-        generation_dir_fd.as_raw_fd(),
-        "manifest.json",
-        &manifest_bytes,
-    )?;
-    publish_generation_atomic_at(generation_dir_fd.as_raw_fd(), &generation_bytes)?;
-    sync_dir_fd(generations_dir_fd.as_raw_fd())?;
+    check_private_dir_fd(root_raw)
+        .map_err(|_| CustodyError::vault("Unsafe credential directory"))?;
+    let mut created_generations_identity: Option<(libc::dev_t, libc::ino_t)> = None;
+    let generations_dir_fd = if !entry_present_at(root_raw, GENERATIONS)? {
+        let (fd, identity) = mkdir_0700_with_identity_at(root_raw, GENERATIONS)?;
+        if let Err(err) = sync_dir_fd(root_raw) {
+            drop(fd);
+            unlink_if_same_dir_at(root_raw, OsStr::new(GENERATIONS), identity.0, identity.1, true);
+            return Err(err);
+        }
+        created_generations_identity = Some(identity);
+        fd
+    } else {
+        open_private_subdir_at(root_raw, GENERATIONS)?
+    };
+    let mut generation_dir: Option<(OwnedFd, (libc::dev_t, libc::ino_t))> = None;
+    let stage_res = (|| -> Result<(), CustodyError> {
+        let (gen_fd, gen_identity) =
+            mkdir_0700_with_identity_at(generations_dir_fd.as_raw_fd(), &generation_id)?;
+        let gen_raw = gen_fd.as_raw_fd();
+        generation_dir = Some((gen_fd, gen_identity));
+        write_cred_file_at(gen_raw, "manifest.json", &manifest_bytes)?;
+        publish_generation_atomic_at(gen_raw, &generation_bytes)?;
+        sync_dir_fd(generations_dir_fd.as_raw_fd())
+    })();
+    if let Err(err) = stage_res {
+        if let Some((gen_fd, (gen_dev, gen_ino))) = generation_dir.take() {
+            if let Ok(entries) = readdir_fd(gen_fd.as_raw_fd()) {
+                for entry in entries {
+                    if entry == "manifest.json"
+                        || entry == "generation.json"
+                        || is_valid_temp_name(&entry, ".ava-gen-")
+                    {
+                        let _ = unlinkat(gen_fd.as_raw_fd(), OsStr::new(&entry), false);
+                    }
+                }
+            } else {
+                let _ = unlinkat(gen_fd.as_raw_fd(), OsStr::new("manifest.json"), false);
+                let _ = unlinkat(gen_fd.as_raw_fd(), OsStr::new("generation.json"), false);
+            }
+            let _ = fsync(gen_fd.as_raw_fd());
+            drop(gen_fd);
+            unlink_if_same_dir_at(
+                generations_dir_fd.as_raw_fd(),
+                OsStr::new(&generation_id),
+                gen_dev,
+                gen_ino,
+                true,
+            );
+        }
+        drop(generations_dir_fd);
+        if let Some((gens_dev, gens_ino)) = created_generations_identity {
+            unlink_if_same_dir_at(root_raw, OsStr::new(GENERATIONS), gens_dev, gens_ino, true);
+        }
+        return Err(err);
+    }
+    drop(generation_dir);
+    drop(generations_dir_fd);
     drop(root_lock);
 
-    let mut out = BTreeMap::new();
-    out.insert(
-        "expectedReceiptCount".to_string(),
-        JsonValue::int_usize(expected_receipts.as_array().unwrap().len()),
-    );
-    out.insert("generationId".to_string(), JsonValue::String(generation_id));
-    out.insert("keyCount".to_string(), JsonValue::int_usize(keys.len()));
-    out.insert(
-        "mode".to_string(),
-        JsonValue::String("prepared".to_string()),
-    );
-    out.insert(
-        "recordCount".to_string(),
-        JsonValue::int_usize(record_count),
-    );
-    Ok(JsonValue::Object(out))
+    let expected_receipt_count = expected_receipts
+        .as_array()
+        .ok_or(CustodyError::vault(
+            "Expected receipts must be a complete list",
+        ))?
+        .len();
+    Ok(json_obj! {
+        "expectedReceiptCount" => JsonValue::int_usize(expected_receipt_count),
+        "generationId" => JsonValue::String(generation_id),
+        "keyCount" => JsonValue::int_usize(keys.len()),
+        "mode" => JsonValue::String("prepared".to_string()),
+        "recordCount" => JsonValue::int_usize(record_count),
+    })
 }
 
 pub fn activate_rotation(
@@ -1034,93 +1162,113 @@ pub fn activate_rotation(
     let root_lock = lock_vault_exclusive(root_fd)?;
     let root_raw = root_lock.as_raw_fd();
     let current = read_selector_at(root_raw)?;
-    if let Some((ref cur_sel, _)) = current {
-        if cur_sel.as_object().unwrap()["generationId"].as_str() == Some(generation_id) {
-            let gen_hash = cur_sel.as_object().unwrap()["generationHash"]
-                .as_str()
-                .unwrap();
-            let (_, _, keys) =
-                load_generation_at(project_root, root_raw, generation_id, Some(gen_hash))?;
-            return Ok(profile_summary(generation_id, keys.len()));
+    if let Some(ref cur_sel) = current {
+        if cur_sel.generation_id == generation_id {
+            let loaded = load_generation_at(
+                project_root,
+                root_raw,
+                generation_id,
+                Some(&cur_sel.generation_hash),
+            )?;
+            // Ensure a retry after a post-rename dir fsync failure persists the selector entry.
+            sync_dir_fd(root_raw)?;
+            return Ok(profile_summary(generation_id, loaded.keys.len()));
         }
     }
 
     let target_generation_dir_fd = open_generation_dir_at(root_raw, generation_id)?;
-    let (generation, encoded, keys) = load_generation_from_dir(
+    let loaded = load_generation_from_dir(
         project_root,
         target_generation_dir_fd.as_raw_fd(),
         generation_id,
         None,
     )?;
-    let gen_obj = generation.as_object().unwrap();
-    let manifest_hash = gen_obj["manifestHash"].as_str().unwrap();
-    let manifest = load_manifest_from_dir(target_generation_dir_fd.as_raw_fd(), manifest_hash)?;
+    let manifest =
+        load_manifest_from_dir(target_generation_dir_fd.as_raw_fd(), &loaded.manifest_hash)?;
     drop(target_generation_dir_fd);
-    let manifest_obj = manifest.as_object().unwrap();
 
     let baseline_val = match &current {
-        Some((_, bytes)) => JsonValue::String(sha256_hex(bytes)),
+        Some(sel) => JsonValue::String(sha256_hex(&sel.bytes)),
         None => JsonValue::Null,
     };
-    if manifest_obj["baseline"] != baseline_val {
+    if manifest.baseline != baseline_val {
         return Err(CustodyError::vault("Credential baseline changed"));
     }
 
     let actual_inventory = match current {
         None => {
+            if loaded.keys.len() != 2 {
+                return Err(CustodyError::vault("Invalid credential generation"));
+            }
             if entry_present_at(root_raw, MANAGED)? {
                 require_managed_marker_at(root_raw)?;
-                verify_inventory_at(
-                    InventoryCheck::RequireUnselected,
-                    root_raw,
-                    &keys,
-                    &manifest_obj["expectedReceipts"],
-                )?
             } else {
-                if keys.len() < 2 {
-                    return Err(CustodyError::vault("Invalid credential generation"));
-                }
-                let vault = Vault::new(&root, &*keys[1], deny_all())?;
-                verify_inventory_at(
-                    InventoryCheck::Vault(&vault),
-                    root_raw,
-                    &keys,
-                    &manifest_obj["expectedReceipts"],
-                )?
+                Vault::check_unmanaged_dir(root_raw)?;
             }
-        }
-        Some((cur_sel, cur_bytes)) => {
-            let vault = open_profile_vault_at(
-                project_root,
-                &root,
+            verify_inventory_at(
+                InventoryCheck::RequireUnselected,
                 root_raw,
-                cur_sel,
-                cur_bytes,
-                deny_all(),
-            )?;
+                &loaded.keys[1..],
+                &manifest.expected_receipts,
+            )?
+        }
+        Some(cur_sel) => {
+            let vault =
+                open_profile_vault_at(project_root, &root, root_raw, cur_sel, deny_all())?;
+            let cur_keys = vault.key_ring_slice();
+            if loaded.keys.len() != cur_keys.len() + 1
+                || !loaded.keys[1..]
+                    .iter()
+                    .zip(cur_keys.iter())
+                    .all(|(next, cur)| ct_eq(&**next, &**cur))
+            {
+                return Err(CustodyError::vault("Invalid credential generation"));
+            }
             verify_inventory_at(
                 InventoryCheck::Vault(&vault),
                 root_raw,
-                &keys,
-                &manifest_obj["expectedReceipts"],
+                cur_keys,
+                &manifest.expected_receipts,
             )?
         }
     };
-    if JsonValue::Object(actual_inventory) != manifest_obj["inventory"] {
+    if JsonValue::Object(actual_inventory) != manifest.inventory {
         return Err(CustodyError::vault("Vault inventory changed"));
     }
 
-    let active_key_str = gen_obj["activeKeyFile"].as_str().unwrap();
-    sync_key(project_root, active_key_str, &keys[0])?;
+    let active_key = loaded
+        .keys
+        .first()
+        .ok_or(CustodyError::vault("Invalid credential generation"))?;
+    sync_key(project_root, &loaded.active_key_file, active_key)?;
 
     if !entry_present_at(root_raw, MANAGED)? {
         publish_managed_atomic_at(root_raw)?;
     }
 
-    let sel_bytes = encode_selector(generation_id, &encoded)?;
+    let sel_bytes = encode_selector(generation_id, &loaded.encoded)?;
     publish_selector_atomic_at(root_raw, &sel_bytes)?;
 
-    Ok(profile_summary(generation_id, keys.len()))
+    Ok(profile_summary(generation_id, loaded.keys.len()))
+}
+
+fn snapshot_inventory_hashes_at(dir_fd: RawFd) -> Result<JsonValue, CustodyError> {
+    let record_names = list_inventory_record_names_at(dir_fd)?;
+    let mut inventory: BTreeMap<String, JsonValue> = BTreeMap::new();
+    for name in record_names {
+        let res_buf = resource_id_buf(&name);
+        let resource = std::str::from_utf8(&res_buf).unwrap();
+        let encoded =
+            read_private_at(dir_fd, OsStr::new(&name), MAX_RECORD_BYTES).map_err(|e| match e {
+                PrivateFileError::TooLarge => CustodyError::vault("Encrypted record too large"),
+                _ => CustodyError::vault("Encrypted record unavailable or unsafe"),
+            })?;
+        inventory.insert(
+            resource.to_string(),
+            JsonValue::String(sha256_hex(&encoded)),
+        );
+    }
+    Ok(JsonValue::Object(inventory))
 }
 
 pub fn inspect_credentials(
@@ -1131,7 +1279,7 @@ pub fn inspect_credentials(
     let root_lock = lock_vault_shared(root_fd)?;
     let root_raw = root_lock.as_raw_fd();
     let selector = read_selector_at(root_raw)?;
-    let Some((sel_val, _)) = selector else {
+    let Some(sel) = selector else {
         if entry_present_at(root_raw, MANAGED)? {
             require_managed_marker_at(root_raw)?;
             let parent_fd = open_private_subdir_at(root_raw, GENERATIONS)?;
@@ -1139,35 +1287,43 @@ pub fn inspect_credentials(
                 .map_err(|_| CustodyError::vault("Credential generations unavailable"))?;
             names.sort();
             let mut candidates: Vec<JsonValue> = Vec::new();
+            let mut disk_inventory: Option<Result<JsonValue, ()>> = None;
             for name in names {
                 if !is_valid_gen_id(&name) {
                     continue;
                 }
                 let ok = (|| -> Result<bool, CustodyError> {
                     let generation_dir_fd = open_private_subdir_at(parent_fd.as_raw_fd(), &name)?;
-                    let (generation, _, keys) = load_generation_from_dir(
+                    let loaded = load_generation_from_dir(
                         project_root,
                         generation_dir_fd.as_raw_fd(),
                         &name,
                         None,
                     )?;
-                    let manifest_hash = generation.as_object().unwrap()["manifestHash"]
-                        .as_str()
-                        .unwrap();
-                    let manifest =
-                        load_manifest_from_dir(generation_dir_fd.as_raw_fd(), manifest_hash)?;
+                    let manifest = load_manifest_from_dir(
+                        generation_dir_fd.as_raw_fd(),
+                        &loaded.manifest_hash,
+                    )?;
                     drop(generation_dir_fd);
-                    let m_obj = manifest.as_object().unwrap();
-                    if m_obj["baseline"] != JsonValue::Null {
+                    if manifest.baseline != JsonValue::Null || loaded.keys.len() != 2 {
+                        return Ok(false);
+                    }
+                    let current_inv = match disk_inventory.get_or_insert_with(|| {
+                        snapshot_inventory_hashes_at(root_raw).map_err(|_| ())
+                    }) {
+                        Ok(inv) => inv,
+                        Err(()) => return Ok(false),
+                    };
+                    if *current_inv != manifest.inventory {
                         return Ok(false);
                     }
                     let inv = verify_inventory_at(
                         InventoryCheck::RequireUnselected,
                         root_raw,
-                        &keys,
-                        &m_obj["expectedReceipts"],
+                        &loaded.keys[1..],
+                        &manifest.expected_receipts,
                     )?;
-                    Ok(JsonValue::Object(inv) == m_obj["inventory"])
+                    Ok(JsonValue::Object(inv) == manifest.inventory)
                 })();
                 if matches!(ok, Ok(true)) {
                     candidates.push(JsonValue::String(name));
@@ -1178,27 +1334,23 @@ pub fn inspect_credentials(
                     }
                 }
             }
-            let mut out = BTreeMap::new();
-            out.insert(
-                "candidateGenerationIds".to_string(),
-                JsonValue::Array(candidates),
-            );
-            out.insert(
-                "mode".to_string(),
-                JsonValue::String("activation_incomplete".to_string()),
-            );
-            return Ok(JsonValue::Object(out));
+            return Ok(json_obj! {
+                "candidateGenerationIds" => JsonValue::Array(candidates),
+                "mode" => JsonValue::String("activation_incomplete".to_string()),
+            });
         }
-        let mut out = BTreeMap::new();
-        out.insert("mode".to_string(), JsonValue::String("legacy".to_string()));
-        return Ok(JsonValue::Object(out));
+        return Ok(json_obj! {
+            "mode" => JsonValue::String("legacy".to_string()),
+        });
     };
 
-    let sel_obj = sel_val.as_object().unwrap();
-    let gen_id = sel_obj["generationId"].as_str().unwrap();
-    let gen_hash = sel_obj["generationHash"].as_str().unwrap();
-    let (_, _, keys) = load_generation_at(project_root, root_raw, gen_id, Some(gen_hash))?;
-    Ok(profile_summary(gen_id, keys.len()))
+    let loaded = load_generation_at(
+        project_root,
+        root_raw,
+        &sel.generation_id,
+        Some(&sel.generation_hash),
+    )?;
+    Ok(profile_summary(&sel.generation_id, loaded.keys.len()))
 }
 
 pub fn portable_profile(vault: &Vault, verified: bool) -> Result<Option<JsonValue>, CustodyError> {
@@ -1208,10 +1360,16 @@ pub fn portable_profile(vault: &Vault, verified: bool) -> Result<Option<JsonValu
     let Some(state) = vault.credential_state() else {
         return Ok(None);
     };
-    let gen_obj = state.generation.as_object().unwrap();
+    let gen_obj = state
+        .generation
+        .as_object()
+        .ok_or(CustodyError::vault("Invalid credential profile"))?;
     let mut map = BTreeMap::new();
     for k in PORTABLE_FIELDS {
-        map.insert(k.to_string(), gen_obj[k].clone());
+        let val = gen_obj
+            .get(k)
+            .ok_or(CustodyError::vault("Invalid credential profile"))?;
+        map.insert(k.to_string(), val.clone());
     }
     Ok(Some(JsonValue::Object(map)))
 }
@@ -1397,12 +1555,16 @@ pub fn install_portable_profile(
         None,
         "Invalid private credential file",
     )?;
-    let keys = validate_portable(portable, &active_key)?;
-    let gen_id = portable.as_object().unwrap()["generationId"]
-        .as_str()
-        .unwrap()
+    let portable_obj = portable
+        .as_object()
+        .ok_or(CustodyError::vault("Invalid credential profile"))?;
+    let keys = validate_portable_map(portable_obj, &active_key, false)?;
+    let gen_id = portable_obj
+        .get("generationId")
+        .and_then(JsonValue::as_str)
+        .ok_or(CustodyError::vault("Invalid credential profile"))?
         .to_string();
-    let mut gen_map = portable.as_object().unwrap().clone();
+    let mut gen_map = portable_obj.clone();
     let rel_active = relative_path_string(project_root, &active_path)
         .map_err(|_| CustodyError::vault("Invalid custody path"))?;
     gen_map.insert("activeKeyFile".to_string(), JsonValue::String(rel_active));
@@ -1425,7 +1587,10 @@ pub fn install_portable_profile(
         &keys,
         &empty_receipts,
     )?;
-    sync_key(project_root, &active_path, &keys[0])?;
+    let active_synced_key = keys
+        .first()
+        .ok_or(CustodyError::vault("Invalid credential profile"))?;
+    sync_key(project_root, &active_path, active_synced_key)?;
 
     let sel_bytes = encode_selector(&gen_id, &encoded)?;
 
@@ -1484,8 +1649,13 @@ pub fn install_portable_profile(
         }
         InstallResumeMode::PostManaged => {
             // Sync the staged directories and recheck inventory hashes before publishing the selector.
-            let staged = pre_staged.expect("PostManaged always inspects staged state");
-            sync_dir_fd(staged.generation_dir_fd.as_ref().unwrap().as_raw_fd())?;
+            let staged = pre_staged
+                .ok_or(CustodyError::vault("Destination already has credentials"))?;
+            let gen_dir_fd = staged
+                .generation_dir_fd
+                .as_ref()
+                .ok_or(CustodyError::vault("Destination already has credentials"))?;
+            sync_dir_fd(gen_dir_fd.as_raw_fd())?;
             sync_dir_fd(staged.generations_dir_fd.as_raw_fd())?;
             sync_dir_fd(root_raw)?;
             drop(staged);
@@ -1529,6 +1699,50 @@ mod tests {
         );
         assert!(inspect_credentials(&root, &nested_vault).is_err());
         assert!(activate_rotation(&root, &nested_vault, &"0".repeat(32)).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fail_closed_on_malformed_credential_state_and_non_ascii_record_names() {
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "ava-cred-malformed-{}-{}",
+            std::process::id(),
+            CTR.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = ProjectRoot::new(&base).unwrap();
+        let vault_dir = base.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::set_permissions(&vault_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Multi-byte UTF-8 69-byte filename ending in ".json" must not panic.
+        let non_ascii_69 = format!("{}é.json", "a".repeat(62));
+        assert_eq!(non_ascii_69.len(), 69);
+        assert!(!is_valid_record_name(&non_ascii_69));
+
+        // Non-object or incomplete CredentialState.generation fails closed in portable_profile.
+        let key = [0x42u8; 32];
+        for bad_generation in [JsonValue::Null, json_obj! { "version" => JsonValue::int_u64(1) }] {
+            let state = CredentialState {
+                project_root: root.clone(),
+                root: vault_dir.clone(),
+                generation_id: "0".repeat(32),
+                selector_bytes: Vec::new(),
+                generation: bad_generation,
+                encoded: Vec::new(),
+                active_path: PathBuf::from("key.bin"),
+                keys: vec![Zeroizing::new(key)],
+            };
+            let vault = Vault::new_internal(&vault_dir, &key, deny_all(), Some(state), true).unwrap();
+            assert_eq!(
+                portable_profile(&vault, true).unwrap_err(),
+                CustodyError::vault("Invalid credential profile")
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

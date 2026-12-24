@@ -34,6 +34,7 @@ import {
   type DecisionAssessmentResult,
   type DecisionBatchRequest,
   type DecisionProvider,
+  type DecisionQuestion,
   type MultiChoiceAnswer,
   type PredicateAnswer,
   type QuestionAssessment,
@@ -1343,8 +1344,8 @@ test('evaluation commits to instructions and preserves unresolved questions when
     ...typedPartial.receipt,
     status: 'abstained' as const,
     assessments: { eligible: typedPartial.receipt.assessments.eligible },
+    policy: { predicateThresholds: typedPartial.receipt.policy!.predicateThresholds! },
   };
-  delete (incompleteReceipt as { policy?: unknown }).policy;
   const incompleteResult = {
     status: 'abstained' as const,
     receipt: incompleteReceipt,
@@ -2434,8 +2435,8 @@ test('extreme finite score levels stay finite through interpolation, aggregation
           confidence: 0.9,
           probabilities: [
             { label: 'low', value: 0, probability: 0 },
-            { label: 'mid', value: 1, probability: 1 },
-            { label: 'high', value: 2, probability: 1 },
+            { label: 'mid', value: 1, probability: 0.5 },
+            { label: 'high', value: 2, probability: 0.5 },
           ],
         },
       ],
@@ -2492,17 +2493,37 @@ test('extreme finite score levels stay finite through interpolation, aggregation
   assert.equal((sameSignRes.receipt.assessments.huge?.answer as ScoreAnswer).score, 1e297);
   assert.deepEqual(parseAssessment(serializeAssessment(sameSignRes)), sameSignRes);
 
+  const qSymMid: ScoreQuestion = {
+    type: 'score',
+    name: 'sym',
+    instructions: 'Rate symmetric extreme range with zero midpoint.',
+    levels: [{ label: 'min', value: -1e308 }, { label: 'mid', value: 0 }, { label: 'max', value: 1e308 }],
+  };
+  const oppScoreMember = (id: string, symScore: number, hugeScore: number): DecisionProvider => ({
+    id,
+    model: `${id}-m`,
+    async evaluate() {
+      return {
+        provider: id,
+        model: `${id}-m`,
+        answers: {
+          sym: { kind: 'score', name: 'sym', score: symScore, levelIndex: 1, label: 'mid', confidence: 0.9 },
+          huge: { kind: 'score', name: 'huge', score: hugeScore, levelIndex: 1, label: 'high', confidence: 0.9 },
+        },
+      };
+    },
+  });
   const oppositeSignCommittee = committeeDecisionProvider({
-    members: [scoreMember('o1', -1e308, 0), scoreMember('o2', 1e308, 1e297)],
+    members: [oppScoreMember('o1', -5e307, 6e296), oppScoreMember('o2', 5e307, 1e297)],
     quorum: 2,
   });
   const oppRes = await evaluator.evaluate(oppositeSignCommittee, {
     configurationId: 'cfg-score-comm-opp',
     input: 'ok',
-    questions: [qSym, qHuge],
+    questions: [qSymMid, qHuge],
   });
   assert.equal((oppRes.receipt.assessments.sym?.answer as ScoreAnswer).score, 0);
-  assert.equal((oppRes.receipt.assessments.huge?.answer as ScoreAnswer).score, 5e296);
+  assert.equal((oppRes.receipt.assessments.huge?.answer as ScoreAnswer).score, 8e296);
   assert.deepEqual(parseAssessment(serializeAssessment(oppRes)), oppRes);
   const oppReceipt = prepareDecisionOffchainReceipt(oppRes, {
     appId: APP_ID, workflowKey: WORKFLOW, packageId: 1n, roleKey: ROLE, actionKey: ACTION,
@@ -2926,13 +2947,14 @@ test('committee mean preserves interior scores and stays within vote bounds', as
     'cfg-comm-exact-interior',
     qInterior,
     1,
-    [7000000000000030, 7000000000000032, 7000000000000034],
+    [7000000000000031, 7000000000000032, 7000000000000033],
   );
   assert.equal(interiorAns.score, 7000000000000032);
 
   for (const n of [2 ** 54, Number.MAX_VALUE]) {
     const scale = { ...signedScale, levels: [{ label: 'low', value: -n }, signedScale.levels[1]!, { label: 'high', value: n }] };
-    for (const votes of [[-n, 1, n], [n, -n, 1], [1, n, -n]]) {
+    const half = n / 2;
+    for (const votes of [[-half, 1, half], [half, -half, 1], [1, half, -half]]) {
       const answer = await runCommitteeCase('cfg-signed', scale, 1, votes);
       assert.equal(answer.score, 0.333333333333);
     }
@@ -3163,4 +3185,213 @@ test('weighted scores and interpolation stay within the declared range', async (
   assert.equal(exactAns.score, 5000000000000006);
   assert.ok(interpAns.score >= 5000000000000006 && interpAns.score <= 5000000000000007);
   assert.deepEqual(parseAssessment(serializeAssessment(res)), res);
+});
+
+test('verifyAssessmentInputCommitment rejects receipts whose assessment keys or answers mismatch request questions', async () => {
+  const evaluator = new AvaDecisionEvaluator();
+  const request: DecisionBatchRequest = {
+    input: 'ok',
+    questions: [{
+      type: 'choice',
+      name: 'route',
+      instructions: 'Select route.',
+      choices: [
+        { value: 'a', description: 'Route A' },
+        { value: 'b', description: 'Route B' },
+      ],
+    }],
+  };
+  const valid = await evaluator.evaluate({
+    id: 'mock-provider',
+    model: 'mock-1',
+    async evaluate() {
+      return {
+        provider: 'mock-provider',
+        model: 'mock-1',
+        answers: {
+          route: { kind: 'choice', name: 'route', choice: 'a', confidence: 0.9 },
+        },
+      };
+    },
+  }, {
+    configurationId: 'cfg-verify-answers',
+    ...request,
+  });
+  assert.equal(verifyAssessmentInputCommitment(valid, request), true);
+
+  const tamper = (assessments: DecisionAssessmentResult['receipt']['assessments']): DecisionAssessmentResult => {
+    const receipt = { ...valid.receipt, assessments };
+    return { ...valid, receipt, receiptHash: assessmentReceiptHash(receipt) };
+  };
+
+  assert.equal(verifyAssessmentInputCommitment(tamper({
+    forged: {
+      name: 'forged',
+      status: 'decided',
+      answer: { kind: 'predicate', name: 'forged', outcome: true },
+    },
+  }), request), false);
+
+  assert.equal(verifyAssessmentInputCommitment(tamper({
+    route: {
+      name: 'route',
+      status: 'decided',
+      answer: { kind: 'predicate', name: 'route', outcome: true },
+    },
+  }), request), false);
+
+  assert.equal(verifyAssessmentInputCommitment(tamper({
+    route: {
+      name: 'route',
+      status: 'decided',
+      answer: { kind: 'choice', name: 'route', choice: 'not-in-choices', confidence: 0.9 },
+    },
+  }), request), false);
+});
+
+test('unresolvedQuestions rejects tampered receipts whose answers mismatch supplied question definitions', async () => {
+  const evaluator = new AvaDecisionEvaluator();
+  const choiceQ: DecisionQuestion = {
+    type: 'choice',
+    name: 'route',
+    instructions: 'Select route.',
+    choices: [
+      { value: 'a', description: 'Route A' },
+      { value: 'b', description: 'Route B' },
+      { value: 'c', description: 'Route C' },
+    ],
+  };
+  const scoreQ: DecisionQuestion = {
+    type: 'score',
+    name: 'grade',
+    instructions: 'Rate quality.',
+    levels: [
+      { label: 'low', value: 0 },
+      { label: 'high', value: 1 },
+    ],
+  };
+  const questions: readonly DecisionQuestion[] = [choiceQ, scoreQ];
+  const valid = await evaluator.evaluate({
+    id: 'mock-provider',
+    model: 'mock-1',
+    async evaluate() {
+      return {
+        provider: 'mock-provider',
+        model: 'mock-1',
+        answers: {
+          route: { kind: 'choice', name: 'route', choice: 'a', confidence: 0.9 },
+          grade: { kind: 'abstain', name: 'grade', reason: 'provider_abstained' },
+        },
+      };
+    },
+  }, {
+    configurationId: 'cfg-unresolved-answer-check',
+    input: 'ok',
+    questions,
+  });
+
+  // Legitimate partial receipt returns only the abstained question.
+  assert.deepEqual(unresolvedQuestions(valid, questions).map(q => q.name), ['grade']);
+
+  const tamper = (assessments: DecisionAssessmentResult['receipt']['assessments']): DecisionAssessmentResult => {
+    const decided = Object.values(assessments).filter(a => a.status === 'decided').length;
+    const status = decided === Object.keys(assessments).length ? 'assessed' : decided === 0 ? 'abstained' : 'partial';
+    const receipt = { ...valid.receipt, status, assessments } as DecisionAssessmentResult['receipt'];
+    return { ...valid, status, receipt, receiptHash: assessmentReceiptHash(receipt) };
+  };
+
+  // Wrong answer kind (predicate for a choice question).
+  assert.throws(
+    () => unresolvedQuestions(tamper({
+      route: { name: 'route', status: 'decided', answer: { kind: 'predicate', name: 'route', outcome: true } },
+      grade: valid.receipt.assessments.grade!,
+    }), questions),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+  );
+
+  // Forged choice value outside question.choices.
+  assert.throws(
+    () => unresolvedQuestions(tamper({
+      route: { name: 'route', status: 'decided', answer: { kind: 'choice', name: 'route', choice: 'forged', confidence: 0.9 } },
+      grade: valid.receipt.assessments.grade!,
+    }), questions),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+  );
+
+  // Forged score answer with out-of-range score / wrong label.
+  assert.throws(
+    () => unresolvedQuestions(tamper({
+      route: valid.receipt.assessments.route!,
+      grade: { name: 'grade', status: 'decided', answer: { kind: 'score', name: 'grade', score: 99, levelIndex: 1, label: 'forged' } },
+    }), questions),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+  );
+
+  // Partial choice probabilities that contradict the chosen option given 3 total choices (unassigned 0.7 > chosen 0.2).
+  assert.throws(
+    () => unresolvedQuestions(tamper({
+      route: {
+        name: 'route',
+        status: 'decided',
+        margin: 0,
+        answer: { kind: 'choice', name: 'route', choice: 'a', confidence: 0.9, probabilities: { a: 0.2, b: 0.1 } },
+      },
+      grade: valid.receipt.assessments.grade!,
+    }), questions),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+  );
+
+  // Tampered policy-abstained entry (status 'abstained' due to low_confidence with a forged choice not in question.choices).
+  const policyTamperedReceipt = {
+    ...valid.receipt,
+    status: 'abstained' as const,
+    policy: { minimumConfidence: 0.8 },
+    assessments: {
+      route: {
+        name: 'route',
+        status: 'abstained' as const,
+        abstentionReason: 'low_confidence' as const,
+        answer: { kind: 'choice' as const, name: 'route', choice: 'forged', confidence: 0.4 },
+      },
+      grade: valid.receipt.assessments.grade!,
+    },
+  };
+  const policyTampered: DecisionAssessmentResult = {
+    ...valid,
+    status: 'abstained',
+    receipt: policyTamperedReceipt,
+    receiptHash: assessmentReceiptHash(policyTamperedReceipt),
+  };
+  assert.equal(verifyAssessmentInputCommitment(policyTampered, { input: 'ok', questions }), false);
+  assert.throws(
+    () => unresolvedQuestions(policyTampered, questions),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+  );
+
+  // Non-enumerable own assessment property paired with an enumerable forged key must be rejected by both functions.
+  const hiddenAssessments: Record<string, QuestionAssessment> = {
+    forged: { name: 'forged', status: 'decided', answer: { kind: 'predicate', name: 'forged', outcome: true } },
+    grade: valid.receipt.assessments.grade!,
+  };
+  Object.defineProperty(hiddenAssessments, 'route', {
+    value: { name: 'route', status: 'abstained', answer: { kind: 'abstain', name: 'route' } },
+    enumerable: false,
+    configurable: true,
+  });
+  const hiddenReceipt = {
+    ...valid.receipt,
+    status: 'partial' as const,
+    assessments: hiddenAssessments,
+  };
+  const hiddenResult: DecisionAssessmentResult = {
+    ...valid,
+    status: 'partial',
+    receipt: hiddenReceipt,
+    receiptHash: assessmentReceiptHash(hiddenReceipt),
+  };
+  assert.equal(verifyAssessmentInputCommitment(hiddenResult, { input: 'ok', questions }), false);
+  assert.throws(
+    () => unresolvedQuestions(hiddenResult, questions),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+  );
 });

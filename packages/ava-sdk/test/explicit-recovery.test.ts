@@ -3,10 +3,29 @@ import { test } from 'node:test';
 import { AvaServiceClient, AvaServiceError } from '../src/service-client.js';
 
 // Keccak-256 of the fixture's two bytes, ab cd.
-const originalHash = '0xdbe576b4818846aa77e82f4ed5fa78f92766b141f282d36703886d196df39322';
+const originalHash = '0xdbe576b4818846aa77e82f4ed5fa78f92766b141f282d36703886d196df39322' as const;
+const baseRecord: {
+  key: string;
+  hash: `0x${string}`;
+  from: `0x${string}`;
+  to: `0x${string}`;
+  nonce: string;
+  status: 'unknown' | 'pending' | 'confirmed';
+  confirmations: number;
+  updatedAt: string;
+} = {
+  key: 'original:key',
+  hash: originalHash,
+  from: '0x1111111111111111111111111111111111111111',
+  to: '0x2222222222222222222222222222222222222222',
+  nonce: '0',
+  status: 'unknown',
+  confirmations: 0,
+  updatedAt: '2026-10-25T00:00:00Z',
+};
 
 test('submission and explicit recovery accept only the original key and signed bytes', async t => {
-  const original = { key: 'original:key', hash: originalHash, status: 'unknown' };
+  const original = { ...baseRecord };
   let response = original, requests = 0;
   t.mock.method(globalThis, 'fetch', async () => {
     requests++;
@@ -14,7 +33,7 @@ test('submission and explicit recovery accept only the original key and signed b
   });
   const service = new AvaServiceClient('http://localhost:3000');
   for (const send of [service.submit.bind(service), service.recoverSubmit.bind(service)]) {
-    for (const mismatched of [{ ...original, key: 'other' }, { ...original, hash: `0x${'11'.repeat(32)}` }]) {
+    for (const mismatched of [{ ...original, key: 'other' }, { ...original, hash: `0x${'11'.repeat(32)}` as const }]) {
       response = mismatched;
       await assert.rejects(send(original.key, '0xabcd'), error => error instanceof AvaServiceError
         && error.kind === 'malformed_response' && error.code === 'transaction_identity_mismatch');
@@ -27,7 +46,7 @@ test('submission and explicit recovery accept only the original key and signed b
 
 test('explicit recovery posts original bytes at the existing key with bearer and cancellation context', async t => {
   const signal = new AbortController().signal;
-  const transaction = { key: 'original:key', hash: originalHash, status: 'unknown' };
+  const transaction = { ...baseRecord };
   let requests = 0;
   t.mock.method(globalThis, 'fetch', async (url: URL, request: RequestInit) => {
     requests++;
@@ -71,4 +90,37 @@ test('pre-cancelled explicit recovery sends no bytes and exposes no private canc
       && error.kind === 'cancelled' && error.code === 'request_cancelled'
       && !`${error} ${JSON.stringify(error)}`.includes('SYNTHETIC_PRIVATE'));
   assert.equal(requests, 0);
+});
+
+test('submit and recoverSubmit validate TransactionRecord fields and recoverSubmit accepts fee-replaced acceptedHashes', async t => {
+  const replacementHash = `0x${'44'.repeat(32)}` as const;
+  const service = new AvaServiceClient('http://localhost:3000');
+  // Malformed record (missing fields or confirmed with 0 confirmations) fails closed.
+  for (const bad of [
+    { key: 'original:key', hash: originalHash, status: 'unknown' },
+    { ...baseRecord, status: 'confirmed', confirmations: 0, blockNumber: '1', blockHash: replacementHash },
+  ]) {
+    t.mock.method(globalThis, 'fetch', async () => Response.json(bad));
+    await assert.rejects(service.submit('original:key', '0xabcd'), error =>
+      error instanceof AvaServiceError && error.kind === 'malformed_response');
+    await assert.rejects(service.recoverSubmit('original:key', '0xabcd'), error =>
+      error instanceof AvaServiceError && error.kind === 'malformed_response');
+    t.mock.restoreAll();
+  }
+
+  // recoverSubmit accepts a replacement hash when listed in options.acceptedHashes (snapshotted before await).
+  const replaced = { ...baseRecord, hash: replacementHash, status: 'pending' as const };
+  const acceptedHashes: `0x${string}`[] = [replacementHash];
+  t.mock.method(globalThis, 'fetch', async () => {
+    acceptedHashes.length = 0;
+    return Response.json(replaced);
+  });
+  assert.deepEqual(await service.recoverSubmit('original:key', '0xabcd', { acceptedHashes }), replaced);
+
+  // Unknown replacement hashes outside acceptedHashes are still rejected.
+  t.mock.method(globalThis, 'fetch', async () => Response.json(replaced));
+  await assert.rejects(
+    service.recoverSubmit('original:key', '0xabcd', { acceptedHashes: [`0x${'55'.repeat(32)}`] }),
+    error => error instanceof AvaServiceError && error.kind === 'malformed_response' && error.code === 'transaction_identity_mismatch',
+  );
 });

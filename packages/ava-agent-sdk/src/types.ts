@@ -497,7 +497,7 @@ export interface DecisionOffchainReceiptOptions {
   readonly subjectId: Hex;
   /** Defaults to the assessment's questionsHash. */
   readonly scopeHash?: Hex;
-  /** EIP-712 digest of the preceding L1 receipt. */
+  /** EIP-712 digest of the preceding off-chain receipt. */
   readonly parentReceiptHash?: Hex;
   readonly issuedAt?: bigint;
   readonly expiresAt?: bigint;

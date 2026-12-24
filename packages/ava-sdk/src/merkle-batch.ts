@@ -69,9 +69,13 @@ export function buildReceiptMerkleBatch(receiptDigests: readonly Hex[]): Receipt
   return { root, digests, leaves, getProof };
 }
 
+const MAX_RECEIPT_MERKLE_PROOF_LENGTH = 64;
+
 /** Verify a sorted domain-separated Merkle inclusion proof for a receipt digest against a batch root. */
 export function verifyReceiptMerkleProof(receiptDigest: Hex, proof: readonly Hex[], root: Hex): boolean {
-  if (!isBytes32Hex(receiptDigest) || !isBytes32Hex(root) || !Array.isArray(proof)) return false;
+  if (!isBytes32Hex(receiptDigest) || !isBytes32Hex(root) || !Array.isArray(proof) || proof.length > MAX_RECEIPT_MERKLE_PROOF_LENGTH) {
+    return false;
+  }
   let computed = hashLeafNormalized(receiptDigest.toLowerCase() as Hex);
   for (const sibling of proof) {
     if (!isBytes32Hex(sibling)) return false;

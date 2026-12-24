@@ -1,4 +1,7 @@
 import {
+  AbiDecodingDataSizeTooSmallError,
+  BaseError,
+  ContractFunctionZeroDataError,
   encodeDeployData,
   erc6492SignatureValidatorAbi,
   erc6492SignatureValidatorByteCode,
@@ -14,7 +17,7 @@ import {
 } from 'viem';
 import { readContract } from 'viem/actions';
 import { readRejection } from './read-errors.js';
-import type { CanonicalSnapshot } from './read-point.js';
+import { isActiveCanonicalSnapshot, type CanonicalSnapshot } from './read-point.js';
 import { isBytes32Hex as isBlockHash, isHexString, isNonEmptyHexBytes, SECP256K1_HALF_N } from './validation.js';
 
 const contractWallet = /*#__PURE__*/ parseAbi(['function isValidSignature(bytes32,bytes) view returns (bytes4)']);
@@ -112,12 +115,9 @@ export async function readHistoricalCheckpoint(client: PublicClient, saved: Hist
     await assertCanonicalCheckpoint(client, boundary);
     assertCheckpointMatches(historical, boundary);
   } else {
-    const [boundaryRes, historicalRes] = await Promise.allSettled([
-      assertCanonicalCheckpoint(client, boundary),
-      assertCanonicalCheckpoint(client, historical),
-    ]);
-    if (boundaryRes.status === 'rejected') throw boundaryRes.reason;
-    if (historicalRes.status === 'rejected') throw historicalRes.reason;
+    // Strictly sequential bracketing (boundary -> historical -> boundary) ensures no single reorg can accept a non-ancestor pair.
+    await assertCanonicalCheckpoint(client, boundary);
+    await assertCanonicalCheckpoint(client, historical);
     await assertCanonicalCheckpoint(client, boundary);
   }
   return historical;
@@ -144,13 +144,22 @@ async function verifyEoaDigest(
 async function verifyContractDigest(client: PublicClient, address: Address, digest: Hex,
   signature: Hex, point: CanonicalSnapshot['point']): Promise<boolean> {
   // Disable CCIP Read to keep ERC-1271 verification at the checkpoint.
-  const onChainClient = { ...client, call: undefined, ccipRead: false as const };
+  const onChainClient = Object.create(client, {
+    call: { value: undefined, enumerable: true, configurable: true, writable: true },
+    ccipRead: { value: false as const, enumerable: true, configurable: true, writable: true },
+  }) as PublicClient;
   try {
     const magic = await readContract(onChainClient, { address, abi: contractWallet,
       functionName: 'isValidSignature', args: [digest, signature], ...point });
     return magic === '0x1626ba7e';
   } catch (error) {
-    if (readRejection(error)) return false;
+    if (
+      readRejection(error)
+      || (error instanceof BaseError && Boolean(error.walk(cause =>
+        cause instanceof ContractFunctionZeroDataError || cause instanceof AbiDecodingDataSizeTooSmallError)))
+    ) {
+      return false;
+    }
     throw error;
   }
 }
@@ -207,10 +216,23 @@ async function verifyHistoricalAtCheckpoint(
   digest: Hex,
 ): Promise<boolean> {
   const snapshot = checkpointSnapshot(checkpoint);
+  // Inside an active `withCanonicalSnapshot(client, ...)`, entry and trailing canonical checks are already guaranteed.
+  const managedSnapshot = isActiveCanonicalSnapshot(client, checkpoint);
   const erc6492Wrapped = isErc6492Wrapped(signature);
   const useErc6492 = allowCounterfactualErc6492 === true && erc6492Wrapped;
 
   if (useErc6492) {
+    if (managedSnapshot) {
+      let valid: boolean | undefined;
+      try {
+        valid = await verifyCounterfactualErc6492Digest(client, account, digest, signature, snapshot.point);
+      } catch {
+        // Re-check whether the snapshot is still managed before classifying read_unavailable.
+      }
+      if (!isActiveCanonicalSnapshot(client, checkpoint)) await assertCanonicalCheckpoint(client, snapshot);
+      if (valid === undefined) fail('read_unavailable');
+      return valid;
+    }
     const [checkpointRes, erc6492Res] = await Promise.allSettled([
       assertCanonicalCheckpoint(client, snapshot),
       verifyCounterfactualErc6492Digest(client, account, digest, signature, snapshot.point),
@@ -225,14 +247,14 @@ async function verifyHistoricalAtCheckpoint(
   // Try local signer recovery first so a valid 65-byte EOA signature needs only a block check.
   const is65Byte = signature.length === 132;
   if (is65Byte && await verifyEoaDigest(digest, account, signature)) {
-    await assertCanonicalCheckpoint(client, snapshot);
+    if (!isActiveCanonicalSnapshot(client, checkpoint)) await assertCanonicalCheckpoint(client, snapshot);
     return true;
   }
 
   // Read code alongside the checkpoint check. Start ERC-1271 early for signatures that can use it directly.
   const deferContract = is65Byte || erc6492Wrapped;
   const [checkpointRes, codeRes, contractRes] = await Promise.allSettled([
-    assertCanonicalCheckpoint(client, snapshot),
+    managedSnapshot ? Promise.resolve() : assertCanonicalCheckpoint(client, snapshot),
     Promise.resolve().then(() => client.getCode({ address: account, ...snapshot.point })),
     deferContract ? Promise.resolve(undefined) : verifyContractDigest(client, account, digest, signature, snapshot.point),
   ]);
@@ -255,7 +277,7 @@ async function verifyHistoricalAtCheckpoint(
       }
     }
   }
-  await assertCanonicalCheckpoint(client, snapshot);
+  if (!isActiveCanonicalSnapshot(client, checkpoint)) await assertCanonicalCheckpoint(client, snapshot);
   if (valid === undefined) fail('read_unavailable');
   return valid;
 }

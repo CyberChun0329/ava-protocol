@@ -22,7 +22,7 @@ library AVAGovernedObjectValidation {
         IAVAAttributionModule attribution,
         IAVAFieldPolicyModule fieldPolicy,
         IAVAAntiAbusePolicyModule antiAbuse,
-        IAVAApplicationModule.GovernedObjectContext memory context
+        IAVAApplicationModule.GovernedObjectContext calldata context
     ) external view {
         _validateEvidence(evidenceRegistry, evidencePolicy, context);
         application.validateGovernedObject(context);
@@ -67,57 +67,73 @@ library AVAGovernedObjectValidation {
     function _validateEvidence(
         AVAEvidenceRegistry evidenceRegistry,
         IAVAEvidencePolicyModule evidencePolicy,
-        IAVAApplicationModule.GovernedObjectContext memory context
+        IAVAApplicationModule.GovernedObjectContext calldata context
     ) private view {
         uint256 evidenceReceiptId = context.evidenceReceiptId;
-        uint256 packageId = context.packageId;
-        AVAEvidenceRegistry.EvidenceReference memory evidence;
-        try evidenceRegistry.getEvidenceReference(evidenceReceiptId) returns (
-            AVAEvidenceRegistry.EvidenceReference memory loaded
-        ) {
-            evidence = loaded;
-        } catch (bytes memory revertData) {
-            bytes4 selector;
-            assembly ("memory-safe") {
-                if iszero(lt(mload(revertData), 4)) {
-                    selector := mload(add(revertData, 32))
+        bytes4 ctxSel = AVAEvidenceRegistry.getEvidenceValidationContext.selector;
+        bytes4 unknownRefSel = AVACoreTypes.UnknownReference.selector;
+        bytes4 invalidStateSel = AVACoreTypes.InvalidState.selector;
+        bytes32 evAppId;
+        bytes32 evWorkflowKey;
+        uint256 evPackageId;
+        bytes32 evTypeHash;
+        bytes32 evSubjectId;
+        uint256 evDisclosurePolicyId;
+        AVACoreTypes.EvidenceStatus evStatus;
+        bool isCorrection;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, ctxSel)
+            mstore(add(ptr, 0x04), evidenceReceiptId)
+            if iszero(staticcall(gas(), evidenceRegistry, ptr, 0x24, ptr, 0x120)) {
+                let rsize := returndatasize()
+                returndatacopy(ptr, 0, rsize)
+                if and(
+                    iszero(lt(rsize, 4)),
+                    eq(and(mload(ptr), shl(224, 0xffffffff)), unknownRefSel)
+                ) {
+                    mstore(0x00, invalidStateSel)
+                    mstore(0x04, evidenceReceiptId)
+                    revert(0x00, 0x24)
                 }
+                revert(ptr, rsize)
             }
-            if (selector == AVACoreTypes.UnknownReference.selector) {
-                revert AVACoreTypes.InvalidState(evidenceReceiptId);
-            }
-            assembly ("memory-safe") {
-                revert(add(revertData, 32), mload(revertData))
-            }
+            if iszero(eq(returndatasize(), 0x120)) { revert(0, 0) }
+            evAppId := mload(ptr)
+            evWorkflowKey := mload(add(ptr, 0x20))
+            evPackageId := mload(add(ptr, 0x40))
+            evTypeHash := mload(add(ptr, 0x60))
+            evSubjectId := mload(add(ptr, 0x80))
+            evDisclosurePolicyId := mload(add(ptr, 0xa0))
+            evStatus := mload(add(ptr, 0xc0))
+            isCorrection := iszero(iszero(mload(add(ptr, 0xe0))))
         }
         if (
-            evidence.appId == bytes32(0) || evidence.packageId != packageId
-                || evidence.status != AVACoreTypes.EvidenceStatus.Active
+            evPackageId != context.packageId || evStatus != AVACoreTypes.EvidenceStatus.Active
+                || evAppId != context.appId || evWorkflowKey != context.workflowKey || evSubjectId != context.subjectId
+                || evDisclosurePolicyId != context.disclosurePolicyId || isCorrection
         ) revert AVACoreTypes.InvalidState(evidenceReceiptId);
-        if (address(evidencePolicy) == address(0)) revert AVACoreTypes.UnknownReference(packageId);
-        evidencePolicy.validateEvidenceUse(
-            IAVAApplicationModule.EvidenceUseContext({
-                appId: evidence.appId,
-                workflowKey: evidence.workflowKey,
-                packageId: evidence.packageId,
-                actionKey: ACTION_REQUIRE_USABLE_EVIDENCE,
-                roleKey: bytes32(0),
-                stage: AVACoreTypes.Stage.None,
-                targetId: 0,
-                objectTypeKey: bytes32(0),
-                subjectId: evidence.subjectId,
-                evidenceId: evidenceReceiptId,
-                evidenceTypeHash: evidence.evidenceTypeHash,
-                disclosurePolicyId: evidence.disclosurePolicyId,
-                evidenceStatus: AVACoreTypes.EvidenceStatus.Active,
-                authorityId: bytes32(0),
-                actor: address(0)
-            })
-        );
-        if (
-            evidenceRegistry.isCorrectionEvidence(evidenceReceiptId) || evidence.appId != context.appId
-                || evidence.workflowKey != context.workflowKey || evidence.subjectId != context.subjectId
-                || evidence.disclosurePolicyId != context.disclosurePolicyId
-        ) revert AVACoreTypes.InvalidState(evidenceReceiptId);
+        bytes4 evUseSel = IAVAEvidencePolicyModule.validateEvidenceUse.selector;
+        bytes32 reqAction = ACTION_REQUIRE_USABLE_EVIDENCE;
+        uint256 activeStatus = uint256(AVACoreTypes.EvidenceStatus.Active);
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, calldatasize(), 0x1e4)
+            mstore(ptr, evUseSel)
+            mstore(add(ptr, 0x04), evAppId)
+            mstore(add(ptr, 0x24), evWorkflowKey)
+            mstore(add(ptr, 0x44), evPackageId)
+            mstore(add(ptr, 0x64), reqAction)
+            mstore(add(ptr, 0x104), evSubjectId)
+            mstore(add(ptr, 0x124), evidenceReceiptId)
+            mstore(add(ptr, 0x144), evTypeHash)
+            mstore(add(ptr, 0x164), evDisclosurePolicyId)
+            mstore(add(ptr, 0x184), activeStatus)
+            if iszero(extcodesize(evidencePolicy)) { revert(0, 0) }
+            if iszero(staticcall(gas(), evidencePolicy, ptr, 0x1e4, 0, 0)) {
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
+            }
+        }
     }
 }

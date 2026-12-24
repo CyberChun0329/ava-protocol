@@ -38,7 +38,7 @@ The [provenance test](../../test/patterns/BoundedAIVerifierPattern.t.sol) uses t
 
 | Field | What a reader can verify |
 | --- | --- |
-| `AVAIdentityRegistry.uri` | The pointer recorded for this subject. Verify the referenced manifest separately. Changing the recorded pointer requires a new subject. |
+| `AVAIdentityRegistry` (`SubjectRecord.uri`) | The pointer recorded for this subject. Verify the referenced manifest separately. Changing the recorded pointer requires a new subject. |
 | Evidence `commitment` and `evidenceTypeHash` | The verdict type and a commitment to the domain, claim, verdict, model, version, prompt hash and toolset hash. |
 | Object `metadataHash` | The binding between the metadata domain, claim hash and provenance hash. |
 

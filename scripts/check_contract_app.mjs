@@ -2,58 +2,192 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { existsSync, realpathSync } from 'node:fs';
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { collectTsImportSpecifiers } from './consumer-imports.ts';
+import {
+  assertNotSymlink,
+  assertNotSymlinkSync,
+  collectSolidityImportSpecifiers,
+  formatTarballName,
+  installSignalAbort,
+  runParallelFailFast,
+  signalProcessGroup,
+  stopProcessGroupWithEscalation,
+} from './script-helpers.mjs';
 import { beginTestArtifacts } from './test-artifacts.mjs';
+
+export {
+  assertNotSymlink,
+  assertNotSymlinkSync,
+  collectSolidityImportSpecifiers,
+  collectTsImportSpecifiers,
+  runParallelFailFast,
+  signalProcessGroup,
+};
 
 const execFileAsync = promisify(execFile);
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
-const IMPORT_RE = /(?:from\s+|import\s*)["']([^"']+)["']/g;
+const CONTRACTS_PREFIX = '@ava-protocol/contracts/';
 const ALLOWED_SPECIFIERS = new Set([
   '@ava-protocol/sdk', '@ava-protocol/sdk/deployment', '@ava-protocol/local-service/server',
   'viem', 'viem/accounts', 'viem/chains',
 ]);
 
+export async function runManagedCommand(
+  command,
+  args,
+  { cwd, env, logPath, signal, activeChildren, getSignalName } = {},
+) {
+  if (signal?.aborted) {
+    throw signal.reason ?? new Error(`${command} aborted`);
+  }
+  const child = spawn(command, args, {
+    cwd,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: true,
+  });
+  activeChildren?.add(child);
+  const chunks = [];
+  child.stdout?.on('data', chunk => chunks.push(chunk));
+  child.stderr?.on('data', chunk => chunks.push(chunk));
+  let clearEscalation = () => {};
+  const onAbort = () => {
+    clearEscalation();
+    clearEscalation = stopProcessGroupWithEscalation(child, getSignalName?.() ?? 'SIGTERM', 3_000);
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) onAbort();
+  let exit;
+  let exitSignal;
+  try {
+    [exit, exitSignal] = await once(child, 'close');
+  } finally {
+    clearEscalation();
+    signal?.removeEventListener('abort', onAbort);
+    activeChildren?.delete(child);
+  }
+  if (logPath) {
+    await writeFile(logPath, Buffer.concat(chunks));
+  }
+  if (signal?.aborted) {
+    throw signal.reason ?? new Error(`${command} aborted`);
+  }
+  const detail = exitSignal ? `signal ${exitSignal}` : `exit ${exit}`;
+  assert.equal(exit, 0, logPath ? `${command} failed; inspect ${logPath} (${detail})` : `${command} failed (${detail})`);
+}
+
+export function isSafeContractsSpecifier(specifier) {
+  if (!specifier.startsWith(CONTRACTS_PREFIX)) return false;
+  const subPath = specifier.slice(CONTRACTS_PREFIX.length);
+  if (!subPath || subPath.includes('\\') || subPath.includes('\0') || subPath.startsWith('/')) return false;
+  return subPath.split('/').every(segment => segment !== '' && segment !== '.' && segment !== '..');
+}
+
+export function assertConsumerSpecifier(consumer, filePath, specifier) {
+  if (specifier.startsWith('.')) {
+    assert(!specifier.includes('\\') && !specifier.includes('\0'),
+      `Unsafe relative import specifier: ${specifier}`);
+    assert(!relative(consumer, resolve(dirname(filePath), specifier)).split(sep).includes('..'),
+      `Import escapes consumer: ${specifier}`);
+    return;
+  }
+  if (specifier.startsWith(CONTRACTS_PREFIX)) {
+    assert(isSafeContractsSpecifier(specifier), `Unsafe contracts import specifier: ${specifier}`);
+    return;
+  }
+  assert(specifier.startsWith('node:') || ALLOWED_SPECIFIERS.has(specifier), `Unexpected dependency: ${specifier}`);
+}
+
+export async function inspectConsumerDirectory(consumer, directory = consumer, fixtureHashes = {}) {
+  await Promise.all((await readdir(directory, { withFileTypes: true })).map(async entry => {
+    const path = resolve(directory, entry.name);
+    await assertNotSymlink(path);
+    if (entry.isDirectory()) {
+      if (!(resolve(directory) === resolve(consumer) && entry.name === 'artifacts')) {
+        await inspectConsumerDirectory(consumer, path, fixtureHashes);
+      }
+      return;
+    }
+    const bytes = await readFile(path);
+    fixtureHashes[relative(consumer, path)] = sha256(bytes);
+    if (!/\.(?:[cm]?[jt]s|sol)$/.test(entry.name)) return;
+    const source = bytes.toString('utf8');
+    const specifiers = entry.name.endsWith('.sol')
+      ? collectSolidityImportSpecifiers(source)
+      : collectTsImportSpecifiers(relative(consumer, path), source);
+    for (const specifier of specifiers) {
+      assertConsumerSpecifier(consumer, path, specifier);
+    }
+  }));
+  return fixtureHashes;
+}
+
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
 const root = fileURLToPath(new URL('..', import.meta.url));
 const artifactsRun = await beginTestArtifacts(root);
+const abortController = new AbortController();
+const activeChildren = new Set();
+const signals = installSignalAbort(abortController, (_sig, isFirst) => {
+  if (!isFirst) {
+    for (const child of activeChildren) signalProcessGroup(child, 'SIGKILL');
+  }
+});
 let passed = false;
 try {
 const consumer = await mkdtemp(resolve(artifactsRun.directory, 'contract-app-consumer-'));
 const env = { ...process.env, NODE_PATH: '', npm_config_cache: resolve(root, '.tmp/npm-cache') };
 const json = value => JSON.stringify(value, null, 2) + '\n';
-const run = async (command, args, logName, extraEnv = {}) => {
-  const child = spawn(command, args, { cwd: consumer, env: { ...env, ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
-  const chunks = [];
-  child.stdout.on('data', chunk => chunks.push(chunk));
-  child.stderr.on('data', chunk => chunks.push(chunk));
-  const terminate = () => child.kill('SIGTERM');
-  process.once('SIGINT', terminate);
-  process.once('SIGTERM', terminate);
-  let exit;
-  try {
-    [exit] = await once(child, 'close');
-  } finally {
-    process.off('SIGINT', terminate);
-    process.off('SIGTERM', terminate);
-  }
-  await writeFile(resolve(consumer, logName), Buffer.concat(chunks));
-  assert.equal(exit, 0, `${command} failed; inspect ${resolve(consumer, logName)}`);
-};
-await cp(resolve(root, 'examples/independent-app'), consumer, { recursive: true });
+const run = (command, args, logName, extraEnv = {}, signal = abortController.signal) =>
+  runManagedCommand(command, args, {
+    cwd: consumer,
+    env: { ...env, ...extraEnv },
+    logPath: resolve(consumer, logName),
+    signal,
+    activeChildren,
+    getSignalName: () => signals.signal ?? 'SIGTERM',
+  });
+await cp(resolve(root, 'examples/independent-app'), consumer, {
+  recursive: true,
+  filter: path => {
+    assertNotSymlinkSync(path);
+    return true;
+  },
+});
 await mkdir(resolve(consumer, 'artifacts'));
-const { version: sdkVersion } = JSON.parse(await readFile(resolve(root, 'packages/ava-sdk/package.json'), 'utf8'));
-assert(typeof sdkVersion === 'string' && sdkVersion.length > 0, 'packages/ava-sdk/package.json must declare a version');
-const packageNames = ['sdk', 'contracts', 'local-service'];
-const packageHashes = Object.fromEntries(await Promise.all(packageNames.map(async name => {
-  const filename = `ava-protocol-${name}-${sdkVersion}.tgz`;
+const CONSUMER_PACKAGES = [
+  { key: 'sdk', depName: '@ava-protocol/sdk', dir: 'ava-sdk' },
+  { key: 'contracts', depName: '@ava-protocol/contracts', dir: 'ava-contracts' },
+  { key: 'local-service', depName: '@ava-protocol/local-service', dir: 'ava-service' },
+];
+const resolvedPackages = await Promise.all(CONSUMER_PACKAGES.map(async spec => {
+  const pkg = JSON.parse(await readFile(resolve(root, 'packages', spec.dir, 'package.json'), 'utf8'));
+  const filename = formatTarballName(pkg, `packages/${spec.dir}/package.json`);
   const bytes = await readFile(resolve(root, '.local/sdk-artifacts', filename));
   await writeFile(resolve(consumer, 'artifacts', filename), bytes);
-  return [name, sha256(bytes)];
-})));
+  return { ...spec, filename, sha256: sha256(bytes) };
+}));
+const packageHashes = Object.fromEntries(resolvedPackages.map(item => [item.key, item.sha256]));
+const packageNames = resolvedPackages.map(item => item.key);
+const consumerPkgPath = resolve(consumer, 'package.json');
+const consumerPkg = JSON.parse(await readFile(consumerPkgPath, 'utf8'));
+let consumerPkgUpdated = false;
+for (const item of resolvedPackages) {
+  const expectedSpec = `file:artifacts/${item.filename}`;
+  if (consumerPkg.dependencies?.[item.depName] !== expectedSpec) {
+    consumerPkg.dependencies = { ...consumerPkg.dependencies, [item.depName]: expectedSpec };
+    consumerPkgUpdated = true;
+  }
+}
+if (consumerPkgUpdated) {
+  await writeFile(consumerPkgPath, json(consumerPkg));
+}
 await writeFile(resolve(consumer, 'package-hashes.json'), json(packageHashes));
-const contractsArchive = resolve(consumer, `artifacts/ava-protocol-contracts-${sdkVersion}.tgz`);
+const contractsArchive = resolve(consumer, 'artifacts', resolvedPackages.find(item => item.key === 'contracts').filename);
 const genericSources = [];
 const collectGeneric = async directory => {
   await Promise.all((await readdir(resolve(root, directory), { withFileTypes: true })).map(async entry => {
@@ -65,28 +199,10 @@ const collectGeneric = async directory => {
 };
 // The example may import only its own files and the installed public packages.
 const fixtureHashes = {};
-const inspect = async directory => {
-  await Promise.all((await readdir(directory, { withFileTypes: true })).map(async entry => {
-    const path = resolve(directory, entry.name);
-    if (entry.isDirectory()) { if (entry.name !== 'artifacts') await inspect(path); return; }
-    const bytes = await readFile(path);
-    fixtureHashes[relative(consumer, path)] = sha256(bytes);
-    if (!/\.(?:ts|sol)$/.test(entry.name)) return;
-    const source = bytes.toString('utf8');
-    for (const match of source.matchAll(IMPORT_RE)) {
-      const specifier = match[1];
-      if (specifier.startsWith('.')) {
-        assert(!relative(consumer, resolve(dirname(path), specifier)).split(sep).includes('..'),
-          `Import escapes consumer: ${specifier}`);
-      } else assert(specifier.startsWith('node:') || specifier.startsWith('@ava-protocol/contracts/')
-        || ALLOWED_SPECIFIERS.has(specifier), `Unexpected dependency: ${specifier}`);
-    }
-  }));
-};
 const [{ stdout: tarListing }, , , runnerBytes] = await Promise.all([
   execFileAsync('tar', ['-tzf', contractsArchive], { encoding: 'utf8' }),
   collectGeneric('src'),
-  inspect(consumer),
+  inspectConsumerDirectory(consumer, consumer, fixtureHashes),
   readFile(fileURLToPath(import.meta.url)),
 ]);
 const archived = tarListing.trim().split('\n');
@@ -112,16 +228,13 @@ await Promise.all(shippedSources.map(async path => {
 }));
 // Type-check the example while Forge builds the app and Core in separate directories.
 const coreDeploySource = 'node_modules/@ava-protocol/contracts/script/DeployAVACore.s.sol';
-const buildResults = await Promise.allSettled([
-  run(process.execPath, ['node_modules/typescript/bin/tsc', '-p', 'tsconfig.json'], 'typecheck.log'),
-  run('forge', ['build', '--offline', ...(env.AVA_WORK_ORDER_RULE_LIFECYCLE === '1' ? [] : ['--skip', 'InstallRuleLifecycle.s.sol'])],
-    'compile-app.log', { RAYON_NUM_THREADS: '2' }),
-  run('forge', ['build', '--offline', '--contracts', coreDeploySource, '--skip', 'script/*',
-    '--out', 'out-core', '--cache-path', 'cache-core'], 'compile-core.log', { RAYON_NUM_THREADS: '2' }),
-]);
-for (const result of buildResults) {
-  if (result.status === 'rejected') throw result.reason;
-}
+await runParallelFailFast([
+  signal => run(process.execPath, ['node_modules/typescript/bin/tsc', '-p', 'tsconfig.json'], 'typecheck.log', {}, signal),
+  signal => run('forge', ['build', '--offline', ...(env.AVA_WORK_ORDER_RULE_LIFECYCLE === '1' ? [] : ['--skip', 'InstallRuleLifecycle.s.sol'])],
+    'compile-app.log', { RAYON_NUM_THREADS: '2' }, signal),
+  signal => run('forge', ['build', '--offline', '--contracts', coreDeploySource, '--skip', 'script/*',
+    '--out', 'out-core', '--cache-path', 'cache-core'], 'compile-core.log', { RAYON_NUM_THREADS: '2' }, signal),
+], { signal: abortController.signal });
 await run(process.execPath, ['build/check.js'], 'workflow.log');
 const evidenceFile = env.AVA_WORK_ORDER_RULE_LIFECYCLE === '1' ? 'lifecycle-evidence.json' : 'evidence.json';
 const evidence = JSON.parse(await readFile(resolve(consumer, evidenceFile), 'utf8'));
@@ -146,7 +259,16 @@ console.log(json({ status: evidence.status, packageHashes, phases: evidence.phas
   deploymentVerification: evidence.deploymentVerification, installationDiagnostics: evidence.installationDiagnostics,
   ...(evidence.ruleLifecycle ? { ruleLifecycle: evidence.ruleLifecycle } : {}),
   ...(artifactsRun.owned ? { temporaryFiles: 'scheduled for cleanup' } : { consumer, evidence: resolve(consumer, evidenceFile) }) }));
+if (abortController.signal.aborted) throw abortController.signal.reason;
 passed = true;
+} catch (error) {
+  if (signals.signal) {
+    process.exitCode = signals.signal === 'SIGINT' ? 130 : 143;
+  } else {
+    throw error;
+  }
 } finally {
+  signals.dispose();
   await artifactsRun.finish(passed);
+}
 }

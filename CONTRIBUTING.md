@@ -32,6 +32,7 @@ For changes spanning packages, follow the [full local check sequence](docs/audit
 - Describe the observable behaviour and how to reproduce it. For a governance change, show which actor may act, when the rule is checked and which previous records must survive. Include a refused action and the legitimate path that follows.
 - Link the relevant [protocol clause](docs/spec/protocol-spec.md) and update the [traceability matrix](docs/spec/traceability-matrix.md) if the guarantee changes. Distinguish contract checks from requirements on operators.
 - After an intentional ABI change, rebuild with the default Foundry profile, run `npm run abi` and review the generated SDK diff. Verify it with `npm run abi -- --check`.
+- For a change to commitment rules, check the portable evaluator, the batch contract and the [role-change example](packages/ava-sdk/README.md#try-a-rule-without-a-chain).
 - For cost changes, compare the same successful outcome under the same role and compiler settings. Separate deployment from repeated use. Explain any intentional `.gas-snapshot` update and request explicit review. See the [measurement guide](docs/performance-benchmarks.md).
 - List the checks you ran and any limits. Exclude credentials, private records, local state, compiled packages and test outputs from the diff.
 

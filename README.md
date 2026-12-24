@@ -4,7 +4,7 @@
 
 AVA gives developers Solidity contracts and TypeScript tools to check authority before an action and trace its outcome back to the rules and evidence that justified it.
 
-**Developer preview · 0.1.0** · [Install the packages](#install-the-packages) · [Run WorkOrder](#run-it-locally) · [Explore the architecture](docs/architecture.md) · [Check the guarantees](#check-the-guarantees-and-costs)
+**Developer preview · 0.2.0** · [Install the packages](#install-the-packages) · [Run WorkOrder](#run-it-locally) · [Explore the architecture](docs/architecture.md) · [Check the guarantees](#check-the-guarantees-and-costs)
 
 ## Start here
 
@@ -21,6 +21,8 @@ flowchart TB
 
 A later report reveals a limitation. The reviewer records a [finding about this closure](docs/governance.md#correction-and-history). Anyone inspecting the case can still see the original assessment, approval and receipt.
 
+**What if the manager leaves before the repair shop closes the order?** A new approval requires authority today. An earlier approval may survive a role change. The [fulfilment guide](docs/commitment-fulfillment.md) shows how to choose a rule, check for a pause and establish whether anyone still owes a notice.
+
 **Use AVA** when different parties need to verify a decision, enforce its limits or challenge its effects. Your application defines the terms, evidence policy and real-world action. For a private task list with a single trusted operator, a database may be enough.
 
 ## Choose a path
@@ -30,13 +32,16 @@ A later report reveals a limitation. The reviewer records a [finding about this 
 | Understand AVA | [Who checks what](docs/architecture.md) | [Follow a record through review](docs/governance.md) |
 | Build my first application | [Run the example](#run-it-locally) | [Adapt the rules to my workflow](docs/getting-started-minimal.md) |
 | Integrate the SDK | [Connect to an installation](packages/ava-sdk/README.md#install) | [Recover an interrupted transaction](docs/transaction-recovery.md) |
+| Honour an earlier approval | [Compare fulfilment rules](docs/commitment-fulfillment.md) | [Try them in the SDK](packages/ava-sdk/README.md#try-a-rule-without-a-chain) |
 | Review the guarantees | [Read the specification](docs/spec/protocol-spec.md) | [Find the code and tests](docs/spec/traceability-matrix.md) |
 
 ## Install the packages
 
-For an existing application, download the archives and `SHA256SUMS` from the [GitHub preview](https://github.com/CyberChun0329/ava-protocol/releases). Use Node.js 24 or later. The contracts, SDK and agent SDK are the same on both platforms. The Local Service includes a native executable tested on Ubuntu 24.04 x64 and macOS 15 on Apple Silicon.
+Use Node.js 24 or later. To build the four archives on your machine, [follow the source instructions](#run-it-locally). The Local Service includes a native executable for the build host.
 
-To install all four packages, download all five archives and the checksum file to one directory in your project. From that directory, verify the downloads and select the service for your host.
+For prebuilt packages, check the [GitHub releases](https://github.com/CyberChun0329/ava-protocol/releases) for a matching 0.2.0 preview. A complete release has one archive each for the contracts, SDK and agent SDK, plus two Local Service builds for Linux x64 and macOS on Apple Silicon.
+
+For a prebuilt installation, download all five archives and `SHA256SUMS` to one directory in your project. From that directory, verify the downloads and select the service for your host.
 
 ```sh
 target=$(node -p 'process.platform + "-" + process.arch') &&
@@ -45,11 +50,13 @@ case "$target" in
   darwin-arm64) shasum -a 256 -c SHA256SUMS ;;
   *) echo "Build the service from source on a supported Unix host." >&2; false ;;
 esac &&
-npm install ./ava-protocol-contracts-0.1.0.tgz ./ava-protocol-sdk-0.1.0.tgz \
-  ./ava-protocol-agent-sdk-0.1.0.tgz "./ava-protocol-local-service-0.1.0-$target.tgz"
+npm install ./ava-protocol-contracts-0.2.0.tgz ./ava-protocol-sdk-0.2.0.tgz \
+  ./ava-protocol-agent-sdk-0.2.0.tgz "./ava-protocol-local-service-0.2.0-$target.tgz"
 ```
 
 If you only need the [SDK](packages/ava-sdk/README.md), install its archive alone. When adding the agent SDK or Local Service, include the matching SDK archive in the same command. Keep the referenced files available for future installs from your lockfile.
+
+Upgrading from the first preview? [Check your installation first](docs/migration-guide.md#upgrade-from-010-to-020). The new SDK can evaluate the fixed 12-configuration commitment decision table offline (failing closed whenever required facts are omitted). Reading revocation history requires a compatible authority matrix.
 
 ## Run it locally
 
@@ -81,7 +88,7 @@ The [rule change example](examples/independent-app/README.md#compare-configurati
 | Package | Use it to |
 | --- | --- |
 | [`@ava-protocol/contracts`](packages/ava-contracts/README.md) | Deploy the governance kernel and registries. Select extensions for your [application pattern](docs/patterns/README.md). |
-| [`@ava-protocol/sdk`](packages/ava-sdk/README.md) | Verify installations, simulate calls and read related records at one block. |
+| [`@ava-protocol/sdk`](packages/ava-sdk/README.md) | Verify installations, read permissions at one block, compare rules and simulate calls. |
 | [`@ava-protocol/local-service`](packages/ava-service/README.md) | Index events, query history over HTTP, relay signed transactions and store encrypted material. |
 | [`@ava-protocol/agent-sdk`](packages/ava-agent-sdk/README.md) | Evaluate bounded questions and return advice or abstention. |
 
@@ -104,7 +111,7 @@ node --import tsx examples/decisions-agent/run.ts
 
 The [Lean models](formal/lean/README.md) cover selected properties of dependencies, execution, correction and delegation. The [proof map](docs/spec/lean-traceability.md) identifies the assumptions and corresponding Solidity code. Equivalence to deployed bytecode remains unproven.
 
-The [local benchmark](docs/performance-benchmarks.md) used **7 transactions** per workflow with separate actors for creation and approval. For consecutive recognised states with stable terms, workflows 2–100 used a median of **1,937,361 gas**. Deployment and sparse workloads have different costs.
+The [local benchmark](docs/performance-benchmarks.md) measured **7 transactions** per workflow with separate actors for creation and approval. With stable terms, workflows 2–100 used a median of **1,910,218 gas**. The [WorkOrder example](docs/performance-benchmarks.md#workorder) also exercises permission changes and correction, bringing its business flow to 12 transactions. Deployment costs are listed separately.
 
 Use synthetic data and disposable accounts. Independent security review and production-network validation are pending. [Security policy](SECURITY.md)
 

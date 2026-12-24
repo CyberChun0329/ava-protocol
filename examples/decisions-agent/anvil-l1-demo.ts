@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { keccak256, toHex, type Hex } from 'viem';
 import { serializeSignedOffchainReceipt, type OffchainReceiptDomain } from '@ava-protocol/sdk';
 import { deployLocalCore } from '@ava-protocol/local-service/testing';
@@ -8,7 +9,7 @@ import { bootstrapDemoApp, withLocalAnvil, withLocalService } from './local-runt
 const hash = (label: string) => keccak256(toHex(label));
 const ACTION_ANCHOR_BATCH = hash('ava.extension.offchain.anchor-batch.v1');
 const ROLE_ANCHOR = hash('ava.example.decisions-agent.role.anchor');
-const DEMO_SERVICE_TOKEN = 'ava-decisions-example-token-32-chars-minimum';
+const DEMO_SERVICE_TOKEN = randomBytes(32).toString('base64url');
 
 export interface LiveAnvilDemoResult {
   readonly extensionsVerified: boolean;

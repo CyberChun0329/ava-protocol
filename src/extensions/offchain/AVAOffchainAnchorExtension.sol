@@ -8,6 +8,7 @@ import {AVACoreRulePackageRegistry} from "../../core/AVACoreRulePackageRegistry.
 import {AVAIdentityRegistry} from "../../core/AVAIdentityRegistry.sol";
 import {RuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
 import {SignatureChecker} from "../../vendor/openzeppelin-v4.9.6/utils/cryptography/SignatureChecker.sol";
+import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
 
 /// @notice Anchor a batch of signed receipts and record individual receipts on demand.
 /// @dev Verification and materialisation check current authority and revocation.
@@ -106,6 +107,7 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
     }
 
     struct StoredAnchoredBatch {
+        // Packed writes in anchorBatch depend on this slot/bit layout.
         bytes32 batchRoot;
         bytes32 authorityId;
         address anchoredBy;
@@ -118,6 +120,7 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
     }
 
     struct StoredMaterializedReceipt {
+        // Packed writes in materializeAnchoredReceipt depend on this slot/bit layout.
         bytes32 receiptDigest;
         bytes32 roleKey;
         bytes32 actionKey;
@@ -132,11 +135,11 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
         bool subjectEqualsAuthority;
         bool authorityEqualsBatch;
         bool materializedBySigner;
-        // Omit this address when the signer submitted the receipt.
-        address materializedBy;
         uint64 batchId;
         uint64 expiresAt;
         uint64 materializedAt;
+        // Omit this address when the signer submitted the receipt.
+        address materializedBy;
         string uri;
     }
 
@@ -145,6 +148,8 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
     AVAIdentityRegistry private immutable IDENTITY_REGISTRY;
     AVACoreRulePackageRegistry private immutable RULE_PACKAGE_REGISTRY;
     bytes32 private immutable MODULE_CONFIG_HASH;
+    uint256 private immutable INITIAL_CHAIN_ID;
+    bytes32 private immutable INITIAL_DOMAIN_SEPARATOR;
 
     mapping(uint256 => StoredAnchoredBatch) private batches;
     mapping(uint256 => PackageScope) private packageScopes;
@@ -184,6 +189,9 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
         IDENTITY_REGISTRY = host.IDENTITY_REGISTRY();
         RULE_PACKAGE_REGISTRY = host.RULE_PACKAGE_REGISTRY();
         MODULE_CONFIG_HASH = keccak256(abi.encode(address(host)));
+        INITIAL_CHAIN_ID = block.chainid;
+        INITIAL_DOMAIN_SEPARATOR =
+            AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     function _moduleConfigurationHash() internal view override returns (bytes32) {
@@ -191,20 +199,9 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
     }
 
     function domainSeparator() public view returns (bytes32) {
-        bytes32 typeHash = EIP712_DOMAIN_TYPEHASH;
-        bytes32 nameHash = EIP712_NAME_HASH;
-        bytes32 versionHash = EIP712_VERSION_HASH;
-        bytes32 separator;
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, typeHash)
-            mstore(add(ptr, 0x20), nameHash)
-            mstore(add(ptr, 0x40), versionHash)
-            mstore(add(ptr, 0x60), chainid())
-            mstore(add(ptr, 0x80), address())
-            separator := keccak256(ptr, 0xa0)
-        }
-        return separator;
+        return block.chainid == INITIAL_CHAIN_ID
+            ? INITIAL_DOMAIN_SEPARATOR
+            : AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
     }
 
     /// @notice Expose the signing domain to wallets and independent verifiers (ERC-5267).
@@ -264,18 +261,7 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
             mstore(add(ptr, 0x200), uriHash)
             structHash := keccak256(ptr, 0x220)
         }
-        return _toTypedDataHash(structHash);
-    }
-
-    function _toTypedDataHash(bytes32 structHash) private view returns (bytes32 digest) {
-        bytes32 sep = domainSeparator();
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, shl(240, 0x1901))
-            mstore(add(ptr, 2), sep)
-            mstore(add(ptr, 34), structHash)
-            digest := keccak256(ptr, 66)
-        }
+        return AVAExtensionHelpers.toTypedDataHash(domainSeparator(), structHash);
     }
 
     function anchorBatch(AnchorBatchInput calldata input) external returns (uint256 batchId) {
@@ -319,12 +305,14 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
         StoredAnchoredBatch storage stored = batches[batchId];
         stored.batchRoot = input.batchRoot;
         stored.authorityId = input.authorityId;
-        stored.anchoredBy = msg.sender;
-        stored.leafCount = input.leafCount;
-        stored.windowStart = input.windowStart;
-        stored.windowEnd = input.windowEnd;
-        stored.anchoredAt = uint64(block.timestamp);
-        stored.packageId = uint64(input.packageId);
+        uint256 bSlot2 = uint256(uint160(msg.sender)) | (uint256(input.leafCount) << 160)
+            | (uint256(input.windowStart) << 192);
+        uint256 bSlot3 = uint256(input.windowEnd) | (uint256(uint64(block.timestamp)) << 64) | (input.packageId << 128);
+        assembly ("memory-safe") {
+            let s := stored.slot
+            sstore(add(s, 2), bSlot2)
+            sstore(add(s, 3), bSlot3)
+        }
         if (bytes(input.batchURI).length != 0) {
             stored.batchURI = input.batchURI;
         }
@@ -342,7 +330,8 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
         bytes calldata signature
     ) public view returns (bytes32 digest) {
         StoredAnchoredBatch storage batch = batches[batchId];
-        if (batch.leafCount == 0) revert AVACoreTypes.UnknownReference(batchId);
+        uint32 leafCount = batch.leafCount;
+        if (leafCount == 0) revert AVACoreTypes.UnknownReference(batchId);
         bytes32 appId = receipt.appId;
         uint256 packageId = batch.packageId;
         PackageScope storage scope = packageScopes[packageId];
@@ -353,17 +342,17 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
                 || receipt.packageId != packageId || receipt.roleKey == bytes32(0)
                 || receipt.actionKey == bytes32(0) || receipt.authorityId == bytes32(0) || signer == address(0)
                 || receipt.subjectId == bytes32(0) || receipt.commitment == bytes32(0) || receipt.nonce == bytes32(0)
+                || receipt.issuedAt < batch.windowStart || receipt.issuedAt > batch.windowEnd
                 || (receipt.expiresAt != 0 && (receipt.expiresAt < receipt.issuedAt || block.timestamp > receipt.expiresAt))
         ) {
             revert AVACoreTypes.InvalidState(batchId);
         }
-        AVACoreRulePackageRegistry.VerifiedPackageContext memory pkg =
-            RULE_PACKAGE_REGISTRY.getVerifiedPackageContext(packageId);
-        if (pkg.appId != appId || pkg.workflowKey != workflowKey) {
-            revert AVACoreTypes.InvalidState(packageId);
-        }
+        RULE_PACKAGE_REGISTRY.getVerifiedPackageContext(packageId);
         digest = receiptDigest(receipt);
         if (revokedByApp[appId][digest] || revokedBySigner[signer][digest]) {
+            revert AVACoreTypes.InvalidState(batchId);
+        }
+        if (leafCount == 1 ? proof.length != 0 : (proof.length == 0 || proof.length > _ceilLog2(leafCount))) {
             revert AVACoreTypes.InvalidState(batchId);
         }
         if (!_verifyMerkleProof(digest, proof, batch.batchRoot)) {
@@ -401,36 +390,22 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
         stored.receiptDigest = digest;
         stored.roleKey = receipt.roleKey;
         stored.actionKey = receipt.actionKey;
-        if (!sameAuthority) {
-            stored.authorityId = receipt.authorityId;
-        }
-        if (!sameSubject) {
-            stored.subjectId = receipt.subjectId;
-        }
+        if (!sameAuthority) stored.authorityId = receipt.authorityId;
+        if (!sameSubject) stored.subjectId = receipt.subjectId;
         stored.commitment = receipt.commitment;
-        if (receipt.scopeHash != bytes32(0)) {
-            stored.scopeHash = receipt.scopeHash;
+        if (receipt.scopeHash != bytes32(0)) stored.scopeHash = receipt.scopeHash;
+        if (receipt.parentReceiptHash != bytes32(0)) stored.parentReceiptHash = receipt.parentReceiptHash;
+        uint256 rSlot8 = uint256(uint160(receipt.signer)) | (uint256(uint8(receipt.kind)) << 160)
+            | (uint256(receipt.issuedAt) << 168) | (sameSubject ? (uint256(1) << 232) : 0)
+            | (sameAuthority ? (uint256(1) << 240) : 0) | (bySigner ? (uint256(1) << 248) : 0);
+        uint256 rSlot9 =
+            uint256(uint64(batchId)) | (uint256(receipt.expiresAt) << 64) | (uint256(uint64(block.timestamp)) << 128);
+        assembly ("memory-safe") {
+            let s := stored.slot
+            sstore(add(s, 8), rSlot8)
+            sstore(add(s, 9), rSlot9)
         }
-        if (receipt.parentReceiptHash != bytes32(0)) {
-            stored.parentReceiptHash = receipt.parentReceiptHash;
-        }
-        stored.signer = receipt.signer;
-        stored.kind = receipt.kind;
-        stored.issuedAt = receipt.issuedAt;
-        if (sameSubject) {
-            stored.subjectEqualsAuthority = true;
-        }
-        if (sameAuthority) {
-            stored.authorityEqualsBatch = true;
-        }
-        if (bySigner) {
-            stored.materializedBySigner = true;
-        } else {
-            stored.materializedBy = msg.sender;
-        }
-        stored.batchId = uint64(batchId);
-        stored.expiresAt = receipt.expiresAt;
-        stored.materializedAt = uint64(block.timestamp);
+        if (!bySigner) stored.materializedBy = msg.sender;
         if (bytes(receipt.uri).length != 0) {
             stored.uri = receipt.uri;
         }
@@ -532,6 +507,30 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
             materializedAt: stored.materializedAt,
             uri: stored.uri
         });
+    }
+
+    function _ceilLog2(uint32 n) private pure returns (uint256 r) {
+        uint256 x = uint256(n) - 1;
+        r = 1;
+        if (x >= 1 << 16) {
+            x >>= 16;
+            r += 16;
+        }
+        if (x >= 1 << 8) {
+            x >>= 8;
+            r += 8;
+        }
+        if (x >= 1 << 4) {
+            x >>= 4;
+            r += 4;
+        }
+        if (x >= 1 << 2) {
+            x >>= 2;
+            r += 2;
+        }
+        if (x >= 1 << 1) {
+            r += 1;
+        }
     }
 
     function _verifyMerkleProof(bytes32 digest, bytes32[] calldata proof, bytes32 root) private pure returns (bool) {

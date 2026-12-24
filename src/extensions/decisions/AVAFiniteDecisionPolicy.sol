@@ -68,7 +68,8 @@ contract AVAFiniteDecisionPolicy is IAVADecisionPolicy, RuleModuleIdentity {
         returns (uint256[] memory indices)
     {
         // This policy accepts one matching recognition as sufficient support.
-        for (uint256 i; i < eligible.length; ++i) {
+        uint256 len = eligible.length;
+        for (uint256 i; i < len;) {
             IAVARequestPolicy.RecognitionScope calldata scope = eligible[i].scope;
             if (
                 scope.claimHash == request.requestHash && scope.useHash == request.responseClass
@@ -77,6 +78,9 @@ contract AVAFiniteDecisionPolicy is IAVADecisionPolicy, RuleModuleIdentity {
                 indices = new uint256[](1);
                 indices[0] = i;
                 return indices;
+            }
+            unchecked {
+                ++i;
             }
         }
         return new uint256[](0);

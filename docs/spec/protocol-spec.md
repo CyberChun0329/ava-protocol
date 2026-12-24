@@ -139,7 +139,7 @@ For example, a contract can verify the registered subject and the permissions of
 | Clause ID | Layer | Normative Requirement |
 | --- | --- | --- |
 | `AX1.1` | `Contract-Enforced` | The registry MUST distinguish the account, subject, role and action. The canonical subject is keyed by `(account, appId, roleKey)`. A permission is keyed by `(appId, roleKey, actionKey)`. |
-| `AX1.2` | `Contract-Enforced` | Deactivating a subject or revoking a permission MUST take effect at the next live authority check. Past records MUST retain the original attribution. |
+| `AX1.2` | `Contract-Enforced` | Deactivating a subject or revoking a permission MUST take effect at the next live authority check. Past records MUST retain the original attribution. Each `(appId, roleKey, actionKey)` permission slot MUST pack `allowed` (bit `0`) with a monotonic `uint64 revocationEpoch` (bits `8..71`) that increments strictly on `true -> false` transitions, preserves its epoch across no-op writes and `false -> true` grants or restores, reverts with `InvalidState` instead of wrapping at `type(uint64).max`, and exposes factual state via `permissionState` and `revocationEpochOf` without modifying `PermissionConfigured`. |
 | `AX1.3` | `Deployment-Constraint` | Operators MUST link each root subject to an accountable person or institution and keep execution separate from block production and protocol administration. See [role separation](../trust-tiers.md). |
 
 ### 3.3 Axiom 2 — Reflexive Rule-Package Closure
@@ -158,7 +158,7 @@ For example, a contract can verify the registered subject and the permissions of
 | `AX3.2` | `Contract-Enforced` | The disclosure registry and enabled grant contracts MUST check the applicable policy and authority independently of the public recognition. A commitment grants no access. The custodian controls release of the material. |
 | `AX3.3` | `Contract-Enforced` | Same-second comparisons MUST retain `Unknown` unless recording order can be established under `SM-TIME`. |
 | `AX3.4` | `Off-Chain-Enforced` | The custody service MUST verify `writeVaultVersion === 2` before staging material. New records use key-committing AES-256-GCM with context-bound authenticated data, a derived key and a 32-byte commitment. The vault MUST authorise each read before decryption, including permitted legacy v1 reads. Denial or failure of the authorisation check MUST withhold the plaintext. |
-| `AX3.5` | `Off-Chain-Enforced` | Sealed transfers MUST bind the recipient keys and transfer context using X25519 + ML-KEM-768. Recipients MUST reject legacy v1 vault transfers by default. See [explicit archive handling](../migration-guide.md#vault-v2-cmt-4-rollout-order). |
+| `AX3.5` | `Off-Chain-Enforced` | Sealed transfers MUST bind the recipient keys and transfer context using X25519 + ML-KEM-768. Recipients MUST reject legacy v1 vault transfers by default. See [explicit archive handling](../migration-guide.md#vault-v2-key-committing-rollout-order). |
 
 ### 3.5 Axiom 4 — Recognised-State & Causal Dependency DAG
 
@@ -205,7 +205,7 @@ For example, a contract can verify the registered subject and the permissions of
 | `BND-2` | Foreign evidence | Anchor and evidence policy | `Design-Convention` | [Receiving policies](../cross-kernel-recognition.md) MUST bind the source domain and finality rule, check proof validity and freshness, and reject known revocations. A source checkpoint cannot attest to an unobserved later correction. |
 | `BND-3` | Delegation | Account and registry | `Design-Convention` | [Single-hop](../agent-delegation.md) and [hierarchical](../hierarchical-delegation.md) mandates MUST keep their scopes and signing domains separate. |
 | `BND-4` | Workflow control | SDK and host | `Design-Convention` | The [workflow SDK](../workflow-runtime.md) evaluates branches, dependencies, quorum and pauses. The host MUST check the result before dispatch. |
-| `SIZE-1` | Bytecode budget | Build and release checks | `Design-Convention` | `AVAGovernanceKernel`, `AVARequestAllocation`, `AVADecisionRegistry` and the seven extensions listed in `testExtensionRuntimeAndInitcodeHeadroom` MUST retain at least 1,024 B of runtime headroom and 4,096 B of initcode headroom, including encoded constructor arguments. |
+| `SIZE-1` | Bytecode budget | Build and release checks | `Design-Convention` | The nine Core, allocation, and decision contracts listed in `testAllTightContractsPreserveOneKiBRuntimeHeadroom` (`AVAGovernanceKernel`, `AVARequestAllocation`, `AVADecisionRegistry`, `AVAEvidenceRegistry`, `AVACoreRulePackageRegistry`, `AVACorrectionRegistry`, `AVARecognitionDependencies`, `AVAAuthorityMatrix`, `AVAWorkflowPolicyRouter`) and the ten optional extensions listed in `testExtensionRuntimeAndInitcodeHeadroom` (delegation, cross-kernel, liveness, and commitment extensions) MUST retain at least 1,024 B of runtime headroom and 4,096 B of initcode headroom, including encoded constructor arguments. |
 
 On EVM deployments with EIP-170 and EIP-3860, the network limits are 24,576 B for runtime code and 49,152 B for initcode. The [size test](../../test/RuntimeSizeAndStoragePacking.t.sol) checks AVA's stricter margins. Comparing runtime code hashes across configured networks is a [separate deployment check](../../deploy/trust-tiers/README.md).
 

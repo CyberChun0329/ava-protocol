@@ -1,14 +1,18 @@
-import { hashTypedData, isAddress, zeroAddress, zeroHash, type Address, type Hex, type PublicClient } from 'viem';
+import { hashTypedData, zeroHash, type Address, type Hex, type PublicClient } from 'viem';
 import {
+  AvaHistoricalVerificationError,
   verifyHistoricalDigestSignature,
   type HistoricalCheckpoint,
 } from './historical-signature.js';
+import { isActiveCanonicalSnapshot } from './read-point.js';
 import {
   assertPositiveBigInt,
   assertUint64,
   isBytes32Hex,
   isNonEmptyHexBytes,
+  isNonZeroAddress,
   isNonZeroBytes32,
+  isRecord,
   parseBigIntField,
   parseFields,
   randomBytes32,
@@ -117,8 +121,6 @@ export const SIGNED_EVIDENCE_EIP712_TYPES: {
   ];
 } = { SignedEvidenceRegistration: EVIDENCE_FIELDS as never };
 
-const isPlainObject = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-const isNonZeroAddress = (v: unknown): v is Address => typeof v === 'string' && isAddress(v) && v !== zeroAddress;
 const pickFields = <T extends object>(src: object, fields: readonly FieldSpec[]): { readonly [K in keyof T]: T[K] } => {
   const out: Record<string, unknown> = {};
   const rec = src as Record<string, unknown>;
@@ -217,9 +219,17 @@ export async function signOffchainReceipt(
   receipt: OffchainReceipt,
 ): Promise<SignedOffchainReceipt> {
   const typedData = offchainReceiptTypedData(domain, receipt);
+  const pinnedDomain: OffchainReceiptDomain = {
+    chainId: typedData.domain.chainId,
+    verifyingContract: typedData.domain.verifyingContract,
+  };
+  const pinnedReceipt: OffchainReceipt = {
+    version: 'ava.offchain-receipt.v1',
+    ...typedData.message,
+  };
   const digest = hashTypedData(typedData);
   const signature = await signer.signTypedData(typedData);
-  return { domain, receipt, signature, digest };
+  return { domain: pinnedDomain, receipt: pinnedReceipt, signature, digest };
 }
 
 /** Verify an L1 OffchainReceipt signature at a canonical historical checkpoint (EOA / ERC-1271 / optional ERC-6492). */
@@ -229,14 +239,30 @@ export async function verifyOffchainReceiptSignature(
   checkpoint: HistoricalCheckpoint,
   options: { allowCounterfactualErc6492?: boolean } = {},
 ): Promise<boolean> {
-  const expectedDigest = offchainReceiptHash(signed.domain, signed.receipt);
-  if (signed.digest.toLowerCase() !== expectedDigest.toLowerCase()) return false;
+  if (!signed || typeof signed !== 'object') throw new Error('Invalid offchain receipt envelope');
+  const typedData = offchainReceiptTypedData(signed.domain, signed.receipt);
+  const expectedDigest = hashTypedData(typedData);
+  if (typeof signed.digest !== 'string' || signed.digest.toLowerCase() !== expectedDigest.toLowerCase()) return false;
+  const signature = signed.signature;
+  const allowCounterfactualErc6492 = options?.allowCounterfactualErc6492;
+  const pinnedCheckpoint = isActiveCanonicalSnapshot(client, checkpoint)
+    ? checkpoint
+    : checkpoint && typeof checkpoint === 'object'
+      ? { blockNumber: checkpoint.blockNumber, blockHash: checkpoint.blockHash, timestamp: checkpoint.timestamp }
+      : checkpoint;
+  let chainId: number;
+  try {
+    chainId = await client.getChainId();
+  } catch {
+    throw new AvaHistoricalVerificationError('read_unavailable');
+  }
+  if (chainId !== typedData.domain.chainId) return false;
   return verifyHistoricalDigestSignature(client, {
-    account: signed.receipt.signer,
+    account: typedData.message.signer,
     digest: expectedDigest,
-    signature: signed.signature,
-    checkpoint,
-    allowCounterfactualErc6492: options.allowCounterfactualErc6492,
+    signature,
+    checkpoint: pinnedCheckpoint,
+    allowCounterfactualErc6492,
   });
 }
 
@@ -281,13 +307,15 @@ export function serializeSignedOffchainReceipt(signed: SignedOffchainReceipt): s
   if (signed.digest.toLowerCase() !== expectedDigest.toLowerCase()) {
     throw new Error('Offchain receipt digest mismatch');
   }
+  const clean = pickFields<Omit<OffchainReceipt, 'version'>>(signed.receipt, RECEIPT_FIELDS);
   return JSON.stringify({
     domain: { chainId: signed.domain.chainId, verifyingContract: signed.domain.verifyingContract },
     receipt: {
-      ...signed.receipt,
-      packageId: signed.receipt.packageId.toString(),
-      issuedAt: signed.receipt.issuedAt.toString(),
-      expiresAt: signed.receipt.expiresAt.toString(),
+      version: signed.receipt.version,
+      ...clean,
+      packageId: clean.packageId.toString(),
+      issuedAt: clean.issuedAt.toString(),
+      expiresAt: clean.expiresAt.toString(),
     },
     signature: signed.signature,
     digest: expectedDigest,
@@ -298,9 +326,9 @@ export function serializeSignedOffchainReceipt(signed: SignedOffchainReceipt): s
 export function parseSignedOffchainReceipt(serialized: string): SignedOffchainReceipt {
   let raw: unknown;
   try { raw = JSON.parse(serialized); } catch { throw new Error('Malformed offchain receipt JSON'); }
-  if (!isPlainObject(raw)) throw new Error('Invalid offchain receipt envelope');
+  if (!isRecord(raw)) throw new Error('Invalid offchain receipt envelope');
   const { domain: dom, receipt: rec, signature, digest } = raw;
-  if (!isPlainObject(dom) || !isPlainObject(rec)) {
+  if (!isRecord(dom) || !isRecord(rec)) {
     throw new Error('Missing domain or receipt in offchain receipt envelope');
   }
   if (!isNonEmptyHexBytes(signature) || !isBytes32Hex(digest)) {

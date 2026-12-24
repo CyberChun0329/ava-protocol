@@ -26,7 +26,8 @@ export async function readRuntimeContext(client: PublicClient, remote: Pick<AvaS
       options.synchronize === false ? remote.health({ signal: options.signal }) : remote.sync({ signal: options.signal }),
     ]);
     if (rpcChain !== chainId) return mismatch();
-    if (!hash(genesis.hash) || genesis.number !== 0n || !hash(initialHead.hash) || initialHead.number === null) return unavailable();
+    if (!hash(genesis?.hash) || genesis.number !== 0n || !hash(initialHead?.hash)
+      || typeof initialHead.number !== 'bigint' || initialHead.number < 0n) return unavailable();
     if (expectedGenesis && !equalHash(genesis.hash, expectedGenesis)) return mismatch();
     const relayValid = relay && relay.status === 'synced' && typeof relay.chainId === 'number' && Number.isSafeInteger(relay.chainId) && hash(relay.genesisHash)
       && isNonNegativeDecimal(relay.indexedBlock)
@@ -37,7 +38,7 @@ export async function readRuntimeContext(client: PublicClient, remote: Pick<AvaS
     const retryHead = (checkpoint && checkpoint.blockNumber > initialHead.number)
       || (relayValid && indexed !== null && relayValid.chainId === chainId && equalHash(relayValid.genesisHash, genesis.hash) && indexed > initialHead.number);
     const head = retryHead ? await client.getBlock({ blockTag: 'latest' }) : initialHead;
-    if (!hash(head.hash) || head.number === null) return unavailable();
+    if (!hash(head?.hash) || typeof head.number !== 'bigint' || head.number < 0n) return unavailable();
     if (checkpoint && checkpoint.blockNumber > head.number) return mismatch();
     if (!relayValid || indexed === null) return unavailable();
     if (relayValid.chainId !== chainId || !equalHash(relayValid.genesisHash, genesis.hash)) return mismatch();

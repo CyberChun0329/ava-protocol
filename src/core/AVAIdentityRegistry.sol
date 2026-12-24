@@ -14,6 +14,7 @@ contract AVAIdentityRegistry {
     }
 
     struct StoredSubjectRecord {
+        // Packed write in assignSubject depends on this slot/bit layout.
         bytes32 appId;
         bytes32 roleKey;
         address account;
@@ -36,7 +37,7 @@ contract AVAIdentityRegistry {
     );
 
     constructor(AVAApplicationRegistry applicationRegistry_) {
-        if (address(applicationRegistry_).code.length == 0) revert AVACoreTypes.EmptyValue();
+        if (!AVACoreTypes.hasContractCode(address(applicationRegistry_))) revert AVACoreTypes.EmptyValue();
         APPLICATION_REGISTRY = applicationRegistry_;
     }
 
@@ -58,9 +59,10 @@ contract AVAIdentityRegistry {
         StoredSubjectRecord storage subject = subjects[subjectId];
         subject.appId = appId;
         subject.roleKey = roleKey;
-        subject.account = account;
-        subject.active = true;
-        subject.assignedAt = uint64(block.timestamp);
+        uint256 slot2 = uint256(uint160(account)) | (uint256(1) << 160) | (uint256(uint64(block.timestamp)) << 168);
+        assembly ("memory-safe") {
+            sstore(add(subject.slot, 2), slot2)
+        }
         if (bytes(uri).length != 0) subject.uri = uri;
         canonicalSubjectByAccountRole[canonicalKey] = subjectId;
         emit SubjectAssigned(subjectId, appId, roleKey, account, uri);
@@ -68,15 +70,18 @@ contract AVAIdentityRegistry {
 
     function deactivateSubject(bytes32 subjectId) external {
         StoredSubjectRecord storage subject = subjects[subjectId];
-        if (subject.appId == bytes32(0)) revert AVACoreTypes.UnknownReference(uint256(subjectId));
-        APPLICATION_REGISTRY.requireApplicationAdmin(msg.sender, subject.appId);
+        bytes32 appId = subject.appId;
+        if (appId == bytes32(0)) revert AVACoreTypes.UnknownReference(uint256(subjectId));
+        APPLICATION_REGISTRY.requireApplicationAdmin(msg.sender, appId);
         if (!subject.active) revert AVACoreTypes.InvalidState(uint256(subjectId));
 
+        address account = subject.account;
+        bytes32 roleKey = subject.roleKey;
         subject.active = false;
         subject.deactivatedAt = uint64(block.timestamp);
-        bytes32 canonicalKey = _canonicalKey(subject.account, subject.appId, subject.roleKey);
+        bytes32 canonicalKey = _canonicalKey(account, appId, roleKey);
         delete canonicalSubjectByAccountRole[canonicalKey];
-        emit SubjectDeactivated(subjectId, subject.appId, subject.roleKey, subject.account);
+        emit SubjectDeactivated(subjectId, appId, roleKey, account);
     }
 
     function subjectOf(address account, bytes32 appId, bytes32 roleKey) public view returns (bytes32 subjectId) {

@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {IAVAApplicationModule} from "../interfaces/IAVAApplicationModule.sol";
+import {AVACapabilityKeys} from "./AVACapabilityKeys.sol";
 import {AVACoreRulePackageRegistry} from "./AVACoreRulePackageRegistry.sol";
 import {AVACoreTypes} from "./AVACoreTypes.sol";
 import {AVADisclosurePolicyRegistry} from "./AVADisclosurePolicyRegistry.sol";
@@ -100,8 +101,9 @@ contract AVAWorkflowPolicyRouter {
         AVADisclosurePolicyRegistry disclosureRegistry_
     ) {
         if (
-            address(rulePackageRegistry_) == address(0) || address(evidenceRegistry_) == address(0)
-                || address(disclosureRegistry_) == address(0)
+            !AVACoreTypes.hasContractCode(address(rulePackageRegistry_))
+                || !AVACoreTypes.hasContractCode(address(evidenceRegistry_))
+                || !AVACoreTypes.hasContractCode(address(disclosureRegistry_))
         ) revert AVACoreTypes.EmptyValue();
         if (
             address(evidenceRegistry_.RULE_PACKAGE_REGISTRY()) != address(rulePackageRegistry_)
@@ -162,7 +164,7 @@ contract AVAWorkflowPolicyRouter {
             input.disclosurePolicyId,
             input.allowInactiveEvidence
         );
-        _requireDecisionEvidence(input, modules.rulePackage);
+        _requireDecisionEvidence(input, modules.rulePackage, address(modules.evidencePolicy));
         _callTransitionModules(address(modules.application), address(modules.transitionRule));
         bytes32 decisionHash = input.decisionHash == bytes32(0) ? _transitionDecisionHash(input) : input.decisionHash;
         _validateSharedPolicies(
@@ -286,42 +288,93 @@ contract AVAWorkflowPolicyRouter {
 
     function _requireDecisionEvidence(
         TransitionPolicyInput calldata input,
-        AVACoreRulePackageRegistry.VerifiedPackageContext memory targetPackage
+        AVACoreRulePackageRegistry.VerifiedPackageContext memory targetPackage,
+        address targetEvidencePolicy
     ) private view {
         if (input.decisionPackageId == 0 || input.decisionEvidenceId == 0) {
             revert AVACoreTypes.EmptyValue();
         }
+        bool samePackage = input.decisionPackageId == targetPackage.packageId;
         AVACoreRulePackageRegistry.VerifiedPackageContext memory decisionPackage = targetPackage;
-        if (input.decisionPackageId != targetPackage.packageId) {
-            decisionPackage = RULE_PACKAGE_REGISTRY.getVerifiedPackageContext(input.decisionPackageId);
+        address decisionEvidencePolicy = targetEvidencePolicy;
+        if (!samePackage) {
+            bytes32[] memory keys = new bytes32[](1);
+            keys[0] = AVACapabilityKeys.EVIDENCE_POLICY;
+            address[] memory decisionModules;
+            (decisionPackage, decisionModules) =
+                RULE_PACKAGE_REGISTRY.getVerifiedModulesCompact(input.decisionPackageId, keys);
             if (
                 decisionPackage.appId != targetPackage.appId
                     || decisionPackage.compatibilityKey != targetPackage.compatibilityKey
             ) revert AVACoreTypes.InvalidState(input.decisionPackageId);
+            decisionEvidencePolicy = decisionModules[0];
+        } else if (input.decisionEvidenceId == input.evidenceId && !input.allowInactiveEvidence) {
+            return;
         }
 
-        bool reusesActiveTargetEvidence = input.decisionPackageId == targetPackage.packageId
-            && input.decisionEvidenceId == input.evidenceId && !input.allowInactiveEvidence;
-        if (reusesActiveTargetEvidence) return;
-
-        bytes32 evidenceAppId;
-        bytes32 evidenceWorkflowKey;
+        uint256 decisionEvidenceId = input.decisionEvidenceId;
+        address evReg = address(EVIDENCE_REGISTRY);
+        bytes4 ctxSel = AVAEvidenceRegistry.getEvidenceValidationContext.selector;
+        bytes4 unknownRefSel = AVACoreTypes.UnknownReference.selector;
+        bytes4 invalidStateSel = AVACoreTypes.InvalidState.selector;
+        bytes32 evAppId;
+        bytes32 evWorkflowKey;
+        uint256 evPackageId;
+        bytes32 evTypeHash;
+        bytes32 evSubjectId;
+        uint256 evDisclosureId;
+        AVACoreTypes.EvidenceStatus evStatus;
+        bool isCorrection;
+        bool isReview;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, ctxSel)
+            mstore(add(ptr, 0x04), decisionEvidenceId)
+            if iszero(staticcall(gas(), evReg, ptr, 0x24, ptr, 0x120)) {
+                let rsize := returndatasize()
+                returndatacopy(ptr, 0, rsize)
+                if and(
+                    iszero(lt(rsize, 4)),
+                    eq(and(mload(ptr), shl(224, 0xffffffff)), unknownRefSel)
+                ) {
+                    mstore(0x00, invalidStateSel)
+                    mstore(0x04, decisionEvidenceId)
+                    revert(0x00, 0x24)
+                }
+                revert(ptr, rsize)
+            }
+            if iszero(eq(returndatasize(), 0x120)) { revert(0, 0) }
+            evAppId := mload(ptr)
+            evWorkflowKey := mload(add(ptr, 0x20))
+            evPackageId := mload(add(ptr, 0x40))
+            evTypeHash := mload(add(ptr, 0x60))
+            evSubjectId := mload(add(ptr, 0x80))
+            evDisclosureId := mload(add(ptr, 0xa0))
+            evStatus := mload(add(ptr, 0xc0))
+            isCorrection := mload(add(ptr, 0xe0))
+            isReview := mload(add(ptr, 0x100))
+        }
         bool usesCorrectionEvidencePath = input.sourceRecordId != 0
             && ((input.context.transitionKind == AVACoreTypes.TransitionKind.ChallengeCorrection
                     && input.actionKey == AVACoreTypes.ACTION_RESOLVE_CHALLENGE)
                 || (input.context.transitionKind == AVACoreTypes.TransitionKind.Restoration
                     && input.actionKey == AVACoreTypes.ACTION_APPLY_RESTORATION));
-        if (usesCorrectionEvidencePath) {
-            (evidenceAppId, evidenceWorkflowKey,,,) = EVIDENCE_REGISTRY
-                .requireUsableCorrectionEvidenceReferenceForPackage(input.decisionEvidenceId, input.decisionPackageId);
-        } else {
-            (evidenceAppId, evidenceWorkflowKey,,,) = EVIDENCE_REGISTRY.requireUsableEvidenceReferenceForPackage(
-                input.decisionEvidenceId, input.decisionPackageId
-            );
-        }
-        if (evidenceAppId != decisionPackage.appId || evidenceWorkflowKey != decisionPackage.workflowKey) {
-            revert AVACoreTypes.InvalidState(input.decisionEvidenceId);
-        }
+        if (
+            evPackageId != input.decisionPackageId || evStatus != AVACoreTypes.EvidenceStatus.Active
+                || evAppId != decisionPackage.appId || evWorkflowKey != decisionPackage.workflowKey
+                || (usesCorrectionEvidencePath ? isReview : isCorrection)
+        ) revert AVACoreTypes.InvalidState(decisionEvidenceId);
+
+        _callRequireUsableEvidenceUse(
+            decisionEvidencePolicy,
+            evAppId,
+            evWorkflowKey,
+            input.decisionPackageId,
+            evSubjectId,
+            decisionEvidenceId,
+            evTypeHash,
+            evDisclosureId
+        );
     }
 
     function _loadChallengeModules(uint256 packageId, bytes32 appId, bytes32 workflowKey)
@@ -349,11 +402,19 @@ contract AVAWorkflowPolicyRouter {
         IAVADisclosurePolicyModule disclosurePolicy,
         ChallengePolicyInput calldata input
     ) private view {
-        AVAEvidenceRegistry.EvidenceReference memory evidence = EVIDENCE_REGISTRY.getEvidenceReference(input.evidenceId);
+        (
+            bytes32 evAppId,
+            bytes32 evWorkflowKey,
+            uint256 evPackageId,
+            bytes32 evTypeHash,
+            bytes32 evSubjectId,
+            uint256 evDisclosurePolicyId,
+            ,
+            ,
+        ) = EVIDENCE_REGISTRY.getEvidenceValidationContext(input.evidenceId);
         if (
-            evidence.appId != input.appId || evidence.workflowKey != input.workflowKey
-                || evidence.packageId != input.packageId || evidence.subjectId != input.actorSubjectId
-                || evidence.disclosurePolicyId != input.disclosurePolicyId
+            evAppId != input.appId || evWorkflowKey != input.workflowKey || evPackageId != input.packageId
+                || evSubjectId != input.actorSubjectId || evDisclosurePolicyId != input.disclosurePolicyId
         ) revert AVACoreTypes.InvalidState(input.evidenceId);
         disclosurePolicy.validateDisclosure(
             IAVADisclosurePolicyModule.DisclosureContext({
@@ -368,7 +429,7 @@ contract AVAWorkflowPolicyRouter {
                 disclosurePolicyId: input.disclosurePolicyId,
                 targetId: input.recognisedStateId,
                 evidenceId: input.evidenceId,
-                evidenceTypeHash: evidence.evidenceTypeHash,
+                evidenceTypeHash: evTypeHash,
                 authorityId: input.authorityId,
                 actor: input.actor
             })
@@ -382,7 +443,6 @@ contract AVAWorkflowPolicyRouter {
             let ptr := mload(0x40)
             mstore(ptr, appSel)
             calldatacopy(add(ptr, 0x04), 0x04, 0x160)
-            if iszero(extcodesize(application)) { revert(0, 0) }
             if iszero(staticcall(gas(), application, ptr, 0x164, 0, 0)) {
                 returndatacopy(ptr, 0, returndatasize())
                 revert(ptr, returndatasize())
@@ -390,7 +450,6 @@ contract AVAWorkflowPolicyRouter {
             let firstWord := mload(add(ptr, 0x04))
             mstore(ptr, verSel)
             mstore(add(ptr, 0x04), firstWord)
-            if iszero(extcodesize(verification)) { revert(0, 0) }
             if iszero(staticcall(gas(), verification, ptr, 0x164, 0, 0)) {
                 returndatacopy(ptr, 0, returndatasize())
                 revert(ptr, returndatasize())
@@ -405,7 +464,6 @@ contract AVAWorkflowPolicyRouter {
             let ptr := mload(0x40)
             mstore(ptr, appSel)
             calldatacopy(add(ptr, 0x04), 0x04, 0x200)
-            if iszero(extcodesize(application)) { revert(0, 0) }
             if iszero(staticcall(gas(), application, ptr, 0x204, 0, 0)) {
                 returndatacopy(ptr, 0, returndatasize())
                 revert(ptr, returndatasize())
@@ -413,7 +471,6 @@ contract AVAWorkflowPolicyRouter {
             let firstWord := mload(add(ptr, 0x04))
             mstore(ptr, trSel)
             mstore(add(ptr, 0x04), firstWord)
-            if iszero(extcodesize(transitionRule)) { revert(0, 0) }
             if iszero(staticcall(gas(), transitionRule, ptr, 0x204, 0, 0)) {
                 returndatacopy(ptr, 0, returndatasize())
                 revert(ptr, returndatasize())
@@ -432,64 +489,79 @@ contract AVAWorkflowPolicyRouter {
         bool allowInactiveEvidence
     ) private view returns (bytes32 evidenceTypeHash, AVACoreTypes.EvidenceStatus evidenceStatus) {
         address evReg = address(EVIDENCE_REGISTRY);
-        bytes4 refSel = AVAEvidenceRegistry.getEvidenceReference.selector;
+        bytes4 ctxSel = AVAEvidenceRegistry.getEvidenceValidationContext.selector;
         bytes32 evAppId;
         bytes32 evWorkflowKey;
         uint256 evPackageId;
         bytes32 evSubjectId;
         uint256 evDisclosureId;
+        bool isCorrection;
         assembly ("memory-safe") {
             let ptr := mload(0x40)
-            mstore(ptr, refSel)
+            mstore(ptr, ctxSel)
             mstore(add(ptr, 0x04), evidenceId)
-            if iszero(staticcall(gas(), evReg, ptr, 0x24, ptr, 0x180)) {
+            if iszero(staticcall(gas(), evReg, ptr, 0x24, ptr, 0x120)) {
                 returndatacopy(ptr, 0, returndatasize())
                 revert(ptr, returndatasize())
             }
-            if iszero(eq(returndatasize(), 0x180)) { revert(0, 0) }
-            evAppId := mload(add(ptr, 0x20))
-            evWorkflowKey := mload(add(ptr, 0x40))
-            evPackageId := mload(add(ptr, 0x60))
-            evidenceTypeHash := mload(add(ptr, 0xa0))
-            evSubjectId := mload(add(ptr, 0xc0))
-            evDisclosureId := mload(add(ptr, 0xe0))
-            evidenceStatus := mload(add(ptr, 0x120))
+            if iszero(eq(returndatasize(), 0x120)) { revert(0, 0) }
+            evAppId := mload(ptr)
+            evWorkflowKey := mload(add(ptr, 0x20))
+            evPackageId := mload(add(ptr, 0x40))
+            evidenceTypeHash := mload(add(ptr, 0x60))
+            evSubjectId := mload(add(ptr, 0x80))
+            evDisclosureId := mload(add(ptr, 0xa0))
+            evidenceStatus := mload(add(ptr, 0xc0))
+            isCorrection := mload(add(ptr, 0xe0))
         }
         if (
             (!allowInactiveEvidence && evidenceStatus != AVACoreTypes.EvidenceStatus.Active) || evAppId != appId
                 || evWorkflowKey != workflowKey || evPackageId != packageId || evSubjectId != subjectId
-                || evDisclosureId != disclosurePolicyId || EVIDENCE_REGISTRY.isCorrectionEvidence(evidenceId)
+                || evDisclosureId != disclosurePolicyId || isCorrection
         ) revert AVACoreTypes.InvalidState(evidenceId);
         if (!allowInactiveEvidence) {
-            bytes4 evUseSel = IAVAEvidencePolicyModule.validateEvidenceUse.selector;
-            bytes32 reqAction = ACTION_REQUIRE_USABLE_EVIDENCE;
-            uint256 activeStatus = uint256(AVACoreTypes.EvidenceStatus.Active);
-            assembly ("memory-safe") {
-                if iszero(extcodesize(evidencePolicy)) { revert(0, 0) }
-                let ptr := mload(0x40)
-                mstore(ptr, evUseSel)
-                mstore(add(ptr, 0x04), appId)
-                mstore(add(ptr, 0x24), workflowKey)
-                mstore(add(ptr, 0x44), packageId)
-                mstore(add(ptr, 0x64), reqAction)
-                mstore(add(ptr, 0x84), 0)
-                mstore(add(ptr, 0xa4), 0)
-                mstore(add(ptr, 0xc4), 0)
-                mstore(add(ptr, 0xe4), 0)
-                mstore(add(ptr, 0x104), subjectId)
-                mstore(add(ptr, 0x124), evidenceId)
-                mstore(add(ptr, 0x144), evidenceTypeHash)
-                mstore(add(ptr, 0x164), disclosurePolicyId)
-                mstore(add(ptr, 0x184), activeStatus)
-                mstore(add(ptr, 0x1a4), 0)
-                mstore(add(ptr, 0x1c4), 0)
-                if iszero(staticcall(gas(), evidencePolicy, ptr, 0x1e4, 0, 0)) {
-                    returndatacopy(ptr, 0, returndatasize())
-                    revert(ptr, returndatasize())
-                }
+            _callRequireUsableEvidenceUse(
+                evidencePolicy, appId, workflowKey, packageId, subjectId, evidenceId, evidenceTypeHash, disclosurePolicyId
+            );
+        }
+    }
+
+    function _callRequireUsableEvidenceUse(
+        address evidencePolicy,
+        bytes32 appId,
+        bytes32 workflowKey,
+        uint256 packageId,
+        bytes32 subjectId,
+        uint256 evidenceId,
+        bytes32 evidenceTypeHash,
+        uint256 disclosurePolicyId
+    ) private view {
+        bytes4 evUseSel = IAVAEvidencePolicyModule.validateEvidenceUse.selector;
+        bytes32 reqAction = ACTION_REQUIRE_USABLE_EVIDENCE;
+        uint256 activeStatus = uint256(AVACoreTypes.EvidenceStatus.Active);
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, evUseSel)
+            mstore(add(ptr, 0x04), appId)
+            mstore(add(ptr, 0x24), workflowKey)
+            mstore(add(ptr, 0x44), packageId)
+            mstore(add(ptr, 0x64), reqAction)
+            mstore(add(ptr, 0x84), 0)
+            mstore(add(ptr, 0xa4), 0)
+            mstore(add(ptr, 0xc4), 0)
+            mstore(add(ptr, 0xe4), 0)
+            mstore(add(ptr, 0x104), subjectId)
+            mstore(add(ptr, 0x124), evidenceId)
+            mstore(add(ptr, 0x144), evidenceTypeHash)
+            mstore(add(ptr, 0x164), disclosurePolicyId)
+            mstore(add(ptr, 0x184), activeStatus)
+            mstore(add(ptr, 0x1a4), 0)
+            mstore(add(ptr, 0x1c4), 0)
+            if iszero(staticcall(gas(), evidencePolicy, ptr, 0x1e4, 0, 0)) {
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
             }
         }
-        DISCLOSURE_REGISTRY.requireActivePolicyReference(disclosurePolicyId, appId);
     }
 
     function _validateSharedPolicies(
@@ -545,13 +617,11 @@ contract AVAWorkflowPolicyRouter {
             mstore(add(ptr, 0x184), evidenceStatus)
             mstore(add(ptr, 0x1a4), authorityId)
             mstore(add(ptr, 0x1c4), actor)
-            if iszero(extcodesize(evPolicy)) { revert(0, 0) }
             if iszero(staticcall(gas(), evPolicy, ptr, 0x1e4, 0, 0)) {
                 returndatacopy(ptr, 0, returndatasize())
                 revert(ptr, returndatasize())
             }
             if iszero(eq(evLifecycle, evPolicy)) {
-                if iszero(extcodesize(evLifecycle)) { revert(0, 0) }
                 if iszero(staticcall(gas(), evLifecycle, ptr, 0x1e4, 0, 0)) {
                     returndatacopy(ptr, 0, returndatasize())
                     revert(ptr, returndatasize())
@@ -569,7 +639,6 @@ contract AVAWorkflowPolicyRouter {
             mstore(add(ptr, 0x164), evidenceTypeHash)
             mstore(add(ptr, 0x184), authorityId)
             mstore(add(ptr, 0x1a4), actor)
-            if iszero(extcodesize(discPolicy)) { revert(0, 0) }
             if iszero(staticcall(gas(), discPolicy, ptr, 0x1c4, 0, 0)) {
                 returndatacopy(ptr, 0, returndatasize())
                 revert(ptr, returndatasize())
@@ -583,7 +652,6 @@ contract AVAWorkflowPolicyRouter {
             mstore(add(ptr, 0x124), authorityId)
             mstore(add(ptr, 0x144), decisionHash)
             mstore(add(ptr, 0x164), actor)
-            if iszero(extcodesize(authPolicy)) { revert(0, 0) }
             if iszero(staticcall(gas(), authPolicy, ptr, 0x184, 0, 0)) {
                 returndatacopy(ptr, 0, returndatasize())
                 revert(ptr, returndatasize())
@@ -599,7 +667,6 @@ contract AVAWorkflowPolicyRouter {
                 mstore(add(ptr, 0x124), evidenceId)
                 mstore(add(ptr, 0x144), authorityId)
                 mstore(add(ptr, 0x164), actor)
-                if iszero(extcodesize(fieldPolicy)) { revert(0, 0) }
                 if iszero(staticcall(gas(), fieldPolicy, ptr, 0x184, 0, 0)) {
                     returndatacopy(ptr, 0, returndatasize())
                     revert(ptr, returndatasize())
@@ -616,7 +683,6 @@ contract AVAWorkflowPolicyRouter {
                 mstore(add(ptr, 0x104), subjectId)
                 mstore(add(ptr, 0x124), authorityId)
                 mstore(add(ptr, 0x144), actor)
-                if iszero(extcodesize(antiAbusePolicy)) { revert(0, 0) }
                 if iszero(staticcall(gas(), antiAbusePolicy, ptr, 0x164, 0, 0)) {
                     returndatacopy(ptr, 0, returndatasize())
                     revert(ptr, returndatasize())

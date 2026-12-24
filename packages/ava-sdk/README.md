@@ -2,12 +2,12 @@
 
 Read the basis for a decision, simulate a call and verify the resulting transaction. The main entry supports Node.js 24+ and ES2022 browser bundlers. Deployment tools require Node.js.
 
-[Connect an application](#install) · [Check an installation](#check-the-installation) · [Sign once](#signing-and-avatransactionflow) · [Recover a transaction](#transaction-recovery) · [Trace a decision](#trace-a-decision) · [Delegate work](#delegation-and-workflow-checks)
+[Connect an application](#install) · [Check an installation](#check-the-installation) · [Sign once](#signing-and-avatransactionflow) · [Recover a transaction](#transaction-recovery) · [Trace a decision](#trace-a-decision) · [Try a rule](#try-a-rule-without-a-chain) · [Delegate work](#delegation-and-workflow-checks)
 
 ## Install
 
 ```sh
-npm install ./ava-protocol-sdk-0.1.0.tgz
+npm install ./ava-protocol-sdk-0.2.0.tgz
 ```
 
 Use the archive from the same build as your contracts. Ask the operator for the public deployment declaration or [export it from Foundry](#subpath-exports). Save it as `public-deployment.json`. This Node.js example expects the corresponding RPC to be running on port 8545.
@@ -33,6 +33,7 @@ Use `localClient(url)` for loopback HTTP RPC, or `rpcClient(url, { allowRemoteHt
 Set deadlines on custom RPC transports so a read that never settles cannot hold up a batch. Use `readContractsCanonical` for an all-or-error batch or `readContractsCanonicalSettled` for per-call results. If an aggregate fails, the all-or-error helper retries the whole batch directly. For views that depend on `msg.sender`, read directly with the intended account.
 
 - `sdk.verify(client, point?)` checks the chain ID, deployed code presence, and contract-reported Core links at one block.
+- `sdk.readPermissionState(client, { appId, roleKey, actionKey }, point?)` (or standalone `readPermissionState(sdk, client, query, point?)`) reads `{ appId, roleKey, actionKey, allowed, revocationEpoch: bigint, point }` from `AVAAuthorityMatrix` at a canonical block after verifying the chain ID and Kernel `AUTHORITY_MATRIX` link. Supplying a `bigint` block height pins that height to its canonical `{ blockHash, requireCanonical: true }` point, confirms height consistency after reading, and returns the pinned block-hash `point` (matching `sdk.actorContext`).
 - `verifyInstallation(extensions, client, expectations, point?)` checks the active rule package and the modules, subjects, permissions and administrators you specify. Create `extensions` with `new AvaExtensions(sdk, config.extensions ?? {})`. Proceed only when `ready === true`. Inspect `findings` for missing bindings, mismatches and unavailable reads.
 - `withCanonicalSnapshot(client, fn)` pins reads to a block hash and checks that the canonical block at that height still matches before returning the result. Helper lookups share the snapshot's cache. Use `sdk.withPinnedHelpers(point, fn)` to share helper lookups at an existing block-hash point.
 - `readRuntimeContext(client, remote, expected, options?)` checks the chain ID, block-zero hash, indexed block and any saved checkpoint. It returns the verified checkpoint and distinguishes `runtime_mismatch` from `runtime_unavailable`. It syncs the service by default. Pass `{ synchronize: false }` to read current health.
@@ -148,6 +149,68 @@ Pass `allowCoreOnly: true` for a Core-only deployment. The export is a declarati
 Check the installed application with `verifyInstallation(extensions, client, expectations)`. For optional extensions, call `verifyOptionalExtensions(sdk, client, config.optionalExtensions)`. Supply `expectedCodeHashes` in its options to verify the exact runtime code.
 
 The `@ava-protocol/sdk/costs` entry samples signed-transaction gas and fees, with an optional Base fee projection.
+
+## Try a rule without a chain
+
+A manager approved an order, lost purchasing authority and regained it before dispatch. Can the order proceed? Run this example in an ES module after installing the SDK. The manager's identity and the terms of the order stay the same.
+
+```js
+import { evaluatePortableRuleV1 } from '@ava-protocol/sdk/portable-rules';
+
+const order = {
+  orderExists: true, formationValid: true, consumed: false, cancelled: false,
+  selectedAt: 10, now: 12, dueTick: 14, stayBlocked: false,
+  subjectMismatch: false, subjectInactive: false,
+  authCurrent: true, authUnbroken: false, assessmentCurrent: true,
+  effectUnknown: false, insufficientInfo: false, emptyBatch: false,
+};
+
+for (const approvalRule of ['S', 'L', 'U']) {
+  const config = { approvalRule, assessmentRule: 'at_selection' };
+  console.log(approvalRule, evaluatePortableRuleV1(config, order).refusalName);
+}
+// S PERMITTED
+// L PERMITTED
+// U AUTHORITY_INTERRUPTED
+```
+
+Standing (`S`) retains the original approval. Live (`L`) requires permission now. Uninterrupted (`U`) also requires the same revocation epoch as at selection. Change `stayBlocked` to `true` to see all three return `STAY_ACTIVE`.
+
+**Supply required facts explicitly.** Every fact active under the chosen configuration (including `effectUnknown`) must be supplied; missing or malformed required inputs fail closed with `INSUFFICIENT_INFO` rather than implying permission. If an external effect may already have occurred, set `effectUnknown: true` and reconcile before retrying. The evaluator performs no RPC, signing, submission, or persistence — see [spec/portable-rule-v1.json](spec/portable-rule-v1.json) for complete decision-table and edge-case semantics.
+
+### Connect the evaluation to an application
+
+| Task | Entry point | What to verify |
+| --- | --- | --- |
+| Check an approval | `sdk.readPermissionState`, `sdk.actorContext` | Read related facts at one canonical point. Compare the original subject and permission history separately. |
+| Compare possible outcomes | `checkPartialInfoProjection` | Supply every relevant possibility and its required writes. Include a canonical `noticeRef` if recipient, target or deadline could differ. The helper cannot discover omitted cases. |
+| Submit a batch | `batchCommitmentExtensionAbi`, `dispatchTrackGuardAbi` | Verify deployed addresses, active rules, expected handoff epoch and compatible Kernel, rule-package registry, matrix and guard capabilities, then check the settlement receipt. See [batch settlement and notice records](#batch-settlement-and-notice-records). |
+| Follow a notice | `noticeObligationExtensionAbi`, `evaluateNoticeLifecycle` | Pass `effectiveNotice` (or the mapped `getNoticeState` tuple) and inspect `noticeCorrections`. When `exists` is `false`, check source derivation before assuming no duty is owed; see [batch settlement and notice records](#batch-settlement-and-notice-records). |
+
+#### Batch settlement and notice records
+
+- **Batch capabilities and retryable reads:** `AVABatchCommitmentExtension` requires `AVAGovernanceKernel.fetchSourceStateTuple`, `AVACoreRulePackageRegistry.hasVerifiedPackageDrift`, `AVAAuthorityMatrix.permissionState`, and `AVADispatchTrackGuard.effectiveProducedRecord`; `AVANoticeObligationExtension` requires `getRecognisedStateReference` and `getRecognisedStateTransitionLink`. Unavailable or malformed origin reads revert with `OriginReadFailed`, and failed module reads or unexpected evidence-policy errors revert so callers can retry without dropping the dependency pin. After `settleBatch`, resume any deferred origins emitted via `BatchNoticeMaterializationDeferred` with `tryMaterializeNoticesForOrigin`, and retain the payload, leaf index, and inclusion proof for `materializeLeaf`.
+- **Direct notice input and tuple mapping:** Pass the struct returned by `effectiveNotice(obligationId)` directly to `evaluateNoticeLifecycle(record, atTick)`. If reading the 11-value `getNoticeState(obligationId, atTimestamp)` tuple (`[exists, owed, closed, voided, canDefer, onTime, triggeredAt, dueAt, actualDeliveredAt, closedAt, latestCorrectionId]`), map the fields explicitly:
+
+```js
+const [exists, , closed, voided, , , triggeredAt, dueAt, actualDeliveredAt, closedAt, latestCorrectionId] = tuple;
+const evaluation = evaluateNoticeLifecycle(
+  { exists, closed, voided, triggeredAt, dueAt, actualDeliveredAt, closedAt, latestCorrectionId },
+  atTick,
+);
+```
+
+- **Missing record vs missing duty (`exists: false`):** `evaluateNoticeLifecycle({ exists: false }, atTick)` reports verified absence of a stored notice record (`state: 'absent'`, `nextAction: 'none'`), which does not by itself rule out an unrecorded duty when a source occurrence has narrowed. Check `deriveNoticeFromKernel` (or `deriveNoticeForTransition` for a known narrowing transition):
+  - `DERIVATION_TRIGGERED`: the obligation is triggered with its derived deadline; an authorised producer or resolver may need to record it (`materializeNoticeFromKernel` / `recordNoticeObligation`) and read the stored record back.
+  - `DERIVATION_UNKNOWN`: keep the obligation unresolved and recover via an independent history check.
+  - `DERIVATION_NOT_TRIGGERED`: confirms no notice obligation is derived for that source occurrence.
+- **Completeness, voids, and unresolved effects:**
+  - `evaluateNoticeLifecycle` requires an explicit boolean `exists` (treating `{}` as unknown, distinct from `{ exists: false }`). Existing records (`exists: true` — open, closed, and voided) also require explicit `voided`, closure status (`closed` or `deliveryRecorded`), positive `triggeredAt`, and `dueAt`. Insufficient information — missing fields, malformed timestamps or flags, `DERIVATION_UNKNOWN`, read errors, contradictory closure/delivery flags, or invalid time bounds on closed or voided records — returns `state: 'unknown'`, `status: 'insufficient_info'`, `owed: false`, `deliveryOwed: false`, and `nextAction: 'retry_read'`.
+  - For a complete, open, unvoided notice with no confirmed or recorded delivery, invalid time bounds such as `dueAt < triggeredAt` prevent deferral (`validBounds: false`, `canDefer: false`, `deliveryOverdue: false`). If `effectUnknown: true`, the SDK returns `nextAction: 'investigate_unknown_outcome'`. Check whether delivery already occurred before retrying. Otherwise, the SDK returns `nextAction: 'deliver_now'`.
+  - A separately confirmed, unrecorded delivery (`deliveryConfirmed: true`, `deliveryRecorded: false`, no positive `closedAt`) returns `status: 'delivery_confirmed_unrecorded'` and `nextAction: 'reconcile_closure'`.
+  - A confirmed `voided` record returns `state: 'voided'`, `status: 'voided'`, `owed: false`, and `nextAction: 'none'`, preserving effective `triggeredAt`, `dueAt` (including earlier `AmendDetails` amendments), and `latestCorrectionId` while initial values remain immutable in `notices` and `noticeCorrections`. If `effectUnknown: true` is also set on a confirmed void with `!deliveryRecorded`, it returns `state: 'unknown'`, `status: 'delivery_outcome_unknown'`, `owed: false`, `deliveryOwed: false`, and `nextAction: 'investigate_unknown_outcome'`.
+
+The browser-compatible subpath also exports `commitmentExtensionAbis`, rule constants and `PORTABLE_COMMITMENT_RULE_V1`. Import the full specification separately from `@ava-protocol/sdk/portable-rules/spec.json` (SHA-256 `a03a07c54f392120e16ccc5d400216848284c4fd21e91c688e74bfcb5e89f416`). Record its digest alongside the release, ABI and deployed addresses. Rule format v1 has its own version. The `hostBindingMatrix` entry in `spec.json` also lists external conformance profiles (such as `proof-settlement` tracks) that are not bundled in this package.
 
 ## License
 

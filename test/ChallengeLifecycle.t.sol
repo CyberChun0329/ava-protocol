@@ -14,8 +14,13 @@ import {
     IAVAAuthorityPolicyModule,
     IAVAAntiAbusePolicyModule
 } from "../src/core/interfaces/IAVACoreRuleModules.sol";
+import {IAVAPostTransitionHook} from "../src/core/interfaces/IAVAPostTransitionHook.sol";
 import {RequestAllocationFixture} from "./helpers/RequestAllocationFixture.sol";
 import {PermissiveApplicationModule} from "./helpers/PermissiveApplicationModule.sol";
+
+interface ChallengeLifecycleExactRevertVm {
+    function expectRevert(bytes calldata revertData) external;
+}
 
 /// @notice Historical package policies may reject even a neutral resolution.
 contract ChallengeResolutionRejectPolicy is
@@ -63,6 +68,34 @@ contract ExactChallengeDecisionHashPolicy is IAVAAuthorityPolicyModule, RuleModu
             )
         );
         require(context.decisionHash == expectedHash, "selected evidence decision hash mismatch");
+    }
+
+    function _moduleConfigurationHash() internal view override returns (bytes32) {
+        return keccak256(abi.encode(address(challenges)));
+    }
+}
+
+contract FilingObserverPostTransitionHook is IAVAPostTransitionHook, RuleModuleIdentity {
+    AVAChallengeExtension private immutable challenges;
+    uint256 public observedChallengeId;
+    uint256 public observedEvidenceReceiptId;
+    uint256 public observedDisclosurePolicyId;
+    uint256 public observedTargetTransitionIdAtFiling;
+    uint256 public observedOpenCount;
+
+    constructor(AVAChallengeExtension challenges_) {
+        challenges = challenges_;
+    }
+
+    function onRecognisedStateTransition(TransitionContext calldata context) external override {
+        uint256 cid = challenges.challengeIdByRecognisedState(context.recognisedStateId);
+        if (cid == 0) return;
+        AVAChallengeExtension.ChallengeRecord memory rec = challenges.getChallenge(cid);
+        observedChallengeId = cid;
+        observedEvidenceReceiptId = rec.evidenceReceiptId;
+        observedDisclosurePolicyId = rec.disclosurePolicyId;
+        observedTargetTransitionIdAtFiling = rec.targetTransitionIdAtFiling;
+        observedOpenCount = challenges.openChallengeCountByRecognisedState(rec.challengedRecognisedStateId);
     }
 
     function _moduleConfigurationHash() internal view override returns (bytes32) {
@@ -1107,5 +1140,361 @@ contract ChallengeLifecycleTest is RequestAllocationFixture {
         requestVm.prank(VERIFIER_ACTOR);
         requestVm.expectRevert();
         challenges.screenChallenge(challengeId, ROLE_VERIFIER, _authority(ROLE_VERIFIER));
+    }
+
+    function testScreenChallengeRecordsLiveTargetTransitionIdAfterPostFilingTransition() public {
+        uint256 filingTargetTr = challenges.getChallenge(challengeId).targetTransitionIdAtFiling;
+        require(
+            filingTargetTr == kernel.getRecognisedStateReference(targetId).lastTransitionId,
+            "filing target transition mismatch"
+        );
+        _advanceTargetWithSecondChallenge();
+        uint256 liveTargetTr = kernel.getRecognisedStateReference(targetId).lastTransitionId;
+        require(liveTargetTr != filingTargetTr, "target did not advance after filing");
+
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 screeningTr = challenges.screenChallenge(challengeId, ROLE_VERIFIER, _authority(ROLE_VERIFIER));
+        AVAChallengeExtension.ChallengeTransitionRecord memory record =
+            challenges.getChallengeTransition(screeningTr);
+        require(
+            record.kind == AVAChallengeExtension.ChallengeTransitionKind.Screening
+                && record.targetTransitionIdBefore == liveTargetTr
+                && record.targetTransitionIdAfter == liveTargetTr,
+            "screening transition did not record live target head"
+        );
+        require(
+            challenges.getChallenge(challengeId).targetTransitionIdAtFiling == filingTargetTr,
+            "filing snapshot mutated"
+        );
+    }
+
+    function testSubstantiveRejectionRevertsOnAlreadyVoidedChallengeableSource() public {
+        uint256 challengeableTarget = _createChallengeableState(keccak256("challenge.lifecycle.voided-target"));
+        require(
+            kernel.getRecognisedStateReference(challengeableTarget).status
+                == AVACoreTypes.RecognisedStateStatus.Challengeable,
+            "target not Challengeable"
+        );
+
+        (uint256 c1,,) = _fileBy(challengeableTarget, keccak256("c1.source"), CHALLENGER, CHALLENGER_SUBJECT);
+        (uint256 c2,,) = _fileBy(challengeableTarget, keccak256("c2.source"), DECISION_AUTHOR, DECISION_SUBJECT);
+        _screen(c1);
+        _screen(c2);
+
+        // Uphold C1, voiding the Challengeable source state S.
+        AVAChallengeExtension.ChallengeResolutionInput memory upholdC1 = AVAChallengeExtension.ChallengeResolutionInput({
+            challengeId: c1,
+            roleKey: ROLE_VERIFIER,
+            authorityId: _authority(ROLE_VERIFIER),
+            outcome: AVAChallengeExtension.ChallengeOutcome.Upheld,
+            correctionStatus: AVACoreTypes.RecognisedStateStatus.Voided,
+            reasonHash: keccak256("uphold.c1"),
+            reasonURI: "test:uphold-c1",
+            finding: _findingInput(true)
+        });
+        requestVm.prank(VERIFIER_ACTOR);
+        challenges.resolveChallenge(upholdC1);
+        require(
+            kernel.getRecognisedStateReference(challengeableTarget).status == AVACoreTypes.RecognisedStateStatus.Voided,
+            "C1 did not void target"
+        );
+
+        uint256 c2Case = challenges.correctionReviewCaseIdByChallenge(c2);
+        uint256 findingsBefore = kernel.CORRECTIONS().nextFindingId();
+
+        AVAChallengeExtension.ChallengeOutcome[3] memory rejections = [
+            AVAChallengeExtension.ChallengeOutcome.RejectedGoodFaith,
+            AVAChallengeExtension.ChallengeOutcome.Negligent,
+            AVAChallengeExtension.ChallengeOutcome.MaliciousOrFabricated
+        ];
+        for (uint256 i; i < rejections.length; ++i) {
+            AVAChallengeExtension.ChallengeResolutionInput memory rejectC2 = AVAChallengeExtension
+                .ChallengeResolutionInput({
+                    challengeId: c2,
+                    roleKey: ROLE_VERIFIER,
+                    authorityId: _authority(ROLE_VERIFIER),
+                    outcome: rejections[i],
+                    correctionStatus: AVACoreTypes.RecognisedStateStatus.Voided,
+                    reasonHash: keccak256(abi.encode("reject.c2", rejections[i])),
+                    reasonURI: "test:reject-c2",
+                    finding: _findingInput(true)
+                });
+            requestVm.prank(VERIFIER_ACTOR);
+            ChallengeLifecycleExactRevertVm(address(requestVm))
+                .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, c2));
+            challenges.resolveChallenge(rejectC2);
+        }
+
+        require(
+            kernel.CORRECTIONS().nextFindingId() == findingsBefore
+                && kernel.CORRECTIONS().findingIdByCase(c2Case) == 0
+                && challenges.getChallenge(c2).status == AVAChallengeExtension.ChallengeStatus.AdmissibilityScreening
+                && challenges.getChallenge(c2).outcome == AVAChallengeExtension.ChallengeOutcome.None,
+            "substantive rejection on voided target mutated state or minted finding"
+        );
+
+        // TargetChangedNoReversal must still close C2 neutrally with zero finding minted.
+        AVAChallengeExtension.ChallengeResolutionInput memory neutralC2 = AVAChallengeExtension.ChallengeResolutionInput({
+            challengeId: c2,
+            roleKey: ROLE_VERIFIER,
+            authorityId: _authority(ROLE_VERIFIER),
+            outcome: AVAChallengeExtension.ChallengeOutcome.TargetChangedNoReversal,
+            correctionStatus: AVACoreTypes.RecognisedStateStatus.Voided,
+            reasonHash: keccak256("neutral.c2"),
+            reasonURI: "test:neutral-c2",
+            finding: _findingInput(false)
+        });
+        requestVm.prank(VERIFIER_ACTOR);
+        challenges.resolveChallenge(neutralC2);
+        require(
+            challenges.getChallenge(c2).status == AVAChallengeExtension.ChallengeStatus.Resolved
+                && challenges.getChallenge(c2).outcome == AVAChallengeExtension.ChallengeOutcome.TargetChangedNoReversal
+                && kernel.CORRECTIONS().nextFindingId() == findingsBefore
+                && kernel.CORRECTIONS().findingIdByCase(c2Case) == 0,
+            "TargetChangedNoReversal did not resolve C2 neutrally"
+        );
+        requestVm.prank(VERIFIER_ACTOR);
+        challenges.closeChallenge(
+            c2, ROLE_VERIFIER, _authority(ROLE_VERIFIER), keccak256("close.c2"), "test:close-c2"
+        );
+        require(
+            challenges.getChallenge(c2).status == AVAChallengeExtension.ChallengeStatus.Closed,
+            "C2 did not close after neutral resolution"
+        );
+    }
+
+    function testFilingPostTransitionHookObservesInitializedChallengeFieldsAndOpenCount() public {
+        FilingObserverPostTransitionHook hook = new FilingObserverPostTransitionHook(challenges);
+        requestPackageId = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                APP,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                2,
+                keccak256("request.compatibility"),
+                "test:hook-observer"
+            ),
+            requestPackageId,
+            _coreBindings(new PermissiveApplicationModule(APP))
+        );
+        kernel.bindSourceBoundTransitionRequester(requestPackageId, address(challenges));
+        kernel.bindTransitionGuard(requestPackageId, address(challenges));
+        kernel.bindPostTransitionHook(requestPackageId, address(hook));
+
+        uint256 freshTarget = _createStateForCommitment(keccak256("challenge.lifecycle.hook.target"));
+        uint256 expectedTargetTr = kernel.getRecognisedStateReference(freshTarget).lastTransitionId;
+
+        (uint256 cid, uint256 evId,) = _file(freshTarget, keccak256("challenge.lifecycle.hook.filing"));
+        require(hook.observedChallengeId() == cid, "hook did not observe challengeId");
+        require(hook.observedEvidenceReceiptId() == evId, "hook observed zero evidenceReceiptId");
+        require(hook.observedDisclosurePolicyId() == requestPolicyId, "hook observed zero disclosurePolicyId");
+        require(hook.observedTargetTransitionIdAtFiling() == expectedTargetTr, "hook observed zero targetTransitionId");
+        require(hook.observedOpenCount() == 1, "hook observed zero openChallengeCount");
+    }
+
+    function testCrossWorkflowRestoredStateCanBePinnedAsDependency() public {
+        bytes32 challengeWorkflow = keccak256("ava.test.challenge.workflow.v1");
+        uint256 pkgChallenge = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                challengeWorkflow,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256("request.compatibility"),
+                "test:challenge-workflow"
+            ),
+            _coreBindings(new PermissiveApplicationModule(APP))
+        );
+        kernel.bindSourceBoundTransitionRequester(pkgChallenge, address(challenges));
+        kernel.bindTransitionGuard(pkgChallenge, address(challenges));
+
+        uint256 state1 = _createStateForCommitment(keccak256("cross-wf.state1"));
+        uint256 state2 = _createStateForCommitment(keccak256("cross-wf.state2"));
+        uint256 tVested2 = kernel.getRecognisedStateReference(state2).lastTransitionId;
+
+        uint256 crossCid = _fileCrossWorkflowAndRestore(state1, challengeWorkflow, pkgChallenge);
+        AVAGovernanceKernel.RecognisedStateReference memory restored = kernel.getRecognisedStateReference(state1);
+        require(restored.status == AVACoreTypes.RecognisedStateStatus.Restored, "state1 not restored");
+        uint256 tRestored = restored.lastTransitionId;
+        require(
+            kernel.getRecognisedStateTransitionReference(tRestored).decisionPackageId == pkgChallenge,
+            "restoration decisionPackageId mismatch"
+        );
+        require(
+            challenges.getChallenge(crossCid).status == AVAChallengeExtension.ChallengeStatus.Closed,
+            "cross-workflow challenge not closed"
+        );
+
+        uint256 dep1 = _registerDependentObject(state1, tRestored, keccak256("cross-wf.dep1"));
+        uint256 dep2 = _registerDependentObject(state2, tVested2, keccak256("cross-wf.dep2"));
+
+        require(kernel.DEPENDENCIES().dependenciesCurrent(dep1), "restored dep1 not current");
+        require(kernel.DEPENDENCIES().dependenciesCurrent(dep2), "vested dep2 not current");
+
+        uint256[] memory batchForward = new uint256[](2);
+        batchForward[0] = dep1;
+        batchForward[1] = dep2;
+        bool[] memory resForward = kernel.DEPENDENCIES().dependenciesCurrentBatch(batchForward);
+        require(resForward[0] && resForward[1], "batch [dep1, dep2] not current");
+
+        uint256[] memory batchReverse = new uint256[](2);
+        batchReverse[0] = dep2;
+        batchReverse[1] = dep1;
+        bool[] memory resReverse = kernel.DEPENDENCIES().dependenciesCurrentBatch(batchReverse);
+        require(resReverse[0] && resReverse[1], "batch [dep2, dep1] not current");
+        kernel.DEPENDENCIES().requireAllCurrent(batchForward);
+    }
+
+    function _fileCrossWorkflowAndRestore(uint256 targetStateId, bytes32 challengeWorkflow, uint256 pkgChallenge)
+        private
+        returns (uint256 cid)
+    {
+        bytes32 seed = keccak256("cross-wf.filing");
+        uint256 evId = _evidence(CHALLENGER, CHALLENGER_SUBJECT, seed, pkgChallenge, challengeWorkflow);
+        requestVm.startPrank(CHALLENGER);
+        uint256 objId = kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP,
+                workflowKey: challengeWorkflow,
+                packageId: pkgChallenge,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: keccak256("challenge.test.concern"),
+                objectCommitment: seed,
+                parentObjectId: kernel.getRecognisedStateReference(targetStateId).governedObjectId,
+                subjectId: CHALLENGER_SUBJECT,
+                evidenceReceiptId: evId,
+                disclosurePolicyId: requestPolicyId,
+                metadataHash: seed,
+                authorityId: CHALLENGER_SUBJECT,
+                uri: "test:cross-wf-concern"
+            })
+        );
+        uint256 cStateId = kernel.formRecognisedState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: objId,
+                roleKey: ROLE_SOURCE,
+                authorityId: CHALLENGER_SUBJECT,
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Registered,
+                reasonHash: seed,
+                reasonURI: "test:cross-wf-state"
+            })
+        );
+        cid = challenges.fileChallenge(
+            AVAChallengeExtension.ChallengeFilingInput({
+                appId: APP,
+                workflowKey: challengeWorkflow,
+                packageId: pkgChallenge,
+                challengeRecognisedStateId: cStateId,
+                challengedRecognisedStateId: targetStateId,
+                roleKey: ROLE_SOURCE,
+                reasonHash: seed,
+                reasonURI: "test:cross-wf-filing"
+            })
+        );
+        requestVm.stopPrank();
+
+        _screen(cid);
+        uint256 fresh =
+            _evidence(DECISION_AUTHOR, DECISION_SUBJECT, keccak256("cross-wf.decision"), pkgChallenge, challengeWorkflow);
+        AVAChallengeExtension.ChallengeResolutionInput memory resInput = AVAChallengeExtension.ChallengeResolutionInput({
+            challengeId: cid,
+            roleKey: ROLE_VERIFIER,
+            authorityId: _authority(ROLE_VERIFIER),
+            outcome: AVAChallengeExtension.ChallengeOutcome.Upheld,
+            correctionStatus: AVACoreTypes.RecognisedStateStatus.Voided,
+            reasonHash: keccak256(abi.encode("resolution", cid, AVAChallengeExtension.ChallengeOutcome.Upheld)),
+            reasonURI: "test:cross-wf-resolution",
+            finding: _findingInput(true)
+        });
+        requestVm.startPrank(VERIFIER_ACTOR);
+        challenges.resolveChallengeWithEvidence(resInput, fresh);
+        challenges.recordRestorationAvailability(
+            cid, ROLE_VERIFIER, _authority(ROLE_VERIFIER), keccak256("cross-wf.restore-avail"), "test:restore"
+        );
+        challenges.applyRestoration(
+            cid, ROLE_VERIFIER, _authority(ROLE_VERIFIER), keccak256("cross-wf.restore"), "test:restore"
+        );
+        requestVm.stopPrank();
+    }
+
+    function _registerDependentObject(uint256 stateId, uint256 transitionId, bytes32 seed)
+        private
+        returns (uint256 objectId)
+    {
+        uint256 evId = _evidence(SOURCE_ACTOR, _authority(ROLE_SOURCE), seed, requestPackageId, REQUEST_WORKFLOW);
+        AVACoreTypes.SourceOccurrence[] memory deps = new AVACoreTypes.SourceOccurrence[](1);
+        deps[0] = AVACoreTypes.SourceOccurrence(stateId, transitionId);
+        requestVm.prank(SOURCE_ACTOR);
+        objectId = kernel.registerGovernedObjectWithDependencies(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: requestObjectTypeKey,
+                objectCommitment: seed,
+                parentObjectId: 0,
+                subjectId: _authority(ROLE_SOURCE),
+                evidenceReceiptId: evId,
+                disclosurePolicyId: requestPolicyId,
+                metadataHash: seed,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:dependent-object"
+            }),
+            deps
+        );
+    }
+
+    function _createChallengeableState(bytes32 commitment) private returns (uint256 stateId) {
+        requestVm.startPrank(SOURCE_ACTOR);
+        uint256 evidenceId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: keccak256(abi.encode(commitment, "evidence")),
+                evidenceTypeHash: keccak256("request.support"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:evidence"
+            })
+        );
+        uint256 objectId = kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: requestObjectTypeKey,
+                objectCommitment: commitment,
+                parentObjectId: 0,
+                subjectId: _authority(ROLE_SOURCE),
+                evidenceReceiptId: evidenceId,
+                disclosurePolicyId: requestPolicyId,
+                metadataHash: commitment,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:request-object"
+            })
+        );
+        requestVm.stopPrank();
+        requestVm.startPrank(VERIFIER_ACTOR);
+        stateId = kernel.formRecognisedState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: objectId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _authority(ROLE_VERIFIER),
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Provisional,
+                reasonHash: keccak256("challengeable.formation"),
+                reasonURI: "test:formation"
+            })
+        );
+        kernel.transitionRecognisedState(_transitionInput(stateId, AVACoreTypes.RecognisedStateStatus.Challengeable));
+        requestVm.stopPrank();
     }
 }

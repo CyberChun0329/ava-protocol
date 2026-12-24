@@ -143,3 +143,21 @@ test('captures expected identity and checkpoint before asynchronous reads', asyn
   assert.deepEqual(await pending, { chainId: 31337, genesisHash: genesis,
     checkpoint: { blockNumber: 8n, blockHash: indexed } });
 });
+
+test('rejects malformed head block numbers as runtime_unavailable instead of bypassing height bounds', async () => {
+  for (const badNumber of [undefined, -1n] as const) {
+    const f = fixture();
+    const client = {
+      getChainId: async () => 31337,
+      getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint }) => {
+        if (blockTag === 'latest') return { number: badNumber, hash: head };
+        if (blockNumber === 0n) return { number: 0n, hash: f.state.genesis };
+        return { number: blockNumber, hash: f.state.indexed };
+      },
+    } as unknown as typeof f.client;
+    await assert.rejects(
+      readRuntimeContext(client, f.remote, { chainId: 31337, checkpoint: { blockNumber: 8n, blockHash: indexed } }),
+      rejectsCode('runtime_unavailable'),
+    );
+  }
+});

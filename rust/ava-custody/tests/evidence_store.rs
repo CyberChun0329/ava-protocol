@@ -535,3 +535,70 @@ fn test_ava_evidence_cli_rejects_empty_evidence_root_without_fallback() {
         assert!(!blank_put_store.exists());
     }
 }
+
+#[test]
+fn test_read_to_output_single_pass_error_precedence_and_temp_cleanup() {
+    let tmp = TempDir::new("ev-read-precedence");
+    let source = tmp.dir.join("doc.txt");
+    let original = b"exact length evidence payload!!";
+    fs::write(&source, original).unwrap();
+    let store = tmp.dir.join("store");
+
+    let rec = evidence::put(&tmp.root, &store, &source).unwrap();
+    let uri = rec.as_object().unwrap()["uri"].as_str().unwrap();
+    let (payload, _) = evidence::locations(&tmp.root, &store, uri).unwrap();
+
+    // Tamper payload bytes while keeping exact byteLength so only hashing detects corruption.
+    let mut tampered = original.to_vec();
+    tampered[0] ^= 0xff;
+    assert_eq!(tampered.len(), original.len());
+    fs::write(&payload, &tampered).unwrap();
+
+    // 1. Tampered payload + absent output file -> integrity_mismatch, no output or .tmp-* left.
+    let absent_out = tmp.dir.join("absent-out.txt");
+    let st = evidence::read_to_output(&tmp.root, &store, uri, &absent_out).unwrap();
+    assert_eq!(
+        st.as_object().unwrap()["status"].as_str(),
+        Some("integrity_mismatch")
+    );
+    assert!(!absent_out.exists());
+    assert!(fs::read_dir(&tmp.dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-")));
+
+    // 2. Tampered payload + already-existing output file -> integrity_mismatch before AlreadyExists.
+    let existing_out = tmp.dir.join("existing-out.txt");
+    fs::write(&existing_out, b"keep-existing").unwrap();
+    let st = evidence::read_to_output(&tmp.root, &store, uri, &existing_out).unwrap();
+    assert_eq!(
+        st.as_object().unwrap()["status"].as_str(),
+        Some("integrity_mismatch")
+    );
+    assert_eq!(fs::read(&existing_out).unwrap(), b"keep-existing");
+
+    // 3. Tampered payload + escaping output path -> integrity_mismatch before invalid path error.
+    let st = evidence::read_to_output(&tmp.root, &store, uri, "../outside-out.txt").unwrap();
+    assert_eq!(
+        st.as_object().unwrap()["status"].as_str(),
+        Some("integrity_mismatch")
+    );
+
+    // 4. Valid payload + already-existing output file -> AlreadyExists error, file untouched.
+    fs::write(&payload, original).unwrap();
+    let err = evidence::read_to_output(&tmp.root, &store, uri, &existing_out).unwrap_err();
+    assert!(matches!(
+        err,
+        evidence::EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(fs::read(&existing_out).unwrap(), b"keep-existing");
+
+    // 5. Missing payload + already-existing output file -> unavailable before AlreadyExists.
+    fs::remove_file(&payload).unwrap();
+    let st = evidence::read_to_output(&tmp.root, &store, uri, &existing_out).unwrap();
+    assert_eq!(
+        st.as_object().unwrap()["status"].as_str(),
+        Some("unavailable")
+    );
+    assert_eq!(fs::read(&existing_out).unwrap(), b"keep-existing");
+}
