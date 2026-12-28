@@ -136,7 +136,7 @@ Install the [repository prerequisites](../../README.md) and use the default [Fou
 
 ```bash
 npm ci --ignore-scripts
-forge build --skip test --skip script
+node scripts/run_sol_shard.mjs --build-prod --online
 npm run build:runtime
 node deploy/trust-tiers/smoke-trust-tiers.mjs
 ```
@@ -156,7 +156,8 @@ The live portion exercises only those two Anvil chains. Independent observer ope
 Run the live Besu QBFT verifier on any Docker Compose host (or trigger [`.github/workflows/live-besu-verify.yml`](../../.github/workflows/live-besu-verify.yml)):
 
 ```bash
-forge build src script test/helpers/PermissiveApplicationModule.sol
+node scripts/run_sol_shard.mjs --build-prod --online
+forge build --offline test/helpers/PermissiveApplicationModule.sol
 npm run build:runtime
 node deploy/trust-tiers/live-besu-verify.mjs            # real Besu 26.11.3 Tier 1 + Tier 2
 node deploy/trust-tiers/live-besu-verify.mjs --dry-run  # validate generated manifests without Docker

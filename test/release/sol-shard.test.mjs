@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { statSync, utimesSync } from 'node:fs';
+import { readFileSync, statSync, utimesSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -10,17 +10,22 @@ import { fileURLToPath } from 'node:url';
 import { collectSolidityImportSpecifiers } from '../../scripts/script-helpers.mjs';
 import {
   allEntryArtifactsPresent,
+  assertSafeBuildTargetPath,
   assignShard,
   buildShardPlan,
   collectArtifactRefs,
   collectDeclaredContracts,
   collectFoundryEnv,
+  collectSolDigestsSync,
+  compileProductionAtomic,
   compileShardAtomic,
+  computeProdBuildDigest,
   DEFAULT_GAS_SHARDS,
   discoverSolidityTests,
   extractDeclaredContracts,
   hasDeterministicTests,
   hasNonDeterministicTests,
+  isProdCacheFresh,
   isShardCacheFresh,
   mergeGasSnapshots,
   mergeShardProductionCache,
@@ -227,6 +232,16 @@ test('parseShardArgs rejects unknown flags and malformed positional arguments', 
   assert.deepEqual(parseShardArgs(['--snap']), { shardIndex: null, shardTotal: null, checkGas: false, snap: true, fullSuite: true });
   assert.deepEqual(parseShardArgs(['--all']), { shardIndex: null, shardTotal: null, checkGas: false, snap: false, fullSuite: true, all: true });
   assert.deepEqual(parseShardArgs(['--all', '--check-gas']), { shardIndex: null, shardTotal: null, checkGas: true, snap: false, fullSuite: true, all: true });
+  assert.deepEqual(parseShardArgs(['--build-prod']), { buildProd: true, outDir: '.build/out', cacheDir: '.build/cache', includeScripts: true, offline: true });
+  assert.deepEqual(
+    parseShardArgs(['--build-prod', '--out', '.build/out-shard-0', '--cache-path', '.build/cache-shard-0', '--src-only', '--online']),
+    { buildProd: true, outDir: '.build/out-shard-0', cacheDir: '.build/cache-shard-0', includeScripts: false, offline: false },
+  );
+  assert.throws(() => parseShardArgs(['--build-prod', '--check-gas']), /Cannot combine --build-prod/);
+  assert.throws(() => parseShardArgs(['--build-prod', '0', '6']), /Cannot combine --build-prod/);
+  assert.throws(() => parseShardArgs(['--out', '.build/out']), /require --build-prod/);
+  assert.throws(() => parseShardArgs(['--online']), /require --build-prod/);
+  assert.throws(() => parseShardArgs(['--build-prod', '--out']), /Missing value for --out/);
   assert.throws(() => parseShardArgs(['--all', '--snap']), /Cannot combine --all and --snap/);
   assert.throws(() => parseShardArgs(['--all', '--skip-prod-build']), /Cannot combine --skip-prod-build/);
   assert.throws(() => parseShardArgs(['--all', '--check-gas', '--skip-prod-build']), /Cannot combine --skip-prod-build/);
@@ -249,7 +264,9 @@ test('CI workflow shard matrix matches DEFAULT_GAS_SHARDS and mergeGasSnapshots 
     Array.from({ length: DEFAULT_GAS_SHARDS }, (_, i) => i),
     'DEFAULT_GAS_SHARDS must stay synchronized with .github/workflows/ci.yml solidity matrix',
   );
+  assert.match(ciText, /node scripts\/run_sol_shard\.mjs --build-prod --online --out \.build\/out-shard-\$\{\{ matrix\.shard \}\} --cache-path \.build\/cache-shard-\$\{\{ matrix\.shard \}\}/);
   assert.match(ciText, new RegExp(`node scripts/run_sol_shard\\.mjs \\$\\{\\{ matrix\\.shard \\}\\} ${DEFAULT_GAS_SHARDS} --check-gas --skip-prod-build`));
+  assert.match(ciText, /node scripts\/run_sol_shard\.mjs --build-prod --online --out \.build\/out --cache-path \.build\/cache/);
 
   const merged = mergeGasSnapshots([
     'SuiteB:testZ() (gas: 200)\nSuiteA:testb() (gas: 100)\n',
@@ -272,10 +289,13 @@ test('isShardCacheFresh validates Foundry v1.5 artifact objects and invalidates 
     const outDirAbs = join(scratch, '.build', 'out-shard-0');
     await mkdir(join(scratch, 'test'), { recursive: true });
     await mkdir(join(outDirAbs, 'A.t.sol'), { recursive: true });
+    await mkdir(join(outDirAbs, 'build-info'), { recursive: true });
     const testPath = join(scratch, 'test', 'A.t.sol');
     const artifactPath = join(outDirAbs, 'A.t.sol', 'ATest.json');
+    const buildInfoPath = join(outDirAbs, 'build-info', 'abc.json');
     await writeFile(testPath, 'contract ATest {}\n');
     await writeFile(artifactPath, '{}');
+    await writeFile(buildInfoPath, '{"id":"abc"}');
 
     const content = await readFile(testPath);
     const sha = createHash('sha256').update(content).digest('hex');
@@ -298,7 +318,9 @@ test('isShardCacheFresh validates Foundry v1.5 artifact objects and invalidates 
       },
     };
     const prevMeta = {
-      version: 2,
+      version: 3,
+      foundryVersion: 'forge 1.5.1-stable',
+      prodBuildDigest: 'prod-digest-1',
       foundryConfigHash: 'cfg-1',
       foundryEnv: { FOUNDRY_OFFLINE: 'true' },
       cacheFormat: 'hh-sol-cache-2',
@@ -319,6 +341,8 @@ test('isShardCacheFresh validates Foundry v1.5 artifact objects and invalidates 
       outDirAbs,
       cache,
       prevMeta,
+      foundryVersion: 'forge 1.5.1-stable',
+      prodBuildDigest: 'prod-digest-1',
       foundryConfigHash: 'cfg-1',
       foundryEnv: { FOUNDRY_OFFLINE: 'true' },
       selected: ['test/A.t.sol'],
@@ -326,6 +350,9 @@ test('isShardCacheFresh validates Foundry v1.5 artifact objects and invalidates 
       testSupportFiles: ['test/helpers/H.sol', 'test/mocks/M.sol'],
     };
     assert.equal(isShardCacheFresh(baseArgs), true);
+    assert.equal(isShardCacheFresh({ ...baseArgs, prevMeta: { ...prevMeta, version: 2 } }), false);
+    assert.equal(isShardCacheFresh({ ...baseArgs, foundryVersion: 'forge 1.6.0-stable' }), false);
+    assert.equal(isShardCacheFresh({ ...baseArgs, prodBuildDigest: 'prod-digest-2' }), false);
     // Legacy metadata containing mtimeSec/size still validates via SHA-256 even when checkout updates mtimeSec.
     assert.equal(
       isShardCacheFresh({
@@ -854,17 +881,78 @@ test('collectArtifactRefs and mergeShardProductionCache enforce non-test filteri
   );
 });
 
-test('syncShardProductionBuilds syncs, GCs, fast-skips, bootstraps, wipes corrupt prod cache, and fails closed', async () => {
+async function seedProdProject(scratch, { srcFiles = { 'src/Core.sol': 'contract Core {}\n' }, scriptFiles = {} } = {}) {
+  const toml = '[profile.default]\nsolc_version = "0.8.26"\n';
+  await writeFile(resolve(scratch, 'foundry.toml'), toml);
+  for (const [rel, body] of Object.entries(srcFiles)) {
+    const abs = resolve(scratch, rel);
+    await mkdir(dirname(abs), { recursive: true });
+    await writeFile(abs, body);
+  }
+  for (const [rel, body] of Object.entries(scriptFiles)) {
+    const abs = resolve(scratch, rel);
+    await mkdir(dirname(abs), { recursive: true });
+    await writeFile(abs, body);
+  }
+}
+
+function makeProdMeta(scratch, cache, { foundryVersion = 'forge-test-1.5.1', includeScripts = true } = {}) {
+  const outDirAbs = resolve(scratch, cache.paths.artifacts);
+  const srcDigests = collectSolDigestsSync(scratch, 'src');
+  const scriptDigests = includeScripts ? collectSolDigestsSync(scratch, 'script') : null;
+  const collectMeta = (digests) => {
+    const hashes = {};
+    const artifacts = {};
+    const artifactDigests = {};
+    for (const rel of Object.keys(digests)) {
+      const entry = cache.files[rel];
+      hashes[rel] = entry?.contentHash ?? null;
+      artifacts[rel] = entry?.artifacts ?? null;
+      if (entry) {
+        const refs = collectArtifactRefs({ [rel]: entry });
+        for (const relArt of refs.artifactPaths) {
+          artifactDigests[relArt] = createHash('sha256').update(readFileSync(resolve(outDirAbs, relArt))).digest('hex');
+        }
+      }
+    }
+    return { hashes, artifacts, artifactDigests };
+  };
+  const srcMeta = collectMeta(srcDigests);
+  const scriptMeta = includeScripts ? collectMeta(scriptDigests) : null;
+  return {
+    version: 2,
+    foundryVersion,
+    foundryConfigHash: createHash('sha256').update(readFileSync(resolve(scratch, 'foundry.toml'))).digest('hex'),
+    foundryEnv: collectFoundryEnv(process.env),
+    cacheFormat: cache._format,
+    profiles: cache.profiles,
+    preprocessed: cache.preprocessed,
+    mocks: cache.mocks,
+    srcDigests,
+    srcHashes: srcMeta.hashes,
+    srcArtifacts: srcMeta.artifacts,
+    srcArtifactDigests: srcMeta.artifactDigests,
+    scriptDigests,
+    scriptHashes: scriptMeta?.hashes ?? null,
+    scriptArtifacts: scriptMeta?.artifacts ?? null,
+    scriptArtifactDigests: scriptMeta?.artifactDigests ?? null,
+  };
+}
+
+test('syncShardProductionBuilds syncs, GCs, fast-skips, bootstraps verified caches, wipes corrupt/unverified caches, and fails closed', async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'ava-sol-sync-test-'));
   try {
+    const foundryVersion = 'forge-test-1.5.1';
     const prodOutDir = '.build/sol-prod-out';
     const prodCacheDir = '.build/sol-prod-cache';
     const shardOutDir = '.build/out-shard-0';
     const shardCacheDir = '.build/cache-shard-0';
     const target = { outDir: shardOutDir, cacheDir: shardCacheDir };
 
-    // 1. Seed initial shard with src/Core.sol (v1), src/Deleted.sol, test/helpers/Helper.sol, test/Suite.t.sol.
-    await writeCacheArtifact(resolve(scratch, shardOutDir), 'Core.sol/Core.json', 'bid-core-v1', '{"v":1}');
+    await seedProdProject(scratch, { srcFiles: { 'src/Core.sol': 'contract Core { uint256 x = 1; }\n' } });
+
+    // 1. Seed initial shard with UNVERIFIED (poisoned/no prod.json) src/Core.sol, src/Deleted.sol, test/helpers/Helper.sol, test/Suite.t.sol.
+    await writeCacheArtifact(resolve(scratch, shardOutDir), 'Core.sol/Core.json', 'bid-core-v1', '{"v":"poisoned"}');
     await writeCacheArtifact(resolve(scratch, shardOutDir), 'nested/Deleted.sol/Deleted.json', 'bid-del', '{"del":true}');
     await writeCacheArtifact(resolve(scratch, shardOutDir), 'Helper.sol/Helper.json', 'bid-shard-helper', '{"helper":"shard"}');
     await writeCacheArtifact(resolve(scratch, shardOutDir), 'Suite.t.sol/SuiteTest.json', 'bid-suite', '{"suite":true}');
@@ -883,251 +971,233 @@ test('syncShardProductionBuilds syncs, GCs, fast-skips, bootstraps, wipes corrup
       })),
     );
 
-    // 2. First call bootstraps prod cache from shard-0 (non-test only), then simulated build updates src/Core.sol -> v2
-    //    and drops src/Deleted.sol while also including test/helpers/Helper.sol in prod cache.
-    let sawBootstrappedNonTestOnly = false;
+    // 2. First call MUST refuse unverified bootstrap from shard-0, build canonical src cleanly, overwrite poisoned shard
+    //    artifacts, drop unverified test artifacts, and write solidity-files-cache.prod.json to both prod and shard caches.
+    const buildInvocations = [];
     const synced1 = await syncShardProductionBuilds(scratch, [target], {
       prodOutDir,
       prodCacheDir,
-      runProdBuild: async (root) => {
-        const bootCache = JSON.parse(await readFile(resolve(root, prodCacheDir, 'solidity-files-cache.json'), 'utf8'));
-        sawBootstrappedNonTestOnly = bootCache.paths.artifacts === prodOutDir
-          && Object.keys(bootCache.files).every((k) => !k.startsWith('test/'));
+      foundryVersion,
+      runProdBuild: async (root, args) => {
+        buildInvocations.push(args);
+        assert.ok(args.includes('src'), `expected atomic src build, got ${args.join(' ')}`);
+        // Unverified shard must NOT have been bootstrapped into prod cache.
+        await assert.rejects(() => stat(resolve(root, prodCacheDir, 'solidity-files-cache.json')));
         await writeCacheArtifact(resolve(root, prodOutDir), 'Core.sol/Core.json', 'bid-core-v2', '{"v":2}');
-        await writeCacheArtifact(resolve(root, prodOutDir), 'Helper.sol/Helper.json', 'bid-prod-helper', '{"helper":"prod"}');
         await writeFile(
           resolve(root, prodCacheDir, 'solidity-files-cache.json'),
           JSON.stringify(makeFoundryCache({
             outDir: prodOutDir,
             files: {
               'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-core-v2', 'core-v2'),
-              'test/helpers/Helper.sol': makeCacheEntry('Helper', 'Helper.sol/Helper.json', 'bid-prod-helper', 'helper-prod'),
             },
-            builds: ['bid-core-v2', 'bid-prod-helper'],
-          })),
-        );
-      },
-    });
-    assert.equal(sawBootstrappedNonTestOnly, true);
-    assert.deepEqual([...synced1], [shardCacheDir]);
-    assert.equal(await readFile(resolve(scratch, shardOutDir, 'Core.sol/Core.json'), 'utf8'), '{"v":2}');
-    // Shard's test/helpers/Helper.sol must NOT be overwritten by prod cache's copy.
-    assert.equal(await readFile(resolve(scratch, shardOutDir, 'Helper.sol/Helper.json'), 'utf8'), '{"helper":"shard"}');
-    assert.equal(await readFile(resolve(scratch, shardOutDir, 'Suite.t.sol/SuiteTest.json'), 'utf8'), '{"suite":true}');
-    // Deleted src artifact, empty parent directories, and stale build-infos are garbage-collected.
-    await assert.rejects(() => stat(resolve(scratch, shardOutDir, 'nested/Deleted.sol/Deleted.json')));
-    await assert.rejects(() => stat(resolve(scratch, shardOutDir, 'nested')));
-    await assert.rejects(() => stat(resolve(scratch, shardOutDir, 'build-info/bid-del.json')));
-    await assert.rejects(() => stat(resolve(scratch, shardOutDir, 'build-info/bid-core-v1.json')));
-    await assert.rejects(() => stat(resolve(scratch, shardOutDir, 'build-info/bid-prod-helper.json')));
-
-    // 3. Second call with unchanged prod cache fast-skips without touching shard cache mtime.
-    const shardCachePath = resolve(scratch, shardCacheDir, 'solidity-files-cache.json');
-    const oldTime = new Date(1_700_000_000_000);
-    utimesSync(shardCachePath, oldTime, oldTime);
-    const synced2 = await syncShardProductionBuilds(scratch, [target], {
-      prodOutDir,
-      prodCacheDir,
-      runProdBuild: async () => {},
-    });
-    assert.deepEqual([...synced2], [shardCacheDir]);
-    assert.equal((await stat(shardCachePath)).mtimeMs, oldTime.getTime());
-
-    // 4. Corrupt prod cache is wiped and rebuilt cleanly.
-    await writeFile(resolve(scratch, prodCacheDir, 'solidity-files-cache.json'), '{not-json');
-    await writeFile(resolve(scratch, prodOutDir, 'stale.txt'), 'remove-me');
-    let staleRemovedBeforeBuild = false;
-    await syncShardProductionBuilds(scratch, [target], {
-      prodOutDir,
-      prodCacheDir,
-      runProdBuild: async (root) => {
-        staleRemovedBeforeBuild = await stat(resolve(root, prodOutDir, 'stale.txt')).then(() => false, () => true);
-        await writeCacheArtifact(resolve(root, prodOutDir), 'Core.sol/Core.json', 'bid-core-v2', '{"v":2}');
-        await writeFile(
-          resolve(root, prodCacheDir, 'solidity-files-cache.json'),
-          JSON.stringify(makeFoundryCache({
-            outDir: prodOutDir,
-            files: { 'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-core-v2', 'core-v2') },
             builds: ['bid-core-v2'],
           })),
         );
       },
     });
-    assert.equal(staleRemovedBeforeBuild, true);
+    assert.equal(buildInvocations.length, 1);
+    assert.deepEqual([...synced1], [shardCacheDir]);
+    assert.equal(await readFile(resolve(scratch, shardOutDir, 'Core.sol/Core.json'), 'utf8'), '{"v":2}');
+    // Unverified shard's stale src/test artifacts, empty parent dirs, and build-infos are garbage-collected.
+    await assert.rejects(() => stat(resolve(scratch, shardOutDir, 'nested/Deleted.sol/Deleted.json')));
+    await assert.rejects(() => stat(resolve(scratch, shardOutDir, 'nested')));
+    await assert.rejects(() => stat(resolve(scratch, shardOutDir, 'Suite.t.sol/SuiteTest.json')));
+    await assert.rejects(() => stat(resolve(scratch, shardOutDir, 'Helper.sol/Helper.json')));
+    await assert.rejects(() => stat(resolve(scratch, shardOutDir, 'build-info/bid-del.json')));
+    await assert.rejects(() => stat(resolve(scratch, shardOutDir, 'build-info/bid-core-v1.json')));
+    assert.ok(JSON.parse(await readFile(resolve(scratch, shardCacheDir, 'solidity-files-cache.prod.json'), 'utf8')).version === 2);
+
+    // 3. Second call with unchanged prod cache fast-skips with 0 forge calls and without touching shard cache mtime.
+    const shardCachePath = resolve(scratch, shardCacheDir, 'solidity-files-cache.json');
+    const oldTime = new Date(1_700_000_000_000);
+    utimesSync(shardCachePath, oldTime, oldTime);
+    let secondBuildCalls = 0;
+    const synced2 = await syncShardProductionBuilds(scratch, [target], {
+      prodOutDir,
+      prodCacheDir,
+      foundryVersion,
+      runProdBuild: async () => { secondBuildCalls += 1; },
+    });
+    assert.equal(secondBuildCalls, 0);
+    assert.deepEqual([...synced2], [shardCacheDir]);
+    assert.equal((await stat(shardCachePath)).mtimeMs, oldTime.getTime());
+
+    // 4. Corrupt prod cache is wiped and recovered via verified bootstrap from shard-0 (0 forge calls!).
+    await writeFile(resolve(scratch, prodCacheDir, 'solidity-files-cache.json'), '{not-json');
+    await writeFile(resolve(scratch, prodOutDir, 'stale.txt'), 'remove-me');
+    let recoverBuildCalls = 0;
+    await syncShardProductionBuilds(scratch, [target], {
+      prodOutDir,
+      prodCacheDir,
+      foundryVersion,
+      runProdBuild: async () => { recoverBuildCalls += 1; },
+    });
+    assert.equal(recoverBuildCalls, 0, 'verified shard-0 should bootstrap corrupt prod cache without rebuilding');
+    await assert.rejects(() => stat(resolve(scratch, prodOutDir, 'stale.txt')));
 
     // 5. Missing non-test artifact in shard triggers repair copy instead of fast-skip.
     await rm(resolve(scratch, shardOutDir, 'Core.sol/Core.json'));
     await syncShardProductionBuilds(scratch, [target], {
       prodOutDir,
       prodCacheDir,
+      foundryVersion,
       runProdBuild: async () => {},
     });
     assert.equal(await readFile(resolve(scratch, shardOutDir, 'Core.sol/Core.json'), 'utf8'), '{"v":2}');
 
-    // 6. Missing production artifact fails closed.
+    // 6. Missing production artifact triggers fail-closed rebuild error when build produces nothing.
     await rm(resolve(scratch, prodOutDir, 'Core.sol/Core.json'));
+    await rm(resolve(scratch, shardCacheDir, 'solidity-files-cache.prod.json'));
     await assert.rejects(
       () => syncShardProductionBuilds(scratch, [target], {
         prodOutDir,
         prodCacheDir,
+        foundryVersion,
         runProdBuild: async () => {},
       }),
-      /Missing production artifact file/,
+      /Production Foundry cache missing after src build/,
     );
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
 });
 
-test('bootstrapProdCacheFromShards excludes extraNonTestDigests, prefers clean shards, filters fallback reachability, and recovers corrupt prod cache', async () => {
+test('bootstrapProdCacheFromShards only accepts verified prod metadata, refuses unverified caches, and prefers fresh src+script', async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'ava-sol-bootstrap-clean-'));
   try {
+    const foundryVersion = 'forge-test-1.5.1';
     const prodOutDir = '.build/sol-prod-out';
     const prodCacheDir = '.build/sol-prod-cache';
-    const dirtyShard = { outDir: '.build/out-shard-4', cacheDir: '.build/cache-shard-4' };
-    const cleanShard = { outDir: '.build/out-shard-0', cacheDir: '.build/cache-shard-0' };
+    const unverifiedShard = { outDir: '.build/out-shard-4', cacheDir: '.build/cache-shard-4' };
+    const verifiedShard = { outDir: '.build/out-shard-0', cacheDir: '.build/cache-shard-0' };
 
-    // 1. Seed dirty shard (listed first) with src/core/Extra.sol in extraNonTestDigests,
-    //    and clean shard (listed second) with empty extraNonTestDigests.
-    await writeCacheArtifact(resolve(scratch, dirtyShard.outDir), 'Core.sol/Core.json', 'bid-dirty', '{"core":"dirty"}');
-    await writeCacheArtifact(resolve(scratch, dirtyShard.outDir), 'Extra.sol/Extra.json', 'bid-extra', '{"extra":true}');
-    await mkdir(resolve(scratch, dirtyShard.cacheDir), { recursive: true });
+    await seedProdProject(scratch, {
+      srcFiles: { 'src/Core.sol': 'contract Core {}\n' },
+      scriptFiles: { 'script/Deploy.s.sol': 'contract Deploy {}\n' },
+    });
+
+    // 1. Seed unverified shard (no prod.json, listed first) and verified shard (with fresh prod.json, listed second).
+    await writeCacheArtifact(resolve(scratch, unverifiedShard.outDir), 'Core.sol/Core.json', 'bid-unverified', '{"core":"unverified"}');
+    await writeCacheArtifact(resolve(scratch, unverifiedShard.outDir), 'Deploy.s.sol/Deploy.json', 'bid-dep-u', '{"dep":"u"}');
+    await mkdir(resolve(scratch, unverifiedShard.cacheDir), { recursive: true });
     await writeFile(
-      resolve(scratch, dirtyShard.cacheDir, 'solidity-files-cache.json'),
+      resolve(scratch, unverifiedShard.cacheDir, 'solidity-files-cache.json'),
       JSON.stringify(makeFoundryCache({
-        outDir: dirtyShard.outDir,
+        outDir: unverifiedShard.outDir,
         files: {
-          'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-dirty', 'core-dirty'),
-          'src/core/Extra.sol': makeCacheEntry('Extra', 'Extra.sol/Extra.json', 'bid-extra', 'extra-v1'),
+          'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-unverified', 'core-u'),
+          'script/Deploy.s.sol': makeCacheEntry('Deploy', 'Deploy.s.sol/Deploy.json', 'bid-dep-u', 'dep-u'),
         },
-        builds: ['bid-dirty', 'bid-extra'],
+        builds: ['bid-dep-u', 'bid-unverified'],
       })),
     );
+
+    const verifiedCache = makeFoundryCache({
+      outDir: verifiedShard.outDir,
+      files: {
+        'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-clean', 'core-clean'),
+        'script/Deploy.s.sol': makeCacheEntry('Deploy', 'Deploy.s.sol/Deploy.json', 'bid-dep', 'dep-clean'),
+        'test/Suite.t.sol': makeCacheEntry('Suite', 'Suite.t.sol/Suite.json', 'bid-test', 'test-v1'),
+      },
+      builds: ['bid-clean', 'bid-dep', 'bid-test'],
+    });
+    await writeCacheArtifact(resolve(scratch, verifiedShard.outDir), 'Core.sol/Core.json', 'bid-clean', '{"core":"clean"}');
+    await writeCacheArtifact(resolve(scratch, verifiedShard.outDir), 'Deploy.s.sol/Deploy.json', 'bid-dep', '{"dep":"clean"}');
+    await writeCacheArtifact(resolve(scratch, verifiedShard.outDir), 'Suite.t.sol/Suite.json', 'bid-test', '{"test":true}');
+    await mkdir(resolve(scratch, verifiedShard.cacheDir), { recursive: true });
+    await writeFile(resolve(scratch, verifiedShard.cacheDir, 'solidity-files-cache.json'), JSON.stringify(verifiedCache));
     await writeFile(
-      resolve(scratch, dirtyShard.cacheDir, 'solidity-files-cache.shard.json'),
-      JSON.stringify({ version: 2, extraNonTestDigests: { 'src/core/Extra.sol': { sha256: 'abc' } } }),
+      resolve(scratch, verifiedShard.cacheDir, 'solidity-files-cache.prod.json'),
+      JSON.stringify(makeProdMeta(scratch, verifiedCache, { foundryVersion })),
     );
 
-    await writeCacheArtifact(resolve(scratch, cleanShard.outDir), 'Core.sol/Core.json', 'bid-clean', '{"core":"clean"}');
-    await mkdir(resolve(scratch, cleanShard.cacheDir), { recursive: true });
-    await writeFile(
-      resolve(scratch, cleanShard.cacheDir, 'solidity-files-cache.json'),
-      JSON.stringify(makeFoundryCache({
-        outDir: cleanShard.outDir,
-        files: { 'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-clean', 'core-clean') },
-        builds: ['bid-clean'],
-      })),
-    );
-    await writeFile(
-      resolve(scratch, cleanShard.cacheDir, 'solidity-files-cache.shard.json'),
-      JSON.stringify({ version: 2, extraNonTestDigests: {} }),
-    );
-
-    // Corrupt prod cache must wipe stale files and recover via bootstrap from the clean shard before runProdBuild.
+    // Corrupt prod cache recovers cleanly via verifiedShard with 0 forge calls and copies only src+script (no test/).
     await mkdir(resolve(scratch, prodCacheDir), { recursive: true });
     await mkdir(resolve(scratch, prodOutDir), { recursive: true });
     await writeFile(resolve(scratch, prodCacheDir, 'solidity-files-cache.json'), '{corrupt');
     await writeFile(resolve(scratch, prodOutDir, 'stale.txt'), 'stale');
-    let recoveredCache = null;
-    await syncShardProductionBuilds(scratch, [dirtyShard, cleanShard], {
+    let forgeCalls = 0;
+    await syncShardProductionBuilds(scratch, [unverifiedShard, verifiedShard], {
       prodOutDir,
       prodCacheDir,
-      runProdBuild: async (root) => {
-        recoveredCache = JSON.parse(await readFile(resolve(root, prodCacheDir, 'solidity-files-cache.json'), 'utf8'));
-        assert.equal(await stat(resolve(root, prodOutDir, 'stale.txt')).then(() => false, () => true), true);
-      },
+      foundryVersion,
+      runProdBuild: async () => { forgeCalls += 1; },
     });
-    assert.ok(recoveredCache, 'corrupt prod cache must recover via bootstrap before runProdBuild');
-    assert.deepEqual(Object.keys(recoveredCache.files), ['src/Core.sol']);
+    assert.equal(forgeCalls, 0);
+    await assert.rejects(() => stat(resolve(scratch, prodOutDir, 'stale.txt')));
+    const recoveredCache = JSON.parse(await readFile(resolve(scratch, prodCacheDir, 'solidity-files-cache.json'), 'utf8'));
+    assert.deepEqual(Object.keys(recoveredCache.files).sort(), ['script/Deploy.s.sol', 'src/Core.sol']);
     assert.equal(await readFile(resolve(scratch, prodOutDir, 'Core.sol/Core.json'), 'utf8'), '{"core":"clean"}');
+    // Unverified shard also gets overwritten with verified canonical artifacts!
+    assert.equal(await readFile(resolve(scratch, unverifiedShard.outDir, 'Core.sol/Core.json'), 'utf8'), '{"core":"clean"}');
 
-    // 2. When only a dirty shard exists, extraNonTestDigests entries must still be excluded.
+    // 2. When only an unverified shard exists (after removing verifiedShard), bootstrap MUST refuse and rebuild from scratch.
     await rm(resolve(scratch, prodOutDir), { recursive: true, force: true });
     await rm(resolve(scratch, prodCacheDir), { recursive: true, force: true });
-    let dirtyRecovered = null;
-    await syncShardProductionBuilds(scratch, [dirtyShard], {
+    await rm(resolve(scratch, unverifiedShard.cacheDir, 'solidity-files-cache.prod.json'));
+    const rebuiltArgs = [];
+    await syncShardProductionBuilds(scratch, [unverifiedShard], {
       prodOutDir,
       prodCacheDir,
-      runProdBuild: async (root) => {
-        dirtyRecovered = JSON.parse(await readFile(resolve(root, prodCacheDir, 'solidity-files-cache.json'), 'utf8'));
+      foundryVersion,
+      runProdBuild: async (root, args) => {
+        rebuiltArgs.push(args);
+        if (args.includes('src')) {
+          await writeCacheArtifact(resolve(root, prodOutDir), 'Core.sol/Core.json', 'bid-fresh', '{"core":"fresh"}');
+          await writeFile(
+            resolve(root, prodCacheDir, 'solidity-files-cache.json'),
+            JSON.stringify(makeFoundryCache({
+              outDir: prodOutDir,
+              files: { 'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-fresh', 'core-fresh') },
+              builds: ['bid-fresh'],
+            })),
+          );
+        } else if (args.includes('script')) {
+          const cur = JSON.parse(await readFile(resolve(root, prodCacheDir, 'solidity-files-cache.json'), 'utf8'));
+          await writeCacheArtifact(resolve(root, prodOutDir), 'Deploy.s.sol/Deploy.json', 'bid-dep-fresh', '{"dep":"fresh"}');
+          cur.files['script/Deploy.s.sol'] = makeCacheEntry('Deploy', 'Deploy.s.sol/Deploy.json', 'bid-dep-fresh', 'dep-fresh');
+          cur.builds = ['bid-dep-fresh', 'bid-fresh'];
+          await writeFile(resolve(root, prodCacheDir, 'solidity-files-cache.json'), JSON.stringify(cur));
+        }
       },
     });
-    assert.deepEqual(Object.keys(dirtyRecovered.files), ['src/Core.sol']);
-    assert.equal('src/core/Extra.sol' in dirtyRecovered.files, false);
-    await assert.rejects(() => stat(resolve(scratch, prodOutDir, 'Extra.sol/Extra.json')));
-
-    // 3. Fallback .build/cache must only copy non-test entries reachable from src/canonical/ and script/.
-    const fallbackScratch = await mkdtemp(join(tmpdir(), 'ava-sol-bootstrap-reach-'));
-    try {
-      await mkdir(resolve(fallbackScratch, 'src/canonical'), { recursive: true });
-      await writeCacheArtifact(resolve(fallbackScratch, '.build/out'), 'Surface.sol/Surface.json', 'bid-surf', '{"s":1}');
-      await writeCacheArtifact(resolve(fallbackScratch, '.build/out'), 'Used.sol/Used.json', 'bid-used', '{"u":1}');
-      await writeCacheArtifact(resolve(fallbackScratch, '.build/out'), 'Deploy.s.sol/Deploy.json', 'bid-dep', '{"d":1}');
-      await writeCacheArtifact(resolve(fallbackScratch, '.build/out'), 'Continuation.sol/Continuation.json', 'bid-cont', '{"c":1}');
-      await mkdir(resolve(fallbackScratch, '.build/cache'), { recursive: true });
-      await writeFile(
-        resolve(fallbackScratch, '.build/cache/solidity-files-cache.json'),
-        JSON.stringify(makeFoundryCache({
-          outDir: '.build/out',
-          files: {
-            'src/canonical/Surface.sol': {
-              ...makeCacheEntry('Surface', 'Surface.sol/Surface.json', 'bid-surf', 'surf-v1'),
-              imports: ['src/core/Used.sol'],
-            },
-            'src/core/Used.sol': makeCacheEntry('Used', 'Used.sol/Used.json', 'bid-used', 'used-v1'),
-            'script/Deploy.s.sol': makeCacheEntry('Deploy', 'Deploy.s.sol/Deploy.json', 'bid-dep', 'dep-v1'),
-            'src/core/Continuation.sol': makeCacheEntry('Continuation', 'Continuation.sol/Continuation.json', 'bid-cont', 'cont-v1'),
-          },
-          builds: ['bid-surf', 'bid-used', 'bid-dep', 'bid-cont'],
-        })),
-      );
-      let fallbackBoot = null;
-      await syncShardProductionBuilds(fallbackScratch, [{ outDir: '.build/out-shard-0', cacheDir: '.build/cache-shard-0' }], {
-        prodOutDir,
-        prodCacheDir,
-        runProdBuild: async (root) => {
-          fallbackBoot = JSON.parse(await readFile(resolve(root, prodCacheDir, 'solidity-files-cache.json'), 'utf8'));
-        },
-      });
-      assert.deepEqual(
-        Object.keys(fallbackBoot.files).sort(),
-        ['script/Deploy.s.sol', 'src/canonical/Surface.sol', 'src/core/Used.sol'],
-      );
-      assert.equal('src/core/Continuation.sol' in fallbackBoot.files, false);
-      await assert.rejects(() => stat(resolve(fallbackScratch, prodOutDir, 'Continuation.sol/Continuation.json')));
-    } finally {
-      await rm(fallbackScratch, { recursive: true, force: true });
-    }
+    assert.equal(rebuiltArgs.length, 2);
+    assert.ok(rebuiltArgs[0].includes('src'));
+    assert.ok(rebuiltArgs[1].includes('script'));
+    assert.equal(await readFile(resolve(scratch, prodOutDir, 'Core.sol/Core.json'), 'utf8'), '{"core":"fresh"}');
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
 });
 
-test('syncShardProductionBuilds retains digest-verified test-only src libraries and drops them when edited or deleted', async () => {
+test('syncShardProductionBuilds retains digest-verified extra non-test libraries and drops them when edited or deleted', async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'ava-sol-extra-nontest-'));
   try {
+    const foundryVersion = 'forge-test-1.5.1';
     const prodOutDir = '.build/sol-prod-out';
     const prodCacheDir = '.build/sol-prod-cache';
     const shardOutDir = '.build/out-shard-3';
     const shardCacheDir = '.build/cache-shard-3';
     const target = { outDir: shardOutDir, cacheDir: shardCacheDir };
 
-    const extraSrcPath = resolve(scratch, 'src/core/ExtraLib.sol');
+    await seedProdProject(scratch, { srcFiles: { 'src/Core.sol': 'contract Core {}\n' } });
+    const extraSrcPath = resolve(scratch, 'extra/ExtraLib.sol');
     await mkdir(dirname(extraSrcPath), { recursive: true });
     const extraContent = 'library ExtraLib {}\n';
     await writeFile(extraSrcPath, extraContent);
     const extraSha = createHash('sha256').update(extraContent).digest('hex');
 
+    const prodCache = makeFoundryCache({
+      outDir: prodOutDir,
+      files: { 'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-core', 'core-v1') },
+      builds: ['bid-core'],
+    });
     await writeCacheArtifact(resolve(scratch, prodOutDir), 'Core.sol/Core.json', 'bid-core', '{"core":true}');
+    const prodMeta = makeProdMeta(scratch, prodCache, { foundryVersion });
     await mkdir(resolve(scratch, prodCacheDir), { recursive: true });
-    await writeFile(
-      resolve(scratch, prodCacheDir, 'solidity-files-cache.json'),
-      JSON.stringify(makeFoundryCache({
-        outDir: prodOutDir,
-        files: { 'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-core', 'core-v1') },
-        builds: ['bid-core'],
-      })),
-    );
+    await writeFile(resolve(scratch, prodCacheDir, 'solidity-files-cache.json'), JSON.stringify(prodCache));
+    await writeFile(resolve(scratch, prodCacheDir, 'solidity-files-cache.prod.json'), JSON.stringify(prodMeta));
 
     await writeCacheArtifact(resolve(scratch, shardOutDir), 'Core.sol/Core.json', 'bid-core', '{"core":true}');
     await writeCacheArtifact(resolve(scratch, shardOutDir), 'ExtraLib.sol/ExtraLib.json', 'bid-extra', '{"extra":true}');
@@ -1135,7 +1205,7 @@ test('syncShardProductionBuilds retains digest-verified test-only src libraries 
     await mkdir(resolve(scratch, shardCacheDir), { recursive: true });
     const testEntry = {
       ...makeCacheEntry('ExtraTest', 'ExtraTest.t.sol/ExtraTest.json', 'bid-test', 'test-v1'),
-      imports: ['src/core/ExtraLib.sol'],
+      imports: ['extra/ExtraLib.sol'],
     };
     const shardCachePath = resolve(scratch, shardCacheDir, 'solidity-files-cache.json');
     await writeFile(
@@ -1144,40 +1214,43 @@ test('syncShardProductionBuilds retains digest-verified test-only src libraries 
         outDir: shardOutDir,
         files: {
           'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-core', 'core-v1'),
-          'src/core/ExtraLib.sol': makeCacheEntry('ExtraLib', 'ExtraLib.sol/ExtraLib.json', 'bid-extra', 'extra-v1'),
+          'extra/ExtraLib.sol': makeCacheEntry('ExtraLib', 'ExtraLib.sol/ExtraLib.json', 'bid-extra', 'extra-v1'),
           'test/ExtraTest.t.sol': testEntry,
         },
         builds: ['bid-core', 'bid-extra', 'bid-test'],
       })),
     );
+    await writeFile(resolve(scratch, shardCacheDir, 'solidity-files-cache.prod.json'), JSON.stringify(prodMeta));
     await writeFile(
       resolve(scratch, shardCacheDir, 'solidity-files-cache.shard.json'),
       JSON.stringify({
-        version: 2,
-        extraNonTestDigests: { 'src/core/ExtraLib.sol': { sha256: extraSha } },
+        version: 3,
+        extraNonTestDigests: { 'extra/ExtraLib.sol': { sha256: extraSha } },
       }),
     );
 
-    // Warm sync fast-skips and keeps src/core/ExtraLib.sol + its artifact intact.
+    // Warm sync fast-skips and keeps extra/ExtraLib.sol + its artifact intact.
     const oldTime = new Date(1_700_000_000_000);
     utimesSync(shardCachePath, oldTime, oldTime);
     await syncShardProductionBuilds(scratch, [target], {
       prodOutDir,
       prodCacheDir,
+      foundryVersion,
       runProdBuild: async () => {},
     });
     assert.equal((await stat(shardCachePath)).mtimeMs, oldTime.getTime());
     assert.equal(await readFile(resolve(scratch, shardOutDir, 'ExtraLib.sol/ExtraLib.json'), 'utf8'), '{"extra":true}');
 
-    // Editing src/core/ExtraLib.sol invalidates retention and GCs the stale artifact so shard recompiles cleanly.
+    // Editing extra/ExtraLib.sol invalidates retention and GCs the stale artifact so shard recompiles cleanly.
     await writeFile(extraSrcPath, 'library ExtraLib { uint256 constant X = 1; }\n');
     await syncShardProductionBuilds(scratch, [target], {
       prodOutDir,
       prodCacheDir,
+      foundryVersion,
       runProdBuild: async () => {},
     });
     const updatedShardCache = JSON.parse(await readFile(shardCachePath, 'utf8'));
-    assert.equal('src/core/ExtraLib.sol' in updatedShardCache.files, false);
+    assert.equal('extra/ExtraLib.sol' in updatedShardCache.files, false);
     await assert.rejects(() => stat(resolve(scratch, shardOutDir, 'ExtraLib.sol/ExtraLib.json')));
     await assert.rejects(() => stat(resolve(scratch, shardOutDir, 'build-info/bid-extra.json')));
   } finally {
@@ -1185,68 +1258,73 @@ test('syncShardProductionBuilds retains digest-verified test-only src libraries 
   }
 });
 
-test('syncShardProductionBuilds falls back to .build/out and .build/cache when shard caches are missing', async () => {
+test('syncShardProductionBuilds falls back to verified .build/out and .build/cache when shard caches are missing', async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'ava-sol-bootstrap-default-'));
   try {
+    const foundryVersion = 'forge-test-1.5.1';
     const prodOutDir = '.build/sol-prod-out';
     const prodCacheDir = '.build/sol-prod-cache';
     const defaultOutDir = '.build/out';
     const defaultCacheDir = '.build/cache';
     const target = { outDir: '.build/out-shard-0', cacheDir: '.build/cache-shard-0' };
 
+    await seedProdProject(scratch, { srcFiles: { 'src/Core.sol': 'contract Core {}\n' } });
+    const defaultCache = makeFoundryCache({
+      outDir: defaultOutDir,
+      files: {
+        'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-default', 'core-default'),
+        'test/Suite.t.sol': makeCacheEntry('SuiteTest', 'Suite.t.sol/SuiteTest.json', 'bid-test', 'test-default'),
+      },
+      builds: ['bid-default', 'bid-test'],
+    });
     await writeCacheArtifact(resolve(scratch, defaultOutDir), 'Core.sol/Core.json', 'bid-default', '{"core":"default"}');
     await mkdir(resolve(scratch, defaultCacheDir), { recursive: true });
+    await writeFile(resolve(scratch, defaultCacheDir, 'solidity-files-cache.json'), JSON.stringify(defaultCache));
     await writeFile(
-      resolve(scratch, defaultCacheDir, 'solidity-files-cache.json'),
-      JSON.stringify(makeFoundryCache({
-        outDir: defaultOutDir,
-        files: {
-          'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-default', 'core-default'),
-          'test/Suite.t.sol': makeCacheEntry('SuiteTest', 'Suite.t.sol/SuiteTest.json', 'bid-test', 'test-default'),
-        },
-        builds: ['bid-default', 'bid-test'],
-      })),
+      resolve(scratch, defaultCacheDir, 'solidity-files-cache.prod.json'),
+      JSON.stringify(makeProdMeta(scratch, defaultCache, { foundryVersion })),
     );
 
-    let bootstrapped = false;
+    let forgeCalls = 0;
     await syncShardProductionBuilds(scratch, [target], {
       prodOutDir,
       prodCacheDir,
-      runProdBuild: async (root) => {
-        const bootCache = JSON.parse(await readFile(resolve(root, prodCacheDir, 'solidity-files-cache.json'), 'utf8'));
-        bootstrapped = bootCache.paths.artifacts === prodOutDir
-          && Object.keys(bootCache.files).length === 1
-          && Boolean(bootCache.files['src/Core.sol']);
-        assert.equal(await readFile(resolve(root, prodOutDir, 'Core.sol/Core.json'), 'utf8'), '{"core":"default"}');
-      },
+      foundryVersion,
+      runProdBuild: async () => { forgeCalls += 1; },
     });
-    assert.equal(bootstrapped, true, 'expected fallback bootstrap from .build/out and .build/cache');
+    assert.equal(forgeCalls, 0, 'verified .build/cache should bootstrap without invoking forge');
+    const bootCache = JSON.parse(await readFile(resolve(scratch, prodCacheDir, 'solidity-files-cache.json'), 'utf8'));
+    assert.deepEqual(Object.keys(bootCache.files), ['src/Core.sol']);
+    assert.equal(await readFile(resolve(scratch, prodOutDir, 'Core.sol/Core.json'), 'utf8'), '{"core":"default"}');
     assert.equal(await readFile(resolve(scratch, target.outDir, 'Core.sol/Core.json'), 'utf8'), '{"core":"default"}');
 
-    // Calling with prodOutDir === .build/out and a distinct missing prod cache must skip self-bootstrap without wiping .build/out.
+    // Calling with prodOutDir === .build/out and a distinct missing prod cache skips self-bootstrap and fails closed if build produces nothing.
     const selfScratch = await mkdtemp(join(tmpdir(), 'ava-sol-bootstrap-self-'));
     try {
+      await seedProdProject(selfScratch, { srcFiles: { 'src/Core.sol': 'contract Core {}\n' } });
+      const selfCache = makeFoundryCache({
+        outDir: defaultOutDir,
+        files: {
+          'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-self', 'core-self'),
+        },
+        builds: ['bid-self'],
+      });
       await writeCacheArtifact(resolve(selfScratch, defaultOutDir), 'Core.sol/Core.json', 'bid-self', '{"core":"self"}');
       await mkdir(resolve(selfScratch, defaultCacheDir), { recursive: true });
+      await writeFile(resolve(selfScratch, defaultCacheDir, 'solidity-files-cache.json'), JSON.stringify(selfCache));
       await writeFile(
-        resolve(selfScratch, defaultCacheDir, 'solidity-files-cache.json'),
-        JSON.stringify(makeFoundryCache({
-          outDir: defaultOutDir,
-          files: {
-            'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-self', 'core-self'),
-          },
-          builds: ['bid-self'],
-        })),
+        resolve(selfScratch, defaultCacheDir, 'solidity-files-cache.prod.json'),
+        JSON.stringify(makeProdMeta(selfScratch, selfCache, { foundryVersion })),
       );
       await assert.rejects(
         () => syncShardProductionBuilds(selfScratch, [target], {
           prodOutDir: defaultOutDir,
           prodCacheDir,
+          foundryVersion,
           runProdBuild: async () => {},
         }),
-        /Production Foundry cache missing after build/,
+        /Production Foundry cache missing after src build/,
       );
-      assert.equal(await readFile(resolve(selfScratch, defaultOutDir, 'Core.sol/Core.json'), 'utf8'), '{"core":"self"}');
     } finally {
       await rm(selfScratch, { recursive: true, force: true });
     }
@@ -1321,6 +1399,13 @@ test('mergeShardProductionCache and syncShardProductionBuilds recopy string-form
     const shardCacheDir = '.build/cache-shard-0';
     const target = { outDir: shardOutDir, cacheDir: shardCacheDir };
 
+    await seedProdProject(scratch, {
+      srcFiles: {
+        'src/Core.sol': 'contract Core {}\n',
+        'src/Lib.sol': 'library Lib {}\n',
+      },
+    });
+
     await mkdir(resolve(scratch, shardOutDir, 'Core.sol'), { recursive: true });
     await mkdir(resolve(scratch, shardOutDir, 'Lib.sol'), { recursive: true });
     await writeFile(resolve(scratch, shardOutDir, 'Core.sol/Core.json'), '{"profile":200}');
@@ -1329,6 +1414,10 @@ test('mergeShardProductionCache and syncShardProductionBuilds recopy string-form
     await writeFile(
       resolve(scratch, shardCacheDir, 'solidity-files-cache.json'),
       JSON.stringify(shardCache),
+    );
+    await writeFile(
+      resolve(scratch, shardCacheDir, 'solidity-files-cache.prod.json'),
+      JSON.stringify(makeProdMeta(scratch, shardCache, { foundryVersion: 'forge-test-1.5.1' })),
     );
 
     await mkdir(resolve(scratch, prodOutDir, 'Core.sol'), { recursive: true });
@@ -1340,10 +1429,15 @@ test('mergeShardProductionCache and syncShardProductionBuilds recopy string-form
       resolve(scratch, prodCacheDir, 'solidity-files-cache.json'),
       JSON.stringify(profileProdCache),
     );
+    await writeFile(
+      resolve(scratch, prodCacheDir, 'solidity-files-cache.prod.json'),
+      JSON.stringify(makeProdMeta(scratch, profileProdCache, { foundryVersion: 'forge-test-1.5.1' })),
+    );
 
     await syncShardProductionBuilds(scratch, [target], {
       prodOutDir,
       prodCacheDir,
+      foundryVersion: 'forge-test-1.5.1',
       runProdBuild: async () => {},
     });
 
@@ -1427,26 +1521,37 @@ test('mergeShardProductionCache transitively retains diamond and cyclic test-onl
   assert.deepEqual(evicted.staleBuildIds, ['bid-u']);
 });
 
-test('compileShardAtomic prunes unreachable extra non-test files when shard metadata is missing or corrupt', async () => {
+test('compileShardAtomic keeps all verified src/script entries, rejects unverified --skip-prod-build, and prunes extra non-test entries', async () => {
+  const foundryVersion = 'forge-test-1.5.1';
   for (const metaMode of ['missing', 'corrupt']) {
     const scratch = await mkdtemp(join(tmpdir(), `ava-sol-compile-meta-${metaMode}-`));
     try {
       const outDir = '.build/out-shard-0';
       const cacheDir = '.build/cache-shard-0';
-      await mkdir(resolve(scratch, 'src/canonical'), { recursive: true });
-      await mkdir(resolve(scratch, 'src/core'), { recursive: true });
-      await mkdir(resolve(scratch, 'script'), { recursive: true });
+      await seedProdProject(scratch, {
+        srcFiles: {
+          'src/canonical/Surface.sol': 'contract Surface {}\n',
+          'src/core/Used.sol': 'library Used {}\n',
+          'src/core/Continuation.sol': 'contract Continuation {}\n',
+        },
+        scriptFiles: { 'script/Deploy.s.sol': 'contract Deploy {}\n' },
+      });
+      await mkdir(resolve(scratch, 'extra'), { recursive: true });
       await mkdir(resolve(scratch, 'test'), { recursive: true });
       await mkdir(resolve(scratch, cacheDir), { recursive: true });
-      await writeFile(resolve(scratch, 'foundry.toml'), '[profile.default]\nsolc_version = "0.8.26"\n');
-      await writeFile(resolve(scratch, 'src/canonical/Surface.sol'), 'contract Surface {}\n');
-      await writeFile(resolve(scratch, 'src/core/Used.sol'), 'library Used {}\n');
-      await writeFile(resolve(scratch, 'src/core/ExtraLib.sol'), 'library ExtraLib {}\n');
-      await writeFile(resolve(scratch, 'script/Deploy.s.sol'), 'contract Deploy {}\n');
+      await writeFile(resolve(scratch, 'extra/ExtraLib.sol'), 'library ExtraLib {}\n');
       await writeFile(resolve(scratch, 'test/Suite.t.sol'), 'contract Suite {}\n');
 
       const cachePath = resolve(scratch, cacheDir, 'solidity-files-cache.json');
+      const prodMetaPath = resolve(scratch, cacheDir, 'solidity-files-cache.prod.json');
       const shardMetaPath = resolve(scratch, cacheDir, 'solidity-files-cache.shard.json');
+      await writeCacheArtifact(resolve(scratch, outDir), 'Surface.sol/Surface.json', 'bid-surf', '{"s":1}');
+      await writeCacheArtifact(resolve(scratch, outDir), 'Used.sol/Used.json', 'bid-used', '{"u":1}');
+      await writeCacheArtifact(resolve(scratch, outDir), 'Continuation.sol/Continuation.json', 'bid-cont', '{"c":1}');
+      await writeCacheArtifact(resolve(scratch, outDir), 'Deploy.s.sol/Deploy.json', 'bid-dep', '{"d":1}');
+      await writeCacheArtifact(resolve(scratch, outDir), 'ExtraLib.sol/ExtraLib.json', 'bid-extra', '{"e":1}');
+      await writeCacheArtifact(resolve(scratch, outDir), 'Suite.t.sol/Suite.json', 'bid-suite', '{"t":1}');
+
       const seededCache = makeFoundryCache({
         outDir,
         files: {
@@ -1455,13 +1560,31 @@ test('compileShardAtomic prunes unreachable extra non-test files when shard meta
             imports: ['src/core/Used.sol'],
           },
           'src/core/Used.sol': makeCacheEntry('Used', 'Used.sol/Used.json', 'bid-used', 'used-v1'),
+          'src/core/Continuation.sol': makeCacheEntry('Continuation', 'Continuation.sol/Continuation.json', 'bid-cont', 'cont-v1'),
           'script/Deploy.s.sol': makeCacheEntry('Deploy', 'Deploy.s.sol/Deploy.json', 'bid-dep', 'dep-v1'),
-          'src/core/ExtraLib.sol': makeCacheEntry('ExtraLib', 'ExtraLib.sol/ExtraLib.json', 'bid-extra', 'extra-v1'),
+          'extra/ExtraLib.sol': makeCacheEntry('ExtraLib', 'ExtraLib.sol/ExtraLib.json', 'bid-extra', 'extra-v1'),
           'test/Suite.t.sol': makeCacheEntry('Suite', 'Suite.t.sol/Suite.json', 'bid-suite', 'suite-v1'),
         },
-        builds: ['bid-dep', 'bid-extra', 'bid-suite', 'bid-surf', 'bid-used'],
+        builds: ['bid-cont', 'bid-dep', 'bid-extra', 'bid-suite', 'bid-surf', 'bid-used'],
       });
       await writeFile(cachePath, JSON.stringify(seededCache));
+
+      // Without solidity-files-cache.prod.json, --skip-prod-build MUST fail closed.
+      await assert.rejects(
+        () => compileShardAtomic(scratch, {
+          outDir,
+          cacheDir,
+          selected: ['test/Suite.t.sol'],
+          skipped: [],
+          skipInitialProdBuild: true,
+          foundryVersion,
+          runForgeFn: async () => {},
+        }),
+        /--skip-prod-build requires a verified canonical production build/,
+      );
+
+      // Write verified prod metadata; shard compile keeps ALL src/ (including Continuation.sol) and script/, pruning only test/ + extra/.
+      await writeFile(prodMetaPath, JSON.stringify(makeProdMeta(scratch, seededCache, { foundryVersion })));
       if (metaMode === 'corrupt') {
         await writeFile(shardMetaPath, '{corrupt-meta');
       }
@@ -1474,6 +1597,7 @@ test('compileShardAtomic prunes unreachable extra non-test files when shard meta
         skipped: [],
         skipInitialProdBuild: true,
         prodNonTestKeys: null,
+        foundryVersion,
         runForgeFn: async (root, args) => {
           assert.equal(args[0], 'build');
           const afterPrune = JSON.parse(await readFile(cachePath, 'utf8'));
@@ -1484,14 +1608,330 @@ test('compileShardAtomic prunes unreachable extra non-test files when shard meta
 
       assert.deepEqual(
         prunedFilesBeforeBuild,
-        ['script/Deploy.s.sol', 'src/canonical/Surface.sol', 'src/core/Used.sol'],
-        `${metaMode} .shard.json must not retain extra non-test entries as production keys`,
+        ['script/Deploy.s.sol', 'src/canonical/Surface.sol', 'src/core/Continuation.sol', 'src/core/Used.sol'],
+        `${metaMode} .shard.json must keep all verified src/ + script/ entries and drop extra non-test entries`,
       );
       const writtenMeta = JSON.parse(await readFile(shardMetaPath, 'utf8'));
-      assert.deepEqual(Object.keys(writtenMeta.extraNonTestDigests), ['src/core/ExtraLib.sol']);
+      assert.equal(writtenMeta.version, 3);
+      assert.equal(writtenMeta.foundryVersion, foundryVersion);
+      assert.equal(typeof writtenMeta.prodBuildDigest, 'string');
+      assert.deepEqual(Object.keys(writtenMeta.extraNonTestDigests), ['extra/ExtraLib.sol']);
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }
+  }
+});
+
+test('compileProductionAtomic separates src and script layers, wipes partial/stale src caches, preserves frozen src on script edit, and fails closed on drift', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'ava-sol-prod-atomic-'));
+  try {
+    const outDir = '.build/out';
+    const cacheDir = '.build/cache';
+    const foundryVersion = 'forge-test-1.5.1';
+    await seedProdProject(scratch, {
+      srcFiles: {
+        'src/Core.sol': 'contract Core { uint256 v = 1; }\n',
+        'src/Support.sol': 'contract Support {}\n',
+      },
+      scriptFiles: {
+        'script/Deploy.s.sol': 'contract Deploy { uint256 s = 1; }\n',
+      },
+    });
+
+    const invocations = [];
+    let buildSeq = 0;
+    const mockForge = async (root, args) => {
+      invocations.push(args);
+      buildSeq += 1;
+      const cachePath = resolve(root, cacheDir, 'solidity-files-cache.json');
+      if (args.includes('src')) {
+        // Must start from a clean wiped cache when rebuilding src.
+        await assert.rejects(() => stat(cachePath));
+        const bid = `bid-src-${buildSeq}`;
+        await writeCacheArtifact(resolve(root, outDir), 'Core.sol/Core.json', bid, `{"srcBuild":${buildSeq}}`);
+        await writeCacheArtifact(resolve(root, outDir), 'Support.sol/Support.json', bid, `{"srcBuild":${buildSeq}}`);
+        await writeFile(
+          cachePath,
+          JSON.stringify(makeFoundryCache({
+            outDir,
+            files: {
+              'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', bid, `core-${buildSeq}`),
+              'src/Support.sol': makeCacheEntry('Support', 'Support.sol/Support.json', bid, `support-${buildSeq}`),
+            },
+            builds: [bid],
+          })),
+        );
+      } else if (args.includes('script')) {
+        const cur = JSON.parse(await readFile(cachePath, 'utf8'));
+        const bid = `bid-script-${buildSeq}`;
+        await writeCacheArtifact(resolve(root, outDir), 'Deploy.s.sol/Deploy.json', bid, `{"scriptBuild":${buildSeq}}`);
+        cur.files['script/Deploy.s.sol'] = makeCacheEntry('Deploy', 'Deploy.s.sol/Deploy.json', bid, `deploy-${buildSeq}`);
+        cur.builds = [...new Set([...cur.builds, bid])].sort();
+        await writeFile(cachePath, JSON.stringify(cur));
+      }
+    };
+
+    // 1. Cold build runs src then script atomically.
+    const r1 = await compileProductionAtomic(scratch, { outDir, cacheDir, foundryVersion, runForgeFn: mockForge });
+    assert.equal(r1.rebuiltSrc, true);
+    assert.equal(r1.rebuiltScripts, true);
+    assert.equal(invocations.length, 2);
+    assert.deepEqual(invocations[0], ['build', '--offline', 'src', '--out', outDir, '--cache-path', cacheDir]);
+    assert.deepEqual(invocations[1], ['build', '--offline', 'script', '--out', outDir, '--cache-path', cacheDir]);
+    const srcArtifactAfterCold = await readFile(resolve(scratch, outDir, 'Core.sol/Core.json'), 'utf8');
+
+    // 2. Warm rerun with identical inputs performs 0 forge calls.
+    const r2 = await compileProductionAtomic(scratch, { outDir, cacheDir, foundryVersion, runForgeFn: mockForge });
+    assert.equal(r2.rebuiltSrc, false);
+    assert.equal(r2.rebuiltScripts, false);
+    assert.equal(invocations.length, 2);
+
+    // 3. Editing ONLY script/ preserves frozen src/ and runs ONLY Layer 2 (script).
+    await writeFile(resolve(scratch, 'script/Deploy.s.sol'), 'contract Deploy { uint256 s = 2; }\n');
+    const r3 = await compileProductionAtomic(scratch, { outDir, cacheDir, foundryVersion, runForgeFn: mockForge });
+    assert.equal(r3.rebuiltSrc, false);
+    assert.equal(r3.rebuiltScripts, true);
+    assert.equal(invocations.length, 3);
+    assert.deepEqual(invocations[2], ['build', '--offline', 'script', '--out', outDir, '--cache-path', cacheDir]);
+    assert.equal(await readFile(resolve(scratch, outDir, 'Core.sol/Core.json'), 'utf8'), srcArtifactAfterCold);
+
+    // 4. Editing ONE src/ file (partial cache) wipes outDir + cacheDir and rebuilds BOTH layers from scratch.
+    await writeFile(resolve(scratch, outDir, 'stale-marker.txt'), 'must-be-wiped');
+    await writeFile(resolve(scratch, 'src/Core.sol'), 'contract Core { uint256 v = 2; }\n');
+    const r4 = await compileProductionAtomic(scratch, { outDir, cacheDir, foundryVersion, runForgeFn: mockForge });
+    assert.equal(r4.rebuiltSrc, true);
+    assert.equal(r4.rebuiltScripts, true);
+    assert.equal(invocations.length, 5);
+    await assert.rejects(() => stat(resolve(scratch, outDir, 'stale-marker.txt')));
+
+    // 5. Toolchain version change invalidates and rebuilds atomically.
+    const r5 = await compileProductionAtomic(scratch, { outDir, cacheDir, foundryVersion: 'forge-test-1.6.0', runForgeFn: mockForge });
+    assert.equal(r5.rebuiltSrc, true);
+    assert.equal(invocations.length, 7);
+
+    // 6. Fail closed if Layer 2 unexpectedly mutates a frozen src/ entry.
+    await writeFile(resolve(scratch, 'script/Deploy.s.sol'), 'contract Deploy { uint256 s = 3; }\n');
+    await assert.rejects(
+      () => compileProductionAtomic(scratch, {
+        outDir,
+        cacheDir,
+        foundryVersion: 'forge-test-1.6.0',
+        runForgeFn: async (root, args) => {
+          assert.ok(args.includes('script'));
+          const cachePath = resolve(root, cacheDir, 'solidity-files-cache.json');
+          const cur = JSON.parse(await readFile(cachePath, 'utf8'));
+          cur.files['src/Core.sol'] = makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-mutated', 'mutated');
+          await writeFile(cachePath, JSON.stringify(cur));
+        },
+      }),
+      /Unexpected mutation of frozen src cache entry/,
+    );
+
+    // 7. Out-of-band build_id mutation (same contentHash + valid new build-info), on-disk artifact tampering,
+    //    cache.paths drift, and missing build-info ALL invalidate isProdCacheFresh and force clean rebuild.
+    const r6 = await compileProductionAtomic(scratch, { outDir, cacheDir, foundryVersion: 'forge-test-1.6.0', runForgeFn: mockForge });
+    const d1 = computeProdBuildDigest({ foundryVersion: 'forge-test-1.6.0', prodMeta: r6.prodMeta, cache: r6.cache });
+    const mutatedCache = structuredClone(r6.cache);
+    mutatedCache.files['src/Core.sol'].artifacts.Core['0.8.26'].default.build_id = 'bid-other';
+    const d2 = computeProdBuildDigest({ foundryVersion: 'forge-test-1.6.0', prodMeta: r6.prodMeta, cache: mutatedCache });
+    assert.notEqual(d1, d2, 'prodBuildDigest must change when a compiled artifact build_id changes');
+
+    // Out-of-band mixed build rewriting build_id with valid new build-info file and unchanged contentHash.
+    await writeFile(resolve(scratch, outDir, 'build-info', 'bid-other.json'), '{"id":"bid-other"}');
+    assert.equal(
+      isProdCacheFresh({
+        root: scratch,
+        outDir,
+        outDirAbs: resolve(scratch, outDir),
+        cache: mutatedCache,
+        prevMeta: r6.prodMeta,
+        foundryVersion: 'forge-test-1.6.0',
+        foundryConfigHash: r6.prodMeta.foundryConfigHash,
+        foundryEnv: r6.prodMeta.foundryEnv,
+        srcDigests: r6.prodMeta.srcDigests,
+        scriptDigests: r6.prodMeta.scriptDigests,
+        includeScripts: true,
+      }).fresh,
+      false,
+      'out-of-band build_id change must invalidate prod freshness even when contentHash is unchanged',
+    );
+
+    // Mismatched cache.paths.artifacts or cache.paths.root must invalidate freshness.
+    const wrongPathsCache = structuredClone(r6.cache);
+    wrongPathsCache.paths.artifacts = '.build/out-other';
+    assert.equal(
+      isProdCacheFresh({
+        root: scratch,
+        outDir,
+        outDirAbs: resolve(scratch, outDir),
+        cache: wrongPathsCache,
+        prevMeta: r6.prodMeta,
+        foundryVersion: 'forge-test-1.6.0',
+        foundryConfigHash: r6.prodMeta.foundryConfigHash,
+        foundryEnv: r6.prodMeta.foundryEnv,
+        srcDigests: r6.prodMeta.srcDigests,
+        scriptDigests: r6.prodMeta.scriptDigests,
+        includeScripts: true,
+      }).fresh,
+      false,
+    );
+    const wrongRootCache = structuredClone(r6.cache);
+    wrongRootCache.paths.root = resolve(scratch, 'other-checkout');
+    assert.equal(
+      isProdCacheFresh({
+        root: scratch,
+        outDir,
+        outDirAbs: resolve(scratch, outDir),
+        cache: wrongRootCache,
+        prevMeta: r6.prodMeta,
+        foundryVersion: 'forge-test-1.6.0',
+        foundryConfigHash: r6.prodMeta.foundryConfigHash,
+        foundryEnv: r6.prodMeta.foundryEnv,
+        srcDigests: r6.prodMeta.srcDigests,
+        scriptDigests: r6.prodMeta.scriptDigests,
+        includeScripts: true,
+      }).fresh,
+      false,
+    );
+
+    // On-disk artifact JSON tampering (same filename/cache/build_id) must invalidate freshness and trigger rebuild.
+    await writeFile(resolve(scratch, outDir, 'Core.sol/Core.json'), '{"tampered":true}');
+    const callsBeforeTamper = invocations.length;
+    const r7 = await compileProductionAtomic(scratch, { outDir, cacheDir, foundryVersion: 'forge-test-1.6.0', runForgeFn: mockForge });
+    assert.equal(r7.rebuiltSrc, true);
+    assert.equal(invocations.length, callsBeforeTamper + 2);
+
+    // 8. --online with fresh .build/ cache still warms missing pinned solc in a throwaway temp dir without touching outDir/cacheDir.
+    const warmCalls = [];
+    const r8 = await compileProductionAtomic(scratch, {
+      outDir,
+      cacheDir,
+      offline: false,
+      foundryVersion: 'forge-test-1.6.0',
+      isSolcInstalledFn: () => false,
+      runForgeFn: async (root, args) => {
+        warmCalls.push(args);
+        assert.equal(args.includes('--offline'), false, 'solc warm call must run online');
+        const outIdx = args.indexOf('--out');
+        assert.notEqual(args[outIdx + 1], outDir, 'solc warm call must not write into target outDir');
+      },
+    });
+    assert.equal(r8.rebuiltSrc, false);
+    assert.equal(r8.rebuiltScripts, false);
+    assert.equal(warmCalls.length, 1, 'fresh cache with missing pinned solc under --online must warm solc');
+    const remainingWarmDirs = (await readdir(resolve(scratch, '.build'))).filter((n) => n.startsWith('.solc-warm-'));
+    assert.deepEqual(remainingWarmDirs, [], 'throwaway solc warm directories must be cleaned up');
+
+    // When pinned solc is already installed, --online fast-skips with 0 forge calls.
+    let installedCalls = 0;
+    await compileProductionAtomic(scratch, {
+      outDir,
+      cacheDir,
+      offline: false,
+      foundryVersion: 'forge-test-1.6.0',
+      isSolcInstalledFn: () => true,
+      runForgeFn: async () => { installedCalls += 1; },
+    });
+    assert.equal(installedCalls, 0);
+
+    // Missing build-info still invalidates freshness.
+    const coreBid = r7.cache.files['src/Core.sol'].artifacts.Core['0.8.26'].default.build_id;
+    await rm(resolve(scratch, outDir, 'build-info', `${coreBid}.json`));
+    const freshAfterMissingBid = isProdCacheFresh({
+      root: scratch,
+      outDir,
+      outDirAbs: resolve(scratch, outDir),
+      cache: r7.cache,
+      prevMeta: r7.prodMeta,
+      foundryVersion: 'forge-test-1.6.0',
+      foundryConfigHash: r7.prodMeta.foundryConfigHash,
+      foundryEnv: r7.prodMeta.foundryEnv,
+      srcDigests: r7.prodMeta.srcDigests,
+      scriptDigests: r7.prodMeta.scriptDigests,
+      includeScripts: true,
+    });
+    assert.equal(freshAfterMissingBid.fresh, false);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test('assertSafeBuildTargetPath, compileProductionAtomic, and syncShardProductionBuilds reject unsafe targets, overlapping dirs, symlinks, and out-of-band shard tampering', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'ava-sol-safety-'));
+  const outside = await mkdtemp(join(tmpdir(), 'ava-sol-outside-'));
+  try {
+    await seedProdProject(scratch, { srcFiles: { 'src/Core.sol': 'contract Core {}\n' } });
+    // Reject non-.build targets, .build root itself, and traversal.
+    for (const bad of ['src', '.git', 'test', '.build', '../escape', '/abs/path', '.build/../src']) {
+      assert.throws(() => assertSafeBuildTargetPath(scratch, bad, 'output'));
+    }
+    // Reject overlapping or nested outDir/cacheDir.
+    for (const [o, c] of [['.build/same', '.build/same'], ['.build/a', '.build/a/cache'], ['.build/a/out', '.build/a']]) {
+      await assert.rejects(
+        () => compileProductionAtomic(scratch, { outDir: o, cacheDir: c, foundryVersion: 'v1', runForgeFn: async () => {} }),
+        /must be disjoint/,
+      );
+    }
+
+    // Out-of-band shard artifact tampering (while prod.json matches!) must invalidate shardProdVerified,
+    // overwrite the poisoned shard artifact, and drop unverified keptTest entries.
+    const foundryVersion = 'forge-test-1.5.1';
+    const prodOutDir = '.build/sol-prod-out';
+    const prodCacheDir = '.build/sol-prod-cache';
+    const shardOutDir = '.build/out-shard-0';
+    const shardCacheDir = '.build/cache-shard-0';
+    const prodCache = makeFoundryCache({
+      outDir: prodOutDir,
+      files: { 'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-core', 'core-v1') },
+      builds: ['bid-core'],
+    });
+    await writeCacheArtifact(resolve(scratch, prodOutDir), 'Core.sol/Core.json', 'bid-core', '{"canonical":true}');
+    await mkdir(resolve(scratch, prodCacheDir), { recursive: true });
+    await writeFile(resolve(scratch, prodCacheDir, 'solidity-files-cache.json'), JSON.stringify(prodCache));
+    const prodMeta = makeProdMeta(scratch, prodCache, { foundryVersion });
+    await writeFile(resolve(scratch, prodCacheDir, 'solidity-files-cache.prod.json'), JSON.stringify(prodMeta));
+
+    await writeCacheArtifact(resolve(scratch, shardOutDir), 'Core.sol/Core.json', 'bid-core', '{"poisoned":true}');
+    await writeCacheArtifact(resolve(scratch, shardOutDir), 'Suite.t.sol/Suite.json', 'bid-suite', '{"staleTest":true}');
+    await mkdir(resolve(scratch, shardCacheDir), { recursive: true });
+    await writeFile(
+      resolve(scratch, shardCacheDir, 'solidity-files-cache.json'),
+      JSON.stringify(makeFoundryCache({
+        outDir: shardOutDir,
+        files: {
+          'src/Core.sol': makeCacheEntry('Core', 'Core.sol/Core.json', 'bid-core', 'core-v1'),
+          'test/Suite.t.sol': makeCacheEntry('Suite', 'Suite.t.sol/Suite.json', 'bid-suite', 'suite-v1'),
+        },
+        builds: ['bid-core', 'bid-suite'],
+      })),
+    );
+    await writeFile(resolve(scratch, shardCacheDir, 'solidity-files-cache.prod.json'), JSON.stringify(prodMeta));
+
+    await syncShardProductionBuilds(scratch, [{ outDir: shardOutDir, cacheDir: shardCacheDir }], {
+      prodOutDir,
+      prodCacheDir,
+      foundryVersion,
+      runProdBuild: async () => {},
+    });
+    assert.equal(await readFile(resolve(scratch, shardOutDir, 'Core.sol/Core.json'), 'utf8'), '{"canonical":true}');
+    await assert.rejects(() => stat(resolve(scratch, shardOutDir, 'Suite.t.sol/Suite.json')));
+
+    // Symlinked .build target must fail closed before rmSync can touch anything outside.
+    const symlinkScratch = await mkdtemp(join(tmpdir(), 'ava-sol-symlink-'));
+    try {
+      await seedProdProject(symlinkScratch, { srcFiles: { 'src/Core.sol': 'contract Core {}\n' } });
+      await symlink(outside, resolve(symlinkScratch, '.build'));
+      assert.throws(() => assertSafeBuildTargetPath(symlinkScratch, '.build/out', 'output'), /symlink/);
+      await assert.rejects(
+        () => compileProductionAtomic(symlinkScratch, { outDir: '.build/out', cacheDir: '.build/cache', foundryVersion, runForgeFn: async () => {} }),
+        /symlink/,
+      );
+    } finally {
+      await rm(symlinkScratch, { recursive: true, force: true });
+    }
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
   }
 });
 

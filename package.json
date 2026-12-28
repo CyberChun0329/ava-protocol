@@ -14,7 +14,7 @@
     "test": "node scripts/run_tests.mjs",
     "test:ts": "node scripts/run_tests.mjs",
     "test:ts:coverage": "node scripts/run_tests.mjs --experimental-test-coverage",
-    "test:sol": "forge test --offline --threads 0",
+    "test:sol": "node scripts/run_sol_shard.mjs --build-prod && forge test --offline --threads 0",
     "test:sol:fast": "FOUNDRY_PROFILE=fast forge test --offline --threads 0 --no-match-contract 'DecisionGas.*Maximum'",
     "test:sol:gas": "node scripts/run_sol_shard.mjs --check-gas",
     "test:sol:sharded": "node scripts/run_sol_shard.mjs --all --check-gas",

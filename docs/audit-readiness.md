@@ -71,7 +71,8 @@ Run from a clean checkout with Node.js 24 or later, Foundry 1.5.1, stable Rust w
 
 ```sh
 npm ci --ignore-scripts --cache .tmp/npm-cache
-forge build src script test/RequestAllocation.t.sol
+node scripts/run_sol_shard.mjs --build-prod --online
+forge build --offline test/RequestAllocation.t.sol
 npm run test:sol:sharded
 forge build --sizes --offline src
 npm run abi -- --check

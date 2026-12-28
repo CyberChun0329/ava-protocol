@@ -42,8 +42,8 @@ jobs:
             .build/cache-shard-${{ matrix.shard }}
           key: foundry-shard-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('foundry.toml', 'src/**', 'script/**', 'test/**/*.sol') }}
           restore-keys: foundry-shard-${{ matrix.shard }}-${{ runner.os }}-
-      - name: Warm pinned solc and production contracts
-        run: forge build --skip test --out .build/out-shard-${{ matrix.shard }} --cache-path .build/cache-shard-${{ matrix.shard }}
+      - name: Warm pinned solc and build canonical production contracts
+        run: node scripts/run_sol_shard.mjs --build-prod --online --out .build/out-shard-${{ matrix.shard }} --cache-path .build/cache-shard-${{ matrix.shard }}
       - name: Run Solidity shard tests and verify gas snapshot baseline
         run: node scripts/run_sol_shard.mjs ${{ matrix.shard }} 6 --check-gas --skip-prod-build
 
@@ -86,8 +86,10 @@ jobs:
           restore-keys: cargo-release-${{ runner.os }}-
       - name: Install dependencies
         run: npm ci --ignore-scripts
-      - name: Compile production contracts and helpers for ABI and Anvil tests
-        run: forge build src script test/RequestAllocation.t.sol
+      - name: Compile canonical production contracts and helpers for ABI and Anvil tests
+        run: |
+          node scripts/run_sol_shard.mjs --build-prod --online --out .build/out --cache-path .build/cache
+          forge build --offline test/RequestAllocation.t.sol
       - name: Enforce EIP-170 runtime size check on production contracts
         run: forge build --sizes --offline src
       - name: Check SDK ABI sync

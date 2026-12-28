@@ -144,13 +144,15 @@ test('an accepted transaction whose broadcast response was lost is recoverable a
   const raw = await signed('lost-response');
   const before = await client.getTransactionCount({ address: account.address });
   const submitted = await manager.submit('uncertain', raw);
+  assert.equal(lost, true, 'expected simulated lost broadcast response to trigger');
   assert.equal(submitted.status, 'unknown');
   assert.match(submitted.error!, /broadcast outcome unknown/i);
   assert(!JSON.stringify(submitted).includes('SYNTHETIC_SECRET'));
   assert(!JSON.stringify(submitted).includes('Alice'));
   assert.equal(submitted.hash, keccak256(raw));
+  const receipt = await client.waitForTransactionReceipt({ hash: submitted.hash, pollingInterval: 25, timeout: 10_000 });
+  assert.equal(receipt.status, 'success');
   assert.equal(await client.getTransactionCount({ address: account.address }), before + 1);
-  assert.equal((await client.getTransactionReceipt({ hash: submitted.hash })).status, 'success');
   assert(!JSON.stringify(submitted).includes(raw.slice(0, 120)), 'records do not expose serialized signed bytes');
   manager.close();
   const persisted = await readFile(opts.databasePath);
@@ -169,6 +171,57 @@ test('an accepted transaction whose broadcast response was lost is recoverable a
   assert.equal(recovered.hash, submitted.hash);
   assert.equal(await client.getTransactionCount({ address: account.address }), before + 1);
   reopened.close();
+});
+
+test('delayed inclusion after a lost broadcast response confirms once without rebroadcasting', async () => {
+  let lost = false;
+  let broadcasts = 0;
+  let mineTimer: ReturnType<typeof setTimeout> | undefined;
+  const opts = options('lost-response-delayed-mining.sqlite');
+  const boundaryClient = rpcBoundary(async (method, run) => {
+    if (method === 'eth_sendRawTransaction') broadcasts += 1;
+    const response = await run();
+    if (method === 'eth_sendRawTransaction' && !lost) {
+      lost = true;
+      mineTimer = setTimeout(() => { void chain.mine({ blocks: 1 }).catch(() => {}); }, 80);
+      mineTimer.unref();
+      throw new BaseError('simulated broadcast timeout');
+    }
+    return response;
+  });
+  let manager: AvaTransactions | undefined = new AvaTransactions({ ...opts, client: boundaryClient });
+  let reopened: AvaTransactions | undefined;
+  let receiptObserved = false;
+  try {
+    await chain.setAutomine(false);
+    const raw = await signed('lost-response-delayed');
+    const before = await client.getTransactionCount({ address: account.address });
+    const submitted = await manager.submit('uncertain-delayed', raw);
+    assert.equal(lost, true);
+    assert.equal(broadcasts, 1);
+    assert.equal(submitted.status, 'unknown');
+    assert.equal(submitted.hash, keccak256(raw));
+    const receipt = await client.waitForTransactionReceipt({ hash: submitted.hash, pollingInterval: 25, timeout: 10_000 });
+    receiptObserved = true;
+    assert.equal(receipt.status, 'success');
+    assert.equal(await client.getTransactionCount({ address: account.address }), before + 1);
+    manager.close();
+    manager = undefined;
+    reopened = new AvaTransactions({ ...opts, client: boundaryClient });
+    const recovered = await reopened.submit('uncertain-delayed', raw);
+    assert.equal(recovered.status, 'confirmed');
+    assert.equal(recovered.hash, submitted.hash);
+    assert.equal(broadcasts, 1, 'recovery after delayed inclusion must not rebroadcast');
+    assert.equal(await client.getTransactionCount({ address: account.address }), before + 1);
+  } finally {
+    if (mineTimer) clearTimeout(mineTimer);
+    reopened?.close();
+    manager?.close();
+    if (lost && !receiptObserved) {
+      await chain.mine({ blocks: 1 }).catch(() => {});
+    }
+    await chain.setAutomine(true);
+  }
 });
 
 test('operator recovers an unaccepted transaction by broadcasting the original signed bytes', async () => {

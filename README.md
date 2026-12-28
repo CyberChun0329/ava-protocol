@@ -64,7 +64,7 @@ To build WorkOrder from source, use Linux or macOS with Node.js 24 or later, npm
 
 ```sh
 npm ci --ignore-scripts --cache .tmp/npm-cache
-forge build --skip test
+node scripts/run_sol_shard.mjs --build-prod --online
 npm run pack:sdk
 npm run test:consumer:new-app
 ```

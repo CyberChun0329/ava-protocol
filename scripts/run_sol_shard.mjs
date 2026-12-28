@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import {
+  accessSync,
   constants,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -14,9 +16,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { availableParallelism, tmpdir } from 'node:os';
+import { availableParallelism, homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -33,7 +35,10 @@ import {
 export const DEFAULT_GAS_SHARDS = 6;
 const PROD_OUT_DIR = '.build/sol-prod-out';
 const PROD_CACHE_DIR = '.build/sol-prod-cache';
-const USAGE = 'Usage: run_sol_shard.mjs (<shardIndex> <shardTotal> [--check-gas] [--skip-prod-build] | --all [--check-gas] | --check-gas | --snap)';
+const PROD_META_FILENAME = 'solidity-files-cache.prod.json';
+const PROD_META_VERSION = 2;
+const SHARD_META_VERSION = 3;
+const USAGE = 'Usage: run_sol_shard.mjs (<shardIndex> <shardTotal> [--check-gas] [--skip-prod-build] | --all [--check-gas] | --check-gas | --snap | --build-prod [--out <dir>] [--cache-path <dir>] [--src-only] [--online])';
 const UNREADABLE_FILE_CODES = new Set(['ENOENT', 'ENOTDIR', 'EISDIR', 'ELOOP']);
 
 async function collectSolidityTests(root, relDir, out) {
@@ -263,8 +268,14 @@ export function parseShardArgs(argv) {
   let snap = false;
   let skipProdBuild = false;
   let all = false;
+  let buildProd = false;
+  let srcOnly = false;
+  let online = false;
+  let outDir = null;
+  let cacheDir = null;
   const positional = [];
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
     if (arg === '--check-gas') {
       checkGas = true;
     } else if (arg === '--snap') {
@@ -273,11 +284,39 @@ export function parseShardArgs(argv) {
       skipProdBuild = true;
     } else if (arg === '--all') {
       all = true;
+    } else if (arg === '--build-prod') {
+      buildProd = true;
+    } else if (arg === '--src-only') {
+      srcOnly = true;
+    } else if (arg === '--online') {
+      online = true;
+    } else if (arg === '--out' || arg === '--cache-path') {
+      const value = argv[++i];
+      if (!value || value.startsWith('-')) {
+        throw new Error(`Missing value for ${arg}. ${USAGE}`);
+      }
+      if (arg === '--out') outDir = value;
+      else cacheDir = value;
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown flag: ${arg}. ${USAGE}`);
     } else {
       positional.push(arg);
     }
+  }
+  if (buildProd) {
+    if (checkGas || snap || skipProdBuild || all || positional.length > 0) {
+      throw new Error(`Cannot combine --build-prod with test, snapshot, or shard arguments. ${USAGE}`);
+    }
+    return {
+      buildProd: true,
+      outDir: outDir ?? '.build/out',
+      cacheDir: cacheDir ?? '.build/cache',
+      includeScripts: !srcOnly,
+      offline: !online,
+    };
+  }
+  if (srcOnly || online || outDir !== null || cacheDir !== null) {
+    throw new Error(`--out, --cache-path, --src-only, and --online require --build-prod. ${USAGE}`);
   }
   if (checkGas && snap) {
     throw new Error(`Cannot combine --check-gas and --snap. ${USAGE}`);
@@ -626,6 +665,7 @@ export function mergeShardProductionCache({
   shardCache,
   targetOutDir,
   retainedExtraNonTestKeys = new Set(),
+  prodVerified = true,
 }) {
   if (!isValidFoundryCache(prodCache)) {
     throw new Error('Invalid production Foundry cache shape');
@@ -637,7 +677,8 @@ export function mergeShardProductionCache({
   const profilesMatch = hasValidShardCache
     && shardCache._format === prodCache._format
     && canonicalEqual(shardCache.profiles, prodCache.profiles);
-  const metadataMatches = profilesMatch
+  const metadataMatches = prodVerified
+    && profilesMatch
     && canonicalEqual(shardCache.preprocessed, prodCache.preprocessed)
     && canonicalEqual(shardCache.mocks, prodCache.mocks);
 
@@ -785,18 +826,645 @@ function sameStringRecord(a, b) {
   return aKeys.every((key) => Object.hasOwn(b, key) && a[key] === b[key]);
 }
 
+let cachedFoundryVersion = null;
+
+export function readFoundryVersion() {
+  if (cachedFoundryVersion === null) {
+    cachedFoundryVersion = execFileSync('forge', ['--version'], { encoding: 'utf8' }).trim();
+  }
+  return cachedFoundryVersion;
+}
+
+function collectSolFilesSync(root, relDir, out = [], isRoot = true) {
+  const absDir = resolve(root, relDir);
+  if (!existsSync(absDir)) return out;
+  for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.')) continue;
+    const relPath = `${relDir}/${entry.name}`;
+    if (entry.isDirectory()) {
+      collectSolFilesSync(root, relPath, out, false);
+    } else if (entry.isFile() && entry.name.endsWith('.sol')) {
+      out.push(relPath);
+    }
+  }
+  if (isRoot) out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return out;
+}
+
+export function collectSolDigestsSync(root, relDir) {
+  const digests = {};
+  for (const relPath of collectSolFilesSync(root, relDir)) {
+    digests[relPath] = sha256File(resolve(root, relPath));
+  }
+  return digests;
+}
+
+function pathsOverlap(a, b) {
+  return a === b || isPathWithin(a, b) || isPathWithin(b, a);
+}
+
+function assertNoSymlinkSegments(baseAbs, relPath, label) {
+  let current = baseAbs;
+  for (const segment of relPath.split('/')) {
+    current = join(current, segment);
+    try {
+      if (lstatSync(current).isSymbolicLink()) {
+        throw new Error(`${label} path must not traverse a symlink: ${relPath}`);
+      }
+    } catch (error) {
+      if (error.code === 'ENOENT') break;
+      throw error;
+    }
+  }
+}
+
+export function assertSafeBuildTargetPath(root, relPath, label) {
+  if (!isSafeRepoRelPath(relPath)) {
+    throw new Error(`Unsafe ${label} path: ${String(relPath)}`);
+  }
+  const segments = relPath.split('/');
+  if (segments[0] !== '.build' || segments.length < 2) {
+    throw new Error(`${label} path must be a subdirectory under .build/: ${relPath}`);
+  }
+  const rootAbs = resolve(root);
+  const absPath = resolve(rootAbs, relPath);
+  if (!isPathWithin(rootAbs, absPath) || absPath === rootAbs) {
+    throw new Error(`Resolved ${label} path escapes repository root: ${relPath}`);
+  }
+  assertNoSymlinkSegments(rootAbs, relPath, label);
+  return absPath;
+}
+
+function assertDisjointBuildTargets(outDirAbs, cacheDirAbs) {
+  if (pathsOverlap(outDirAbs, cacheDirAbs)) {
+    throw new Error(`Build output and cache directories must be disjoint: ${outDirAbs} vs ${cacheDirAbs}`);
+  }
+}
+
+function parseDefaultSolcVersion(root) {
+  const toml = readFileSync(resolve(root, 'foundry.toml'), 'utf8');
+  let inDefault = false;
+  for (const rawLine of toml.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith('[')) {
+      inDefault = /^\[profile\.default\](?:\s*(?:#.*)?)?$/.test(line);
+      continue;
+    }
+    if (!inDefault) continue;
+    const match = line.match(/^solc_version\s*=\s*(?:"([0-9]+\.[0-9]+\.[0-9]+)"|'([0-9]+\.[0-9]+\.[0-9]+)')(?:\s*(?:#.*)?)?$/);
+    if (match) return match[1] ?? match[2];
+  }
+  return null;
+}
+
+function isPinnedSolcInstalled(solcVersion) {
+  if (typeof process.env.FOUNDRY_SOLC === 'string' && process.env.FOUNDRY_SOLC.length > 0) {
+    return true;
+  }
+  if (!solcVersion) return false;
+  const binName = process.platform === 'win32' ? `solc-${solcVersion}.exe` : `solc-${solcVersion}`;
+  const binPath = join(homedir(), '.svm', solcVersion, binName);
+  try {
+    accessSync(binPath, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function ensurePinnedSolcWarm(
+  root,
+  { srcDigests, quiet, signal, getSignalName, execForge, isSolcInstalledFn = null },
+) {
+  const solcVersion = parseDefaultSolcVersion(root);
+  const checkInstalled = isSolcInstalledFn ?? isPinnedSolcInstalled;
+  if (checkInstalled(solcVersion)) return false;
+
+  const leaf = Object.hasOwn(srcDigests, 'src/core/AVACoreTypes.sol')
+    ? 'src/core/AVACoreTypes.sol'
+    : Object.keys(srcDigests)[0];
+  if (!leaf) return false;
+
+  const nonce = `${process.pid}-${Math.random().toString(16).slice(2)}`;
+  const warmOutRel = `.build/.solc-warm-out-${nonce}`;
+  const warmCacheRel = `.build/.solc-warm-cache-${nonce}`;
+  const warmOutAbs = assertSafeBuildTargetPath(root, warmOutRel, 'solc warm output');
+  const warmCacheAbs = assertSafeBuildTargetPath(root, warmCacheRel, 'solc warm cache');
+  try {
+    mkdirSync(warmOutAbs, { recursive: true });
+    mkdirSync(warmCacheAbs, { recursive: true });
+    await execForge(
+      root,
+      ['build', leaf, '--out', warmOutRel, '--cache-path', warmCacheRel],
+      { quiet, signal, getSignalName },
+    );
+    return true;
+  } finally {
+    rmSync(warmOutAbs, { recursive: true, force: true });
+    rmSync(warmCacheAbs, { recursive: true, force: true });
+  }
+}
+
+function allEntryArtifactsAndBuildInfosPresent(outDirAbs, entry) {
+  let refs;
+  try {
+    refs = collectArtifactRefs({ entry });
+  } catch {
+    return false;
+  }
+  const buildInfoDir = resolve(outDirAbs, 'build-info');
+  for (const relArtifact of refs.artifactPaths) {
+    let artAbs;
+    try {
+      artAbs = assertSafeRelArtifactPath(outDirAbs, relArtifact, 'artifact');
+      assertNoSymlinkSegments(outDirAbs, relArtifact, 'artifact');
+    } catch {
+      return false;
+    }
+    if (!existsSync(artAbs)) return false;
+  }
+  for (const bid of refs.buildIds) {
+    const relBid = `build-info/${bid}.json`;
+    try {
+      assertNoSymlinkSegments(outDirAbs, relBid, 'build-info');
+    } catch {
+      return false;
+    }
+    if (!existsSync(resolve(buildInfoDir, `${bid}.json`))) return false;
+  }
+  return true;
+}
+
+function collectLayerMetadata(outDirAbs, files, keys) {
+  const hashes = {};
+  const artifacts = {};
+  const artifactDigests = {};
+  const buildInfoDir = resolve(outDirAbs, 'build-info');
+  for (const relPath of keys) {
+    const entry = Object.hasOwn(files, relPath) ? files[relPath] : null;
+    if (!entry || typeof entry.contentHash !== 'string' || entry.contentHash.length === 0) {
+      throw new Error(`Missing or invalid contentHash in Foundry cache for ${relPath}`);
+    }
+    const refs = collectArtifactRefs({ [relPath]: entry });
+    hashes[relPath] = entry.contentHash;
+    artifacts[relPath] = entry.artifacts;
+    for (const relArt of refs.artifactPaths) {
+      const artAbs = assertSafeRelArtifactPath(outDirAbs, relArt, 'production artifact');
+      assertNoSymlinkSegments(outDirAbs, relArt, 'production artifact');
+      if (!existsSync(artAbs)) {
+        throw new Error(`Missing production artifact file: ${artAbs}`);
+      }
+      artifactDigests[relArt] = sha256File(artAbs);
+    }
+    for (const bid of refs.buildIds) {
+      assertNoSymlinkSegments(outDirAbs, `build-info/${bid}.json`, 'production build-info');
+      const bidAbs = resolve(buildInfoDir, `${bid}.json`);
+      if (!existsSync(bidAbs)) {
+        throw new Error(`Missing production build-info file: ${bidAbs}`);
+      }
+    }
+  }
+  return { hashes, artifacts, artifactDigests };
+}
+
+function collectProdInputs(root, { includeScripts = true, foundryVersion = null } = {}) {
+  return {
+    foundryVersion: foundryVersion ?? readFoundryVersion(),
+    foundryConfigHash: sha256File(resolve(root, 'foundry.toml')),
+    foundryEnv: collectFoundryEnv(process.env),
+    srcDigests: collectSolDigestsSync(root, 'src'),
+    scriptDigests: includeScripts ? collectSolDigestsSync(root, 'script') : null,
+  };
+}
+
+function canonicalizeValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalizeValue);
+  if (isPlainObject(value)) {
+    const out = {};
+    for (const key of Object.keys(value).sort()) {
+      out[key] = canonicalizeValue(value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function computeProdBuildDigest({ foundryVersion, prodMeta, cache }) {
+  const entries = {};
+  const keys = [
+    ...Object.keys(prodMeta?.srcDigests ?? {}),
+    ...Object.keys(prodMeta?.scriptDigests ?? {}),
+  ].sort();
+  for (const relPath of keys) {
+    const entry = cache?.files?.[relPath];
+    entries[relPath] = {
+      contentHash: entry?.contentHash ?? null,
+      artifacts: entry?.artifacts ?? null,
+    };
+  }
+  return createHash('sha256')
+    .update(JSON.stringify(canonicalizeValue({
+      foundryVersion,
+      foundryConfigHash: prodMeta?.foundryConfigHash ?? null,
+      foundryEnv: prodMeta?.foundryEnv ?? {},
+      cacheFormat: cache?._format ?? null,
+      profiles: cache?.profiles ?? null,
+      preprocessed: cache?.preprocessed ?? null,
+      mocks: cache?.mocks ?? null,
+      srcDigests: prodMeta?.srcDigests ?? {},
+      srcArtifactDigests: prodMeta?.srcArtifactDigests ?? {},
+      scriptDigests: prodMeta?.scriptDigests ?? null,
+      scriptArtifactDigests: prodMeta?.scriptArtifactDigests ?? null,
+      entries,
+    })))
+    .digest('hex');
+}
+
+function isProdLayerFresh({
+  outDirAbs,
+  files,
+  prefix,
+  digests,
+  prevDigests,
+  prevHashes,
+  prevArtifacts,
+  prevArtifactDigests,
+}) {
+  if (!isPlainObject(digests) || !isPlainObject(prevDigests)
+    || !sameStringRecord(prevDigests, digests)
+    || !isPlainObject(prevHashes)
+    || !isPlainObject(prevArtifacts)
+    || !isPlainObject(prevArtifactDigests)) {
+    return false;
+  }
+  for (const relPath of Object.keys(files)) {
+    if (relPath.startsWith(prefix) && !Object.hasOwn(digests, relPath)) {
+      return false;
+    }
+  }
+  const buildInfoDir = resolve(outDirAbs, 'build-info');
+  const seenArtifacts = new Set();
+  for (const relPath of Object.keys(digests)) {
+    const entry = Object.hasOwn(files, relPath) ? files[relPath] : null;
+    if (!entry
+      || typeof entry.contentHash !== 'string'
+      || entry.contentHash.length === 0
+      || entry.contentHash !== prevHashes[relPath]
+      || !canonicalEqual(entry.artifacts, prevArtifacts[relPath])) {
+      return false;
+    }
+    let refs;
+    try {
+      refs = collectArtifactRefs({ [relPath]: entry });
+    } catch {
+      return false;
+    }
+    for (const relArt of refs.artifactPaths) {
+      seenArtifacts.add(relArt);
+      const expectedDigest = Object.hasOwn(prevArtifactDigests, relArt) ? prevArtifactDigests[relArt] : null;
+      if (typeof expectedDigest !== 'string' || expectedDigest.length === 0) return false;
+      let artAbs;
+      try {
+        artAbs = assertSafeRelArtifactPath(outDirAbs, relArt, 'artifact');
+        assertNoSymlinkSegments(outDirAbs, relArt, 'artifact');
+        if (sha256File(artAbs) !== expectedDigest) return false;
+      } catch {
+        return false;
+      }
+    }
+    for (const bid of refs.buildIds) {
+      try {
+        assertNoSymlinkSegments(outDirAbs, `build-info/${bid}.json`, 'build-info');
+      } catch {
+        return false;
+      }
+      if (!existsSync(resolve(buildInfoDir, `${bid}.json`))) return false;
+    }
+  }
+  return seenArtifacts.size === Object.keys(prevArtifactDigests).length;
+}
+
+export function isProdCacheFresh({
+  root = null,
+  outDir = null,
+  outDirAbs,
+  cache,
+  prevMeta,
+  foundryVersion,
+  foundryConfigHash,
+  foundryEnv = {},
+  srcDigests,
+  scriptDigests = null,
+  includeScripts = true,
+}) {
+  const empty = { srcFresh: false, scriptsFresh: false, fresh: false };
+  if (!isPlainObject(prevMeta) || prevMeta.version !== PROD_META_VERSION) return empty;
+  if (!isValidFoundryCache(cache)) return empty;
+  if (prevMeta.foundryVersion !== foundryVersion) return empty;
+  if (prevMeta.foundryConfigHash !== foundryConfigHash) return empty;
+  if (!sameStringRecord(prevMeta.foundryEnv, foundryEnv)) return empty;
+  if (prevMeta.cacheFormat !== cache._format) return empty;
+  if (!canonicalEqual(prevMeta.profiles, cache.profiles)) return empty;
+  if (!canonicalEqual(prevMeta.preprocessed, cache.preprocessed)) return empty;
+  if (!canonicalEqual(prevMeta.mocks, cache.mocks)) return empty;
+  if (outDir !== null) {
+    if (cache.paths.artifacts !== outDir || cache.paths.build_infos !== `${outDir}/build-info`) {
+      return empty;
+    }
+  }
+  if (root !== null && typeof cache.paths.root === 'string' && cache.paths.root.length > 0) {
+    if (canonicalPath(resolve(cache.paths.root)) !== canonicalPath(resolve(root))) {
+      return empty;
+    }
+  }
+  if (!isPlainObject(srcDigests) || Object.keys(srcDigests).length === 0) return empty;
+
+  const srcFresh = isProdLayerFresh({
+    outDirAbs,
+    files: cache.files,
+    prefix: 'src/',
+    digests: srcDigests,
+    prevDigests: prevMeta.srcDigests,
+    prevHashes: prevMeta.srcHashes,
+    prevArtifacts: prevMeta.srcArtifacts,
+    prevArtifactDigests: prevMeta.srcArtifactDigests,
+  });
+  if (!srcFresh) return empty;
+
+  if (!includeScripts) {
+    return { srcFresh: true, scriptsFresh: true, fresh: true };
+  }
+
+  const scriptsFresh = isProdLayerFresh({
+    outDirAbs,
+    files: cache.files,
+    prefix: 'script/',
+    digests: scriptDigests,
+    prevDigests: prevMeta.scriptDigests,
+    prevHashes: prevMeta.scriptHashes,
+    prevArtifacts: prevMeta.scriptArtifacts,
+    prevArtifactDigests: prevMeta.scriptArtifactDigests,
+  });
+  return { srcFresh: true, scriptsFresh, fresh: scriptsFresh };
+}
+
+function snapshotCacheEntries(files, keys) {
+  const snap = {};
+  for (const relPath of keys) {
+    const entry = files?.[relPath];
+    snap[relPath] = {
+      contentHash: entry?.contentHash ?? null,
+      artifacts: entry?.artifacts ?? null,
+    };
+  }
+  return snap;
+}
+
+function assertEntriesUnchanged(beforeSnap, afterCache, label) {
+  for (const [relPath, expected] of Object.entries(beforeSnap)) {
+    const actual = afterCache?.files?.[relPath];
+    if (!actual
+      || actual.contentHash !== expected.contentHash
+      || !canonicalEqual(actual.artifacts, expected.artifacts)) {
+      throw new Error(`Unexpected mutation of frozen ${label} cache entry during downstream build: ${relPath}`);
+    }
+  }
+}
+
+function filterEntriesByPrefix(files, allowedPrefixes) {
+  const kept = {};
+  for (const [relPath, entry] of Object.entries(files)) {
+    if (allowedPrefixes.some((prefix) => relPath.startsWith(prefix))) {
+      kept[relPath] = entry;
+    }
+  }
+  return kept;
+}
+
+/**
+ * Builds the canonical production compiler boundary atomically in two layers:
+ *   1. Pure `src/` (`forge build src`) compiled in one clean invocation with zero
+ *      `script/` or `test/` sources mixed in.
+ *   2. `script/` (`forge build script`) compiled on top of the frozen warm `src/` cache
+ *      when `includeScripts` is enabled.
+ * Any change to `src/`, `foundry.toml`, `FOUNDRY_*`, compiled production artifacts, or
+ * the Foundry toolchain wipes the target output/cache directories and rebuilds from
+ * scratch so cold, warm, and partially restored caches emit identical production bytecode.
+ */
+export async function compileProductionAtomic(
+  root,
+  {
+    outDir = '.build/out',
+    cacheDir = '.build/cache',
+    includeScripts = true,
+    offline = true,
+    quiet = false,
+    foundryVersion = null,
+    prodInputs = null,
+    isSolcInstalledFn = null,
+    runForgeFn = null,
+    signal,
+    getSignalName,
+  } = {},
+) {
+  const execForge = runForgeFn ?? runForge;
+  const outDirAbs = assertSafeBuildTargetPath(root, outDir, 'build output');
+  const cacheDirAbs = assertSafeBuildTargetPath(root, cacheDir, 'Foundry cache');
+  assertDisjointBuildTargets(outDirAbs, cacheDirAbs);
+  const foundryCachePath = join(cacheDirAbs, 'solidity-files-cache.json');
+  const prodMetaPath = join(cacheDirAbs, PROD_META_FILENAME);
+
+  const inputs = prodInputs ?? collectProdInputs(root, { includeScripts, foundryVersion });
+  const { foundryVersion: version, foundryConfigHash, foundryEnv, srcDigests } = inputs;
+  const scriptDigests = includeScripts ? inputs.scriptDigests : null;
+  if (Object.keys(srcDigests).length === 0) {
+    throw new Error(`No Solidity sources found under ${resolve(root, 'src')}`);
+  }
+
+  const existingCache = readFoundryCache(foundryCachePath, { allowCorrupt: true });
+  const prevMeta = readJsonAllowMissingOrCorrupt(prodMetaPath);
+  const status = isProdCacheFresh({
+    root,
+    outDir,
+    outDirAbs,
+    cache: existingCache,
+    prevMeta,
+    foundryVersion: version,
+    foundryConfigHash,
+    foundryEnv,
+    srcDigests,
+    scriptDigests,
+    includeScripts,
+  });
+  if (status.fresh) {
+    if (!offline) {
+      await ensurePinnedSolcWarm(root, {
+        srcDigests,
+        quiet,
+        signal,
+        getSignalName,
+        execForge,
+        isSolcInstalledFn,
+      });
+    }
+    return { rebuiltSrc: false, rebuiltScripts: false, prodMeta: prevMeta, cache: existingCache };
+  }
+
+  const offlineArgs = offline ? ['--offline'] : [];
+  let rebuiltSrc = !status.srcFresh;
+  let cache = null;
+  let srcSnap = null;
+
+  if (status.srcFresh) {
+    // `src/` is verified fresh; attempt to prune non-src entries/artifacts and rebuild only Layer 2.
+    // Fall back to a full clean wipe if existing non-src cache metadata is corrupt or unsafe.
+    try {
+      const srcOnlyFiles = filterEntriesByPrefix(existingCache.files, ['src/']);
+      const srcRefs = collectArtifactRefs(srcOnlyFiles);
+      const oldRefs = collectArtifactRefs(existingCache.files);
+      for (const bid of existingCache.builds) oldRefs.buildIds.add(assertSafeBuildId(bid));
+      for (const relPath of oldRefs.artifactPaths) {
+        if (!srcRefs.artifactPaths.has(relPath)) {
+          const stalePath = assertSafeRelArtifactPath(outDirAbs, relPath, 'stale non-src artifact');
+          assertNoSymlinkSegments(outDirAbs, relPath, 'stale non-src artifact');
+          rmSync(stalePath, { force: true });
+          removeEmptyParentDirs(outDirAbs, stalePath);
+        }
+      }
+      const buildInfoDir = resolve(outDirAbs, 'build-info');
+      for (const bid of oldRefs.buildIds) {
+        if (!srcRefs.buildIds.has(bid)) {
+          assertNoSymlinkSegments(outDirAbs, `build-info/${bid}.json`, 'stale build-info');
+          rmSync(resolve(buildInfoDir, `${bid}.json`), { force: true });
+        }
+      }
+      cache = {
+        ...existingCache,
+        files: srcOnlyFiles,
+        builds: [...srcRefs.buildIds].sort(),
+      };
+      writeFileAtomic(foundryCachePath, JSON.stringify(cache));
+      srcSnap = snapshotCacheEntries(srcOnlyFiles, Object.keys(srcDigests));
+    } catch {
+      rebuiltSrc = true;
+      cache = null;
+    }
+  }
+
+  if (rebuiltSrc) {
+    rmSync(outDirAbs, { recursive: true, force: true });
+    rmSync(cacheDirAbs, { recursive: true, force: true });
+    mkdirSync(outDirAbs, { recursive: true });
+    mkdirSync(cacheDirAbs, { recursive: true });
+
+    await execForge(
+      root,
+      ['build', ...offlineArgs, 'src', '--out', outDir, '--cache-path', cacheDir],
+      { quiet, signal, getSignalName },
+    );
+    cache = readFoundryCache(foundryCachePath);
+    if (!cache) {
+      throw new Error(`Production Foundry cache missing after src build: ${foundryCachePath}`);
+    }
+    for (const relPath of Object.keys(cache.files)) {
+      if (!Object.hasOwn(srcDigests, relPath)) {
+        throw new Error(`Production src build must only include src/ sources: ${relPath}`);
+      }
+    }
+    srcSnap = snapshotCacheEntries(cache.files, Object.keys(srcDigests));
+  }
+
+  // Layer 2: compile `script/` atomically on top of the frozen warm `src/` cache.
+  if (includeScripts && Object.keys(scriptDigests).length > 0) {
+    await execForge(
+      root,
+      ['build', ...offlineArgs, 'script', '--out', outDir, '--cache-path', cacheDir],
+      { quiet, signal, getSignalName },
+    );
+    cache = readFoundryCache(foundryCachePath);
+    if (!cache) {
+      throw new Error(`Production Foundry cache missing after script build: ${foundryCachePath}`);
+    }
+    for (const relPath of Object.keys(cache.files)) {
+      if (!Object.hasOwn(srcDigests, relPath) && !Object.hasOwn(scriptDigests, relPath)) {
+        throw new Error(`Production script build must only include src/ and script/ sources: ${relPath}`);
+      }
+    }
+    assertEntriesUnchanged(srcSnap, cache, 'src');
+  } else if (!offline && !rebuiltSrc) {
+    await ensurePinnedSolcWarm(root, {
+      srcDigests,
+      quiet,
+      signal,
+      getSignalName,
+      execForge,
+      isSolcInstalledFn,
+    });
+  }
+
+  const srcMeta = collectLayerMetadata(outDirAbs, cache.files, Object.keys(srcDigests));
+  const scriptMeta = includeScripts
+    ? collectLayerMetadata(outDirAbs, cache.files, Object.keys(scriptDigests))
+    : null;
+  const prodMeta = {
+    version: PROD_META_VERSION,
+    foundryVersion: version,
+    foundryConfigHash,
+    foundryEnv,
+    cacheFormat: cache._format,
+    profiles: cache.profiles,
+    preprocessed: cache.preprocessed,
+    mocks: cache.mocks,
+    srcDigests,
+    srcHashes: srcMeta.hashes,
+    srcArtifacts: srcMeta.artifacts,
+    srcArtifactDigests: srcMeta.artifactDigests,
+    scriptDigests,
+    scriptHashes: scriptMeta?.hashes ?? null,
+    scriptArtifacts: scriptMeta?.artifacts ?? null,
+    scriptArtifactDigests: scriptMeta?.artifactDigests ?? null,
+  };
+  const verified = isProdCacheFresh({
+    root,
+    outDir,
+    outDirAbs,
+    cache,
+    prevMeta: prodMeta,
+    foundryVersion: version,
+    foundryConfigHash,
+    foundryEnv,
+    srcDigests,
+    scriptDigests,
+    includeScripts,
+  });
+  if (!verified.fresh) {
+    throw new Error(`Production build failed integrity verification for ${outDir}`);
+  }
+  writeFileAtomic(prodMetaPath, JSON.stringify(prodMeta));
+  return {
+    rebuiltSrc,
+    rebuiltScripts: includeScripts && (rebuiltSrc || !status.scriptsFresh),
+    prodMeta,
+    cache,
+  };
+}
+
 export function isShardCacheFresh({
   root,
   outDirAbs,
   cache,
   prevMeta,
+  foundryVersion = null,
+  prodBuildDigest = null,
   foundryConfigHash,
   foundryEnv = {},
   selected,
   skipped,
   testSupportFiles,
 }) {
-  if (!prevMeta || prevMeta.version !== 2) return false;
+  if (!prevMeta || prevMeta.version !== SHARD_META_VERSION) return false;
+  if (foundryVersion !== null && prevMeta.foundryVersion !== foundryVersion) return false;
+  if (prodBuildDigest !== null && prevMeta.prodBuildDigest !== prodBuildDigest) return false;
   if (prevMeta.foundryConfigHash !== foundryConfigHash) return false;
   if (!sameStringRecord(prevMeta.foundryEnv, foundryEnv)) return false;
   if (prevMeta.cacheFormat !== cache?._format) return false;
@@ -831,7 +1499,10 @@ export function isShardCacheFresh({
       throw error;
     }
     if (actualHash !== meta.sha256) return false;
-    if (!allEntryArtifactsPresent(outDirAbs, files[relPath])) return false;
+    if (meta.artifacts !== undefined && !canonicalEqual(files[relPath]?.artifacts ?? null, meta.artifacts)) {
+      return false;
+    }
+    if (!allEntryArtifactsAndBuildInfosPresent(outDirAbs, files[relPath])) return false;
   }
 
   const prevDigests = prevMeta.testFileDigests;
@@ -855,17 +1526,20 @@ export function isShardCacheFresh({
       throw error;
     }
     if (actualHash !== meta.sha256) return false;
-    if (!allEntryArtifactsPresent(outDirAbs, files[relPath])) return false;
+    if (meta.artifacts !== undefined && !canonicalEqual(files[relPath]?.artifacts ?? null, meta.artifacts)) {
+      return false;
+    }
+    if (!allEntryArtifactsAndBuildInfosPresent(outDirAbs, files[relPath])) return false;
   }
   return true;
 }
 
 /**
- * Compiles non-test sources first (`forge build --skip test`) and then compiles
- * the shard's entire selected test graph atomically in one deterministic Solc
- * invocation whenever any shard input changes. This keeps `src/`/`script/` warm
- * while guaranteeing bit-for-bit identical `--via-ir` test bytecode across
- * clean, warm incremental, full-suite (`npm run test:sol:gas`), and CI shard runs.
+ * Ensures the canonical production boundary (`src/` then `script/`) is verified
+ * and warm, then compiles the shard's entire selected test graph atomically in
+ * one deterministic Solc invocation whenever any shard input or production build
+ * changes. This guarantees bit-for-bit identical `--via-ir` production and test
+ * bytecode across cold, warm, partially restored, full-suite, and CI shard runs.
  */
 export async function compileShardAtomic(
   root,
@@ -877,6 +1551,7 @@ export async function compileShardAtomic(
     quiet = false,
     skipInitialProdBuild = false,
     prodNonTestKeys = null,
+    foundryVersion = null,
     runForgeFn = null,
     signal,
     getSignalName,
@@ -884,29 +1559,61 @@ export async function compileShardAtomic(
 ) {
   if (selected.length === 0) return;
   const execForge = runForgeFn ?? runForge;
-  const outDirAbs = resolve(root, outDir);
-  const cacheDirAbs = resolve(root, cacheDir);
+  const outDirAbs = assertSafeBuildTargetPath(root, outDir, 'shard output');
+  const cacheDirAbs = assertSafeBuildTargetPath(root, cacheDir, 'shard cache');
+  assertDisjointBuildTargets(outDirAbs, cacheDirAbs);
   const foundryCachePath = join(cacheDirAbs, 'solidity-files-cache.json');
+  const prodMetaPath = join(cacheDirAbs, PROD_META_FILENAME);
   const shardMetaPath = join(cacheDirAbs, 'solidity-files-cache.shard.json');
   mkdirSync(outDirAbs, { recursive: true });
   mkdirSync(cacheDirAbs, { recursive: true });
 
-  // 1. Warm production & script sources identically to CI's `forge build --skip test`
-  //    (skipped only when this invocation just seeded the shard from an identical production build).
+  const prodInputs = collectProdInputs(root, { includeScripts: true, foundryVersion });
+  const { foundryVersion: version, foundryConfigHash, foundryEnv, srcDigests, scriptDigests } = prodInputs;
+
+  // 1. Ensure canonical `src/` -> `script/` production artifacts are verified and warm.
+  let prodMeta;
+  let cache;
   if (!skipInitialProdBuild) {
-    await execForge(
+    const prodRes = await compileProductionAtomic(root, {
+      outDir,
+      cacheDir,
+      includeScripts: true,
+      offline: true,
+      quiet,
+      foundryVersion: version,
+      prodInputs,
+      runForgeFn: execForge,
+      signal,
+      getSignalName,
+    });
+    prodMeta = prodRes.prodMeta;
+    cache = prodRes.cache;
+  } else {
+    cache = readFoundryCache(foundryCachePath, { allowCorrupt: true });
+    prodMeta = readJsonAllowMissingOrCorrupt(prodMetaPath);
+    const prodStatus = isProdCacheFresh({
       root,
-      ['build', '--offline', '--skip', 'test', '--out', outDir, '--cache-path', cacheDir],
-      { quiet, signal, getSignalName },
-    );
-  } else if (!existsSync(foundryCachePath)) {
-    throw new Error(`--skip-prod-build requires a pre-warmed Foundry cache at ${foundryCachePath}`);
+      outDir,
+      outDirAbs,
+      cache,
+      prevMeta: prodMeta,
+      foundryVersion: version,
+      foundryConfigHash,
+      foundryEnv,
+      srcDigests,
+      scriptDigests,
+      includeScripts: true,
+    });
+    if (!prodStatus.fresh) {
+      throw new Error(
+        `--skip-prod-build requires a verified canonical production build at ${cacheDir} (run: node scripts/run_sol_shard.mjs --build-prod --out ${outDir} --cache-path ${cacheDir})`,
+      );
+    }
   }
 
-  const foundryConfigHash = sha256File(resolve(root, 'foundry.toml'));
-  const foundryEnv = collectFoundryEnv(process.env);
   const testSupportFiles = collectNonTestSolFilesSync(root);
-  const cache = JSON.parse(readFileSync(foundryCachePath, 'utf8'));
+  const prodBuildDigest = computeProdBuildDigest({ foundryVersion: version, prodMeta, cache });
   let prevMeta = null;
   try {
     prevMeta = JSON.parse(readFileSync(shardMetaPath, 'utf8'));
@@ -919,6 +1626,8 @@ export async function compileShardAtomic(
     outDirAbs,
     cache,
     prevMeta,
+    foundryVersion: version,
+    prodBuildDigest,
     foundryConfigHash,
     foundryEnv,
     selected,
@@ -928,23 +1637,24 @@ export async function compileShardAtomic(
     return;
   }
 
-  // 2. Drop all cached `test/` entries and test-only non-test entries (preserving warm prod `src/`/`script/`)
-  //    so Solc recompiles the shard's exact test graph as one clean deterministic batch.
-  const prevExtraKeys = isPlainObject(prevMeta?.extraNonTestDigests) ? prevMeta.extraNonTestDigests : {};
-  const knownProdKeys = prodNonTestKeys ?? new Set(
-    Object.keys(
-      filterBootstrapNonTestEntries(
-        root,
-        splitNonTestEntries(cache.files ?? {}).nonTest,
-        new Set(Object.keys(prevExtraKeys)),
-      ),
-    ),
-  );
+  // 2. Drop all cached `test/` entries and non-production extras while keeping every
+  //    verified `src/` and `script/` entry frozen, so Solc recompiles the shard's exact
+  //    test graph as one clean deterministic batch.
+  const knownProdKeys = prodNonTestKeys ?? new Set([
+    ...Object.keys(prodMeta.srcDigests),
+    ...Object.keys(prodMeta.scriptDigests ?? {}),
+  ]);
   const prunedFiles = {};
   for (const [relPath, entry] of Object.entries(cache.files ?? {})) {
     if (!relPath.startsWith('test/') && knownProdKeys.has(relPath)) prunedFiles[relPath] = entry;
   }
-  writeFileAtomic(foundryCachePath, JSON.stringify({ ...cache, files: prunedFiles }));
+  const prodSnap = snapshotCacheEntries(prunedFiles, [...knownProdKeys]);
+  const keptProdRefs = collectArtifactRefs(prunedFiles);
+  writeFileAtomic(foundryCachePath, JSON.stringify({
+    ...cache,
+    files: prunedFiles,
+    builds: [...keptProdRefs.buildIds].sort(),
+  }));
 
   const skipArgs = skipped.flatMap((file) => ['--skip', file]);
   await execForge(
@@ -953,7 +1663,12 @@ export async function compileShardAtomic(
     { quiet, signal, getSignalName },
   );
 
-  const updatedCache = JSON.parse(readFileSync(foundryCachePath, 'utf8'));
+  const updatedCache = readFoundryCache(foundryCachePath);
+  if (!updatedCache) {
+    throw new Error(`Shard Foundry cache missing after test build: ${foundryCachePath}`);
+  }
+  assertEntriesUnchanged(prodSnap, updatedCache, 'production');
+
   const nonTestHashes = {};
   const extraNonTestDigests = {};
   const testFileDigests = {};
@@ -963,6 +1678,7 @@ export async function compileShardAtomic(
       try {
         testFileDigests[relPath] = {
           sha256: sha256File(absPath),
+          artifacts: entry?.artifacts ?? null,
         };
       } catch (error) {
         if (!UNREADABLE_FILE_CODES.has(error.code)) throw error;
@@ -973,7 +1689,10 @@ export async function compileShardAtomic(
         const absPath = resolve(root, relPath);
         if (isPathWithin(root, absPath)) {
           try {
-            extraNonTestDigests[relPath] = { sha256: sha256File(absPath) };
+            extraNonTestDigests[relPath] = {
+              sha256: sha256File(absPath),
+              artifacts: entry?.artifacts ?? null,
+            };
           } catch (error) {
             if (!UNREADABLE_FILE_CODES.has(error.code)) throw error;
           }
@@ -984,7 +1703,9 @@ export async function compileShardAtomic(
   writeFileAtomic(
     shardMetaPath,
     JSON.stringify({
-      version: 2,
+      version: SHARD_META_VERSION,
+      foundryVersion: version,
+      prodBuildDigest,
       foundryConfigHash,
       foundryEnv,
       cacheFormat: updatedCache._format,
@@ -1022,76 +1743,99 @@ function readFoundryCache(cachePath, { allowCorrupt = false } = {}) {
 function assertRefsPresentOnDisk(outDirAbs, refs, label) {
   for (const relPath of refs.artifactPaths) {
     const absPath = assertSafeRelArtifactPath(outDirAbs, relPath, `${label} artifact`);
+    assertNoSymlinkSegments(outDirAbs, relPath, `${label} artifact`);
     if (!existsSync(absPath)) {
       throw new Error(`Missing ${label} artifact file: ${absPath}`);
     }
   }
   const buildInfoDir = resolve(outDirAbs, 'build-info');
   for (const bid of refs.buildIds) {
-    const absPath = resolve(buildInfoDir, `${assertSafeBuildId(bid)}.json`);
+    const safeBid = assertSafeBuildId(bid);
+    assertNoSymlinkSegments(outDirAbs, `build-info/${safeBid}.json`, `${label} build-info`);
+    const absPath = resolve(buildInfoDir, `${safeBid}.json`);
     if (!existsSync(absPath)) {
       throw new Error(`Missing ${label} build-info file: ${absPath}`);
     }
   }
 }
 
-function filterBootstrapNonTestEntries(root, nonTest, extraKeys) {
-  const filtered = {};
-  for (const [relPath, entry] of Object.entries(nonTest)) {
-    if (!extraKeys.has(relPath)) filtered[relPath] = entry;
+function bootstrapProdCacheFromShards(
+  root,
+  shardTargets,
+  prodOutDir,
+  prodCacheDir,
+  { foundryVersion, foundryConfigHash, foundryEnv, srcDigests, scriptDigests, requireFullFresh = false },
+) {
+  const prodOutAbs = assertSafeBuildTargetPath(root, prodOutDir, 'production output');
+  const prodCacheAbs = assertSafeBuildTargetPath(root, prodCacheDir, 'production cache');
+  assertDisjointBuildTargets(prodOutAbs, prodCacheAbs);
+  const rawCandidates = [
+    ...shardTargets,
+    { outDir: '.build/out', cacheDir: '.build/cache' },
+  ];
+  const scored = [];
+  for (const target of rawCandidates) {
+    let candidateOutAbs;
+    let candidateCacheAbs;
+    try {
+      candidateOutAbs = assertSafeBuildTargetPath(root, target.outDir, 'bootstrap output');
+      candidateCacheAbs = assertSafeBuildTargetPath(root, target.cacheDir, 'bootstrap cache');
+    } catch {
+      continue;
+    }
+    if (pathsOverlap(candidateOutAbs, prodOutAbs)
+      || pathsOverlap(candidateCacheAbs, prodCacheAbs)
+      || pathsOverlap(candidateOutAbs, prodCacheAbs)
+      || pathsOverlap(candidateCacheAbs, prodOutAbs)) {
+      continue;
+    }
+    const candidateCache = readFoundryCache(
+      resolve(candidateCacheAbs, 'solidity-files-cache.json'),
+      { allowCorrupt: true },
+    );
+    const candidateMeta = readJsonAllowMissingOrCorrupt(
+      resolve(candidateCacheAbs, PROD_META_FILENAME),
+    );
+    const status = isProdCacheFresh({
+      root,
+      outDir: target.outDir,
+      outDirAbs: candidateOutAbs,
+      cache: candidateCache,
+      prevMeta: candidateMeta,
+      foundryVersion,
+      foundryConfigHash,
+      foundryEnv,
+      srcDigests,
+      scriptDigests,
+      includeScripts: true,
+    });
+    if (!status.srcFresh || (requireFullFresh && !status.fresh)) continue;
+    scored.push({
+      target,
+      candidateOutAbs,
+      candidateCache,
+      candidateMeta,
+      status,
+      priority: status.fresh ? 0 : 1,
+    });
   }
-  const hasCanonicalDir = existsSync(resolve(root, 'src/canonical'));
-  if (!hasCanonicalDir) return filtered;
-  const roots = Object.keys(filtered).filter(
-    (relPath) => relPath.startsWith('src/canonical/') || relPath.startsWith('script/'),
-  );
-  const reachable = {};
-  const queue = [...roots];
-  while (queue.length > 0) {
-    const current = queue.pop();
-    if (Object.hasOwn(reachable, current) || !Object.hasOwn(filtered, current)) continue;
-    const entry = filtered[current];
-    reachable[current] = entry;
-    if (!Array.isArray(entry?.imports)) continue;
-    for (const imp of entry.imports) {
-      if (typeof imp === 'string' && Object.hasOwn(filtered, imp) && !Object.hasOwn(reachable, imp)) {
-        queue.push(imp);
+  scored.sort((a, b) => a.priority - b.priority);
+
+  for (const { candidateOutAbs, candidateCache, candidateMeta, status } of scored) {
+    const allowedKeys = new Set([
+      ...Object.keys(srcDigests),
+      ...(status.scriptsFresh ? Object.keys(scriptDigests) : []),
+    ]);
+    const prodEntries = {};
+    for (const relPath of allowedKeys) {
+      if (Object.hasOwn(candidateCache.files, relPath)) {
+        prodEntries[relPath] = candidateCache.files[relPath];
       }
     }
-  }
-  return reachable;
-}
-
-function bootstrapProdCacheFromShards(root, shardTargets, prodOutDir, prodCacheDir) {
-  const prodOutAbs = resolve(root, prodOutDir);
-  const prodCacheAbs = resolve(root, prodCacheDir);
-  const preparedShards = shardTargets.map((target) => {
-    const shardMeta = readJsonAllowMissingOrCorrupt(
-      resolve(root, target.cacheDir, 'solidity-files-cache.shard.json'),
-    );
-    const extraObj = isPlainObject(shardMeta?.extraNonTestDigests) ? shardMeta.extraNonTestDigests : null;
-    const extraKeys = new Set(extraObj ? Object.keys(extraObj) : []);
-    const priority = extraObj && extraKeys.size === 0 ? 0 : 1;
-    return { target, extraKeys, priority };
-  });
-  preparedShards.sort((a, b) => a.priority - b.priority);
-  const candidates = [
-    ...preparedShards,
-    { target: { outDir: '.build/out', cacheDir: '.build/cache' }, extraKeys: new Set() },
-  ];
-  for (const { target, extraKeys } of candidates) {
-    const candidateOutAbs = resolve(root, target.outDir);
-    const candidateCacheAbs = resolve(root, target.cacheDir);
-    if (candidateOutAbs === prodOutAbs || candidateCacheAbs === prodCacheAbs) continue;
-    const candidateCachePath = resolve(candidateCacheAbs, 'solidity-files-cache.json');
-    const candidateCache = readFoundryCache(candidateCachePath, { allowCorrupt: true });
-    if (!candidateCache) continue;
-    const { nonTest: rawNonTest } = splitNonTestEntries(candidateCache.files);
-    const nonTest = filterBootstrapNonTestEntries(root, rawNonTest, extraKeys);
-    if (Object.keys(nonTest).length === 0) continue;
+    if (Object.keys(prodEntries).length === 0) continue;
     let refs;
     try {
-      refs = collectArtifactRefs(nonTest);
+      refs = collectArtifactRefs(prodEntries);
       assertRefsPresentOnDisk(candidateOutAbs, refs, 'bootstrap shard');
     } catch {
       continue;
@@ -1102,8 +1846,8 @@ function bootstrapProdCacheFromShards(root, shardTargets, prodOutDir, prodCacheD
     mkdirSync(prodCacheAbs, { recursive: true });
     for (const relPath of refs.artifactPaths) {
       const dstPath = assertSafeRelArtifactPath(prodOutAbs, relPath, 'production artifact');
-      mkdirSync(dirname(dstPath), { recursive: true });
-      copyFileSync(
+      assertNoSymlinkSegments(prodOutAbs, relPath, 'production artifact');
+      copyFileAtomic(
         assertSafeRelArtifactPath(candidateOutAbs, relPath, 'bootstrap artifact'),
         dstPath,
       );
@@ -1112,7 +1856,8 @@ function bootstrapProdCacheFromShards(root, shardTargets, prodOutDir, prodCacheD
     if (refs.buildIds.size > 0) mkdirSync(prodBuildInfoDir, { recursive: true });
     for (const bid of refs.buildIds) {
       const safeBid = assertSafeBuildId(bid);
-      copyFileSync(
+      assertNoSymlinkSegments(prodOutAbs, `build-info/${safeBid}.json`, 'production build-info');
+      copyFileAtomic(
         resolve(candidateOutAbs, 'build-info', `${safeBid}.json`),
         resolve(prodBuildInfoDir, `${safeBid}.json`),
       );
@@ -1124,10 +1869,20 @@ function bootstrapProdCacheFromShards(root, shardTargets, prodOutDir, prodCacheD
         artifacts: prodOutDir,
         build_infos: `${prodOutDir}/build-info`,
       },
-      files: nonTest,
+      files: prodEntries,
       builds: [...refs.buildIds].sort(),
     };
+    const bootstrappedMeta = status.scriptsFresh
+      ? candidateMeta
+      : {
+        ...candidateMeta,
+        scriptDigests: null,
+        scriptHashes: null,
+        scriptArtifacts: null,
+        scriptArtifactDigests: null,
+      };
     writeFileAtomic(join(prodCacheAbs, 'solidity-files-cache.json'), JSON.stringify(bootstrapped));
+    writeFileAtomic(join(prodCacheAbs, PROD_META_FILENAME), JSON.stringify(bootstrappedMeta));
     return true;
   }
   return false;
@@ -1168,72 +1923,102 @@ export async function syncShardProductionBuilds(
   {
     prodOutDir = PROD_OUT_DIR,
     prodCacheDir = PROD_CACHE_DIR,
+    foundryVersion = null,
     runProdBuild = null,
     signal,
     getSignalName,
   } = {},
 ) {
   if (shardTargets.length === 0) return new Set();
-  const prodOutAbs = resolve(root, prodOutDir);
-  const prodCacheAbs = resolve(root, prodCacheDir);
+  const prodOutAbs = assertSafeBuildTargetPath(root, prodOutDir, 'production output');
+  const prodCacheAbs = assertSafeBuildTargetPath(root, prodCacheDir, 'production cache');
+  assertDisjointBuildTargets(prodOutAbs, prodCacheAbs);
   const prodCachePath = join(prodCacheAbs, 'solidity-files-cache.json');
+  const prodMetaPath = join(prodCacheAbs, PROD_META_FILENAME);
 
-  if (!existsSync(prodCachePath)) {
-    bootstrapProdCacheFromShards(root, shardTargets, prodOutDir, prodCacheDir);
-  } else if (!readFoundryCache(prodCachePath, { allowCorrupt: true })) {
-    rmSync(prodOutAbs, { recursive: true, force: true });
-    rmSync(prodCacheAbs, { recursive: true, force: true });
-    bootstrapProdCacheFromShards(root, shardTargets, prodOutDir, prodCacheDir);
+  const prodInputs = collectProdInputs(root, { includeScripts: true, foundryVersion });
+  const { foundryVersion: version, foundryConfigHash, foundryEnv, srcDigests, scriptDigests } = prodInputs;
+
+  const existingProdStatus = isProdCacheFresh({
+    root,
+    outDir: prodOutDir,
+    outDirAbs: prodOutAbs,
+    cache: readFoundryCache(prodCachePath, { allowCorrupt: true }),
+    prevMeta: readJsonAllowMissingOrCorrupt(prodMetaPath),
+    foundryVersion: version,
+    foundryConfigHash,
+    foundryEnv,
+    srcDigests,
+    scriptDigests,
+    includeScripts: true,
+  });
+  if (!existingProdStatus.fresh) {
+    bootstrapProdCacheFromShards(root, shardTargets, prodOutDir, prodCacheDir, {
+      foundryVersion: version,
+      foundryConfigHash,
+      foundryEnv,
+      srcDigests,
+      scriptDigests,
+      requireFullFresh: existingProdStatus.srcFresh,
+    });
   }
 
-  mkdirSync(prodOutAbs, { recursive: true });
-  mkdirSync(prodCacheAbs, { recursive: true });
-  const buildArgs = ['build', '--offline', '--skip', 'test', '--out', prodOutDir, '--cache-path', prodCacheDir];
-  if (runProdBuild) {
-    await runProdBuild(root, buildArgs, { signal, getSignalName });
-  } else {
-    await runForge(root, buildArgs, { signal, getSignalName });
-  }
+  const { prodMeta, cache: prodCache } = await compileProductionAtomic(root, {
+    outDir: prodOutDir,
+    cacheDir: prodCacheDir,
+    includeScripts: true,
+    offline: true,
+    foundryVersion: version,
+    prodInputs,
+    runForgeFn: runProdBuild,
+    signal,
+    getSignalName,
+  });
 
-  const prodCache = readFoundryCache(prodCachePath);
-  if (!prodCache) {
-    throw new Error(`Production Foundry cache missing after build: ${prodCachePath}`);
-  }
   const { nonTest: prodNonTest } = splitNonTestEntries(prodCache.files);
   const prodRefs = collectArtifactRefs(prodNonTest);
   assertRefsPresentOnDisk(prodOutAbs, prodRefs, 'production');
 
+  const prodMetaJson = JSON.stringify(prodMeta);
   const synced = new Set();
   const prodBuildInfoDir = resolve(prodOutAbs, 'build-info');
   for (const target of shardTargets) {
-    const targetOutAbs = resolve(root, target.outDir);
-    const targetCacheAbs = resolve(root, target.cacheDir);
+    const targetOutAbs = assertSafeBuildTargetPath(root, target.outDir, 'shard output');
+    const targetCacheAbs = assertSafeBuildTargetPath(root, target.cacheDir, 'shard cache');
+    assertDisjointBuildTargets(targetOutAbs, targetCacheAbs);
     const targetCachePath = join(targetCacheAbs, 'solidity-files-cache.json');
+    const targetProdMetaPath = join(targetCacheAbs, PROD_META_FILENAME);
     const targetMetaPath = join(targetCacheAbs, 'solidity-files-cache.shard.json');
     const targetBuildInfoDir = resolve(targetOutAbs, 'build-info');
     const shardCache = readFoundryCache(targetCachePath, { allowCorrupt: true });
+    const shardProdMeta = readJsonAllowMissingOrCorrupt(targetProdMetaPath);
+    const shardProdVerified = canonicalEqual(shardProdMeta, prodMeta)
+      && isProdCacheFresh({
+        root,
+        outDir: target.outDir,
+        outDirAbs: targetOutAbs,
+        cache: shardCache,
+        prevMeta: shardProdMeta,
+        foundryVersion: version,
+        foundryConfigHash,
+        foundryEnv,
+        srcDigests,
+        scriptDigests,
+        includeScripts: true,
+      }).fresh;
     const shardMeta = readJsonAllowMissingOrCorrupt(targetMetaPath);
-    const retainedExtraNonTestKeys = collectRetainedExtraNonTestKeys(
-      root,
-      targetOutAbs,
-      prodNonTest,
-      shardCache,
-      shardMeta,
-    );
+    const retainedExtraNonTestKeys = shardProdVerified
+      ? collectRetainedExtraNonTestKeys(root, targetOutAbs, prodNonTest, shardCache, shardMeta)
+      : new Set();
     const merged = mergeShardProductionCache({
       prodCache,
       shardCache,
       targetOutDir: target.outDir,
       retainedExtraNonTestKeys,
+      prodVerified: shardProdVerified,
     });
 
-    const missingProdArt = [...merged.prodRefs.artifactPaths].some(
-      (relPath) => !existsSync(assertSafeRelArtifactPath(targetOutAbs, relPath, 'artifact')),
-    );
-    const missingProdBid = [...merged.prodRefs.buildIds].some(
-      (bid) => !existsSync(resolve(targetBuildInfoDir, `${assertSafeBuildId(bid)}.json`)),
-    );
-    if (merged.fastSkipEligible && !missingProdArt && !missingProdBid) {
+    if (shardProdVerified && merged.fastSkipEligible) {
       synced.add(target.cacheDir);
       continue;
     }
@@ -1242,12 +2027,14 @@ export async function syncShardProductionBuilds(
     mkdirSync(targetCacheAbs, { recursive: true });
     for (const relPath of merged.prodRefs.artifactPaths) {
       const dstPath = assertSafeRelArtifactPath(targetOutAbs, relPath, 'artifact');
+      assertNoSymlinkSegments(targetOutAbs, relPath, 'artifact');
       if (merged.changedRefs.artifactPaths.has(relPath) || !existsSync(dstPath)) {
         copyFileAtomic(assertSafeRelArtifactPath(prodOutAbs, relPath, 'production artifact'), dstPath);
       }
     }
     for (const bid of merged.prodRefs.buildIds) {
       const safeBid = assertSafeBuildId(bid);
+      assertNoSymlinkSegments(targetOutAbs, `build-info/${safeBid}.json`, 'build-info');
       const dstPath = resolve(targetBuildInfoDir, `${safeBid}.json`);
       if (merged.changedRefs.buildIds.has(safeBid) || !existsSync(dstPath)) {
         copyFileAtomic(resolve(prodBuildInfoDir, `${safeBid}.json`), dstPath);
@@ -1255,14 +2042,20 @@ export async function syncShardProductionBuilds(
     }
     for (const relPath of merged.staleArtifacts) {
       const stalePath = assertSafeRelArtifactPath(targetOutAbs, relPath, 'stale artifact');
+      assertNoSymlinkSegments(targetOutAbs, relPath, 'stale artifact');
       rmSync(stalePath, { force: true });
       removeEmptyParentDirs(targetOutAbs, stalePath);
     }
     for (const bid of merged.staleBuildIds) {
-      const stalePath = resolve(targetBuildInfoDir, `${assertSafeBuildId(bid)}.json`);
+      const safeBid = assertSafeBuildId(bid);
+      assertNoSymlinkSegments(targetOutAbs, `build-info/${safeBid}.json`, 'stale build-info');
+      const stalePath = resolve(targetBuildInfoDir, `${safeBid}.json`);
       rmSync(stalePath, { force: true });
     }
     writeFileAtomic(targetCachePath, JSON.stringify(merged.mergedCache));
+    if (!canonicalEqual(shardProdMeta, prodMeta)) {
+      writeFileAtomic(targetProdMetaPath, prodMetaJson);
+    }
     synced.add(target.cacheDir);
   }
   return synced;
@@ -1510,8 +2303,6 @@ async function runSingleShard(root, sized, allTestFiles, parsedArgs, { signal, g
 async function main() {
   const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
   const parsedArgs = parseShardArgs(process.argv.slice(2));
-  const sized = await discoverSolidityTests(root);
-  const allTestFiles = sized.map((item) => item.file);
   mkdirSync(resolve(root, '.build'), { recursive: true });
 
   const abortController = new AbortController();
@@ -1524,10 +2315,22 @@ async function main() {
 
   try {
     const context = { signal: abortController.signal, getSignalName };
-    if (parsedArgs.fullSuite) {
-      await runFullShardedSuite(root, sized, allTestFiles, parsedArgs, context);
+    if (parsedArgs.buildProd) {
+      await compileProductionAtomic(root, {
+        outDir: parsedArgs.outDir,
+        cacheDir: parsedArgs.cacheDir,
+        includeScripts: parsedArgs.includeScripts,
+        offline: parsedArgs.offline,
+        ...context,
+      });
     } else {
-      await runSingleShard(root, sized, allTestFiles, parsedArgs, context);
+      const sized = await discoverSolidityTests(root);
+      const allTestFiles = sized.map((item) => item.file);
+      if (parsedArgs.fullSuite) {
+        await runFullShardedSuite(root, sized, allTestFiles, parsedArgs, context);
+      } else {
+        await runSingleShard(root, sized, allTestFiles, parsedArgs, context);
+      }
     }
   } catch (error) {
     if (signals.signal) {

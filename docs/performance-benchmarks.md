@@ -7,7 +7,8 @@ One workflow used **7 transactions** and **2,204 bytes of calldata** on local An
 Build the production contracts, `PackingExecutorFixture` (`test/RuntimeSizeAndStoragePacking.t.sol`), and SDK runtime from the same checkout with the [default compiler profile](../foundry.toml).
 
 ```sh
-forge build src script test/helpers/PermissiveApplicationModule.sol test/RuntimeSizeAndStoragePacking.t.sol
+node scripts/run_sol_shard.mjs --build-prod --online
+forge build --offline test/helpers/PermissiveApplicationModule.sol test/RuntimeSizeAndStoragePacking.t.sol
 npm run build:runtime
 node scripts/benchmark_trust_tiers.mjs --json --iterations 100 --crypto-iterations 100
 ```

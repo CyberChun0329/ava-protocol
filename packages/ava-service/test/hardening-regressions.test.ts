@@ -1524,6 +1524,7 @@ test('POST /v1/offchain/receipts rejects oversized decimal strings immediately w
   const signed = await signOffchainReceipt(SIGNER, { chainId: 31337, verifyingContract: dep.offchainAnchor }, baseReceipt);
   const oversizedDecimal = '9'.repeat(120_000);
 
+  await service.app.ready();
   for (const field of ['packageId', 'issuedAt', 'expiresAt'] as const) {
     const payloadEnvelope = {
       ...signed,
@@ -3709,4 +3710,84 @@ test('bounded uint256 parsers reject oversized and out-of-range inputs across CL
   assert.equal(inspected.genesisTimestamp, undefined);
   assert.equal(inspected.containsHead, true);
 });
+});
+
+test('rejects oversized decimal strings before BigInt conversion (direct parser and offchain store)', async t => {
+  const dir = await mkdtemp(resolve(tmpdir(), 'ava-offchain-bigint-spy-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dep = makeCoreDeployment();
+  const baseReceipt: OffchainReceipt = {
+    version: 'ava.offchain-receipt.v1',
+    kind: OffchainReceiptKind.Attestation,
+    appId: APP_ID,
+    workflowKey: WORKFLOW_KEY,
+    packageId: 1n,
+    roleKey: ROLE_KEY,
+    actionKey: ACTION_KEY,
+    authorityId: AUTH_ID,
+    signer: SIGNER.address,
+    subjectId: AUTH_ID,
+    commitment: keccak256(toHex('bigint-spy-commit')),
+    scopeHash: keccak256(toHex('bigint-spy-scope')),
+    parentReceiptHash: zeroHash,
+    issuedAt: 1_700_000_000n,
+    expiresAt: 1_700_086_400n,
+    nonce: keccak256(toHex('bigint-spy-nonce')),
+    uri: 'ava://offchain/bigint-spy',
+  };
+  const signed = await signOffchainReceipt(SIGNER, { chainId: 31337, verifyingContract: dep.offchainAnchor }, baseReceipt);
+  const store = new AvaOffchainStore({
+    client: createPublicClient({
+      cacheTime: 0,
+      transport: custom({ request: async () => { throw new Error('unexpected RPC call'); } }),
+    }),
+    databasePath: join(dir, 'bigint-spy.sqlite'),
+    chainId: 31337,
+    authorityMatrixAddress: dep.addresses.authority,
+    anchorAddress: dep.offchainAnchor,
+  });
+  t.after(() => store.close());
+
+  const originalBigInt = globalThis.BigInt;
+  const observed: unknown[] = [];
+  const spyBigInt = ((value: string | number | bigint | boolean) => {
+    observed.push(value);
+    return originalBigInt(value);
+  }) as unknown as BigIntConstructor;
+  Object.setPrototypeOf(spyBigInt, originalBigInt);
+  (globalThis as { BigInt: BigIntConstructor }).BigInt = spyBigInt;
+  try {
+    assert.equal(parseUint256Decimal('9'.repeat(79)), undefined);
+    assert.equal(parseUint256Decimal('9'.repeat(120_000)), undefined);
+    assert.equal(parseUint256Decimal('01'), undefined);
+    assert.equal(observed.length, 0, `oversized or non-canonical decimals must never reach BigInt(), saw ${observed.length} call(s)`);
+
+    for (const field of ['packageId', 'issuedAt', 'expiresAt'] as const) {
+      await assert.rejects(
+        store.submit({
+          ...signed,
+          receipt: {
+            ...signed.receipt,
+            packageId: signed.receipt.packageId.toString(),
+            issuedAt: signed.receipt.issuedAt.toString(),
+            expiresAt: signed.receipt.expiresAt.toString(),
+            [field]: '9'.repeat(120_000),
+          },
+        }),
+        err => err instanceof OffchainReceiptValidationError && err.message === `Invalid serialized bigint field ${field}`,
+      );
+    }
+    assert.deepEqual(
+      observed,
+      ['1', '1', '1700000000'],
+      'store.submit must only pass valid <=78-digit preceding fields to BigInt(), never oversized decimal fields',
+    );
+
+    assert.equal(parseUint256Decimal('0'), 0n);
+    assert.equal(parseUint256Decimal(MAX_UINT256.toString()), MAX_UINT256);
+    assert.equal(parseUint256Decimal((MAX_UINT256 + 1n).toString()), undefined);
+    assert.equal(observed.length, 6);
+  } finally {
+    (globalThis as { BigInt: BigIntConstructor }).BigInt = originalBigInt;
+  }
 });

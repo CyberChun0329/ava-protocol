@@ -54,7 +54,8 @@ jobs:
         run: npm ci --ignore-scripts
       - name: Build production contracts and SDK runtime
         run: |
-          forge build src script test/helpers/PermissiveApplicationModule.sol
+          node scripts/run_sol_shard.mjs --build-prod --online
+          forge build --offline test/helpers/PermissiveApplicationModule.sol
           npm run build:runtime -- --ts-only
       - name: Verify live Hyperledger Besu QBFT Tier 1 and Tier 2 deployments
         env:
