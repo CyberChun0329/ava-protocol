@@ -6,11 +6,14 @@
 
 use crate::json::{json_obj, parse_unique_json, JsonValue};
 use crate::private_files::{
-    ensure_dir_0700_at, entry_exists_at, fchmod, fstat, fsync, hex_encode, is_lower_hex_len,
-    mkdirat, open_dir_fd_parts, openat_dir, openat_file_excl, openat_file_ro,
-    project_parts_no_symlinks, read_all_bounded_hint, read_fd_once, renameat_excl, sha256_hex,
+    capture_and_enforce_reg_0600_unique, create_dir_0700_excl_at, enforce_dir_0700,
+    enforce_reg_0600_unique, ensure_dir_0700_at, entry_exists_at, fstat, fsync,
+    has_dir_syntax_suffix, hex_encode, is_lower_hex_len, open_dir_fd_parts, openat_dir,
+    openat_file_excl, openat_file_ro, project_parts_no_symlinks, project_relative_parts,
+    read_all_bounded_hint,
+    read_fd_once, renameat_excl, rollback_created_reg_at, sha256_hex, unlink_if_same_dir_at,
     unlink_if_same_reg_at, unlinkat, write_all_fd, OwnedFd, PrivateFileError, ProjectRoot,
-    TempName,
+    RollbackIdentity, TempName,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -62,6 +65,7 @@ fn local_parts(
         PrivateFileError::SymlinkForbidden => {
             EvidenceError::Value("symlinks are not allowed".to_string())
         }
+        PrivateFileError::Io(kind) => EvidenceError::Io(io::Error::from(kind)),
         _ => EvidenceError::Value("path must stay in this project".to_string()),
     })
 }
@@ -105,20 +109,33 @@ pub fn locations(
     let payload = directory.join("payload");
     let record = directory.join("receipt.json");
     for candidate in [&directory, &payload, &record] {
-        if let Ok(meta) = std::fs::symlink_metadata(candidate) {
-            if meta.file_type().is_symlink() {
+        match std::fs::symlink_metadata(candidate) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(EvidenceError::Value("symlinks are not allowed".to_string()));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) if is_symlink_errno(&err) => {
                 return Err(EvidenceError::Value("symlinks are not allowed".to_string()));
             }
+            Err(err) => return Err(EvidenceError::Io(err)),
         }
     }
     Ok((payload, record))
 }
 
-fn open_confined_regular_file(
+fn open_confined_parent_dir(
     root: &ProjectRoot,
     path: impl AsRef<Path>,
-) -> Result<OwnedFd, EvidenceError> {
-    let (_, parts) = local_parts(root, path)?;
+) -> Result<(OwnedFd, std::ffi::OsString), EvidenceError> {
+    let raw = path.as_ref();
+    if has_dir_syntax_suffix(raw) {
+        return Err(EvidenceError::Value(
+            "path must reference a file inside this project".to_string(),
+        ));
+    }
+    let (_, parts) = local_parts(root, raw)?;
     let Some((name, parent_parts)) = parts.split_last() else {
         return Err(EvidenceError::Value(
             "path must reference a file inside this project".to_string(),
@@ -128,10 +145,18 @@ fn open_confined_regular_file(
         if is_symlink_errno(&e) {
             EvidenceError::Value("symlinks are not allowed".to_string())
         } else {
-            EvidenceError::Value("path must reference a file inside this project".to_string())
+            EvidenceError::Io(e)
         }
     })?;
-    let fd = openat_file_ro(dir_fd.as_raw_fd(), name).map_err(|e| {
+    Ok((dir_fd, name.clone()))
+}
+
+fn open_confined_regular_file(
+    root: &ProjectRoot,
+    path: impl AsRef<Path>,
+) -> Result<OwnedFd, EvidenceError> {
+    let (dir_fd, name) = open_confined_parent_dir(root, path)?;
+    let fd = openat_file_ro(dir_fd.as_raw_fd(), &name).map_err(|e| {
         if is_symlink_errno(&e) {
             EvidenceError::Value("symlinks are not allowed".to_string())
         } else {
@@ -145,14 +170,19 @@ fn open_confined_regular_file(
     Ok(fd)
 }
 
-fn cleanup_stage_dir(store_fd: RawFd, stage_os: &OsStr) {
-    if let Ok(stage_fd) = openat_dir(store_fd, stage_os, true) {
-        let _ = unlinkat(stage_fd.as_raw_fd(), OsStr::new("payload"), false);
-        let _ = unlinkat(stage_fd.as_raw_fd(), OsStr::new("receipt.json"), false);
-        let _ = fsync(stage_fd.as_raw_fd());
+fn cleanup_stage_dir(
+    store_fd: RawFd,
+    stage_os: &OsStr,
+    stage_fd: Option<OwnedFd>,
+    stage_identity: (libc::dev_t, libc::ino_t),
+) {
+    if let Some(fd) = stage_fd {
+        let _ = unlinkat(fd.as_raw_fd(), OsStr::new("payload"), false);
+        let _ = unlinkat(fd.as_raw_fd(), OsStr::new("receipt.json"), false);
+        let _ = fsync(fd.as_raw_fd());
+        drop(fd);
     }
-    let _ = unlinkat(store_fd, stage_os, true);
-    let _ = fsync(store_fd);
+    unlink_if_same_dir_at(store_fd, stage_os, stage_identity.0, stage_identity.1, true);
 }
 
 struct HashedStream {
@@ -452,7 +482,8 @@ fn open_entry_with_receipt<'a>(
     uri: &'a str,
 ) -> Result<(&'a str, OpenedEntry), EvidenceError> {
     let digest = parse_uri(uri)?;
-    let (_, parts) = local_parts(root, store)?;
+    let (_, parts) = project_relative_parts(root, store)
+        .map_err(|_| EvidenceError::Value("path must stay in this project".to_string()))?;
     let store_fd = match open_dir_fd_parts(root, &parts) {
         Ok(fd) => fd,
         Err(e) => return Ok((digest, OpenedEntry::Status(map_dir_open_err(e, uri)?))),
@@ -499,26 +530,14 @@ pub fn read_to_output(
     };
 
     let out_prep: Result<(OwnedFd, std::ffi::OsString), EvidenceError> = (|| {
-        let (_, out_parts) = local_parts(root, output_path)?;
-        let Some((out_name, out_parent_parts)) = out_parts.split_last() else {
-            return Err(EvidenceError::Value(
-                "path must reference a file inside this project".to_string(),
-            ));
-        };
-        let out_dir_fd = open_dir_fd_parts(root, out_parent_parts).map_err(|e| {
-            if is_symlink_errno(&e) {
-                EvidenceError::Value("symlinks are not allowed".to_string())
-            } else {
-                EvidenceError::Value("path must reference a file inside this project".to_string())
-            }
-        })?;
-        if entry_exists_at(out_dir_fd.as_raw_fd(), out_name)? {
+        let (out_dir_fd, out_name) = open_confined_parent_dir(root, output_path)?;
+        if entry_exists_at(out_dir_fd.as_raw_fd(), &out_name)? {
             return Err(EvidenceError::Io(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "output file already exists",
             )));
         }
-        Ok((out_dir_fd, out_name.clone()))
+        Ok((out_dir_fd, out_name))
     })();
 
     let (out_dir_fd, out_name) = match out_prep {
@@ -561,12 +580,10 @@ pub fn read_to_output(
     };
     let mut temp_exists = true;
     let mut published = false;
-    let mut temp_identity: Option<(libc::dev_t, libc::ino_t)> = None;
+    let mut temp_identity = RollbackIdentity::Pending;
 
     let res: Result<JsonValue, EvidenceError> = (|| {
-        let temp_stat = fstat(temp_fd.as_raw_fd())?;
-        temp_identity = Some((temp_stat.st_dev, temp_stat.st_ino));
-        fchmod(temp_fd.as_raw_fd(), 0o600)?;
+        capture_and_enforce_reg_0600_unique(temp_fd.as_raw_fd(), &mut temp_identity)?;
         let hashed = stream_and_hash_fd(
             payload_fd.as_raw_fd(),
             Some(byte_length),
@@ -597,17 +614,12 @@ pub fn read_to_output(
     })();
 
     if res.is_err() && published {
-        if let Some((dev, ino)) = temp_identity {
+        if let RollbackIdentity::Verified(dev, ino) = temp_identity {
             unlink_if_same_reg_at(out_dir_fd.as_raw_fd(), &out_name, dev, ino, true);
         }
     }
     if temp_exists {
-        if let Some((dev, ino)) = temp_identity {
-            unlink_if_same_reg_at(out_dir_fd.as_raw_fd(), temp_os, dev, ino, true);
-        } else {
-            let _ = unlinkat(out_dir_fd.as_raw_fd(), temp_os, false);
-            let _ = fsync(out_dir_fd.as_raw_fd());
-        }
+        rollback_created_reg_at(out_dir_fd.as_raw_fd(), temp_os, temp_identity, true);
     }
     res
 }
@@ -639,20 +651,19 @@ pub fn put(
             EvidenceError::Io(e)
         }
     })?;
-    fchmod(store_fd.as_raw_fd(), 0o700)?;
+    enforce_dir_0700(store_fd.as_raw_fd())?;
 
     let stage_name =
         TempName::new::<16>(".tmp-dir-").map_err(|e| EvidenceError::Value(e.to_string()))?;
     let stage_os = stage_name.as_os_str();
-    mkdirat(store_fd.as_raw_fd(), stage_os, 0o700)?;
+    let (stage_fd, stage_identity) = create_dir_0700_excl_at(store_fd.as_raw_fd(), stage_os)?;
+    let stage_raw = stage_fd.as_raw_fd();
+    let mut stage_dir: Option<OwnedFd> = Some(stage_fd);
     let mut stage_exists = true;
 
     let res: Result<JsonValue, EvidenceError> = (|| {
-        let stage_fd = openat_dir(store_fd.as_raw_fd(), stage_os, true)?;
-        fchmod(stage_fd.as_raw_fd(), 0o700)?;
-
-        let payload_fd = evidence_open_excl(stage_fd.as_raw_fd(), OsStr::new("payload"), 0o600)?;
-        fchmod(payload_fd.as_raw_fd(), 0o600)?;
+        let payload_fd = evidence_open_excl(stage_raw, OsStr::new("payload"), 0o600)?;
+        enforce_reg_0600_unique(payload_fd.as_raw_fd())?;
         let HashedStream { digest, total } =
             stream_and_hash_fd(source_fd.as_raw_fd(), None, Some(payload_fd.as_raw_fd()))?
                 .ok_or_else(|| EvidenceError::Value("hashing failed".to_string()))?;
@@ -663,15 +674,13 @@ pub fn put(
         let encoded_receipt = result
             .to_pretty_bytes()
             .map_err(|e| EvidenceError::Value(e.to_string()))?;
-        let receipt_fd =
-            evidence_open_excl(stage_fd.as_raw_fd(), OsStr::new("receipt.json"), 0o600)?;
-        fchmod(receipt_fd.as_raw_fd(), 0o600)?;
+        let receipt_fd = evidence_open_excl(stage_raw, OsStr::new("receipt.json"), 0o600)?;
+        enforce_reg_0600_unique(receipt_fd.as_raw_fd())?;
         write_all_fd(receipt_fd.as_raw_fd(), &encoded_receipt)?;
         fsync(receipt_fd.as_raw_fd())?;
         drop(receipt_fd);
 
-        fsync(stage_fd.as_raw_fd())?;
-        drop(stage_fd);
+        fsync(stage_raw)?;
 
         let digest_os = OsStr::new(&digest);
 
@@ -683,6 +692,7 @@ pub fn put(
         ) {
             Ok(()) => {
                 stage_exists = false;
+                drop(stage_dir.take());
                 fsync(store_fd.as_raw_fd())?;
                 Ok(result)
             }
@@ -690,7 +700,12 @@ pub fn put(
                 if e.kind() == io::ErrorKind::AlreadyExists
                     || e.raw_os_error() == Some(libc::ENOTEMPTY) =>
             {
-                cleanup_stage_dir(store_fd.as_raw_fd(), stage_os);
+                cleanup_stage_dir(
+                    store_fd.as_raw_fd(),
+                    stage_os,
+                    stage_dir.take(),
+                    stage_identity,
+                );
                 stage_exists = false;
                 let uri = format!("ava-evidence:sha256:{digest}");
                 match open_and_verify_entry_at(store_fd.as_raw_fd(), &digest, &uri, false)? {
@@ -710,7 +725,12 @@ pub fn put(
     })();
 
     if stage_exists {
-        cleanup_stage_dir(store_fd.as_raw_fd(), stage_os);
+        cleanup_stage_dir(
+            store_fd.as_raw_fd(),
+            stage_os,
+            stage_dir.take(),
+            stage_identity,
+        );
     }
     res
 }
@@ -957,6 +977,12 @@ mod tests {
         dir
     }
 
+    fn is_root() -> bool {
+        // Linux root containers often hold CAP_DAC_OVERRIDE / CAP_DAC_READ_SEARCH,
+        // bypassing discretionary 0o000/0o100 directory permission errors.
+        unsafe { libc::geteuid() == 0 }
+    }
+
     #[test]
     fn read_and_hash_exact_fd_and_stream_and_hash_fd_cover_exact_short_long_and_empty() {
         let dir = make_temp_dir("hash-split");
@@ -1027,6 +1053,381 @@ mod tests {
         assert_eq!(streamed.digest, sha256_hex(payload));
         assert_eq!(streamed.total, payload.len() as u64);
         assert_eq!(fs::read(&out_path).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_to_output_and_put_enforce_post_fchmod_0600_unique_before_writing() {
+        use crate::private_files::test_hooks as pf_hooks;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+            Arc,
+        };
+
+        let _guard = pf_hooks::ClearHooksGuard;
+
+        let raw_dir = make_temp_dir("post-fchmod-guard");
+        fs::set_permissions(&raw_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = ProjectRoot::new(&raw_dir).unwrap();
+        let dir = root.as_path().to_path_buf();
+        let store = dir.join("store");
+        let src = dir.join("source.bin");
+        let payload = b"sensitive-evidence-bytes-must-not-leak";
+        fs::write(&src, payload).unwrap();
+
+        // Populate a valid evidence entry first.
+        let rec = put(&root, &store, &src).unwrap();
+        let uri = rec.as_object().unwrap()["uri"].as_str().unwrap().to_string();
+
+        // 1. read_to_output: fchmod silently leaves mode 0o644 -> PermissionDenied, no output.
+        let out_bad_mode = dir.join("out-bad-mode.bin");
+        pf_hooks::set_fchmod_hook(Some(Box::new(|fd, mode| {
+            if mode == 0o600 {
+                let rc = unsafe { libc::fchmod(fd, 0o644) };
+                assert_eq!(rc, 0);
+                return Some(Ok(()));
+            }
+            None
+        })));
+        let err = read_to_output(&root, &store, &uri, &out_bad_mode).unwrap_err();
+        pf_hooks::clear_all();
+        assert!(
+            matches!(err, EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied when read_to_output fchmod leaves mode 0o644, got {err:?}"
+        );
+        assert!(!out_bad_mode.exists());
+
+        // 2. read_to_output: hardlink attached during fchmod -> PermissionDenied & 0 bytes leaked.
+        let out_linked = dir.join("out-linked.bin");
+        let out_dir_for_hook = dir.clone();
+        let extra_link = dir.join("read-hardlink.bin");
+        let extra_link_c = extra_link.clone();
+        pf_hooks::set_fchmod_hook(Some(Box::new(move |fd, mode| {
+            if mode == 0o600 {
+                let rc = unsafe { libc::fchmod(fd, 0o600) };
+                assert_eq!(rc, 0);
+                for entry in fs::read_dir(&out_dir_for_hook).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_name().to_string_lossy().starts_with(".tmp-") {
+                        fs::hard_link(entry.path(), &extra_link_c).unwrap();
+                        break;
+                    }
+                }
+                return Some(Ok(()));
+            }
+            None
+        })));
+        let err = read_to_output(&root, &store, &uri, &out_linked).unwrap_err();
+        pf_hooks::clear_all();
+        assert!(
+            matches!(err, EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied when read_to_output temp has st_nlink > 1, got {err:?}"
+        );
+        assert!(!out_linked.exists());
+        assert_eq!(
+            fs::read(&extra_link).unwrap(),
+            b"",
+            "payload bytes must not be written before post-fchmod verification"
+        );
+
+        // 3. put: fchmod on payload leaves mode 0o644 -> PermissionDenied, stage cleaned up.
+        let src2 = dir.join("source2.bin");
+        fs::write(&src2, b"second-evidence-payload").unwrap();
+        let store2 = dir.join("store2");
+        pf_hooks::set_fchmod_hook(Some(Box::new(|fd, mode| {
+            if mode == 0o600 {
+                let rc = unsafe { libc::fchmod(fd, 0o644) };
+                assert_eq!(rc, 0);
+                return Some(Ok(()));
+            }
+            None
+        })));
+        let err = put(&root, &store2, &src2).unwrap_err();
+        pf_hooks::clear_all();
+        assert!(
+            matches!(err, EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied when put payload fchmod leaves mode 0o644, got {err:?}"
+        );
+        assert_eq!(
+            fs::read_dir(&store2).unwrap().count(),
+            0,
+            "staging directory must be cleaned up after payload fchmod failure"
+        );
+
+        // 4. put: fchmod on receipt.json (2nd 0o600 call) leaves mode 0o644 -> PermissionDenied.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        pf_hooks::set_fchmod_hook(Some(Box::new(move |fd, mode| {
+            if mode == 0o600 {
+                let n = calls_c.fetch_add(1, AtomicOrdering::SeqCst);
+                if n == 1 {
+                    let rc = unsafe { libc::fchmod(fd, 0o644) };
+                    assert_eq!(rc, 0);
+                    return Some(Ok(()));
+                }
+            }
+            None
+        })));
+        let err = put(&root, &store2, &src2).unwrap_err();
+        pf_hooks::clear_all();
+        assert!(
+            matches!(err, EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied when put receipt fchmod leaves mode 0o644, got {err:?}"
+        );
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            2,
+            "expected fchmod(0o600) calls for both payload and receipt.json"
+        );
+        assert_eq!(
+            fs::read_dir(&store2).unwrap().count(),
+            0,
+            "staging directory must be cleaned up after receipt fchmod failure"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_enforces_post_fchmod_0700_on_existing_store_dir() {
+        use crate::private_files::test_hooks as pf_hooks;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = pf_hooks::ClearHooksGuard;
+
+        let raw_dir = make_temp_dir("store-dir-post-fchmod-guard");
+        fs::set_permissions(&raw_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = ProjectRoot::new(&raw_dir).unwrap();
+        let dir = root.as_path().to_path_buf();
+        let store = dir.join("store");
+        fs::create_dir(&store).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+        let store_id = {
+            let store_probe = fs::File::open(&store).unwrap();
+            let info = fstat(store_probe.as_raw_fd()).unwrap();
+            (info.st_dev, info.st_ino)
+        };
+
+        let src = dir.join("source.bin");
+        fs::write(&src, b"store-dir-must-be-0700").unwrap();
+
+        pf_hooks::set_fchmod_hook(Some(Box::new(move |fd, mode| {
+            if mode == 0o700 {
+                if let Ok(info) = fstat(fd) {
+                    if (info.st_dev, info.st_ino) == store_id {
+                        let rc = unsafe { libc::fchmod(fd, 0o755) };
+                        assert_eq!(rc, 0);
+                        return Some(Ok(()));
+                    }
+                }
+            }
+            None
+        })));
+        let err = put(&root, &store, &src).unwrap_err();
+        pf_hooks::clear_all();
+
+        assert!(
+            matches!(err, EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied when existing store dir fchmod leaves mode 0o755, got {err:?}"
+        );
+        assert_eq!(
+            fs::read_dir(&store).unwrap().count(),
+            0,
+            "no staging directory or evidence entry may be created in a non-0700 store dir"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locations_propagates_permission_denied_and_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let raw_dir = make_temp_dir("locations-err-prop");
+        fs::set_permissions(&raw_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = ProjectRoot::new(&raw_dir).unwrap();
+        let dir = root.as_path().to_path_buf();
+        let store = dir.join("store");
+        fs::create_dir(&store).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let digest = "a".repeat(64);
+        let uri = format!("ava-evidence:sha256:{digest}");
+
+        // Absent entry directory is still allowed.
+        let (payload, record) = locations(&root, &store, &uri).unwrap();
+        assert_eq!(payload, store.join(&digest).join("payload"));
+        assert_eq!(record, store.join(&digest).join("receipt.json"));
+
+        // Mode 0o000 entry directory propagates PermissionDenied instead of silently succeeding.
+        let entry_dir = store.join(&digest);
+        if !is_root() {
+            fs::create_dir(&entry_dir).unwrap();
+            fs::set_permissions(&entry_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let err = locations(&root, &store, &uri).unwrap_err();
+            fs::set_permissions(&entry_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                matches!(err, EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+                "expected PermissionDenied for 0o000 entry dir in locations, got {err:?}"
+            );
+            fs::remove_dir(&entry_dir).unwrap();
+        }
+
+        // Symlink entry directory is rejected as "symlinks are not allowed".
+        let target = dir.join("real");
+        fs::create_dir(&target).unwrap();
+        symlink(&target, &entry_dir).unwrap();
+        let sym_err = locations(&root, &store, &uri).unwrap_err();
+        assert!(
+            matches!(sym_err, EvidenceError::Value(ref m) if m == "symlinks are not allowed"),
+            "expected symlink rejection, got {sym_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_parts_and_open_entry_preserve_io_and_enotdir_errors() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let raw_dir = make_temp_dir("local-parts-io-enotdir");
+        fs::set_permissions(&raw_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = ProjectRoot::new(&raw_dir).unwrap();
+        let dir = root.as_path().to_path_buf();
+        let digest = "b".repeat(64);
+        let uri = format!("ava-evidence:sha256:{digest}");
+
+        // (a) Contained path under a 0o000 directory must return Io(PermissionDenied),
+        // not a path-escape Value error.
+        if !is_root() {
+            let blocked = dir.join("blocked");
+            fs::create_dir(&blocked).unwrap();
+            let blocked_store = blocked.join("store");
+            fs::create_dir(&blocked_store).unwrap();
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+            let local_err = local(&root, &blocked_store).unwrap_err();
+            let loc_err = locations(&root, &blocked_store, &uri).unwrap_err();
+            let inspect_err = inspect(&root, &blocked_store, &uri, false).unwrap_err();
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                matches!(local_err, EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+                "expected PermissionDenied from local() under 0o000 dir, got {local_err:?}"
+            );
+            assert!(
+                matches!(loc_err, EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+                "expected PermissionDenied from locations() under 0o000 dir, got {loc_err:?}"
+            );
+            assert!(
+                matches!(inspect_err, EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+                "expected PermissionDenied from inspect() under 0o000 dir, got {inspect_err:?}"
+            );
+        }
+
+        // (b) Contained path nested under a regular file (ENOTDIR) must flow through
+        // map_dir_open_err to integrity_mismatch instead of misreporting path escape.
+        let file_store = dir.join("file-store");
+        fs::write(&file_store, b"not-a-directory").unwrap();
+        let nested_store = file_store.join("sub");
+        let (status, payload) = inspect(&root, &nested_store, &uri, false).unwrap();
+        assert_eq!(
+            status.as_object().unwrap()["status"].as_str(),
+            Some("integrity_mismatch"),
+            "expected integrity_mismatch for ENOTDIR nested store, got {status:?}"
+        );
+        assert!(payload.is_none());
+
+        // Symlink store component must still be rejected cleanly through open_dir_fd_parts.
+        let real_store = dir.join("real-store");
+        fs::create_dir(&real_store).unwrap();
+        let link_store = dir.join("link-store");
+        symlink(&real_store, &link_store).unwrap();
+        let sym_err = inspect(&root, &link_store, &uri, false).unwrap_err();
+        assert!(
+            matches!(sym_err, EvidenceError::Value(ref m) if m == "symlinks are not allowed"),
+            "expected symlink rejection from inspect(), got {sym_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_confined_parent_dir_preserves_io_errors_and_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let raw_dir = make_temp_dir("confined-parent-dir-io");
+        fs::set_permissions(&raw_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = ProjectRoot::new(&raw_dir).unwrap();
+        let dir = root.as_path().to_path_buf();
+        let store = dir.join("store");
+        let seed_src = dir.join("seed.bin");
+        fs::write(&seed_src, b"seed-evidence-payload").unwrap();
+        let rec = put(&root, &store, &seed_src).unwrap();
+        let uri = rec.as_object().unwrap()["uri"].as_str().unwrap().to_string();
+
+        // 1. Execute-only (0o100) in-project parent directory must report Io(PermissionDenied)
+        //    on both put() and read_to_output(), not a path-escape Value error.
+        if !is_root() {
+            let exec_only = dir.join("exec-only");
+            fs::create_dir(&exec_only).unwrap();
+            let exec_only_src = exec_only.join("source.bin");
+            fs::write(&exec_only_src, b"inside-exec-only").unwrap();
+            let exec_only_out = exec_only.join("out.bin");
+            fs::set_permissions(&exec_only, fs::Permissions::from_mode(0o100)).unwrap();
+            let put_exec_err = put(&root, &store, &exec_only_src).unwrap_err();
+            let read_exec_err = read_to_output(&root, &store, &uri, &exec_only_out).unwrap_err();
+            fs::set_permissions(&exec_only, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                matches!(put_exec_err, EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+                "expected Io(PermissionDenied) from put() with 0o100 parent dir, got {put_exec_err:?}"
+            );
+            assert!(
+                matches!(read_exec_err, EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+                "expected Io(PermissionDenied) from read_to_output() with 0o100 parent dir, got {read_exec_err:?}"
+            );
+        }
+
+        // 2. Missing in-project parent directory must report Io(NotFound),
+        //    consistent with a missing direct child file.
+        let put_missing_leaf_err = put(&root, &store, "missing.txt").unwrap_err();
+        let put_missing_parent_err = put(&root, &store, "missing_dir/file.txt").unwrap_err();
+        let read_missing_parent_err =
+            read_to_output(&root, &store, &uri, "missing_dir/file.txt").unwrap_err();
+        assert!(
+            matches!(put_missing_leaf_err, EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::NotFound),
+            "expected Io(NotFound) from put() on missing.txt, got {put_missing_leaf_err:?}"
+        );
+        assert!(
+            matches!(put_missing_parent_err, EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::NotFound),
+            "expected Io(NotFound) from put() on missing_dir/file.txt, got {put_missing_parent_err:?}"
+        );
+        assert!(
+            matches!(read_missing_parent_err, EvidenceError::Io(ref e) if e.kind() == io::ErrorKind::NotFound),
+            "expected Io(NotFound) from read_to_output() on missing_dir/file.txt, got {read_missing_parent_err:?}"
+        );
+
+        // 3. Leaf and parent symlinks must still return Value("symlinks are not allowed").
+        let real_dir = dir.join("real-dir");
+        fs::create_dir(&real_dir).unwrap();
+        let real_file = real_dir.join("file.txt");
+        fs::write(&real_file, b"real-file").unwrap();
+        let leaf_link = dir.join("leaf-link.txt");
+        symlink(&real_file, &leaf_link).unwrap();
+        let parent_link = dir.join("parent-link");
+        symlink(&real_dir, &parent_link).unwrap();
+
+        for err in [
+            put(&root, &store, &leaf_link).unwrap_err(),
+            put(&root, &store, parent_link.join("file.txt")).unwrap_err(),
+            read_to_output(&root, &store, &uri, &leaf_link).unwrap_err(),
+            read_to_output(&root, &store, &uri, parent_link.join("out.txt")).unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, EvidenceError::Value(ref m) if m == "symlinks are not allowed"),
+                "expected symlink rejection, got {err:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

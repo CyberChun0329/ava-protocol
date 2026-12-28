@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import test from 'node:test';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import {
@@ -18,7 +19,7 @@ import {
   type Hex,
   type PublicClient,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import {
   AvaSdk,
   executionAbi,
@@ -37,7 +38,7 @@ import {
   type HistoricalCheckpoint,
 } from '../src/index.js';
 
-const ACCOUNT = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
+const ACCOUNT = privateKeyToAccount(generatePrivateKey());
 const coreAddresses = Object.fromEntries(
   ['applications', 'identities', 'authority', 'packages', 'disclosure', 'evidence', 'kernel', 'requests', 'challenges']
     .map((name, i) => [name, `0x${(i + 0x20).toString(16).padStart(40, '0')}` as Address]),
@@ -200,10 +201,10 @@ test('readContractsCanonicalSettled and AvaSdk.verify fall back transparently wh
     await sdk.verify(client, point);
     assert.equal(
       ethCallTargets.filter(t => t === tc.multicallTarget.toLowerCase()).length,
-      1,
-      `${tc.label}: expected 1 aggregate3 attempt`,
+      2,
+      `${tc.label}: expected 2 aggregate3 attempts (helper discovery + link checks)`,
     );
-    // 2 helper discovery reads (CORRECTIONS + EXECUTION) + 12 individual link fallback reads = 14 non-multicall calls.
+    // 2 helper discovery fallback reads (CORRECTIONS + EXECUTION) + 12 individual link fallback reads = 14 non-multicall calls.
     assert.equal(
       ethCallTargets.filter(t => t !== tc.multicallTarget.toLowerCase()).length,
       14,
@@ -1172,4 +1173,93 @@ test('wallet-batch hex quantity checks reject oversized hex strings before BigIn
   );
   assert.deepEqual(caps, { paymasterService: { supported: true } });
   assert.ok(performance.now() - t0 < 250, 'oversized hex quantities must be rejected fast');
+});
+
+test('readContractsCanonical skips chain Multicall3 before blockCreated while honoring explicit multicallAddress', async () => {
+  const t1 = '0x0000000000000000000000000000000000000001' as Address;
+  const t2 = '0x0000000000000000000000000000000000000002' as Address;
+  const valueByTarget: Record<Address, bigint> = { [t1]: 11n, [t2]: 22n };
+  const chain: Chain = {
+    id: 31337,
+    name: 'ava-test-multicall-created',
+    nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+    rpcUrls: { default: { http: ['http://127.0.0.1:8545'] } },
+    contracts: { multicall3: { address: MULTICALL3_ADDRESS, blockCreated: 100 } },
+  };
+  const ethCallTargets: Address[] = [];
+  const client = createPublicClient({
+    cacheTime: 0,
+    chain,
+    transport: custom({
+      request: async ({ method, params }) => {
+        assert.equal(method, 'eth_call');
+        const [{ to, data }] = params as [{ to: Address; data: Hex }];
+        const target = to.toLowerCase() as Address;
+        ethCallTargets.push(target);
+        if (target === MULTICALL3_ADDRESS.toLowerCase() || target === EXPLICIT_MULTICALL3_ADDRESS.toLowerCase()) {
+          const decoded = decodeFunctionData({ abi: AGGREGATE3_ABI, data });
+          return encodeFunctionResult({
+            abi: AGGREGATE3_ABI,
+            functionName: 'aggregate3',
+            result: decoded.args[0].map(c => ({
+              success: true,
+              returnData: encodeAbiParameters(parseAbiParameters('uint256'), [valueByTarget[c.target.toLowerCase() as Address]!]),
+            })),
+          });
+        }
+        return encodeAbiParameters(parseAbiParameters('uint256'), [valueByTarget[target]!]);
+      },
+    }, { retryCount: 0 }),
+  });
+  const calls = [
+    { address: t1, abi: VALUE_ABI, functionName: 'value' },
+    { address: t2, abi: VALUE_ABI, functionName: 'value' },
+  ] as const;
+
+  assert.deepEqual(await readContractsCanonical(client, calls, 99n), [11n, 22n]);
+  assert.deepEqual(ethCallTargets, [t1, t2]);
+
+  ethCallTargets.length = 0;
+  assert.deepEqual(await readContractsCanonicalSettled(client, calls, 99n), [
+    { status: 'success', result: 11n },
+    { status: 'success', result: 22n },
+  ]);
+  assert.deepEqual(ethCallTargets, [t1, t2]);
+
+  ethCallTargets.length = 0;
+  assert.deepEqual(await readContractsCanonical(client, calls, 100n), [11n, 22n]);
+  assert.deepEqual(ethCallTargets, [MULTICALL3_ADDRESS.toLowerCase()]);
+
+  ethCallTargets.length = 0;
+  assert.deepEqual(await readContractsCanonical(client, calls, 99n, { multicallAddress: EXPLICIT_MULTICALL3_ADDRESS }), [11n, 22n]);
+  assert.deepEqual(ethCallTargets, [EXPLICIT_MULTICALL3_ADDRESS.toLowerCase()]);
+});
+
+test('waitForWalletBatchCalls timeout keeps the event loop alive with a stalled request in an isolated process', async () => {
+  const sdkEntry = new URL('../src/index.ts', import.meta.url).href;
+  const script = [
+    `import { waitForWalletBatchCalls } from ${JSON.stringify(sdkEntry)};`,
+    'const wallet = { request: () => new Promise(() => {}) };',
+    'try {',
+    "  await waitForWalletBatchCalls(wallet, 'batch-1', { timeoutMs: 90 });",
+    "  console.log('resolved unexpectedly');",
+    '  process.exitCode = 1;',
+    '} catch (error) {',
+    "  console.log(`caught: ${error instanceof Error ? error.message : String(error)}`);",
+    '}',
+  ].join('\n');
+  const result = await new Promise<{ status: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => {
+    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', (status, signal) => resolve({ status, signal, stdout, stderr }));
+  });
+  assert.equal(result.signal, null, `unexpected signal ${result.signal}: ${result.stderr}`);
+  assert.equal(result.status, 0, `expected exit 0, got ${result.status}; stdout=${result.stdout}; stderr=${result.stderr}`);
+  assert.match(result.stdout, /Timed out waiting for EIP-5792 batch confirmation/);
 });

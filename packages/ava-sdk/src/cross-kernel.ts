@@ -86,9 +86,9 @@ export const CROSS_KERNEL_UPSTREAM_REVOCATION_TYPEHASH: Hex = /*#__PURE__*/ deri
 );
 
 const SOURCE_KEY_FIELDS = /*#__PURE__*/ ANCHOR_FIELDS.slice(0, 3);
-const SOURCE_KEY_PARAMS = /*#__PURE__*/ [B32, ...SOURCE_KEY_FIELDS];
-const LEAF_HASH_PARAMS = /*#__PURE__*/ [B32, ...LEAF_FIELDS];
-const FOREIGN_EVIDENCE_PARAMS = /*#__PURE__*/ [B32, B32, ...LEAF_FIELDS, B32];
+const SOURCE_KEY_PARAMS = /*#__PURE__*/ (() => [B32, ...SOURCE_KEY_FIELDS])();
+const LEAF_HASH_PARAMS = /*#__PURE__*/ (() => [B32, ...LEAF_FIELDS])();
+const FOREIGN_EVIDENCE_PARAMS = /*#__PURE__*/ (() => [B32, B32, ...LEAF_FIELDS, B32])();
 
 const CK_DOMAIN = 'ava.extension.crosskernel.';
 
@@ -353,9 +353,15 @@ export function computeForeignEvidenceCommitment(
 
 /** Build a deterministic sorted-pair Merkle tree over foreign recognition leaves matching AVACrossKernelAnchor.verifyMerkleProof(). */
 export function buildCrossKernelStateTree(leaves: readonly ForeignRecognitionLeaf[]): CrossKernelStateTree {
-  const batch: ReceiptMerkleBatch = buildReceiptMerkleBatch(
-    Array.isArray(leaves) ? leaves.map(computeForeignRecognitionLeafHash) : [],
-  );
+  let leafHashes: Hex[] = [];
+  if (Array.isArray(leaves)) {
+    leafHashes = new Array<Hex>(leaves.length);
+    for (let i = 0; i < leaves.length; i += 1) {
+      if (!Object.hasOwn(leaves, i)) failInvalid(`leaves[${i}]`);
+      leafHashes[i] = computeForeignRecognitionLeafHash(leaves[i]!);
+    }
+  }
+  const batch: ReceiptMerkleBatch = buildReceiptMerkleBatch(leafHashes);
   return {
     root: batch.root,
     leafHashes: batch.digests,
@@ -370,8 +376,15 @@ export function verifyCrossKernelMerkleProof(
   proof: readonly Hex[],
   root: Hex,
 ): boolean {
-  const leafHash = typeof leafOrHash === 'string'
-    ? leafOrHash
-    : computeForeignRecognitionLeafHash(leafOrHash);
+  let leafHash: Hex;
+  if (typeof leafOrHash === 'string') {
+    leafHash = leafOrHash;
+  } else {
+    try {
+      leafHash = computeForeignRecognitionLeafHash(leafOrHash);
+    } catch {
+      return false;
+    }
+  }
   return verifyReceiptMerkleProof(leafHash, proof, root);
 }

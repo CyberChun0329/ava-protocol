@@ -1,8 +1,8 @@
-import { BaseError, getCreate2Address, isAddress, keccak256, TransactionNotFoundError,
-  TransactionReceiptNotFoundError, type Address, type Hex, type PublicClient } from 'viem';
+import { getCreate2Address, isAddress, keccak256, type Address, type Hex, type PublicClient } from 'viem';
 import type { FoundryBroadcast } from './deployment.js';
 import { CanonicalSnapshotChanged, withCanonicalSnapshot } from './read-point.js';
 import { unwrapSettled } from './helper-scope.js';
+import { findMissingTransactionCause } from './receipt-placement.js';
 import { AvaReceiptError, type ReceiptErrorCode } from './receipts.js';
 import { hasDeployedContractCode, isBytes32Hex as bytes32, isHexString as bytes, MAX_UINT256 } from './validation.js';
 
@@ -290,8 +290,7 @@ export async function verifyFoundryBroadcasts(runs: readonly FoundryBroadcast[],
   } catch (error) {
     if (error instanceof AvaReceiptError) throw error;
     if (error instanceof CanonicalSnapshotChanged) fail('orphaned');
-    const missing = (item: unknown) => item instanceof TransactionNotFoundError || item instanceof TransactionReceiptNotFoundError;
-    if (missing(error) || (error instanceof BaseError && error.walk(missing))) fail('not_mined');
+    if (findMissingTransactionCause(error)) fail('not_mined');
     fail('rpc_unavailable');
   }
 }

@@ -1,7 +1,29 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createPublicClient, custom, encodeFunctionResult, keccak256, parseAbi, toHex } from 'viem';
-import { AvaReadError, CanonicalSnapshotChanged, resolveReadPoint, withCanonicalSnapshot } from '../src/index.ts';
+import {
+  createPublicClient,
+  custom,
+  decodeFunctionData,
+  encodeAbiParameters,
+  encodeFunctionResult,
+  keccak256,
+  multicall3Abi,
+  parseAbi,
+  parseAbiParameters,
+  toHex,
+} from 'viem';
+import {
+  AvaReadError,
+  AvaSdk,
+  CanonicalSnapshotChanged,
+  avaAbis,
+  readContractsCanonical,
+  readContractsCanonicalSettled,
+  resolveReadPoint,
+  withCanonicalSnapshot,
+} from '../src/index.ts';
+import { runPinnedRead, withResolvedReadPoint, withVerifiedCanonicalSnapshot } from '../src/read-point.ts';
+import { getPinnedBlockNumber, hasPinnedHelperScope, type CanonicalBlockPoint } from '../src/helper-scope.ts';
 
 const blockHash = keccak256(toHex('canonical block 42'));
 const abi = parseAbi(['function value() view returns (uint256)']);
@@ -78,21 +100,19 @@ test('head and completion failures are safe read errors, while callback classifi
   assert.equal(await withCanonicalSnapshot(client, async () => 9), 9);
 });
 
-test('withPinnedReadPoint validates invalid read points before spreading or calling RPC', async () => {
-  const { withPinnedReadPoint } = await import('../src/read-point.ts');
+test('runPinnedRead validates invalid read points before spreading or calling RPC', async () => {
   let rpcCalls = 0;
   const client = createPublicClient({ transport: custom({ request: async () => {
     rpcCalls += 1;
     return '0x1';
   } }, { retryCount: 0 }) });
   for (const invalid of [null, 'latest', 42, -1n, { blockHash, requireCanonical: false }] as const) {
-    await assert.rejects(withPinnedReadPoint(client, 31337, invalid as never, async () => 1), TypeError);
+    await assert.rejects(runPinnedRead(client, 31337, invalid as never, async () => 1), TypeError);
   }
   assert.equal(rpcCalls, 0);
 });
 
-test('withPinnedReadPoint classifies a mid-read throw during a bigint height reorg as CanonicalSnapshotChanged', async () => {
-  const { withPinnedReadPoint } = await import('../src/read-point.ts');
+test('runPinnedRead classifies a mid-read throw during a bigint height reorg as CanonicalSnapshotChanged', async () => {
   const replacementHash = keccak256(toHex('replacement block 42'));
   let canonicalHash = blockHash;
   const client = createPublicClient({
@@ -109,7 +129,7 @@ test('withPinnedReadPoint classifies a mid-read throw during a bigint height reo
   });
 
   await assert.rejects(
-    withPinnedReadPoint(client, 31337, 42n, async point => {
+    runPinnedRead(client, 31337, 42n, async point => {
       assert.deepEqual(point, { blockHash, requireCanonical: true });
       canonicalHash = replacementHash;
       throw new Error('non-canonical block hash');
@@ -121,13 +141,12 @@ test('withPinnedReadPoint classifies a mid-read throw during a bigint height reo
   canonicalHash = blockHash;
   const callbackError = new Error('transient read error');
   await assert.rejects(
-    withPinnedReadPoint(client, 31337, 42n, async () => { throw callbackError; }),
+    runPinnedRead(client, 31337, 42n, async () => { throw callbackError; }),
     err => err === callbackError,
   );
 });
 
-test('withPinnedReadPoint classifies a mid-read reorg on implicit latest (point === undefined) as CanonicalSnapshotChanged', async () => {
-  const { withPinnedReadPoint, withVerifiedCanonicalSnapshot } = await import('../src/read-point.ts');
+test('runPinnedRead classifies a mid-read reorg on implicit latest (point === undefined) as CanonicalSnapshotChanged', async () => {
   const replacementHash = keccak256(toHex('replacement head 42'));
   let headHash = blockHash;
   let canonicalHash = blockHash;
@@ -153,7 +172,7 @@ test('withPinnedReadPoint classifies a mid-read reorg on implicit latest (point 
 
   // Mid-read failure during a reorg on point === undefined must surface CanonicalSnapshotChanged.
   await assert.rejects(
-    withPinnedReadPoint(client, 31337, undefined, async pinned => {
+    runPinnedRead(client, 31337, undefined, async pinned => {
       assert.deepEqual(pinned, { blockHash, requireCanonical: true });
       canonicalHash = replacementHash;
       throw new Error('header not found');
@@ -246,4 +265,139 @@ test('CanonicalSnapshotChanged is exported from root entry with distinct name an
       return true;
     },
   );
+});
+
+test('blockHash-pinned reads preserve blockNumber so chain multicall3.blockCreated is enforced', async () => {
+  type PinnedRunner = (fn: (p: CanonicalBlockPoint) => Promise<void>) => Promise<void>;
+
+  const multicall3Addr = '0xcA11bde05977b3631167028862bE2a173976CA11' as const;
+  const t1 = '0x0000000000000000000000000000000000000001' as const;
+  const t2 = '0x0000000000000000000000000000000000000002' as const;
+  const valueByTarget = new Map<string, bigint>([[t1, 11n], [t2, 22n]]);
+  const hashByHeight = new Map<bigint, `0x${string}`>([
+    [99n, keccak256(toHex('block 99'))],
+    [100n, keccak256(toHex('block 100'))],
+  ]);
+  const chain = {
+    id: 31337,
+    name: 'ava-test-pinned-mc',
+    nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+    rpcUrls: { default: { http: ['http://127.0.0.1:8545'] } },
+    contracts: { multicall3: { address: multicall3Addr, blockCreated: 100 } },
+  } as const;
+  const addresses = Object.fromEntries(
+    Object.keys(avaAbis).map((name, i) => [name, `0x${(i + 1).toString(16).padStart(40, '0')}`]),
+  ) as ConstructorParameters<typeof AvaSdk>[0]['addresses'];
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const calls = [
+    { address: t1, abi, functionName: 'value' },
+    { address: t2, abi, functionName: 'value' },
+  ] as const;
+
+  let headHeight = 99n;
+  const ethCallTargets: Array<string | undefined> = [];
+  const client = createPublicClient({
+    cacheTime: 0,
+    chain,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getBlockByNumber') {
+          const [arg] = params as [string];
+          const num = arg === 'latest' ? headHeight : BigInt(arg);
+          return {
+            number: `0x${num.toString(16)}`,
+            hash: hashByHeight.get(num)!,
+            timestamp: '0x640',
+            transactions: [],
+          };
+        }
+        assert.equal(method, 'eth_call');
+        const [{ to, data }] = params as [{ to?: string; data: `0x${string}` }];
+        const target = to?.toLowerCase();
+        ethCallTargets.push(target);
+        if (target === undefined) {
+          // Deployless multicall3 simulation has no `to` target.
+          return encodeAbiParameters(
+            parseAbiParameters('(bool success, bytes returnData)[]'),
+            [[
+              { success: true, returnData: encodeAbiParameters(parseAbiParameters('uint256'), [11n]) },
+              { success: true, returnData: encodeAbiParameters(parseAbiParameters('uint256'), [22n]) },
+            ]],
+          );
+        }
+        if (target === multicall3Addr.toLowerCase()) {
+          const decoded = decodeFunctionData({ abi: multicall3Abi, data });
+          if (decoded.functionName !== 'aggregate3') throw new Error(`Unexpected multicall fn: ${decoded.functionName}`);
+          return encodeFunctionResult({
+            abi: multicall3Abi,
+            functionName: 'aggregate3',
+            result: decoded.args[0].map(c => ({
+              success: true,
+              returnData: encodeAbiParameters(parseAbiParameters('uint256'), [valueByTarget.get(c.target.toLowerCase())!]),
+            })),
+          });
+        }
+        return encodeAbiParameters(parseAbiParameters('uint256'), [valueByTarget.get(target)!]);
+      },
+    }, { retryCount: 0 }),
+  });
+
+  // (a) Before blockCreated: direct fallback and deployless both avoid multicall3.address.
+  const preRunners: ReadonlyArray<readonly [string, PinnedRunner]> = [
+    ['withCanonicalSnapshot(99n)', fn => withCanonicalSnapshot(client, s => fn(s.point), 99n)],
+    ['withCanonicalSnapshot(latest=99n)', fn => withCanonicalSnapshot(client, s => fn(s.point))],
+    ['withResolvedReadPoint(99n)', fn => withResolvedReadPoint(client, 99n, fn)],
+    ['withResolvedReadPoint(latest=99n)', fn => withResolvedReadPoint(client, undefined, fn)],
+    ['runPinnedRead(99n)', fn => runPinnedRead(client, 31337, 99n, fn)],
+    ['runPinnedRead(latest=99n)', fn => runPinnedRead(client, 31337, undefined, fn)],
+    ['runPinnedRead(snapshot.point@99n)', fn => withCanonicalSnapshot(client, s => runPinnedRead(client, 31337, s.point, fn), 99n)],
+  ];
+  for (const [label, run] of preRunners) {
+    ethCallTargets.length = 0;
+    await run(async pinned => {
+      assert.equal(hasPinnedHelperScope(pinned), true, `${label}: expected active helper scope`);
+      assert.equal(getPinnedBlockNumber(pinned), 99n, `${label}: expected pinned blockNumber 99n`);
+      assert.deepEqual(await readContractsCanonical(client, calls, pinned), [11n, 22n]);
+      assert.deepEqual(ethCallTargets, [t1, t2], `${label}: direct fallback must skip multicall3`);
+
+      ethCallTargets.length = 0;
+      assert.deepEqual(await readContractsCanonicalSettled(client, calls, pinned), [
+        { status: 'success', result: 11n },
+        { status: 'success', result: 22n },
+      ]);
+      assert.deepEqual(ethCallTargets, [t1, t2], `${label}: settled direct fallback must skip multicall3`);
+
+      ethCallTargets.length = 0;
+      assert.deepEqual(await readContractsCanonical(client, calls, pinned, { deployless: true }), [11n, 22n]);
+      assert.deepEqual(ethCallTargets, [undefined], `${label}: deployless must not call multicall3.address`);
+    });
+  }
+
+  // (b) withPinnedHelpers(snapshot.point, ...) preserves blockNumber across re-wrapping.
+  await withCanonicalSnapshot(client, async snapshot => {
+    await sdk.withPinnedHelpers(snapshot.point, async rewrapped => {
+      assert.equal(getPinnedBlockNumber(rewrapped), 99n);
+      ethCallTargets.length = 0;
+      assert.deepEqual(await readContractsCanonical(client, calls, rewrapped), [11n, 22n]);
+      assert.deepEqual(ethCallTargets, [t1, t2]);
+    });
+  }, 99n);
+
+  // (c) At or after blockCreated: deployed multicall3.address is used.
+  headHeight = 100n;
+  const postRunners: readonly PinnedRunner[] = [
+    fn => withCanonicalSnapshot(client, s => fn(s.point), 100n),
+    fn => withResolvedReadPoint(client, 100n, fn),
+    fn => runPinnedRead(client, 31337, 100n, fn),
+    fn => withCanonicalSnapshot(client, s => runPinnedRead(client, 31337, s.point, fn), 100n),
+  ];
+  for (const run of postRunners) {
+    ethCallTargets.length = 0;
+    await run(async pinned => {
+      assert.equal(getPinnedBlockNumber(pinned), 100n);
+      assert.deepEqual(await readContractsCanonical(client, calls, pinned), [11n, 22n]);
+      assert.deepEqual(ethCallTargets, [multicall3Addr.toLowerCase()]);
+    });
+  }
 });

@@ -9,6 +9,7 @@ import {AVAGovernanceKernel} from "../../core/AVAGovernanceKernel.sol";
 import {AVAIdentityRegistry} from "../../core/AVAIdentityRegistry.sol";
 import {AVAWorkflowPolicyRouter} from "../../core/AVAWorkflowPolicyRouter.sol";
 import {IRuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
+import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
 import {AVAChallengeExtension} from "./AVAChallengeExtension.sol";
 
 interface IAVATransitionGuardWrapper {
@@ -18,6 +19,7 @@ interface IAVATransitionGuardWrapper {
 
 /// @notice Challenge policy checks that run in the context of AVAChallengeExtension.
 library AVAChallengePolicyValidation {
+    // Memory field order coupled to mcopy calldata encoding in _callRouterChallengePolicies.
     struct RouterPolicyArgs {
         bytes32 appId;
         bytes32 workflowKey;
@@ -207,16 +209,7 @@ library AVAChallengePolicyValidation {
         } catch {
             return false;
         }
-        try IAVATransitionGuardWrapper(guard).INNER_TRANSITION_GUARD() returns (address innerGuard) {
-            if (innerGuard != requester) return false;
-        } catch {
-            return false;
-        }
-        try IAVATransitionGuardWrapper(guard).INNER_TRANSITION_GUARD_IDENTITY() returns (bytes32 innerIdentity) {
-            return innerIdentity == expectedReqIdentity;
-        } catch {
-            return false;
-        }
+        return AVAExtensionHelpers.wrapsTransitionGuard(guard, requester, expectedReqIdentity);
     }
 
     function _callRouterChallengePolicies(
@@ -240,7 +233,6 @@ library AVAChallengePolicyValidation {
             mcopy(add(ptr, 0x1e4), add(a, 0x1a0), 0x60)
             mstore(add(ptr, 0x244), 0)
             mstore(add(ptr, 0x264), mload(add(a, 0x200)))
-            if iszero(extcodesize(router)) { revert(0, 0) }
             if iszero(staticcall(gas(), router, ptr, 0x284, 0, 0)) {
                 returndatacopy(ptr, 0, returndatasize())
                 revert(ptr, returndatasize())

@@ -6,6 +6,7 @@ import {AVACoreRulePackageRegistry} from "../src/core/AVACoreRulePackageRegistry
 import {AVACoreTypes} from "../src/core/AVACoreTypes.sol";
 import {AVAEvidenceRegistry} from "../src/core/AVAEvidenceRegistry.sol";
 import {AVAGovernanceKernel} from "../src/core/AVAGovernanceKernel.sol";
+import {IAVACorrectionReview} from "../src/core/interfaces/IAVACorrectionReview.sol";
 import {IAVAEvidencePolicyModule} from "../src/core/interfaces/IAVACoreRuleModules.sol";
 import {IAVAApplicationModule} from "../src/interfaces/IAVAApplicationModule.sol";
 import {RuleModuleIdentity} from "../src/interfaces/IRuleModuleIdentity.sol";
@@ -28,6 +29,26 @@ contract DownstreamTransitionRequester is RuleModuleIdentity {
         external
     {
         kernel.requestSourceBoundTransition(input);
+    }
+}
+
+contract DownstreamReviewStub {
+    bytes32 private immutable APP;
+    bytes32 private immutable WORKFLOW;
+    uint256 private immutable PKG;
+
+    constructor(bytes32 app_, bytes32 workflow_, uint256 pkg_) {
+        APP = app_;
+        WORKFLOW = workflow_;
+        PKG = pkg_;
+    }
+
+    function canRegisterEvidence(uint256, address, bytes32, bytes32)
+        external
+        view
+        returns (bytes32, bytes32, uint256)
+    {
+        return (APP, WORKFLOW, PKG);
     }
 }
 
@@ -251,6 +272,92 @@ contract DownstreamRecordExtensionsTest is RequestAllocationFixture {
         );
     }
 
+    function testDistinctEvidenceOnVestedStateBatchesAndPreservesCallerAndChecks() public {
+        bytes32 strictType = keccak256("downstream.batch.strict.evidence");
+        CallerSensitiveDownstreamEvidencePolicy strictPolicy = new CallerSensitiveDownstreamEvidencePolicy(
+            address(evidenceRegistry), address(kernel), address(kernel.POLICY_ROUTER()), strictType
+        );
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindings = _coreBindings(new PermissiveApplicationModule(APP));
+        bindings[4] = _coreBinding(AVACapabilityKeys.EVIDENCE_POLICY, address(strictPolicy));
+        uint256 strictPackageId = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                APP,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                2,
+                keccak256("request.compatibility"),
+                "test:downstream-batch-distinct"
+            ),
+            requestPackageId,
+            bindings
+        );
+        requestPackageId = strictPackageId;
+
+        uint256 stateId = _createVestedState(AVACoreTypes.Stage.Verification, keccak256("downstream.batch.state"));
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 otherPolicyId = disclosureRegistry.registerPolicy(
+            APP,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            keccak256("downstream.batch.other-policy"),
+            "other",
+            "ava://other-policy"
+        );
+
+        requestVm.startPrank(SOURCE_ACTOR);
+        uint256 freshStrictEv = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: strictPackageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: keccak256("downstream.batch.fresh.ev"),
+                evidenceTypeHash: strictType,
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:downstream-batch-fresh-ev"
+            })
+        );
+        uint256 mismatchedDisclosureEv = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: strictPackageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: keccak256("downstream.batch.mismatched.ev"),
+                evidenceTypeHash: strictType,
+                disclosurePolicyId: otherPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:downstream-batch-mismatched-ev"
+            })
+        );
+        requestVm.stopPrank();
+
+        // Distinct usable evidence on a Vested state hits the batched 2-evidence branch and preserves msg.sender == EVIDENCE_REGISTRY.
+        requestVm.startPrank(ALLOCATOR_ACTOR);
+        uint256 allocationId =
+            allocations.recordAllocation(_allocationInput(stateId, freshStrictEv, 11, "test:batch-alloc"));
+        uint256 standingId =
+            standing.recordStandingUpdate(_standingInput(stateId, freshStrictEv, 7, "test:batch-standing"));
+        uint256 consequenceId =
+            consequences.recordConsequence(_consequenceInput(stateId, freshStrictEv, "test:batch-conseq"));
+        requestVm.stopPrank();
+
+        require(allocations.getAllocation(allocationId).evidenceId == freshStrictEv, "batch allocation ev");
+        require(standing.getStandingUpdate(standingId).evidenceId == freshStrictEv, "batch standing ev");
+        require(consequences.getConsequence(consequenceId).evidenceId == freshStrictEv, "batch consequence ev");
+
+        // Mismatched disclosurePolicyId on the second evidence item must still revert InvalidState(secondEvidenceId).
+        DownstreamRevertVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, mismatchedDisclosureEv)
+        );
+        requestVm.prank(ALLOCATOR_ACTOR);
+        allocations.recordAllocation(_allocationInput(stateId, mismatchedDisclosureEv, 11, "test:batch-bad-disc"));
+    }
+
     function _assertVerificationRecordingSucceeds(
         uint256 stateId,
         uint256 expectedStandingId,
@@ -465,6 +572,300 @@ contract DownstreamRecordExtensionsTest is RequestAllocationFixture {
         requestVm.prank(ALLOCATOR_ACTOR);
         requestVm.expectRevert();
         consequences.recordConsequence(_consequenceInput(strictVestedId, freshEv, "test:strict-conseq"));
+    }
+
+    function testHistoricalPackageCorrectionEvidenceAllowsPostInvalidationStandingAndConsequence() public {
+        uint256 p1 = requestPackageId;
+        uint256 voidedStateId = _createVestedState(AVACoreTypes.Stage.Verification, keccak256("downstream.hist.void"));
+        uint256 downStateId = _createVestedState(AVACoreTypes.Stage.Verification, keccak256("downstream.hist.down"));
+        uint256 liveStateId = _createVestedState(AVACoreTypes.Stage.Verification, keccak256("downstream.hist.live"));
+        uint256 voidOrigEv = kernel.getRecognisedStateReference(voidedStateId).evidenceReceiptId;
+        uint256 downOrigEv = kernel.getRecognisedStateReference(downStateId).evidenceReceiptId;
+
+        // Upgrade workflow v1 -> v2 so ordinary evidence can no longer be registered under the historical package.
+        uint256 p2 = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                APP,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                2,
+                keccak256("request.compatibility"),
+                "test:downstream-hist-v2"
+            ),
+            p1,
+            _coreBindings(new PermissiveApplicationModule(APP))
+        );
+        requestPackageId = p2;
+
+        authorityMatrix.setPermission(APP, ROLE_SOURCE, evidenceRegistry.ACTION_REGISTER_CORRECTION_EVIDENCE(), true);
+        authorityMatrix.setPermission(APP, ROLE_VERIFIER, AVACoreTypes.ACTION_RECORD_EVIDENCE_LIFECYCLE, true);
+        authorityMatrix.setPermission(APP, ROLE_VERIFIER, AVACoreTypes.ACTION_REVIEW_CORRECTION, true);
+
+        // Dual-package-admitted correction evidence under the historical package.
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 corrEv = evidenceRegistry.registerCorrectionEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: p1,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: keccak256("downstream.hist.corr.ev"),
+                evidenceTypeHash: keccak256("downstream.evidence"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:downstream-hist-corr-ev"
+            }),
+            p2,
+            keccak256("downstream.hist.corr.reason")
+        );
+
+        // Purpose-bound review evidence under the historical package must remain rejected.
+        DownstreamReviewStub reviewStub = new DownstreamReviewStub(APP, REQUEST_WORKFLOW, p1);
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 reviewEv = evidenceRegistry.registerReviewEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: p1,
+                roleKey: ROLE_VERIFIER,
+                subjectId: _authority(ROLE_VERIFIER),
+                commitment: keccak256("downstream.hist.review.ev"),
+                evidenceTypeHash: keccak256("downstream.evidence"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_VERIFIER),
+                uri: "test:downstream-hist-review-ev"
+            }),
+            IAVACorrectionReview(address(reviewStub)),
+            1
+        );
+
+        // Void/downgrade historical states and revoke their original evidence receipts.
+        _transitionState(voidedStateId, AVACoreTypes.RecognisedStateStatus.Voided, false);
+        _transitionState(downStateId, AVACoreTypes.RecognisedStateStatus.Downgraded, false);
+        requestVm.startPrank(VERIFIER_ACTOR);
+        evidenceRegistry.recordEvidenceLifecycle(
+            voidOrigEv,
+            ROLE_VERIFIER,
+            _authority(ROLE_VERIFIER),
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("hist.revoke.void"),
+            "test:hist-revoke-void"
+        );
+        evidenceRegistry.recordEvidenceLifecycle(
+            downOrigEv,
+            ROLE_VERIFIER,
+            _authority(ROLE_VERIFIER),
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("hist.revoke.down"),
+            "test:hist-revoke-down"
+        );
+        requestVm.stopPrank();
+
+        // Revoked original evidence remains rejected.
+        DownstreamRevertVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, voidOrigEv)
+        );
+        requestVm.prank(ALLOCATOR_ACTOR);
+        consequences.recordConsequence(_consequenceInput(voidedStateId, voidOrigEv, "test:hist-bad-orig"));
+
+        // Purpose-bound review evidence remains rejected on Voided/Downgraded states.
+        DownstreamRevertVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, reviewEv)
+        );
+        requestVm.prank(ALLOCATOR_ACTOR);
+        consequences.recordConsequence(_consequenceInput(voidedStateId, reviewEv, "test:hist-bad-review"));
+
+        // Allocations on Voided states remain disallowed even with correction evidence.
+        DownstreamRevertVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(AVACoreTypes.RecognisedStateStatus.Voided))
+        );
+        requestVm.prank(ALLOCATOR_ACTOR);
+        allocations.recordAllocation(_allocationInput(voidedStateId, corrEv, 5, "test:hist-bad-alloc"));
+
+        // Still-Vested historical state rejects correction evidence.
+        DownstreamRevertVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, corrEv)
+        );
+        requestVm.prank(ALLOCATOR_ACTOR);
+        consequences.recordConsequence(_consequenceInput(liveStateId, corrEv, "test:hist-bad-live"));
+
+        // Post-invalidation consequence and negative standing succeed on historical Voided and Downgraded states with E_corr.
+        requestVm.startPrank(ALLOCATOR_ACTOR);
+        uint256 vcId = consequences.recordConsequence(_consequenceInput(voidedStateId, corrEv, "test:hist-ok-vc"));
+        uint256 vsId = standing.recordStandingUpdate(_standingInput(voidedStateId, corrEv, -50, "test:hist-ok-vs"));
+        uint256 dcId = consequences.recordConsequence(_consequenceInput(downStateId, corrEv, "test:hist-ok-dc"));
+        uint256 dsId = standing.recordStandingUpdate(_standingInput(downStateId, corrEv, -25, "test:hist-ok-ds"));
+        requestVm.stopPrank();
+        require(consequences.getConsequence(vcId).evidenceId == corrEv, "voided conseq corrEv");
+        require(standing.getStandingUpdate(vsId).delta == -50, "voided standing corrEv");
+        require(consequences.getConsequence(dcId).evidenceId == corrEv, "down conseq corrEv");
+        require(standing.getStandingUpdate(dsId).delta == -25, "down standing corrEv");
+    }
+
+    function testStandingAndConsequenceEnforceDependenciesOnLiveStatesWhileAllowingDowngradedAndVoided() public {
+        uint256 upstreamStateId = _createVestedState(AVACoreTypes.Stage.Verification, keccak256("downstream.dep.upstream"));
+        uint256 vestedChildId = _createDependentVestedState(keccak256("downstream.dep.child.vested"), upstreamStateId);
+        uint256 restoredChildId =
+            _createDependentVestedState(keccak256("downstream.dep.child.restored"), upstreamStateId);
+        uint256 voidedChildId = _createDependentVestedState(keccak256("downstream.dep.child.voided"), upstreamStateId);
+
+        _transitionState(restoredChildId, AVACoreTypes.RecognisedStateStatus.Downgraded, false);
+        _transitionState(restoredChildId, AVACoreTypes.RecognisedStateStatus.Restored, true);
+
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 freshEv = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: keccak256("downstream.dep.fresh.ev"),
+                evidenceTypeHash: keccak256("downstream.evidence"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:downstream-dep-fresh-ev"
+            })
+        );
+
+        // Downgrading the upstream dependency leaves child states Vested/Restored in history,
+        // but must block live standing, allocation, and consequence writes against them.
+        _transitionState(upstreamStateId, AVACoreTypes.RecognisedStateStatus.Downgraded, false);
+
+        AVAGovernanceKernel.RecognisedStateReference memory vestedChild =
+            kernel.getRecognisedStateReference(vestedChildId);
+        AVAGovernanceKernel.RecognisedStateReference memory restoredChild =
+            kernel.getRecognisedStateReference(restoredChildId);
+        bytes memory vestedDepErr =
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, vestedChild.governedObjectId);
+        bytes memory restoredDepErr =
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, restoredChild.governedObjectId);
+
+        DownstreamRevertVm(address(requestVm)).expectRevert(vestedDepErr);
+        requestVm.prank(ALLOCATOR_ACTOR);
+        standing.recordStandingUpdate(
+            _standingInput(vestedChildId, vestedChild.evidenceReceiptId, 10, "test:dep-vested-standing")
+        );
+
+        DownstreamRevertVm(address(requestVm)).expectRevert(vestedDepErr);
+        requestVm.prank(ALLOCATOR_ACTOR);
+        consequences.recordConsequence(
+            _consequenceInput(vestedChildId, vestedChild.evidenceReceiptId, "test:dep-vested-conseq")
+        );
+
+        DownstreamRevertVm(address(requestVm)).expectRevert(vestedDepErr);
+        requestVm.prank(ALLOCATOR_ACTOR);
+        allocations.recordAllocation(
+            _allocationInput(vestedChildId, vestedChild.evidenceReceiptId, 5, "test:dep-vested-alloc")
+        );
+
+        DownstreamRevertVm(address(requestVm)).expectRevert(restoredDepErr);
+        requestVm.prank(ALLOCATOR_ACTOR);
+        standing.recordStandingUpdate(
+            _standingInput(restoredChildId, restoredChild.evidenceReceiptId, 10, "test:dep-restored-standing")
+        );
+
+        DownstreamRevertVm(address(requestVm)).expectRevert(restoredDepErr);
+        requestVm.prank(ALLOCATOR_ACTOR);
+        consequences.recordConsequence(
+            _consequenceInput(restoredChildId, restoredChild.evidenceReceiptId, "test:dep-restored-conseq")
+        );
+
+        DownstreamRevertVm(address(requestVm)).expectRevert(restoredDepErr);
+        requestVm.prank(ALLOCATOR_ACTOR);
+        allocations.recordAllocation(
+            _allocationInput(restoredChildId, restoredChild.evidenceReceiptId, 5, "test:dep-restored-alloc")
+        );
+
+        // Once the child state itself is Downgraded or Voided, post-invalidation standing and consequence
+        // records remain permitted with fresh usable evidence (while allocations stay blocked).
+        _transitionState(vestedChildId, AVACoreTypes.RecognisedStateStatus.Downgraded, false);
+        _transitionState(voidedChildId, AVACoreTypes.RecognisedStateStatus.Voided, false);
+
+        requestVm.startPrank(ALLOCATOR_ACTOR);
+        uint256 downStandId =
+            standing.recordStandingUpdate(_standingInput(vestedChildId, freshEv, -15, "test:dep-down-standing"));
+        uint256 downConseqId =
+            consequences.recordConsequence(_consequenceInput(vestedChildId, freshEv, "test:dep-down-conseq"));
+        uint256 voidStandId =
+            standing.recordStandingUpdate(_standingInput(voidedChildId, freshEv, -30, "test:dep-void-standing"));
+        uint256 voidConseqId =
+            consequences.recordConsequence(_consequenceInput(voidedChildId, freshEv, "test:dep-void-conseq"));
+        requestVm.stopPrank();
+
+        require(standing.getStandingUpdate(downStandId).delta == -15, "downgraded standing delta");
+        require(consequences.getConsequence(downConseqId).evidenceId == freshEv, "downgraded consequence ev");
+        require(standing.getStandingUpdate(voidStandId).delta == -30, "voided standing delta");
+        require(consequences.getConsequence(voidConseqId).evidenceId == freshEv, "voided consequence ev");
+
+        DownstreamRevertVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(
+                AVACoreTypes.InvalidState.selector, uint256(AVACoreTypes.RecognisedStateStatus.Downgraded)
+            )
+        );
+        requestVm.prank(ALLOCATOR_ACTOR);
+        allocations.recordAllocation(_allocationInput(vestedChildId, freshEv, 5, "test:dep-down-alloc"));
+    }
+
+    function _createDependentVestedState(bytes32 tag, uint256 depStateId) private returns (uint256 stateId) {
+        AVAGovernanceKernel.RecognisedStateReference memory dep = kernel.getRecognisedStateReference(depStateId);
+        AVACoreTypes.SourceOccurrence[] memory deps = new AVACoreTypes.SourceOccurrence[](1);
+        deps[0] = AVACoreTypes.SourceOccurrence({recognisedStateId: depStateId, transitionId: dep.lastTransitionId});
+
+        requestVm.startPrank(SOURCE_ACTOR);
+        uint256 evidenceId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: keccak256(abi.encode(tag, "evidence")),
+                evidenceTypeHash: keccak256("downstream.evidence"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:downstream-dep-ev"
+            })
+        );
+        uint256 objectId = kernel.registerGovernedObjectWithDependencies(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: OBJECT_TYPE,
+                objectCommitment: tag,
+                parentObjectId: 0,
+                subjectId: _authority(ROLE_SOURCE),
+                evidenceReceiptId: evidenceId,
+                disclosurePolicyId: requestPolicyId,
+                metadataHash: tag,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:downstream-dep-obj"
+            }),
+            deps
+        );
+        requestVm.stopPrank();
+
+        requestVm.startPrank(VERIFIER_ACTOR);
+        stateId = kernel.formRecognisedState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: objectId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _authority(ROLE_VERIFIER),
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Provisional,
+                reasonHash: keccak256(abi.encode(tag, "form")),
+                reasonURI: "test:form"
+            })
+        );
+        kernel.transitionRecognisedState(_transitionInput(stateId, AVACoreTypes.RecognisedStateStatus.Challengeable));
+        kernel.vestRecognisedState(_transitionInput(stateId, AVACoreTypes.RecognisedStateStatus.Vested));
+        requestVm.stopPrank();
     }
 
     function _transitionState(uint256 stateId, AVACoreTypes.RecognisedStateStatus toStatus, bool restoration) private {

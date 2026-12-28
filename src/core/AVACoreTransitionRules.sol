@@ -5,46 +5,69 @@ import {AVACoreTypes} from "./AVACoreTypes.sol";
 
 /// @notice Non-delegable recognised-state graph shared by the kernel and its extensions.
 library AVACoreTransitionRules {
+    uint256 private constant INITIAL_MASK = (uint256(1) << uint256(AVACoreTypes.RecognisedStateStatus.Draft))
+        | (uint256(1) << uint256(AVACoreTypes.RecognisedStateStatus.Registered))
+        | (uint256(1) << uint256(AVACoreTypes.RecognisedStateStatus.Provisional))
+        | (uint256(1) << uint256(AVACoreTypes.RecognisedStateStatus.Challengeable));
+    uint256 private constant VESTING_SRC_MASK = (uint256(1) << uint256(AVACoreTypes.RecognisedStateStatus.Registered))
+        | (uint256(1) << uint256(AVACoreTypes.RecognisedStateStatus.Provisional))
+        | (uint256(1) << uint256(AVACoreTypes.RecognisedStateStatus.Challengeable));
+    uint256 private constant CHALLENGE_TGT_MASK =
+        (uint256(1) << uint256(AVACoreTypes.RecognisedStateStatus.Challengeable))
+            | (uint256(1) << uint256(AVACoreTypes.RecognisedStateStatus.Vested))
+            | (uint256(1) << uint256(AVACoreTypes.RecognisedStateStatus.Restored));
+    // 16 bits per row indexed by (fromStatus * 16 + toStatus); max status is 9 (max bit 153 < 256).
+    uint256 private constant GENERIC_TABLE = (uint256(1)
+            << (uint256(AVACoreTypes.RecognisedStateStatus.Draft) * 16
+                + uint256(AVACoreTypes.RecognisedStateStatus.Registered)))
+        | (uint256(1)
+            << (uint256(AVACoreTypes.RecognisedStateStatus.Registered) * 16
+                + uint256(AVACoreTypes.RecognisedStateStatus.Provisional)))
+        | (uint256(1)
+            << (uint256(AVACoreTypes.RecognisedStateStatus.Registered) * 16
+                + uint256(AVACoreTypes.RecognisedStateStatus.Challengeable)))
+        | (uint256(1)
+            << (uint256(AVACoreTypes.RecognisedStateStatus.Provisional) * 16
+                + uint256(AVACoreTypes.RecognisedStateStatus.Challengeable)))
+        | (uint256(1)
+            << (uint256(AVACoreTypes.RecognisedStateStatus.Challengeable) * 16
+                + uint256(AVACoreTypes.RecognisedStateStatus.Frozen)))
+        | (uint256(1)
+            << (uint256(AVACoreTypes.RecognisedStateStatus.Frozen) * 16
+                + uint256(AVACoreTypes.RecognisedStateStatus.Challengeable)));
+    uint256 private constant RESTORATION_TABLE = (uint256(1)
+            << (uint256(AVACoreTypes.RecognisedStateStatus.Downgraded) * 16
+                + uint256(AVACoreTypes.RecognisedStateStatus.Challengeable)))
+        | (uint256(1)
+            << (uint256(AVACoreTypes.RecognisedStateStatus.Downgraded) * 16
+                + uint256(AVACoreTypes.RecognisedStateStatus.Restored)))
+        | (uint256(1)
+            << (uint256(AVACoreTypes.RecognisedStateStatus.Voided) * 16
+                + uint256(AVACoreTypes.RecognisedStateStatus.Challengeable)))
+        | (uint256(1)
+            << (uint256(AVACoreTypes.RecognisedStateStatus.Voided) * 16
+                + uint256(AVACoreTypes.RecognisedStateStatus.Restored)))
+        | (uint256(1)
+            << (uint256(AVACoreTypes.RecognisedStateStatus.Vested) * 16
+                + uint256(AVACoreTypes.RecognisedStateStatus.Restored)));
+
     function isInitialStatus(AVACoreTypes.RecognisedStateStatus status) internal pure returns (bool) {
-        return status == AVACoreTypes.RecognisedStateStatus.Draft
-            || status == AVACoreTypes.RecognisedStateStatus.Registered
-            || status == AVACoreTypes.RecognisedStateStatus.Provisional
-            || status == AVACoreTypes.RecognisedStateStatus.Challengeable;
+        return ((INITIAL_MASK >> uint256(status)) & 1) != 0;
     }
 
     function isGenericTransition(
         AVACoreTypes.RecognisedStateStatus fromStatus,
         AVACoreTypes.RecognisedStateStatus toStatus
     ) internal pure returns (bool) {
-        if (fromStatus == AVACoreTypes.RecognisedStateStatus.Draft) {
-            return toStatus == AVACoreTypes.RecognisedStateStatus.Registered;
-        }
-        if (fromStatus == AVACoreTypes.RecognisedStateStatus.Registered) {
-            return toStatus == AVACoreTypes.RecognisedStateStatus.Provisional
-                || toStatus == AVACoreTypes.RecognisedStateStatus.Challengeable;
-        }
-        if (fromStatus == AVACoreTypes.RecognisedStateStatus.Provisional) {
-            return toStatus == AVACoreTypes.RecognisedStateStatus.Challengeable;
-        }
-        if (fromStatus == AVACoreTypes.RecognisedStateStatus.Challengeable) {
-            return toStatus == AVACoreTypes.RecognisedStateStatus.Frozen;
-        }
-        if (fromStatus == AVACoreTypes.RecognisedStateStatus.Frozen) {
-            return toStatus == AVACoreTypes.RecognisedStateStatus.Challengeable;
-        }
-        return false;
+        return ((GENERIC_TABLE >> (uint256(fromStatus) * 16 + uint256(toStatus))) & 1) != 0;
     }
 
     function isVestingSource(AVACoreTypes.RecognisedStateStatus status) internal pure returns (bool) {
-        return status == AVACoreTypes.RecognisedStateStatus.Registered
-            || status == AVACoreTypes.RecognisedStateStatus.Provisional
-            || status == AVACoreTypes.RecognisedStateStatus.Challengeable;
+        return ((VESTING_SRC_MASK >> uint256(status)) & 1) != 0;
     }
 
     function isChallengeTarget(AVACoreTypes.RecognisedStateStatus status) internal pure returns (bool) {
-        return status == AVACoreTypes.RecognisedStateStatus.Challengeable
-            || status == AVACoreTypes.RecognisedStateStatus.Vested
-            || status == AVACoreTypes.RecognisedStateStatus.Restored;
+        return ((CHALLENGE_TGT_MASK >> uint256(status)) & 1) != 0;
     }
 
     function isSourceBoundTransition(
@@ -62,15 +85,7 @@ library AVACoreTransitionRules {
                     || toStatus == AVACoreTypes.RecognisedStateStatus.Voided);
         }
         if (kind == AVACoreTypes.TransitionKind.Restoration) {
-            if (
-                fromStatus == AVACoreTypes.RecognisedStateStatus.Downgraded
-                    || fromStatus == AVACoreTypes.RecognisedStateStatus.Voided
-            ) {
-                return toStatus == AVACoreTypes.RecognisedStateStatus.Challengeable
-                    || toStatus == AVACoreTypes.RecognisedStateStatus.Restored;
-            }
-            return fromStatus == AVACoreTypes.RecognisedStateStatus.Vested
-                && toStatus == AVACoreTypes.RecognisedStateStatus.Restored;
+            return ((RESTORATION_TABLE >> (uint256(fromStatus) * 16 + uint256(toStatus))) & 1) != 0;
         }
         return false;
     }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { AvaExtensions, type AvaSdk } from '@ava-protocol/sdk';
 import type { Address } from 'viem';
-import { deployArtifact, type LocalChain } from './local-chain.js';
+import { deployArtifact, type LocalChain } from './local-chain.ts';
 
 export async function deployDecisionContract(chain: LocalChain, name: string, args: unknown[], witnessValidation?: Address) {
   let linkedLibs: Map<string, Address> | undefined;

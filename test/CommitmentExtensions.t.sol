@@ -4250,6 +4250,59 @@ contract CommitmentExtensionsTest is RequestAllocationFixture {
         vm.stopPrank();
     }
 
+    function testStandingWithoutActiveSubjectRejectsZeroActorOrSubjectAsInvalidFormation() public {
+        (uint64 originStateId, uint64 originTxId) = _createVestedOrigin("standing.zero.identity.origin");
+        batchExt.setActiveRule(
+            AVACommitmentRuleLib.RULE_STANDING, AVACommitmentRuleLib.ASSESSMENT_AT_SELECTION, false
+        );
+
+        // Zero actor under RULE_STANDING && !requireActiveSubjectOnS must fail with INVALID_FORMATION (code 12).
+        SlotSpec[] memory zeroActorSlots = new SlotSpec[](1);
+        zeroActorSlots[0] =
+            _defaultSlot(keccak256("standing.zero.actor.ob"), keccak256("standing.zero.actor.eff"), originStateId, originTxId);
+        zeroActorSlots[0].actor = address(0);
+        bytes memory daZeroActor = _encodeDa(zeroActorSlots);
+        uint64[] memory epochs = _singleEpoch(0);
+        (AVABatchCommitmentExtension.BatchAuth memory auth1, bytes memory sig1) = _signBatch(9_401, daZeroActor, epochs);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                AVABatchCommitmentExtension.RuleViolation.selector,
+                uint16(0),
+                uint8(AVACommitmentRuleLib.RefusalCode.INVALID_FORMATION)
+            )
+        );
+        batchExt.settleBatch(9_401, daZeroActor, epochs, auth1, sig1);
+
+        // Zero expectedSubjectId under RULE_STANDING && !requireActiveSubjectOnS must fail with INVALID_FORMATION (code 12).
+        SlotSpec[] memory zeroSubjectSlots = new SlotSpec[](1);
+        zeroSubjectSlots[0] = _defaultSlot(
+            keccak256("standing.zero.subject.ob"), keccak256("standing.zero.subject.eff"), originStateId, originTxId
+        );
+        zeroSubjectSlots[0].expectedSubjectId = bytes32(0);
+        bytes memory daZeroSubject = _encodeDa(zeroSubjectSlots);
+        (AVABatchCommitmentExtension.BatchAuth memory auth2, bytes memory sig2) =
+            _signBatch(9_402, daZeroSubject, epochs);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                AVABatchCommitmentExtension.RuleViolation.selector,
+                uint16(0),
+                uint8(AVACommitmentRuleLib.RefusalCode.INVALID_FORMATION)
+            )
+        );
+        batchExt.settleBatch(9_402, daZeroSubject, epochs, auth2, sig2);
+
+        // Under RULE_LIVE, zero expectedSubjectId still preserves priority-7 SUBJECT_MISMATCH.
+        batchExt.setActiveRule(AVACommitmentRuleLib.RULE_LIVE, AVACommitmentRuleLib.ASSESSMENT_AT_SELECTION, false);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                AVABatchCommitmentExtension.RuleViolation.selector,
+                uint16(0),
+                uint8(AVACommitmentRuleLib.RefusalCode.SUBJECT_MISMATCH)
+            )
+        );
+        batchExt.settleBatch(9_402, daZeroSubject, epochs, auth2, sig2);
+    }
+
     function _defaultSlot(bytes32 obId, bytes32 effectHash, uint64 originStateId, uint64 originTxId)
         private
         view
@@ -4790,6 +4843,467 @@ contract CommitmentExtensionsTest is RequestAllocationFixture {
         vm.prank(PRODUCER_ADDR);
         vm.expectRevert(abi.encodeWithSelector(AVANoticeObligationExtension.NoticeDerivationUnknown.selector, obId));
         flakyNotice.materializeNoticeForTransition(obId, stId, origTxId, trigTxId, recip);
+    }
+
+    function testIndirectOriginInvalidationReturnsUnknownAndEmitsDeferred() public {
+        bytes32 verifierAuth = _authority(ROLE_VERIFIER);
+        bytes32 recip = batchExt.deriveRecipientHash(SUBJ_ACTOR, ACTOR_ADDR);
+        bytes32 deferredTopic = keccak256("BatchNoticeMaterializationDeferred(uint256,uint64,uint64,uint256)");
+        bytes32[] memory emptySibs = new bytes32[](0);
+
+        noticeExt.setNoticeWindow(500);
+        batchExt.setActiveRule(AVACommitmentRuleLib.RULE_STANDING, AVACommitmentRuleLib.ASSESSMENT_AT_SELECTION, false);
+
+        // 1. Evidence revocation while originStateId remains Vested at originTransitionId.
+        (uint64 evState, uint64 evTx) = _createVestedOrigin("indirect.ev.origin");
+        uint256 evId = kernel.getRecognisedStateReference(evState).evidenceReceiptId;
+        vm.prank(SOURCE_ACTOR);
+        evidenceRegistry.recordEvidenceLifecycle(
+            evId,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("indirect.ev.revoke"),
+            "test:indirect-revoke"
+        );
+        require(kernel.getRecognisedStateReference(evState).lastTransitionId == evTx, "ev state tx unchanged");
+        require(!batchExt.isAssessmentCurrent(evState, evTx), "revoked evidence invalidates assessment");
+
+        bytes32 obEv = keccak256("indirect.ev.ob");
+        (uint8 evDerSt, bool evTrig,,, bool evOwed,,,,,,,) =
+            noticeExt.deriveNoticeFromKernel(obEv, evState, evTx, uint48(block.timestamp));
+        require(
+            evDerSt == noticeExt.DERIVATION_UNKNOWN() && !evTrig && !evOwed,
+            "revoked evidence must return DERIVATION_UNKNOWN, not NOT_TRIGGERED"
+        );
+        vm.prank(PRODUCER_ADDR);
+        require(!noticeExt.tryMaterializeNoticeFromKernel(obEv, evState, evTx, recip), "tryMaterialize must return false");
+        vm.prank(PRODUCER_ADDR);
+        vm.expectRevert(abi.encodeWithSelector(AVANoticeObligationExtension.NoticeDerivationUnknown.selector, obEv));
+        noticeExt.materializeNoticeFromKernel(obEv, evState, evTx, recip);
+
+        SlotSpec memory specEv = _defaultSlot(obEv, keccak256("indirect.ev.eff"), evState, evTx);
+        vm.recordLogs();
+        _settleSingleSlot(980, specEv);
+        require(_hasDeferredNoticeLog(vm.getRecordedLogs(), deferredTopic, 980, evState, evTx, 1), "expected Deferred log for revoked evidence");
+        (,,,,,,,,, uint256 mask980,,,,,) = batchExt.batches(980);
+        require(mask980 == 1, "noticeMask must be set for revoked evidence");
+        uint256 matEv = batchExt.materializeLeaf(980, 0, _buildLeaf(specEv, true, 0), emptySibs);
+        require(
+            kernel.DEPENDENCIES().getDependencies(kernel.getRecognisedStateReference(matEv).governedObjectId).length == 0,
+            "revoked evidence leaf must remain unpinned"
+        );
+
+        // 2. Upstream dependency downgrade while dependent originStateId remains Vested at originTransitionId.
+        (uint64 upState, uint64 upTx) = _createVestedOrigin("indirect.dep.upstream");
+        (uint64 depState, uint64 depTx) = _createDependentVestedOrigin("indirect.dep.child", upState, upTx);
+        _downgradeVestedState(upState, upTx, requestPackageId, APP, verifierAuth);
+        require(kernel.getRecognisedStateReference(depState).lastTransitionId == depTx, "dep state tx unchanged");
+        require(!batchExt.isAssessmentCurrent(depState, depTx), "upstream downgrade invalidates assessment");
+
+        bytes32 obDep = keccak256("indirect.dep.ob");
+        (uint8 depDerSt, bool depTrig,,, bool depOwed,,,,,,,) =
+            noticeExt.deriveNoticeFromKernel(obDep, depState, depTx, uint48(block.timestamp));
+        require(
+            depDerSt == noticeExt.DERIVATION_UNKNOWN() && !depTrig && !depOwed,
+            "upstream downgrade must return DERIVATION_UNKNOWN, not NOT_TRIGGERED"
+        );
+
+        SlotSpec memory specDep = _defaultSlot(obDep, keccak256("indirect.dep.eff"), depState, depTx);
+        vm.recordLogs();
+        _settleSingleSlot(981, specDep);
+        require(_hasDeferredNoticeLog(vm.getRecordedLogs(), deferredTopic, 981, depState, depTx, 1), "expected Deferred log for upstream downgrade");
+        (,,,,,,,,, uint256 mask981,,,,,) = batchExt.batches(981);
+        require(mask981 == 1, "noticeMask must be set for upstream downgrade");
+    }
+
+    function testNonVerificationVestedOriginRejectedByAssessmentCurrentAndSettleBatch() public {
+        bytes32 commitment = keccak256("non.verification.vested.origin");
+        bytes32 srcAuth = _authority(ROLE_SOURCE);
+        bytes32 verAuth = _authority(ROLE_VERIFIER);
+
+        vm.startPrank(SOURCE_ACTOR);
+        uint256 evId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: srcAuth,
+                commitment: keccak256(abi.encode(commitment, "ev")),
+                evidenceTypeHash: keccak256("nonver.ev.type"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: srcAuth,
+                uri: "test:nonver:ev"
+            })
+        );
+        uint256 objId = kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: OBJECT_TYPE,
+                objectCommitment: commitment,
+                parentObjectId: 0,
+                subjectId: srcAuth,
+                evidenceReceiptId: evId,
+                disclosurePolicyId: requestPolicyId,
+                metadataHash: commitment,
+                authorityId: srcAuth,
+                uri: ""
+            })
+        );
+        vm.stopPrank();
+
+        vm.startPrank(VERIFIER_ACTOR);
+        uint256 intakeStateId = kernel.formChallengeableState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: objId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: verAuth,
+                stage: AVACoreTypes.Stage.Attribution,
+                status: AVACoreTypes.RecognisedStateStatus.Provisional,
+                reasonHash: keccak256(abi.encode(commitment, "form")),
+                reasonURI: ""
+            }),
+            keccak256(abi.encode(commitment, "chal")),
+            ""
+        );
+        kernel.vestRecognisedState(
+            AVAGovernanceKernel.RecognisedStateTransitionInput({
+                recognisedStateId: intakeStateId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: verAuth,
+                toStatus: AVACoreTypes.RecognisedStateStatus.Vested,
+                reasonHash: keccak256(abi.encode(commitment, "vest")),
+                reasonURI: ""
+            })
+        );
+        vm.stopPrank();
+
+        AVAGovernanceKernel.RecognisedStateReference memory stRef = kernel.getRecognisedStateReference(intakeStateId);
+        require(
+            stRef.stage == AVACoreTypes.Stage.Attribution && stRef.status == AVACoreTypes.RecognisedStateStatus.Vested,
+            "expected Vested state in non-Verification stage"
+        );
+        uint64 sId = uint64(intakeStateId);
+        uint64 txId = uint64(stRef.lastTransitionId);
+
+        // isAssessmentCurrent must reject non-Verification Vested state consistently with materializeLeaf.
+        require(!batchExt.isAssessmentCurrent(sId, txId), "non-Verification Vested state must fail isAssessmentCurrent");
+
+        // Under ASSESSMENT_AT_EXECUTION: settleBatch reverts ASSESSMENT_INVALID.
+        batchExt.setActiveRule(AVACommitmentRuleLib.RULE_STANDING, AVACommitmentRuleLib.ASSESSMENT_AT_EXECUTION, false);
+        SlotSpec memory specExec = _defaultSlot(keccak256("nonver.exec.ob"), keccak256("nonver.exec.eff"), sId, txId);
+        _expectSingleSlotViolation(982, specExec, uint8(AVACommitmentRuleLib.RefusalCode.ASSESSMENT_INVALID));
+
+        // Under ASSESSMENT_AT_SELECTION: settleBatch sets noticeMask bit and materializeLeaf skips dependency pinning.
+        batchExt.setActiveRule(AVACommitmentRuleLib.RULE_STANDING, AVACommitmentRuleLib.ASSESSMENT_AT_SELECTION, false);
+        SlotSpec memory specSel = _defaultSlot(keccak256("nonver.sel.ob"), keccak256("nonver.sel.eff"), sId, txId);
+        _settleSingleSlot(983, specSel);
+        (,,,,,,,,, uint256 mask983,,,,,) = batchExt.batches(983);
+        require(mask983 == 1, "non-Verification Vested state must set noticeMask under AtSelection");
+
+        bytes32[] memory emptySibs = new bytes32[](0);
+        uint256 matState = batchExt.materializeLeaf(983, 0, _buildLeaf(specSel, true, 0), emptySibs);
+        require(
+            kernel.DEPENDENCIES().getDependencies(kernel.getRecognisedStateReference(matState).governedObjectId).length == 0,
+            "non-Verification Vested state must not be pinned"
+        );
+    }
+
+    function testPreRecordedNoticeDoesNotEmitDeferredWhileUnrecordedDoes() public {
+        bytes32 verifierAuth = _authority(ROLE_VERIFIER);
+        bytes32 recip = batchExt.deriveRecipientHash(SUBJ_ACTOR, ACTOR_ADDR);
+        bytes32 deferredTopic = keccak256("BatchNoticeMaterializationDeferred(uint256,uint64,uint64,uint256)");
+
+        noticeExt.setNoticeWindow(500);
+        batchExt.setActiveRule(AVACommitmentRuleLib.RULE_STANDING, AVACommitmentRuleLib.ASSESSMENT_AT_SELECTION, false);
+
+        // 1. Downgraded origin with pre-recorded notice (materialized from kernel) must NOT emit Deferred.
+        (uint64 s1, uint64 t1) = _createVestedOrigin("prerecorded.origin.1");
+        _downgradeVestedState(s1, t1, requestPackageId, APP, verifierAuth);
+
+        bytes32 obPreSingle = keccak256("prerecorded.ob.single");
+        vm.prank(PRODUCER_ADDR);
+        noticeExt.materializeNoticeFromKernel(obPreSingle, s1, t1, recip);
+
+        vm.recordLogs();
+        _settleSingleSlot(984, _defaultSlot(obPreSingle, keccak256("prerecorded.eff.single"), s1, t1));
+        CommitmentTestVm.Log[] memory logsPreSingle = vm.getRecordedLogs();
+        require(
+            !_hasAnyDeferredNoticeLog(logsPreSingle, deferredTopic),
+            "pre-recorded single notice must not emit BatchNoticeMaterializationDeferred"
+        );
+        (,,,,,,,,, uint256 mask984,,,,,) = batchExt.batches(984);
+        require(mask984 == 1, "noticeMask must remain set for downgraded origin");
+
+        // 2. Multi-obligation group sharing one origin where ALL notices are pre-recorded must NOT emit Deferred.
+        bytes32 obPreA = keccak256("prerecorded.ob.multi.a");
+        bytes32 obPreB = keccak256("prerecorded.ob.multi.b");
+        vm.prank(PRODUCER_ADDR);
+        noticeExt.materializeNoticeFromKernel(obPreA, s1, t1, recip);
+        vm.prank(RESOLVER_ADDR);
+        noticeExt.recordNoticeObligation(obPreB, uint48(block.timestamp), uint48(block.timestamp) + 500, recip);
+
+        SlotSpec[] memory prePair = new SlotSpec[](2);
+        prePair[0] = _defaultSlot(obPreA, keccak256("prerecorded.eff.multi.a"), s1, t1);
+        prePair[1] = _defaultSlot(obPreB, keccak256("prerecorded.eff.multi.b"), s1, t1);
+        uint64[] memory epochs2 = _twoEpochs(0, 0);
+        bytes memory daPrePair = _encodeDa(prePair);
+        (AVABatchCommitmentExtension.BatchAuth memory authPrePair, bytes memory sigPrePair) =
+            _signBatch(985, daPrePair, epochs2);
+        vm.recordLogs();
+        batchExt.settleBatch(985, daPrePair, epochs2, authPrePair, sigPrePair);
+        require(
+            !_hasAnyDeferredNoticeLog(vm.getRecordedLogs(), deferredTopic),
+            "fully pre-recorded group must not emit BatchNoticeMaterializationDeferred"
+        );
+
+        // 3. Unrecorded deferred notice (revoked evidence -> tryMaterialize returns 0) MUST still emit Deferred.
+        (uint64 s2, uint64 t2) = _createVestedOrigin("prerecorded.origin.unrec");
+        uint256 evId2 = kernel.getRecognisedStateReference(s2).evidenceReceiptId;
+        vm.prank(SOURCE_ACTOR);
+        evidenceRegistry.recordEvidenceLifecycle(
+            evId2,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("prerecorded.ev.revoke"),
+            "test:prerecorded-revoke"
+        );
+
+        bytes32 obUnrec = keccak256("prerecorded.ob.unrecorded");
+        vm.recordLogs();
+        _settleSingleSlot(986, _defaultSlot(obUnrec, keccak256("prerecorded.eff.unrecorded"), s2, t2));
+        require(
+            _hasDeferredNoticeLog(vm.getRecordedLogs(), deferredTopic, 986, s2, t2, 1),
+            "unrecorded deferred notice must still emit BatchNoticeMaterializationDeferred"
+        );
+
+        // 4. Mixed group on unmaterializable origin (1 pre-recorded + 1 unrecorded) MUST still emit Deferred.
+        bytes32 obMixPre = keccak256("prerecorded.ob.mix.pre");
+        bytes32 obMixUnrec = keccak256("prerecorded.ob.mix.unrec");
+        vm.prank(RESOLVER_ADDR);
+        noticeExt.recordNoticeObligation(obMixPre, uint48(block.timestamp), uint48(block.timestamp) + 500, recip);
+
+        SlotSpec[] memory mixPair = new SlotSpec[](2);
+        mixPair[0] = _defaultSlot(obMixPre, keccak256("prerecorded.eff.mix.pre"), s2, t2);
+        mixPair[1] = _defaultSlot(obMixUnrec, keccak256("prerecorded.eff.mix.unrec"), s2, t2);
+        bytes memory daMixPair = _encodeDa(mixPair);
+        (AVABatchCommitmentExtension.BatchAuth memory authMixPair, bytes memory sigMixPair) =
+            _signBatch(987, daMixPair, epochs2);
+        vm.recordLogs();
+        batchExt.settleBatch(987, daMixPair, epochs2, authMixPair, sigMixPair);
+        require(
+            _hasDeferredNoticeLog(vm.getRecordedLogs(), deferredTopic, 987, s2, t2, 2),
+            "mixed group with unrecorded notice must emit BatchNoticeMaterializationDeferred"
+        );
+    }
+
+    function testSettleBatchRevertsOnBoundPackageDriftWithoutConsumingObligations() public {
+        bytes32 driftWorkflow = keccak256("ava.commitment.test.workflow.settle-drift.v1");
+        DriftableApplicationModule driftMod = new DriftableApplicationModule(APP);
+        uint256 driftPkgId = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                driftWorkflow,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256("ava.commitment.test.settle-drift.compat.v1"),
+                "test:settle-drift-pkg"
+            ),
+            _coreBindings(driftMod)
+        );
+
+        AVADispatchTrackGuard driftGuard = new AVADispatchTrackGuard(authorityMatrix, APP, ROLE_RESOLVER, ACTION_STAY);
+        AVABatchCommitmentExtension driftBatchExt = new AVABatchCommitmentExtension(
+            kernel,
+            driftGuard,
+            noticeExt,
+            APP,
+            driftWorkflow,
+            ROLE_BRIDGE,
+            ROLE_RESOLVER,
+            ACTION_STAY,
+            ACTION_AUTHORISE_BATCH
+        );
+        driftBatchExt.bindCoreConfig(driftPkgId, requestPolicyId);
+        driftGuard.setTrackContract(address(driftBatchExt), driftGuard.TRACK_BATCH_COMMITMENT());
+        driftBatchExt.setActiveRule(
+            AVACommitmentRuleLib.RULE_STANDING, AVACommitmentRuleLib.ASSESSMENT_AT_EXECUTION, false
+        );
+
+        (uint64 originState, uint64 originTx) = _createVestedOrigin("settle.drift.origin");
+        bytes32 obId = keccak256("settle.drift.ob");
+        SlotSpec[] memory slots = new SlotSpec[](1);
+        slots[0] = _defaultSlot(obId, keccak256("settle.drift.eff"), originState, originTx);
+        bytes memory da = _encodeDa(slots);
+        uint64[] memory epochs = _singleEpoch(0);
+
+        AVABatchCommitmentExtension.BatchAuth memory auth = AVABatchCommitmentExtension.BatchAuth({
+            authoriser: authoriserAddr,
+            authoriserRoleKey: ROLE_AUTHORISER,
+            authoriserAuthorityId: SUBJ_AUTHORISER,
+            authDeadline: uint64(block.timestamp + 3_600)
+        });
+        (bytes32 formationRoot, uint16 itemCount, bytes32 daHash) = driftBatchExt.computeFormationRoot(988, da);
+        bytes32 digest = driftBatchExt.batchFormationAuthDigest(
+            988, formationRoot, itemCount, daHash, keccak256(abi.encode(epochs)), auth
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(AUTHORISER_PK, digest);
+        bytes memory sig = abi.encodePacked(r, s, v);
+
+        // Drift the bound package after bindCoreConfig.
+        driftMod.drift(keccak256("settle.drifted.config.v2"));
+
+        vm.expectRevert(abi.encodeWithSelector(AVABatchCommitmentExtension.InvalidCoreBinding.selector));
+        driftBatchExt.settleBatch(988, da, epochs, auth, sig);
+
+        require(!driftBatchExt.isObligationConsumed(obId), "drifted settleBatch must not consume obligation");
+        (, uint8 stage,,) = driftGuard.dispatchStates(obId);
+        require(stage == 0, "track guard stage must stay untouched");
+        (,,,,,,,,,,, uint64 settledAt,,,) = driftBatchExt.batches(988);
+        require(settledAt == 0, "drifted batch must not record settlement");
+    }
+
+    function testSettleBatchRevertsFailClosedWhenBoundModuleIdentityReverts() public {
+        bytes32 driftWorkflow = keccak256("ava.commitment.test.workflow.settle-id-revert.v1");
+        DriftableApplicationModule driftMod = new DriftableApplicationModule(APP);
+        uint256 driftPkgId = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                driftWorkflow,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256("ava.commitment.test.settle-id-revert.compat.v1"),
+                "test:settle-id-revert-pkg"
+            ),
+            _coreBindings(driftMod)
+        );
+
+        AVADispatchTrackGuard driftGuard = new AVADispatchTrackGuard(authorityMatrix, APP, ROLE_RESOLVER, ACTION_STAY);
+        AVABatchCommitmentExtension driftBatchExt = new AVABatchCommitmentExtension(
+            kernel,
+            driftGuard,
+            noticeExt,
+            APP,
+            driftWorkflow,
+            ROLE_BRIDGE,
+            ROLE_RESOLVER,
+            ACTION_STAY,
+            ACTION_AUTHORISE_BATCH
+        );
+        driftBatchExt.bindCoreConfig(driftPkgId, requestPolicyId);
+        driftGuard.setTrackContract(address(driftBatchExt), driftGuard.TRACK_BATCH_COMMITMENT());
+        driftBatchExt.setActiveRule(
+            AVACommitmentRuleLib.RULE_STANDING, AVACommitmentRuleLib.ASSESSMENT_AT_EXECUTION, false
+        );
+
+        (uint64 originState, uint64 originTx) = _createVestedOrigin("settle.id-revert.origin");
+        bytes32 obId = keccak256("settle.id-revert.ob");
+        SlotSpec[] memory slots = new SlotSpec[](1);
+        slots[0] = _defaultSlot(obId, keccak256("settle.id-revert.eff"), originState, originTx);
+        bytes memory da = _encodeDa(slots);
+        uint64[] memory epochs = _singleEpoch(0);
+
+        AVABatchCommitmentExtension.BatchAuth memory auth = AVABatchCommitmentExtension.BatchAuth({
+            authoriser: authoriserAddr,
+            authoriserRoleKey: ROLE_AUTHORISER,
+            authoriserAuthorityId: SUBJ_AUTHORISER,
+            authDeadline: uint64(block.timestamp + 3_600)
+        });
+        (bytes32 formationRoot, uint16 itemCount, bytes32 daHash) = driftBatchExt.computeFormationRoot(989, da);
+        bytes32 digest = driftBatchExt.batchFormationAuthDigest(
+            989, formationRoot, itemCount, daHash, keccak256(abi.encode(epochs)), auth
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(AUTHORISER_PK, digest);
+        bytes memory sig = abi.encodePacked(r, s, v);
+
+        // Make moduleIdentityHash() revert; settleBatch must fail closed without consuming obligations.
+        bytes memory idErr = abi.encodeWithSignature("ModuleIdentityProbeFailed()");
+        driftMod.setIdentityRevert(idErr);
+
+        vm.expectRevert(idErr);
+        driftBatchExt.settleBatch(989, da, epochs, auth, sig);
+
+        require(!driftBatchExt.isObligationConsumed(obId), "reverting identity probe must not consume obligation");
+        (, uint8 stage,,) = driftGuard.dispatchStates(obId);
+        require(stage == 0, "track guard stage must stay untouched on identity revert");
+        (,,,,,,,,,,, uint64 settledAt,,,) = driftBatchExt.batches(989);
+        require(settledAt == 0, "batch must not record settlement on identity revert");
+    }
+
+    function _hasAnyDeferredNoticeLog(CommitmentTestVm.Log[] memory logs, bytes32 topic) private view returns (bool) {
+        for (uint256 i = 0; i < logs.length; ++i) {
+            if (logs[i].emitter == address(batchExt) && logs[i].topics.length > 0 && logs[i].topics[0] == topic) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function _hasDeferredNoticeLog(
+        CommitmentTestVm.Log[] memory logs,
+        bytes32 topic,
+        uint256 batchId,
+        uint64 originStateId,
+        uint64 originTransitionId,
+        uint256 expectedCount
+    ) private view returns (bool) {
+        for (uint256 i = 0; i < logs.length; ++i) {
+            if (
+                logs[i].emitter == address(batchExt) && logs[i].topics.length == 3 && logs[i].topics[0] == topic
+                    && uint256(logs[i].topics[1]) == batchId && uint256(logs[i].topics[2]) == originStateId
+            ) {
+                (uint64 emittedTx, uint256 emittedCount) = abi.decode(logs[i].data, (uint64, uint256));
+                if (emittedTx == originTransitionId && emittedCount == expectedCount) return true;
+            }
+        }
+        return false;
+    }
+
+    function testBatchCompactEip2098AndMalleabilityParity() public {
+        (uint64 originStateId, uint64 originTxId) = _createVestedOrigin("batch.compact.origin");
+        SlotSpec[] memory slots = new SlotSpec[](1);
+        slots[0] = _defaultSlot(keccak256("batch.compact.ob"), keccak256("batch.compact.eff"), originStateId, originTxId);
+        bytes memory da = _encodeDa(slots);
+        uint64[] memory epochs = _singleEpoch(0);
+        uint256 batchId = 995;
+        AVABatchCommitmentExtension.BatchAuth memory auth = AVABatchCommitmentExtension.BatchAuth({
+            authoriser: authoriserAddr,
+            authoriserRoleKey: ROLE_AUTHORISER,
+            authoriserAuthorityId: SUBJ_AUTHORISER,
+            authDeadline: uint64(block.timestamp + 3_600)
+        });
+        (bytes32 formationRoot, uint16 itemCount, bytes32 daHash) = batchExt.computeFormationRoot(batchId, da);
+        bytes32 digest = batchExt.batchFormationAuthDigest(
+            batchId, formationRoot, itemCount, daHash, keccak256(abi.encode(epochs)), auth
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(AUTHORISER_PK, digest);
+        uint256 secp256k1n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+
+        bytes memory highSSig = abi.encodePacked(r, bytes32(secp256k1n - uint256(s)), uint8(v == 27 ? 28 : 27));
+        vm.expectRevert(
+            abi.encodeWithSelector(AVABatchCommitmentExtension.InvalidAuthoriserSignature.selector, authoriserAddr)
+        );
+        batchExt.settleBatch(batchId, da, epochs, auth, highSSig);
+
+        bytes memory badVSig = abi.encodePacked(r, s, uint8(v - 27));
+        vm.expectRevert(
+            abi.encodeWithSelector(AVABatchCommitmentExtension.InvalidAuthoriserSignature.selector, authoriserAddr)
+        );
+        batchExt.settleBatch(batchId, da, epochs, auth, badVSig);
+
+        bytes memory compactSig = abi.encodePacked(r, bytes32((uint256(v - 27) << 255) | uint256(s)));
+        batchExt.settleBatch(batchId, da, epochs, auth, compactSig);
+        (,,,,,,,,,,, uint64 settledAt,,,) = batchExt.batches(batchId);
+        require(settledAt != 0, "compact batch settle failed");
     }
 }
 

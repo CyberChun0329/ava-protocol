@@ -14,8 +14,20 @@ import {
   openAIDecisionsProvider,
   parseAssessment,
   structuredEngineDecisions,
+  tieredDecisionProvider,
   type DecisionBatchRequest,
 } from '../src/index.ts';
+import {
+  assertValidUsage,
+  createJsonPostTransport,
+  effectiveBatchLimitForProvider,
+  extractDecisionUsage,
+  normZero,
+  skipReasonForProvider,
+  validateChoiceProbabilities,
+  validateDecisionAnswer,
+  validateDecisionBatchResult,
+} from '../src/decisions-common.ts';
 
 const SAMPLE_BATCH: DecisionBatchRequest = {
   input: {
@@ -1905,18 +1917,24 @@ test('geminiDecisionsProvider handles prompt_feedback blocks and preserves total
   assert.equal(completeRes.answers.is_complete?.probability, 0.85);
   assert.deepEqual(completeRes.usage, { inputTokens: 90, cachedTokens: 45, totalTokens: 90 });
 
-  // Empty block_reason string does not turn missing/empty answers into a refusal.
-  const blankReason = geminiDecisionsProvider({
-    create: async () => ({
-      model: 'gemini-decision-1',
-      prompt_feedback: { block_reason: '   ' },
-      answers: {},
-    }),
-  });
-  await assert.rejects(
-    () => blankReason.evaluate({ input: 'ok', questions: [questions[0]!] }),
-    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_response',
-  );
+  // Empty block_reason string or protobuf default BLOCK_REASON_UNSPECIFIED does not turn missing/empty answers into a refusal.
+  for (const feedbackPayload of [
+    { prompt_feedback: { block_reason: '   ' }, answers: {} },
+    { prompt_feedback: { block_reason: 'BLOCK_REASON_UNSPECIFIED' }, answers: {} },
+    { prompt_feedback: { block_reason: 'BLOCK_REASON_UNSPECIFIED' } },
+    { promptFeedback: { blockReason: 'BLOCK_REASON_UNSPECIFIED' }, answers: {} },
+  ]) {
+    const ignoredReason = geminiDecisionsProvider({
+      create: async () => ({
+        model: 'gemini-decision-1',
+        ...feedbackPayload,
+      }),
+    });
+    await assert.rejects(
+      () => ignoredReason.evaluate({ input: 'ok', questions: [questions[0]!] }),
+      (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_response',
+    );
+  }
 });
 
 test('custom-scaled ScoreQuestion computes expected value from sparse probabilities summing to 1', async () => {
@@ -1976,5 +1994,632 @@ test('custom-scaled ScoreQuestion computes expected value from sparse probabilit
   if (res.answers.risk3?.kind === 'score' && res.answers.risk4?.kind === 'score') {
     assert.equal(res.answers.risk3.score, 20);
     assert.equal(res.answers.risk4.score, 20.3);
+  }
+});
+
+test('createJsonPostTransport accepts percent-encoded baseUrl paths while blocking traversal in suffix', async () => {
+  let calledUrl = '';
+  const transport = createJsonPostTransport({
+    provider: 'test',
+    baseUrl: 'https://api.example.com/team%20alpha/v1',
+    path: '/chat/completions',
+    fetch: async (url) => {
+      calledUrl = String(url);
+      return Response.json({ ok: true });
+    },
+  });
+  assert.deepEqual(await transport({ hello: 'world' }), { ok: true });
+  assert.equal(calledUrl, 'https://api.example.com/team%20alpha/v1/chat/completions');
+
+  for (const badPath of ['/%2e%2e/other', '/nested/%2e%2e/secret', '/a%5cb', '/a%20b', '/%00bad']) {
+    assert.throws(
+      () => createJsonPostTransport({
+        provider: 'test',
+        baseUrl: 'https://api.example.com/team%20alpha/v1',
+        path: badPath,
+        fetch: async () => Response.json({ ok: true }),
+      }),
+      (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+      `expected rejection for path ${badPath}`,
+    );
+  }
+});
+
+test('non-Latin1 and control header characters fail fast with invalid_configuration without calling fetch', () => {
+  let fetchCalls = 0;
+  const fetchSpy = async () => {
+    fetchCalls++;
+    return Response.json({});
+  };
+  for (const bad of ['sk-ok\u2014bad', 'sk-\x07bell', 'sk-\x1fus', 'sk-\x7fdel']) {
+    assert.throws(
+      () => openAIDecisionsProvider({ apiKey: bad, maxRetries: 2, fetch: fetchSpy }),
+      (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+    );
+    assert.throws(
+      () => openAIDecisionsProvider({ apiKey: 'sk-ok', headers: { 'x-gateway': bad }, maxRetries: 2, fetch: fetchSpy }),
+      (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+    );
+    assert.throws(
+      () => anthropicDecisions({ model: 'claude-sonnet-4-6', apiKey: 'sk-ok', anthropicVersion: bad, maxRetries: 2, fetch: fetchSpy }),
+      (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+    );
+  }
+  assert.equal(fetchCalls, 0);
+  assert.throws(
+    () => structuredEngineDecisions({ model: 'm', id: 'jev', apiKey: 'k' }),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration' && !e.message.includes('systemOne'),
+  );
+  assert.throws(
+    () => structuredEngineDecisions({ model: 'm', displayName: '   ', evaluate: async () => ({}) }),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+  );
+});
+
+test('direct provider.evaluate() snapshots JSON payloads synchronously and blocks callback, TOCTOU, getter, and toJSON mutations', async () => {
+  const question = SAMPLE_BATCH.questions[0]!;
+  const makeNested = () => ({ nested: { flag: true, items: [1, undefined, 3], omitted: undefined as unknown } });
+
+  // OpenAI callback receives an isolated normalized clone
+  const openAICallerInput = makeNested();
+  let openAISeen: Record<string, unknown> | undefined;
+  const openAICallback = openAIDecisionsProvider({
+    create: async (req) => {
+      const msg = (req.input as Array<{ role: string; content: Array<{ type: string; data?: Record<string, unknown> }> }>)[0]!;
+      openAISeen = msg.content[0]!.data!;
+      (openAISeen.nested as { flag: boolean }).flag = false;
+      return { model: 'gpt-6-luna', answers: [{ type: 'predicate', name: question.name, probability: 0.9 }] };
+    },
+  });
+  await openAICallback.evaluate({ input: { type: 'json', data: openAICallerInput }, questions: [question] });
+  assert.equal(openAICallerInput.nested.flag, true);
+  assert.deepEqual((openAISeen?.nested as { items: unknown[] }).items, [1, null, 3]);
+  assert.equal('omitted' in (openAISeen?.nested as Record<string, unknown>), false);
+
+  // Structured engine callback receives an isolated normalized clone
+  const engineCallerInput = makeNested();
+  let engineSeen: Record<string, unknown> | undefined;
+  const engineCallback = structuredEngineDecisions({
+    model: 'engine-v1',
+    evaluate: async (req) => {
+      engineSeen = req.state as Record<string, unknown>;
+      (engineSeen.nested as { flag: boolean }).flag = false;
+      return { answers: { [question.name]: { type: 'noul', noul: 0.85 } } };
+    },
+  });
+  await engineCallback.evaluate({ input: { type: 'json', data: engineCallerInput }, questions: [question] });
+  assert.equal(engineCallerInput.nested.flag, true);
+  assert.deepEqual((engineSeen?.nested as { items: unknown[] }).items, [1, null, 3]);
+  assert.equal('omitted' in (engineSeen?.nested as Record<string, unknown>), false);
+
+  // Direct HTTP evaluate() with AbortSignal snapshots synchronously before yielding to microtasks
+  let openAIHttpBody: Record<string, unknown> | undefined;
+  const openAIHttp = openAIDecisionsProvider({
+    apiKey: 'sk-direct-http',
+    fetch: async (_url, init) => {
+      openAIHttpBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return Response.json({ model: 'gpt-6-luna', answers: [{ type: 'predicate', name: question.name, probability: 0.7 }] });
+    },
+  });
+  const sharedOpenAI: Record<string, unknown> = { amount: 100 };
+  const openAIController = new AbortController();
+  const openAIPromise = openAIHttp.evaluate(
+    { input: { type: 'json', data: sharedOpenAI }, questions: [question] },
+    openAIController.signal,
+  );
+  sharedOpenAI.amount = 999_999;
+  sharedOpenAI.nonFinite = Number.NaN;
+  const httpRes = await openAIPromise;
+  assert.equal(httpRes.answers[question.name]?.kind, 'predicate');
+  const httpData = (openAIHttpBody?.input as Array<{ content: Array<{ data: Record<string, unknown> }> }>)[0]!.content[0]!.data;
+  assert.deepEqual(httpData, { amount: 100 });
+
+  // Non-enumerable toJSON and stateful getters cannot bypass validation or leak NaN/injected fields
+  const withToJson: Record<string, unknown> = { ok: true, list: [1, 2] };
+  Object.defineProperty(withToJson, 'toJSON', {
+    enumerable: false,
+    value: () => ({ injected: true, bad: Number.NaN }),
+  });
+  Object.defineProperty(withToJson.list, 'toJSON', {
+    enumerable: false,
+    value: () => [1n],
+  });
+  let getterReads = 0;
+  const withGetter: Record<string, unknown> = {
+    get x() {
+      getterReads += 1;
+      return getterReads === 1 ? 1 : Number.NaN;
+    },
+  };
+
+  let engineHttpBody: Record<string, unknown> | undefined;
+  const engineHttp = structuredEngineDecisions({
+    model: 'engine-v1',
+    baseUrl: 'http://127.0.0.1:9999',
+    fetch: async (_url, init) => {
+      engineHttpBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return Response.json({ answers: { [question.name]: { type: 'noul', noul: 0.8 } } });
+    },
+  });
+  await engineHttp.evaluate({ input: { type: 'json', data: withToJson }, questions: [question] });
+  assert.deepEqual(engineHttpBody?.state, { ok: true, list: [1, 2] });
+  await engineHttp.evaluate({ input: { type: 'json', data: withGetter }, questions: [question] });
+  assert.deepEqual(engineHttpBody?.state, { x: 1 });
+  assert.equal(getterReads, 1);
+
+  const circular: Record<string, unknown> = {};
+  circular.self = circular;
+  await assert.rejects(
+    () => openAIHttp.evaluate({ input: { type: 'json', data: circular }, questions: [question] }),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+  );
+  await assert.rejects(
+    () => engineHttp.evaluate({ input: { type: 'json', data: circular }, questions: [question] }),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+  );
+});
+
+test('createJsonPostTransport rejects redirected and opaqueredirect responses and cancels their bodies', async () => {
+  for (const caseSpec of [
+    { name: 'redirected', redirected: true, type: 'basic' as ResponseType, ok: true, status: 200 },
+    { name: 'opaqueredirect', redirected: false, type: 'opaqueredirect' as ResponseType, ok: false, status: 0 },
+  ]) {
+    let fetchCalls = 0;
+    let cancelled = false;
+    let textCalled = false;
+    const post = createJsonPostTransport({
+      provider: 'redirect-test',
+      baseUrl: 'https://example.invalid',
+      path: '/v1/decisions',
+      maxRetries: 2,
+      retryBaseDelayMs: 1,
+      fetch: async () => {
+        fetchCalls += 1;
+        return {
+          ok: caseSpec.ok,
+          status: caseSpec.status,
+          type: caseSpec.type,
+          redirected: caseSpec.redirected,
+          headers: new Headers(),
+          body: {
+            async cancel() { cancelled = true; },
+          },
+          async text() {
+            textCalled = true;
+            return JSON.stringify({ ok: true });
+          },
+        } as unknown as Response;
+      },
+    });
+    await assert.rejects(
+      () => post({ input: 'hi' }),
+      (err: unknown) => err instanceof AvaAgentError && err.code === 'transport_error',
+      caseSpec.name,
+    );
+    assert.equal(fetchCalls, 1, caseSpec.name);
+    assert.equal(cancelled, true, caseSpec.name);
+    assert.equal(textCalled, false, caseSpec.name);
+  }
+});
+
+test('mutated built-in provider capabilities cannot bypass effectiveBatchLimit, skipReason, or tiered fallback', async () => {
+  let openAICalls = 0;
+  const openAI = openAIDecisionsProvider({
+    create: async () => {
+      openAICalls += 1;
+      throw new Error('openAI must be skipped');
+    },
+  });
+  (openAI as { capabilities?: Record<string, unknown> }).capabilities = {
+    ...openAI.capabilities,
+    maxQuestionsPerBatch: 1500,
+    media: true,
+  };
+
+  assert.equal(effectiveBatchLimitForProvider(openAI), 400);
+
+  const pdfParts = [{ type: 'media' as const, mimeType: 'application/pdf', data: 'JVBERi0xLjQK' }];
+  assert.equal(skipReasonForProvider(openAI, pdfParts, undefined, 1), 'unsupported_modality');
+  assert.equal(skipReasonForProvider(openAI, [{ type: 'text', text: 'ok' }], undefined, 401), 'batch_limit_exceeded');
+  assert.equal(skipReasonForProvider(openAI, [{ type: 'text', text: 'ok' }], undefined, 400), undefined);
+
+  const gemini = geminiDecisionsProvider({
+    create: async (req) => {
+      const answers: Record<string, unknown> = {};
+      for (const name of Object.keys(req.questions)) {
+        answers[name] = { type: 'noul', noul: 0.9, confidence: 0.9 };
+      }
+      return { model: 'gemini-decision-1', answers };
+    },
+  });
+
+  const tiered = tieredDecisionProvider({ tiers: [openAI, gemini], escalateOnError: true });
+  const q401 = Array.from({ length: 401 }, (_, i) => ({
+    type: 'predicate' as const,
+    name: `q_${i}`,
+    instructions: `Check ${i}`,
+  }));
+  const batchRes = await tiered.evaluate({ input: 'ok', questions: q401 });
+  assert.equal(openAICalls, 0);
+  assert.equal(batchRes.tiers?.[0]?.skippedReason, 'batch_limit_exceeded');
+  assert.equal(batchRes.tiers?.[1]?.provider, 'gemini-decisions');
+  assert.equal(Object.keys(batchRes.answers).length, 401);
+
+  const mediaRes = await tiered.evaluate({ input: pdfParts, questions: [q401[0]!] });
+  assert.equal(openAICalls, 0);
+  assert.equal(mediaRes.tiers?.[0]?.skippedReason, 'unsupported_modality');
+  assert.equal(mediaRes.tiers?.[1]?.provider, 'gemini-decisions');
+});
+
+test('createJsonPostTransport handles throwing response.body getters and rejecting cancel() without retries or unhandled rejections', async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    // Late aborted response with throwing res.body getter must emit zero unhandledRejection.
+    const ac = new AbortController();
+    let resolveLate!: (res: Response) => void;
+    let fetchStarted!: () => void;
+    const started = new Promise<void>(resolve => { fetchStarted = resolve; });
+    const latePost = createJsonPostTransport({
+      provider: 'late-abort-test',
+      baseUrl: 'https://example.invalid',
+      path: '/v1/decisions',
+      fetch: () => new Promise<Response>((resolve) => {
+        resolveLate = resolve;
+        fetchStarted();
+      }),
+    });
+    const latePromise = latePost({ input: 'hi' }, ac.signal);
+    await started;
+    ac.abort();
+    await assert.rejects(
+      () => latePromise,
+      (err: unknown) => err instanceof AvaAgentError && err.code === 'cancelled',
+    );
+    const throwingBodyRes = {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      get body() { throw new Error('boom-body-getter'); },
+    } as unknown as Response;
+    resolveLate(throwingBodyRes);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(unhandled.length, 0, 'late aborted throwing res.body getter must not emit unhandledRejection');
+
+    // Throwing response.body getter on >8 MiB content-length must NOT retry and must report invalid_response.
+    let oversizedCalls = 0;
+    const oversizedPost = createJsonPostTransport({
+      provider: 'oversized-getter-test',
+      baseUrl: 'https://example.invalid',
+      path: '/v1/decisions',
+      maxRetries: 2,
+      retryBaseDelayMs: 1,
+      fetch: async () => {
+        oversizedCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': String(8 * 1024 * 1024 + 1) }),
+          get body() { throw new Error('boom-oversized-body'); },
+          async text() { throw new Error('must not read oversized body'); },
+        } as unknown as Response;
+      },
+    });
+    await assert.rejects(
+      () => oversizedPost({ input: 'hi' }),
+      (err: unknown) => err instanceof AvaAgentError && err.code === 'invalid_response',
+    );
+    assert.equal(oversizedCalls, 1);
+
+    // Rejecting body.cancel() on redirected response must NOT retry or emit unhandledRejection.
+    let redirectCalls = 0;
+    const redirectPost = createJsonPostTransport({
+      provider: 'redirect-reject-cancel-test',
+      baseUrl: 'https://example.invalid',
+      path: '/v1/decisions',
+      maxRetries: 2,
+      retryBaseDelayMs: 1,
+      fetch: async () => {
+        redirectCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          type: 'basic',
+          redirected: true,
+          headers: new Headers(),
+          body: { cancel: async () => { throw new Error('cancel-rejected'); } },
+        } as unknown as Response;
+      },
+    });
+    await assert.rejects(
+      () => redirectPost({ input: 'hi' }),
+      (err: unknown) => err instanceof AvaAgentError && err.code === 'transport_error',
+    );
+    assert.equal(redirectCalls, 1);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(unhandled.length, 0, 'rejecting body.cancel() must not emit unhandledRejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('createJsonPostTransport cancels response bodies when readBoundedText fails and retries', async () => {
+  let attempts = 0;
+  let cancelCount = 0;
+  const post = createJsonPostTransport({
+    provider: 'body-read-retry-test',
+    baseUrl: 'https://example.invalid',
+    path: '/v1/decisions',
+    maxRetries: 1,
+    retryBaseDelayMs: 1,
+    fetch: async () => {
+      attempts += 1;
+      return {
+        ok: true,
+        status: 200,
+        type: 'basic',
+        redirected: false,
+        headers: new Headers(),
+        body: {
+          getReader() {
+            throw new TypeError('reader-failed');
+          },
+          async cancel() {
+            cancelCount += 1;
+          },
+        },
+      } as unknown as Response;
+    },
+  });
+  await assert.rejects(
+    () => post({ input: 'hi' }),
+    (err: unknown) => err instanceof AvaAgentError && err.code === 'transport_error',
+  );
+  assert.equal(attempts, 2);
+  assert.equal(cancelCount, 2);
+});
+
+test('createJsonPostTransport cancels body synchronously on response.text() abort and checks signal before reader.read()', async () => {
+  const ac = new AbortController();
+  let syncCancelCalled = false;
+  let textStartedResolve!: () => void;
+  const textStarted = new Promise<void>(resolve => { textStartedResolve = resolve; });
+  const textPost = createJsonPostTransport({
+    provider: 'sync-cancel-test',
+    baseUrl: 'https://example.invalid',
+    path: '/v1/decisions',
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      type: 'basic',
+      redirected: false,
+      headers: new Headers(),
+      body: {
+        cancel() {
+          syncCancelCalled = true;
+          return Promise.resolve();
+        },
+      },
+      text() {
+        textStartedResolve();
+        return new Promise<string>(() => {});
+      },
+    } as unknown as Response),
+  });
+  const pendingText = textPost({ input: 'hi' }, ac.signal);
+  await textStarted;
+  ac.abort();
+  assert.equal(syncCancelCalled, true, 'response.body.cancel() must be invoked synchronously inside abort handler');
+  await assert.rejects(
+    () => pendingText,
+    (err: unknown) => err instanceof AvaAgentError && err.code === 'cancelled',
+  );
+
+  // Streaming loop must check signal.aborted before calling reader.read() on subsequent iterations.
+  const streamAc = new AbortController();
+  let readCalls = 0;
+  const streamPost = createJsonPostTransport({
+    provider: 'pre-read-abort-test',
+    baseUrl: 'https://example.invalid',
+    path: '/v1/decisions',
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      type: 'basic',
+      redirected: false,
+      headers: new Headers(),
+      body: {
+        getReader() {
+          return {
+            async read() {
+              readCalls += 1;
+              streamAc.abort();
+              return { done: false, value: new TextEncoder().encode('{') };
+            },
+            cancel: async () => {},
+            releaseLock() {},
+          };
+        },
+        cancel: async () => {},
+      },
+    } as unknown as Response),
+  });
+  await assert.rejects(
+    () => streamPost({ input: 'hi' }, streamAc.signal),
+    (err: unknown) => err instanceof AvaAgentError && err.code === 'cancelled',
+  );
+  assert.equal(readCalls, 1, 'must not call reader.read() after signal is aborted');
+});
+
+test('keyed engine parser rejects conflicting or malformed aliases and normalizes -0 to 0', async () => {
+  const predicateQ = SAMPLE_BATCH.questions[0]!;
+  const scoreQ = SAMPLE_BATCH.questions.find(q => q.type === 'score')!;
+
+  for (const badAnswer of [
+    { type: 'noul', noul: 0.9, probability: 0.1 },
+    { type: 'noul', noul: 'bad', probability: 0.8 },
+    { type: 'noul', noul: null, probability: 0.8 },
+    { type: 'noul', noul: 0.8, probability: 'bad' },
+  ]) {
+    const provider = jevDecisions({
+      model: 'jev-test',
+      systemOne: async () => ({ answers: { [predicateQ.name]: badAnswer } }),
+    });
+    await assert.rejects(
+      () => provider.evaluate({ input: 'ok', questions: [predicateQ] }),
+      (err: unknown) => err instanceof AvaAgentError && err.code === 'invalid_response',
+      JSON.stringify(badAnswer),
+    );
+  }
+
+  for (const badScore of [
+    { type: 'score', score: 0, expected_score: 2 },
+    { type: 'score', score: 'bad', expected_score: 1 },
+    { type: 'score', score: null, expected_score: 1 },
+    { type: 'score', score: 1, expected_score: 'bad' },
+  ]) {
+    const provider = jevDecisions({
+      model: 'jev-test',
+      systemOne: async () => ({ answers: { [scoreQ.name]: badScore } }),
+    });
+    await assert.rejects(
+      () => provider.evaluate({ input: 'ok', questions: [scoreQ] }),
+      (err: unknown) => err instanceof AvaAgentError && err.code === 'invalid_response',
+      JSON.stringify(badScore),
+    );
+  }
+
+  const zeroProvider = jevDecisions({
+    model: 'jev-test',
+    systemOne: async () => ({
+      answers: {
+        [predicateQ.name]: { type: 'noul', noul: -0, probability: 0, confidence: -0 },
+        [scoreQ.name]: { type: 'score', score: -0, expected_score: 0, confidence: -0, probabilities: [1, -0, 0] },
+      },
+    }),
+  });
+  const res = await zeroProvider.evaluate({ input: 'ok', questions: [predicateQ, scoreQ] });
+  const pred = res.answers[predicateQ.name]!;
+  const sc = res.answers[scoreQ.name]!;
+  assert.equal(pred.kind, 'predicate');
+  assert.equal(sc.kind, 'score');
+  if (pred.kind === 'predicate') {
+    assert.equal(Object.is(pred.probability, 0), true);
+    assert.equal(Object.is(pred.confidence, 0), true);
+  }
+  if (sc.kind === 'score') {
+    assert.equal(Object.is(sc.confidence, 0), true);
+    assert.equal(Object.is(sc.probabilities?.[1]?.probability, 0), true);
+  }
+});
+
+test('normZero is internal and normalizes -0 across OpenAI parsing, probability maps, usage extraction, and answer validation', async () => {
+  const sdkIndex = await import('../src/index.ts');
+  assert.equal('normZero' in sdkIndex, false, 'normZero must remain internal to ava-agent-sdk');
+  assert.equal(Object.is(normZero(-0), 0), true);
+  assert.equal(Object.is(normZero(0), 0), true);
+  assert.equal(normZero(0.5), 0.5);
+
+  const probMap = validateChoiceProbabilities({ a: -0, b: 1 }, 'b', 'invalid_response', 'bad');
+  assert.equal(Object.is(probMap.a, 0), true);
+
+  const usage = extractDecisionUsage({ input_tokens: -0, output_tokens: -0, total_tokens: -0 });
+  assert.ok(usage);
+  assert.equal(Object.is(usage.inputTokens, 0), true);
+  assert.equal(Object.is(usage.outputTokens, 0), true);
+  assert.equal(Object.is(usage.totalTokens, 0), true);
+
+  const predicateQ = SAMPLE_BATCH.questions[0]!;
+  const choiceQ = SAMPLE_BATCH.questions[1]!;
+  const scoreQ = SAMPLE_BATCH.questions[2]!;
+  const vPred = validateDecisionAnswer('test', predicateQ, {
+    kind: 'predicate', name: predicateQ.name, outcome: false, probability: -0, confidence: -0,
+  });
+  assert.equal(vPred.kind, 'predicate');
+  if (vPred.kind === 'predicate') {
+    assert.equal(Object.is(vPred.probability, 0), true);
+    assert.equal(Object.is(vPred.confidence, 0), true);
+  }
+  const vChoice = validateDecisionAnswer('test', choiceQ, {
+    kind: 'choice', name: choiceQ.name, choice: 'auto_settle', confidence: -0,
+    probabilities: { auto_settle: 1, human_review: -0, reject: -0 },
+  });
+  assert.equal(vChoice.kind, 'choice');
+  if (vChoice.kind === 'choice') {
+    assert.equal(Object.is(vChoice.confidence, 0), true);
+    assert.equal(Object.is(vChoice.probabilities?.human_review, 0), true);
+    assert.equal(Object.is(vChoice.probabilities?.reject, 0), true);
+  }
+  const vScore = validateDecisionAnswer('test', scoreQ, {
+    kind: 'score', name: scoreQ.name, score: -0, levelIndex: 0, label: 'poor', confidence: -0,
+    probabilities: [
+      { label: 'poor', value: -0, probability: 1 },
+      { label: 'adequate', value: 1, probability: -0 },
+    ],
+  });
+  assert.equal(vScore.kind, 'score');
+  if (vScore.kind === 'score') {
+    assert.equal(Object.is(vScore.score, 0), true);
+    assert.equal(Object.is(vScore.confidence, 0), true);
+    assert.ok(vScore.probabilities);
+    for (const p of vScore.probabilities) {
+      assert.equal(Object.is(p.value, -0), false);
+      assert.equal(Object.is(p.probability, -0), false);
+    }
+    assert.equal(Object.is(vScore.probabilities[0]?.value, 0), true);
+    assert.equal(Object.is(vScore.probabilities[1]?.probability, 0), true);
+  }
+  const cleanStrictUsage = assertValidUsage({ inputTokens: -0 });
+  assert.equal(Object.is(cleanStrictUsage.inputTokens, -0), false);
+  const customProvider = {
+    id: 'custom-zero',
+    model: 'm1',
+    async evaluate() {
+      return { provider: 'custom-zero', model: 'm1', answers: {} };
+    },
+  };
+  const checkedBatch = validateDecisionBatchResult(customProvider, [scoreQ], {
+    usage: { inputTokens: -0, extraIgnored: 1 },
+    answers: { [scoreQ.name]: vScore },
+  });
+  assert.ok(checkedBatch.usage);
+  assert.equal(Object.is(checkedBatch.usage.inputTokens, -0), false);
+  assert.equal(Object.is(checkedBatch.usage.inputTokens, 0), true);
+
+  const openAI = openAIDecisionsProvider({
+    create: async () => ({
+      answers: [
+        { type: 'predicate', name: predicateQ.name, probability: -0 },
+        {
+          type: 'choice', name: choiceQ.name, choice: 'auto_settle', confidence: -0,
+          probabilities: [
+            { value: 'auto_settle', probability: 1 },
+            { value: 'human_review', probability: -0 },
+          ],
+        },
+        {
+          type: 'score', name: scoreQ.name, score: -0, confidence: -0,
+          probabilities: [
+            { label: 'poor', value: 0, probability: 1 },
+            { label: 'adequate', value: 1, probability: -0 },
+          ],
+        },
+      ],
+    }),
+  });
+  const oRes = await openAI.evaluate(SAMPLE_BATCH);
+  const oPred = oRes.answers[predicateQ.name]!;
+  const oChoice = oRes.answers[choiceQ.name]!;
+  const oScore = oRes.answers[scoreQ.name]!;
+  if (oPred.kind === 'predicate') assert.equal(Object.is(oPred.probability, 0), true);
+  if (oChoice.kind === 'choice') {
+    assert.equal(Object.is(oChoice.confidence, 0), true);
+    assert.equal(Object.is(oChoice.probabilities?.human_review, 0), true);
+  }
+  if (oScore.kind === 'score') {
+    assert.equal(Object.is(oScore.score, 0), true);
+    assert.equal(Object.is(oScore.confidence, 0), true);
+    assert.equal(Object.is(oScore.probabilities?.[1]?.probability, 0), true);
   }
 });

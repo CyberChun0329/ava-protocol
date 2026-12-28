@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decodeFunctionData, encodeFunctionResult, keccak256, parseAbi, TransactionReceiptNotFoundError, zeroHash, type Abi, type Address, type Hex, type PublicClient } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { AvaSdk, avaAbis, correctionsAbi, executionAbi, type CoreAddresses } from '@ava-protocol/sdk';
 import { AvaQuery } from '../src/query.ts';
 import { resolveChainPolicy } from '../src/chain-policy.ts';
@@ -168,10 +168,14 @@ test('buildAvaService supports opt-in cached readFreshness, requireAuthOnReads, 
       assert.equal(headers['cross-origin-resource-policy'], 'same-origin', `${label}: cross-origin-resource-policy`);
     };
 
-    // Check that keepAliveTimeout is shorter than headersTimeout and that headersTimeout is at most requestTimeout.
+    // Check that keepAliveTimeout is shorter than headersTimeout, headersTimeout is at most requestTimeout,
+    // and connectionsCheckingInterval is initialized low enough to enforce headersTimeout on schedule.
     assert.equal(service.app.server.keepAliveTimeout, 5_000);
     assert.equal(service.app.server.headersTimeout, 10_000);
     assert.equal(service.app.server.requestTimeout, 30_000);
+    const { connectionsCheckingInterval } = service.app.server as { connectionsCheckingInterval?: number };
+    assert.equal(connectionsCheckingInterval, 5_000);
+    assert.ok(connectionsCheckingInterval <= service.app.server.headersTimeout);
     assert.ok(service.app.server.keepAliveTimeout < service.app.server.headersTimeout);
     assert.ok(service.app.server.headersTimeout <= service.app.server.requestTimeout);
 
@@ -225,6 +229,11 @@ test('buildAvaService supports opt-in cached readFreshness, requireAuthOnReads, 
     assert.equal(blockNumberCalls, callsBefore);
 
     // Read authentication also applies to absolute-form HTTP request targets.
+    // Production timeout defaults were verified above; shorten headersTimeout and
+    // connectionsCheckingInterval before listen() so the live partial-header 408 check
+    // proves enforcement well before the 30s requestTimeout without waiting 10-15s.
+    service.app.server.headersTimeout = 400;
+    (service.app.server as { connectionsCheckingInterval?: number }).connectionsCheckingInterval = 50;
     await service.app.listen({ host: '127.0.0.1', port: 0 });
     const { port } = service.app.server.address() as AddressInfo;
     const rawHttp = (requestText: string) => new Promise<{ statusLine: string; body: string }>((resolve, reject) => {
@@ -254,6 +263,29 @@ test('buildAvaService supports opt-in cached readFreshness, requireAuthOnReads, 
       `GET http://127.0.0.1:${port}/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`,
     );
     assert.match(absHealth.statusLine, /^HTTP\/1\.1 200 /);
+
+    // A stalled partial-header request must hit headersTimeout well before the 30s requestTimeout.
+    const startedAt = Date.now();
+    const slowlorisResult = await new Promise<{ elapsedMs: number; head: string }>((resolve, reject) => {
+      const socket = createConnection({ host: '127.0.0.1', port });
+      const chunks: Buffer[] = [];
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error('partial-header connection stayed open past 5s (headersTimeout not enforced)'));
+      }, 5_000);
+      socket.once('error', err => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      socket.on('data', chunk => chunks.push(chunk as Buffer));
+      socket.once('close', () => {
+        clearTimeout(timer);
+        resolve({ elapsedMs: Date.now() - startedAt, head: Buffer.concat(chunks).toString('utf8') });
+      });
+      socket.write('GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n');
+    });
+    assert.ok(slowlorisResult.elapsedMs < 5_000, `expected timeout < 5s, got ${slowlorisResult.elapsedMs}ms`);
+    assert.match(slowlorisResult.head, /^HTTP\/1\.1 408 /);
 
     // Unexpected RPC errors reach the observer while the HTTP response stays generic.
     failNextSync = true;
@@ -356,7 +388,7 @@ test('128-char transaction keys work across submit/get/recover/replace while >12
   const dir = await mkdtemp(join(tmpdir(), 'ava-param-length-'));
   const databasePath = join(dir, 'service.sqlite');
   const token = 'finality-service-bearer-token-32-chars-min';
-  const signer = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+  const signer = privateKeyToAccount(generatePrivateKey());
   const addresses = Object.fromEntries(Object.keys(avaAbis).map((name, i) =>
     [name, `0x${(i + 1).toString(16).padStart(40, '0')}`])) as CoreAddresses;
   const correctionAddr = '0x000000000000000000000000000000000000000a' as Address;
@@ -542,6 +574,127 @@ test('128-char transaction keys work across submit/get/recover/replace while >12
       assert.deepEqual(res.json(), { error: 'local_host_required' });
       assertSecurityHeaders(res.headers, `403 evil host ${badUrl}`);
     }
+  } finally {
+    await service.app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildAvaService rejects cross-origin browser GETs and frameworkErrors via Origin and Sec-Fetch-Site without triggering sync', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-origin-guard-'));
+  const databasePath = join(dir, 'service.sqlite');
+  const token = 'finality-service-bearer-token-32-chars-min';
+  const addresses = Object.fromEntries(Object.keys(avaAbis).map((name, i) =>
+    [name, `0x${(i + 1).toString(16).padStart(40, '0')}`])) as CoreAddresses;
+  const correctionAddr = '0x000000000000000000000000000000000000000a' as Address;
+  const executionAddr = '0x000000000000000000000000000000000000000b' as Address;
+  const links: Record<string, Address> = {
+    APPLICATION_REGISTRY: addresses.applications,
+    IDENTITY_REGISTRY: addresses.identities,
+    AUTHORITY_MATRIX: addresses.authority,
+    RULE_PACKAGE_REGISTRY: addresses.packages,
+    EVIDENCE_REGISTRY: addresses.evidence,
+    DISCLOSURE_REGISTRY: addresses.disclosure,
+    GOVERNANCE_KERNEL: addresses.kernel,
+    REQUEST_ALLOCATION: addresses.requests,
+    CORRECTIONS: correctionAddr,
+    EXECUTION: executionAddr,
+  };
+  const abiByAddr = new Map<string, Abi>(Object.entries(avaAbis).map(([n, a]) =>
+    [addresses[n as keyof CoreAddresses].toLowerCase(), a]));
+  abiByAddr.set(correctionAddr, correctionsAbi);
+  abiByAddr.set(executionAddr, executionAbi);
+
+  let blockNumberCalls = 0;
+  const client = {
+    getChainId: async () => 31337,
+    getCode: async () => '0x6000',
+    getBlockNumber: async () => {
+      blockNumberCalls += 1;
+      return 1n;
+    },
+    getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) => {
+      const num = args.blockNumber ?? 1n;
+      return {
+        number: num,
+        hash: num === 0n ? zeroHash : (`0x${'11'.repeat(32)}` as Hex),
+        parentHash: zeroHash,
+        logsBloom: ZERO_BLOOM,
+        timestamp: 1_700_000_000n + num,
+      };
+    },
+    getLogs: async () => [],
+    readContract: async (args: { functionName: string }) => links[args.functionName],
+    request: async (args: { method: string; params?: unknown[] }) => {
+      if (args.method === 'eth_call') {
+        const tx = (args.params?.[0] ?? {}) as { to?: string; data?: Hex };
+        const abi = abiByAddr.get((tx.to ?? '').toLowerCase());
+        if (abi && tx.data) {
+          const { functionName } = decodeFunctionData({ abi, data: tx.data });
+          const target = links[functionName];
+          if (target) return encodeFunctionResult({ abi, functionName, result: target });
+        }
+      }
+      throw new Error(`Unexpected request ${args.method}`);
+    },
+  } as unknown as PublicClient;
+
+  // Default readFreshness: 'sync' so any admitted GET /v1/events triggers blockNumberCalls.
+  const service = await buildAvaService({
+    client,
+    sdk: new AvaSdk({ chainId: 31337, addresses }),
+    databasePath,
+    token,
+  });
+  try {
+    const assertSecurityHeaders = (headers: Record<string, unknown>, label: string) => {
+      assert.equal(headers['cache-control'], 'no-store', `${label}: cache-control`);
+      assert.equal(headers['x-content-type-options'], 'nosniff', `${label}: x-content-type-options`);
+      assert.equal(headers['cross-origin-resource-policy'], 'same-origin', `${label}: cross-origin-resource-policy`);
+    };
+
+    const callsBefore = blockNumberCalls;
+    const rejectedCases: Array<{ label: string; url: string; headers: Record<string, string | string[]> }> = [
+      { label: 'evil origin on /v1/events', url: '/v1/events', headers: { host: '127.0.0.1:8787', origin: 'https://evil.example' } },
+      { label: 'prefix-spoof origin', url: '/v1/events', headers: { host: '127.0.0.1:8787', origin: 'http://127.0.0.1.evil.example' } },
+      { label: 'null origin', url: '/v1/events', headers: { host: '127.0.0.1:8787', origin: 'null' } },
+      { label: 'empty origin', url: '/v1/events', headers: { host: '127.0.0.1:8787', origin: '' } },
+      { label: 'comma-joined origin', url: '/v1/events', headers: { host: '127.0.0.1:8787', origin: 'http://127.0.0.1:3000, https://evil.example' } },
+      { label: 'array origin', url: '/v1/events', headers: { host: '127.0.0.1:8787', origin: ['http://127.0.0.1:3000', 'https://evil.example'] } },
+      { label: 'sec-fetch-site cross-site', url: '/v1/events', headers: { host: '127.0.0.1:8787', 'sec-fetch-site': 'cross-site' } },
+      { label: 'sec-fetch-site Cross-Site mixed case', url: '/v1/events', headers: { host: '127.0.0.1:8787', 'sec-fetch-site': 'Cross-Site' } },
+      { label: 'sec-fetch-site array cross-site', url: '/v1/events', headers: { host: '127.0.0.1:8787', 'sec-fetch-site': ['same-origin', 'cross-site'] } },
+      { label: 'sec-fetch-site comma cross-site', url: '/v1/events', headers: { host: '127.0.0.1:8787', 'sec-fetch-site': 'same-origin, cross-site' } },
+      { label: 'sec-fetch-site empty', url: '/v1/events', headers: { host: '127.0.0.1:8787', 'sec-fetch-site': '' } },
+      { label: 'sec-fetch-site unknown token', url: '/v1/events', headers: { host: '127.0.0.1:8787', 'sec-fetch-site': 'unknown' } },
+      { label: 'evil origin on /health', url: '/health', headers: { host: '127.0.0.1:8787', origin: 'https://evil.example' } },
+      { label: 'cross-site on frameworkErrors bad url', url: '/v1/transactions/%E0%A4%A', headers: { host: '127.0.0.1:8787', 'sec-fetch-site': 'cross-site' } },
+      { label: 'evil origin on frameworkErrors bad url', url: '/v1/transactions/%E0%A4%A', headers: { host: '127.0.0.1:8787', origin: 'https://evil.example' } },
+    ];
+    for (const c of rejectedCases) {
+      const res = await service.app.inject({ method: 'GET', url: c.url, headers: c.headers });
+      assert.equal(res.statusCode, 403, `${c.label}: expected 403, got ${res.statusCode} ${res.body}`);
+      assert.deepEqual(res.json(), { error: 'cross_origin_forbidden' }, c.label);
+      assertSecurityHeaders(res.headers, c.label);
+    }
+    assert.equal(blockNumberCalls, callsBefore, 'rejected cross-origin GETs must never trigger RPC sync');
+
+    // Non-browser clients (no Origin/Sec-Fetch-Site) and local loopback browser requests succeed.
+    const allowedCases: Array<{ label: string; headers: Record<string, string> }> = [
+      { label: 'non-browser client', headers: { host: '127.0.0.1:8787' } },
+      { label: 'loopback origin 127.0.0.1:3000', headers: { host: '127.0.0.1:8787', origin: 'http://127.0.0.1:3000' } },
+      { label: 'loopback origin localhost', headers: { host: '127.0.0.1:8787', origin: 'http://localhost' } },
+      { label: 'loopback origin [::1]:8443', headers: { host: '127.0.0.1:8787', origin: 'https://[::1]:8443' } },
+      { label: 'sec-fetch-site same-origin', headers: { host: '127.0.0.1:8787', 'sec-fetch-site': 'same-origin' } },
+      { label: 'sec-fetch-site same-site', headers: { host: '127.0.0.1:8787', 'sec-fetch-site': 'same-site' } },
+      { label: 'sec-fetch-site none', headers: { host: '127.0.0.1:8787', 'sec-fetch-site': 'none' } },
+    ];
+    for (const c of allowedCases) {
+      const res = await service.app.inject({ method: 'GET', url: '/v1/events', headers: c.headers });
+      assert.equal(res.statusCode, 200, `${c.label}: expected 200, got ${res.statusCode} ${res.body}`);
+      assertSecurityHeaders(res.headers, c.label);
+    }
+    assert.ok(blockNumberCalls > callsBefore, 'allowed GET /v1/events should still trigger sync in sync mode');
   } finally {
     await service.app.close();
     await rm(dir, { recursive: true, force: true });

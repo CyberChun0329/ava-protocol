@@ -267,6 +267,102 @@ contract AVAEvidenceContinuationTest is RequestAllocationFixture {
         require(resolved.current.id == 0, "cyclic registry must fail closed");
     }
 
+    function testDeactivatedSubjectRejectedAcrossUsableChecksAndContinuation() public {
+        bytes32 subject = keccak256("ava.test.evidence-continuation.deactivated-subject");
+        identityRegistry.assignSubject(
+            address(0xD3AC), APP, keccak256("ava.test.evidence-continuation.subject-role"), subject, "test:subject"
+        );
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory input = _input();
+        uint256 healthyId = _register(input, SOURCE_ACTOR);
+        input.subjectId = subject;
+        uint256 ordinaryId = _register(input, SOURCE_ACTOR);
+        uint256 admissionPackageId = _registerRequestPackage(application, 2);
+        authorityMatrix.setPermission(APP, ROLE_SOURCE, evidenceRegistry.ACTION_REGISTER_CORRECTION_EVIDENCE(), true);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 correctionId = evidenceRegistry.registerCorrectionEvidence(input, admissionPackageId, REASON);
+
+        AVAEvidenceContinuation.Scope memory expected = _scope(input);
+        AVAEvidenceContinuation.Options memory strict = _availability();
+        strict.terminalPolicy = AVAEvidenceContinuation.TerminalPolicy.RequireUsable;
+
+        require(evidenceRegistry.isEvidenceAvailableForPackage(ordinaryId, input.packageId), "initially unavailable");
+        evidenceRegistry.requireUsableEvidenceReferenceForPackage(ordinaryId, input.packageId);
+        evidenceRegistry.requireUsableCorrectionEvidenceReferenceForPackage(correctionId, input.packageId);
+        uint256[] memory mixedIds = new uint256[](2);
+        mixedIds[0] = healthyId;
+        mixedIds[1] = ordinaryId;
+        uint256[] memory pkgIds = new uint256[](2);
+        pkgIds[0] = input.packageId;
+        pkgIds[1] = input.packageId;
+        evidenceRegistry.requireUsableEvidenceReferencesForPackages(mixedIds, pkgIds);
+        require(
+            AVAEvidenceContinuation.resolve(evidenceRegistry, ordinaryId, expected, _availability()).current.id
+                == ordinaryId,
+            "availability resolve failed before deactivation"
+        );
+        require(
+            AVAEvidenceContinuation.resolve(evidenceRegistry, ordinaryId, expected, strict).current.id == ordinaryId,
+            "strict resolve failed before deactivation"
+        );
+
+        identityRegistry.deactivateSubject(subject);
+
+        require(!evidenceRegistry.isEvidenceAvailableForPackage(ordinaryId, input.packageId), "still available");
+        _assertNoCurrent(ordinaryId, expected, _availability());
+
+        bytes memory expectedRevert = abi.encodeWithSelector(AVACoreTypes.UnknownReference.selector, uint256(subject));
+        EvidenceContinuationVm(address(requestVm)).expectRevert(expectedRevert);
+        evidenceRegistry.requireUsableEvidenceReferenceForPackage(ordinaryId, input.packageId);
+
+        EvidenceContinuationVm(address(requestVm)).expectRevert(expectedRevert);
+        evidenceRegistry.requireUsableCorrectionEvidenceReferenceForPackage(correctionId, input.packageId);
+
+        EvidenceContinuationVm(address(requestVm)).expectRevert(expectedRevert);
+        evidenceRegistry.requireUsableEvidenceReferencesForPackages(mixedIds, pkgIds);
+
+        uint256[] memory repeatedIds = new uint256[](2);
+        repeatedIds[0] = ordinaryId;
+        repeatedIds[1] = ordinaryId;
+        EvidenceContinuationVm(address(requestVm)).expectRevert(expectedRevert);
+        evidenceRegistry.requireUsableEvidenceReferencesForPackages(repeatedIds, pkgIds);
+
+        _expectResolveRevert(AVACoreTypes.UnknownReference.selector, uint256(subject), ordinaryId, expected, strict);
+    }
+
+    function testIsEvidenceAvailableReturnsFalseWhenInactiveYetStillRevertsOnPackageDrift() public {
+        DriftingContinuationEvidencePolicy driftingPolicy = new DriftingContinuationEvidencePolicy();
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindings = _coreBindings(application);
+        bindings[4] = _coreBinding(AVACapabilityKeys.EVIDENCE_POLICY, address(driftingPolicy));
+        uint64 version = packageRegistry.getRulePackageById(requestPackageId).version + 1;
+        uint256 driftingPackageId = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                APP,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                version,
+                keccak256("request.compatibility"),
+                "test:drifting-availability-policy"
+            ),
+            requestPackageId,
+            bindings
+        );
+        requestPackageId = driftingPackageId;
+
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory input = _input();
+        uint256 evidenceId = _register(input, SOURCE_ACTOR);
+        require(evidenceRegistry.isEvidenceAvailableForPackage(evidenceId, driftingPackageId), "active unavailable");
+
+        _lifecycle(evidenceId, AVACoreTypes.EvidenceLifecycleKind.Revoke, 0);
+        require(!evidenceRegistry.isEvidenceAvailableForPackage(evidenceId, driftingPackageId), "revoked available");
+
+        // Package drift must still revert even when evidence is already non-Active.
+        driftingPolicy.setDrifted(true);
+        EvidenceContinuationVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, driftingPackageId));
+        evidenceRegistry.isEvidenceAvailableForPackage(evidenceId, driftingPackageId);
+    }
+
     function resolve(
         uint256 originalId,
         AVAEvidenceContinuation.Scope calldata expected,
@@ -369,6 +465,21 @@ contract AVAEvidenceContinuationTest is RequestAllocationFixture {
             requireSameRegistrar: false,
             terminalPolicy: AVAEvidenceContinuation.TerminalPolicy.Availability
         });
+    }
+}
+
+contract DriftingContinuationEvidencePolicy is IAVAEvidencePolicyModule, RuleModuleIdentity {
+    bool private drifted;
+
+    function validateEvidence(IAVAApplicationModule.EvidenceContext calldata) external pure {}
+    function validateEvidenceUse(IAVAApplicationModule.EvidenceUseContext calldata) external pure {}
+
+    function setDrifted(bool next) external {
+        drifted = next;
+    }
+
+    function _moduleConfigurationHash() internal view override returns (bytes32) {
+        return drifted ? keccak256("drifted") : bytes32(0);
     }
 }
 

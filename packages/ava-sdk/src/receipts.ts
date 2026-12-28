@@ -3,7 +3,7 @@ import { BaseError, TransactionNotFoundError, TransactionReceiptNotFoundError, d
 import type { AvaCall } from './index.js';
 import type { CanonicalSnapshot } from './read-point.js';
 import { matchesCall } from './signed-intent.js';
-import { classifyReceiptPlacement, readReceiptPlacement, receiptMatchesTransaction } from './receipt-placement.js';
+import { classifyReceiptPlacement, findMissingTransactionCause, isValidHead, readReceiptPlacement, receiptMatchesTransaction } from './receipt-placement.js';
 import { unwrapSettled } from './helper-scope.js';
 import { copyFields, isBytes32Hex, isHexString, isIntInRange, isNonZeroAddress, isRecord } from './validation.js';
 
@@ -298,17 +298,13 @@ async function readEvents<T>(client: PublicClient, hash: Hex,
   transform: (args: unknown) => T, requestedLogIndex?: number, skipChainIdCheck = false) {
   const { request, required } = validated;
   try {
-    let receipt: TransactionReceipt;
-    if (skipChainIdCheck) {
-      receipt = await client.getTransactionReceipt({ hash });
-    } else {
-      const [chainIdRes, receiptRes] = await Promise.allSettled([
-        client.getChainId(),
-        client.getTransactionReceipt({ hash }),
-      ]);
-      if (unwrapSettled(chainIdRes) !== request.chainId) failReceipt('chain_mismatch');
-      receipt = unwrapSettled(receiptRes);
-    }
+    const [receiptRes, headRes, chainIdRes] = await Promise.allSettled([
+      Promise.resolve().then(() => client.getTransactionReceipt({ hash })),
+      Promise.resolve().then(() => client.getBlock({ blockTag: 'latest' })),
+      skipChainIdCheck ? undefined : Promise.resolve().then(() => client.getChainId()),
+    ]);
+    if (!skipChainIdCheck && unwrapSettled(chainIdRes) !== request.chainId) failReceipt('chain_mismatch');
+    const receipt = unwrapSettled(receiptRes);
     if (!receipt || typeof receipt !== 'object' || typeof receipt.transactionHash !== 'string') {
       failReceipt(ERR_INVALID_RECEIPT);
     }
@@ -319,24 +315,26 @@ async function readEvents<T>(client: PublicClient, hash: Hex,
       || !Array.isArray(receipt.logs)) {
       failReceipt(ERR_INVALID_RECEIPT);
     }
-    const [headRes, canonicalRes] = await Promise.allSettled([
-      client.getBlock({ blockTag: 'latest' }),
-      client.getBlock({ blockNumber: receipt.blockNumber }),
-    ]);
-    const head = unwrapSettled(headRes);
-    if (!isBytes32Hex(head?.hash) || typeof head.number !== 'bigint' || head.number < 0n) {
+    let head = unwrapSettled(headRes);
+    if (!isValidHead(head)) {
       failReceipt(ERR_RPC_UNAVAILABLE);
+    }
+    if (head.number < receipt.blockNumber) {
+      head = await client.getBlock({ blockTag: 'latest' });
+      if (!isValidHead(head)) {
+        failReceipt(ERR_RPC_UNAVAILABLE);
+      }
     }
     const depth = head.number - receipt.blockNumber + 1n;
     if (depth < BigInt(required)) failReceipt('not_confirmed');
-    const canonical = unwrapSettled(canonicalRes);
+    const canonical = await client.getBlock({ blockNumber: receipt.blockNumber });
     const placement = classifyReceiptPlacement(canonical, receipt);
     if (placement !== 'canonical') {
       failReceipt(placement === 'block_hash_unavailable' ? ERR_RPC_UNAVAILABLE
         : placement === ERR_ORPHANED ? ERR_ORPHANED : ERR_RECEIPT_MISMATCH);
     }
     const confirmedHead = head.number === receipt.blockNumber ? canonical : await client.getBlock({ blockNumber: head.number });
-    if (!isBytes32Hex(confirmedHead?.hash)) failReceipt(ERR_RPC_UNAVAILABLE);
+    if (!isBytes32Hex(confirmedHead?.hash) || confirmedHead.number !== head.number) failReceipt(ERR_RPC_UNAVAILABLE);
     if (low(confirmedHead.hash) !== low(head.hash)) failReceipt(ERR_ORPHANED);
     if (receipt.status === 'reverted') failReceipt('reverted');
     if (receipt.status !== 'success') failReceipt(ERR_INVALID_RECEIPT);
@@ -368,7 +366,8 @@ function scanReceiptEvents<T>(receipt: TransactionReceipt,
     try { decoded = decodeEventLog({ abi, data: log.data, topics: log.topics, strict: true }); }
     catch { failReceipt(ERR_INVALID_RECEIPT); }
     if (log.removed || typeof log.blockHash !== 'string' || low(log.blockHash) !== bHash || log.blockNumber !== receipt.blockNumber
-        || typeof log.transactionHash !== 'string' || low(log.transactionHash) !== txHash || log.logIndex === null) {
+        || typeof log.transactionHash !== 'string' || low(log.transactionHash) !== txHash
+        || log.transactionIndex !== receipt.transactionIndex || log.logIndex === null) {
       failReceipt(ERR_RECEIPT_MISMATCH);
     }
     found.push({ value: transform(decoded.args), logIndex: log.logIndex });
@@ -458,8 +457,6 @@ export async function observeBroadcastIntent(client: PublicClient, hash: Hex,
       return { hash, status: 'pending', code: 'not_mined' };
     }
     if (headRes.status === 'rejected') return { hash, status: 'unavailable', code: 'rpc_unavailable' };
-    const isValidHead = (b: { hash?: unknown; number?: unknown; timestamp?: unknown } | null | undefined): b is { hash: Hex; number: bigint; timestamp: bigint } =>
-      isBytes32Hex(b?.hash) && typeof b.number === 'bigint' && b.number >= 0n && typeof b.timestamp === 'bigint';
     let head = headRes.value;
     if (!isValidHead(head)) {
       return { hash, status: 'unavailable', code: 'rpc_unavailable' };
@@ -508,7 +505,7 @@ export async function observeBroadcastIntent(client: PublicClient, hash: Hex,
       } catch {
         return { hash, status: 'unavailable', code: 'rpc_unavailable' };
       }
-      if (!isBytes32Hex(block?.hash)) return { hash, status: 'unavailable', code: 'rpc_unavailable' };
+      if (!isBytes32Hex(block?.hash) || block.number !== head.number) return { hash, status: 'unavailable', code: 'rpc_unavailable' };
       if (block.hash.toLowerCase() !== head.hash.toLowerCase()) return { hash, status: 'orphaned', code: 'orphaned' };
       placement = classifyReceiptPlacement(block, receipt);
     } else {
@@ -552,9 +549,7 @@ export async function observeBroadcastIntent(client: PublicClient, hash: Hex,
     }
     return sameBlock ? outcome : await verifyHead(outcome);
   } catch (error) {
-    const cause = error instanceof BaseError
-      ? error.walk(item => item instanceof TransactionNotFoundError || item instanceof TransactionReceiptNotFoundError)
-      : error;
+    const cause = findMissingTransactionCause(error);
     if (cause instanceof TransactionNotFoundError) return { hash, status: 'unavailable', code: 'transaction_missing' };
     if (cause instanceof TransactionReceiptNotFoundError) return { hash, status: 'unavailable', code: 'receipt_missing' };
     return { hash, status: 'unavailable', code: 'rpc_unavailable' };

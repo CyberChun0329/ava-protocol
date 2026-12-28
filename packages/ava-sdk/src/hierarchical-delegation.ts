@@ -1,7 +1,5 @@
 import {
   hashTypedData,
-  keccak256,
-  stringToHex,
   type Address,
   type Hex,
 } from 'viem';
@@ -23,10 +21,8 @@ export const HIERARCHICAL_DELEGATION_EIP712_VERSION = '1' as const;
 /** Hard depth cap matching AVAHierarchicalDelegation.MAX_DELEGATION_DEPTH (depths 0..4). */
 export const MAX_HIERARCHICAL_DELEGATION_DEPTH = 4 as const;
 
-/** Exact 8-byte L1 ERC-1271 envelope prefix matching AVAHierarchicalDelegation.DELEGATED_SIG_MAGIC. */
-export const HIERARCHICAL_DELEGATED_L1_SIGNATURE_MAGIC: Hex = /*#__PURE__*/ keccak256(
-  /*#__PURE__*/ stringToHex('ava.hierarchical-delegated-l1-signature.v1'),
-).slice(0, 18) as Hex;
+/** Exact 8-byte off-chain receipt ERC-1271 envelope prefix matching AVAHierarchicalDelegation.DELEGATED_SIG_MAGIC. */
+export const HIERARCHICAL_DELEGATED_L1_SIGNATURE_MAGIC: Hex = '0x84e1cd972bfe0b4a';
 
 /** Exact enum values matching AVAHierarchicalDelegation.L1PreimageKind. */
 export const HierarchicalL1PreimageKind = {
@@ -172,7 +168,7 @@ export function hierarchicalL1SignatureDigest(
   return hashTypedData(hierarchicalL1SignatureTypedData(domain, payload));
 }
 
-/** Sign an L1 HierarchicalL1Signature typed-data payload using any viem-compatible account or wallet client. */
+/** Sign an off-chain receipt HierarchicalL1Signature typed-data payload using any viem-compatible account or wallet client. */
 export async function signHierarchicalL1Signature(
   wallet: { signTypedData: (typedData: ReturnType<typeof hierarchicalL1SignatureTypedData>) => Promise<Hex> },
   domain: HierarchicalDelegationDomainInput,
@@ -183,7 +179,7 @@ export async function signHierarchicalL1Signature(
 }
 
 /**
- * Wrap a hierarchical delegate L1 signature into the exact ERC-1271 envelope expected by
+ * Wrap a hierarchical delegate off-chain receipt signature into the exact ERC-1271 envelope expected by
  * AVAHierarchicalDelegatedAccount.isValidSignature() -> AVAHierarchicalDelegation.isValidHierarchicalL1Signature().
  */
 export function encodeHierarchicalL1SignatureEnvelope(input: HierarchicalL1SignatureEnvelopeInput): Hex {
@@ -191,8 +187,8 @@ export function encodeHierarchicalL1SignatureEnvelope(input: HierarchicalL1Signa
 }
 
 /**
- * Decode an AVAHierarchicalDelegatedAccount ERC-1271 L1 signature envelope.
- * Returns null for non-matching magic (including v1 envelopes), EOA signatures, or malformed payloads.
+ * Decode an AVAHierarchicalDelegatedAccount ERC-1271 off-chain receipt signature envelope.
+ * Returns null for non-matching magic (including single-hop delegation envelopes), EOA signatures, or malformed payloads.
  */
 export function decodeHierarchicalL1SignatureEnvelope(
   signature: Hex,
@@ -227,7 +223,7 @@ export function hierarchicalExecutionDigest(
   return hashTypedData(hierarchicalExecutionTypedData(domain, payload));
 }
 
-/** Sign an L2 HierarchicalExecution typed-data payload using any viem-compatible account or wallet client. */
+/** Sign a delegated on-chain execution HierarchicalExecution typed-data payload using any viem-compatible account or wallet client. */
 export async function signHierarchicalExecution(
   wallet: { signTypedData: (typedData: ReturnType<typeof hierarchicalExecutionTypedData>) => Promise<Hex> },
   domain: HierarchicalDelegationDomainInput,

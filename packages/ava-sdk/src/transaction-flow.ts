@@ -8,11 +8,27 @@ import type { AvaServiceClient, TransactionObservationOptions } from './service-
 import { AvaServiceError } from './service-error.js';
 import type { TransactionRecord } from './service-types.js';
 import {
-  copyFields, isBytes32Hex, isIntInRange, isNonEmptyHexBytes, isNonZeroAddress, isSafeTxKey, matchesTransaction, snapshotAcceptedHashes, validObservation,
+  copyFields, isAbortTimeout, isBytes32Hex, isIntInRange, isNonEmptyHexBytes, isNonZeroAddress, isSafeTxKey, matchesTransaction, MAX_TIMER_MS, nowMs, raceWithAbort, snapshotAcceptedHashes, validObservation,
 } from './validation.js';
 
-const validMs = (ms: number | undefined, min: number) => ms === undefined || isIntInRange(ms, min, 2_147_483_647);
+const deadlineFor = (timeoutMs: number | undefined): number | undefined =>
+  timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs >= 0 ? nowMs() + timeoutMs : undefined;
+const remainingBudget = (deadline: number | undefined, timeoutMs?: number): number | undefined => {
+  if (deadline === undefined) return undefined;
+  const remaining = Math.ceil(deadline - nowMs());
+  if (remaining <= 0) throw new AvaServiceError('cancelled', 'observation_timeout');
+  return timeoutMs !== undefined ? Math.min(timeoutMs, MAX_TIMER_MS, remaining) : Math.min(MAX_TIMER_MS, remaining);
+};
+const throwIfTimedOut = (timeoutMs: number | undefined) => {
+  if (timeoutMs === 0) throw new AvaServiceError('cancelled', 'observation_timeout');
+};
+const validMs = (ms: number | undefined, min: number) => ms === undefined || isIntInRange(ms, min, MAX_TIMER_MS);
 const isTerminal = (status: unknown): status is 'confirmed' | 'reverted' => status === 'confirmed' || status === 'reverted';
+const abortError = (signal: AbortSignal | undefined) =>
+  new AvaServiceError('cancelled', isAbortTimeout(signal) ? 'observation_timeout' : 'observation_cancelled');
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw abortError(signal);
+}
 
 function invalidRequest(): never { throw new AvaReceiptError('invalid_request'); }
 function malformed(code = 'transaction_identity_mismatch'): never { throw new AvaServiceError('malformed_response', code); }
@@ -147,14 +163,21 @@ async function settle(
   deps: AvaTransactionFlowDependencies, key: string, hash: Hex,
   { options, readId }: ReturnType<typeof snapshotObservation>,
   submitted?: TransactionRecord,
+  deadline?: number,
 ): Promise<TransactionObservationResult> {
   const { acceptedHashes, signal, timeoutMs } = options;
   const { service } = deps;
+  throwIfAborted(signal);
+  const effectiveDeadline = deadline ?? deadlineFor(timeoutMs);
+  throwIfTimedOut(timeoutMs);
   const matches = (rec: TransactionRecord) => matchesTransaction(rec, key, hash, acceptedHashes);
   // A complete relay response saves a poll. Custom adapters must meet the same receipt requirements.
   let tx = submitted && snapshotRecord(submitted);
-  if (!tx || signal?.aborted || timeoutMs === 0 || !isTerminal(tx.status) || !matches(tx) || !validObservation(tx)) {
-    tx = snapshotRecord(await service.observeTransaction({ key, hash }, options));
+  if (!tx || !isTerminal(tx.status) || !matches(tx) || !validObservation(tx)) {
+    const remaining = remainingBudget(effectiveDeadline, timeoutMs);
+    const observeOptions = remaining !== undefined ? { ...options, timeoutMs: remaining } : options;
+    tx = snapshotRecord(await service.observeTransaction({ key, hash }, observeOptions));
+    throwIfAborted(signal);
     if (!matches(tx)) malformed();
     if (!validObservation(tx)) malformed('malformed_response');
   }
@@ -163,7 +186,15 @@ async function settle(
   const result = { key, hash: txHash, transaction: tx, outcome: status } as const;
   if (status === 'reverted' || !readId) return result;
   const { blockNumber, blockHash } = result.transaction;
-  const createdId = await readId(txHash);
+  throwIfAborted(signal);
+  const remainingMs = remainingBudget(effectiveDeadline, timeoutMs);
+  const createdId = await raceWithAbort(readId(txHash), {
+    signal,
+    timeoutMs: remainingMs,
+    onAbort: abortError,
+    onTimeout: () => new AvaServiceError('cancelled', 'observation_timeout'),
+  });
+  throwIfAborted(signal);
   // The same transaction can produce different IDs after a reorg.
   if (blockNumber !== String(createdId.blockNumber) || blockHash?.toLowerCase() !== createdId.blockHash.toLowerCase()) {
     throw new AvaReceiptError('receipt_mismatch');
@@ -177,12 +208,16 @@ async function submit(
 ): Promise<TransactionFlowResult> {
   const { key, hash, serializedTransaction } = signed;
   const { signal, timeoutMs, acceptedHashes } = observation.options;
+  throwIfAborted(signal);
+  throwIfTimedOut(timeoutMs);
+  const deadline = deadlineFor(timeoutMs);
   const submitted = await deps.service[method](key, serializedTransaction, {
     signal,
     ...(timeoutMs && timeoutMs > 0 ? { timeoutMs } : {}),
     ...(method === 'recoverSubmit' && acceptedHashes ? { acceptedHashes } : {}),
   });
-  return { ...await settle(deps, key, hash, observation, submitted), originalHash: hash, serializedTransaction };
+  throwIfAborted(signal);
+  return { ...await settle(deps, key, hash, observation, submitted, deadline), originalHash: hash, serializedTransaction };
 }
 
 /** Signs and submits new transactions, observes existing ones, and recovers from saved signed bytes. */
@@ -202,12 +237,17 @@ export class AvaTransactionFlow {
     }
     const deps = this.#deps;
     const observation = snapshotObservation(deps, input);
+    const { signal, timeoutMs } = observation.options;
+    throwIfAborted(signal);
+    throwIfTimedOut(timeoutMs);
     const { hash, serializedTransaction } = await deps.sdk.sign(
       deps.client, input.wallet, input.call, input.applicationAbi, input.signOptions,
     );
+    throwIfAborted(signal);
     const key = typeof keyInput === 'function' ? keyInput.call(input, { hash, serializedTransaction }) : keyInput;
     requireKey(key);
     const signed = Object.freeze({ key, hash, serializedTransaction });
+    throwIfAborted(signal);
     await onSigned.call(input, signed);
     return submit(deps, 'submit', signed, observation);
   }

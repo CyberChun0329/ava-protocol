@@ -7,7 +7,7 @@ Evaluate declared predicates, choices and scores with `AvaDecisionEvaluator`. Us
 ## Install
 
 ```sh
-npm install ./ava-protocol-sdk-0.2.0.tgz ./ava-protocol-agent-sdk-0.2.0.tgz
+npm install ./ava-protocol-sdk-0.3.0.tgz ./ava-protocol-agent-sdk-0.3.0.tgz
 ```
 
 The host application supplies credentials, chooses what to disclose and controls signing and transaction submission.
@@ -26,6 +26,7 @@ const provider = localDecisionEngine({
   servedModel: 'inspection-v1',
   evaluate: async () => ({
     model: 'inspection-v1',
+    // `noul` is the keyed-engine wire type and true probability (0..1) for a predicate.
     answers: { complete: { type: 'noul', noul: 0.96, confidence: 0.96 } },
   }),
 });
@@ -91,8 +92,8 @@ Use `questionPolicies` to override a field for one question. Set the field to `n
 
 | Area | Exports |
 | --- | --- |
-| **L0 / L1 evaluation** | `AvaDecisionEvaluator`, `verifyAssessmentInputCommitment`, `serializeAssessment`, `parseAssessment`, `unresolvedQuestions`, `linkAssessment`, `prepareDecisionOffchainReceipt` |
-| **L2 advice for the decision extension** | `AvaDecisionAgent`, `verifyAdviceInputCommitment`, `serializeAdvice`, `parseAdvice`, `linkAdvice` |
+| **Off-chain evaluation and receipts** | `AvaDecisionEvaluator`, `verifyAssessmentInputCommitment`, `serializeAssessment`, `parseAssessment`, `unresolvedQuestions`, `linkAssessment`, `prepareDecisionOffchainReceipt` |
+| **On-chain decision advice** | `AvaDecisionAgent`, `verifyAdviceInputCommitment`, `serializeAdvice`, `parseAdvice`, `linkAdvice` |
 | **Provider adapters** | `openAIDecisionsProvider`, `anthropicDecisions`, `geminiDecisionsProvider`, `geminiChoices`, `jevDecisions`, `structuredEngineDecisions`, `ollamaDecisions`, `openAICompatibleDecisions` (supports `maxTokens` or `maxCompletionTokens` for reasoning models), `localDecisionEngine` |
 | **Composition** | `tieredDecisionProvider` (escalation in provider order), `committeeDecisionProvider` (strict-majority quorum) |
 | **Legacy single-choice** | `openAIDecisions`, `openAIChoices`, `openAIChatChoices`, `openAIResponsesChoices`, `anthropicChoices`, `ollamaChoices`, `structuredEngineChoices`, `jevChoices`, `localChoiceEngine` |

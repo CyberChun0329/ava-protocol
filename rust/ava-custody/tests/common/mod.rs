@@ -4,6 +4,7 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use ava_custody::json::{canonical_json, JsonValue};
 use ava_custody::private_files::{b64_encode, random_bytes, sha256_hex_0x, ProjectRoot};
+use ava_custody::transfer::{TRANSFER_SUITE, TRANSFER_VERSION};
 use ava_custody::vault::build_aad;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -54,6 +55,35 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+pub fn custody_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ava-custody")
+}
+
+pub fn evidence_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ava-evidence")
+}
+
+pub fn write_private_file(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+pub fn compute_pub_key_id(x25519_b64: &str, mlkem_b64: &str) -> String {
+    let mat = json_obj(vec![
+        (
+            "mlkem768PublicKeyBase64",
+            JsonValue::String(mlkem_b64.to_string()),
+        ),
+        ("suite", JsonValue::String(TRANSFER_SUITE.to_string())),
+        ("version", JsonValue::int_u64(TRANSFER_VERSION)),
+        (
+            "x25519PublicKeyBase64",
+            JsonValue::String(x25519_b64.to_string()),
+        ),
+    ]);
+    sha256_hex_0x(&canonical_json(&mat).unwrap())
 }
 
 pub fn identifier(n: u64) -> String {

@@ -249,7 +249,7 @@ contract DecisionWorkloadTest is DecisionSetFixture {
         // A separate one-option request can still proceed after the workload reaches its limit.
         DecisionWorkloadVm(address(requestVm)).pauseGasMetering();
         IAVADecisionPolicy.Option[] memory options = _options(1, false, 0);
-        // Use a different execution meaning to respect the pending request’s one-use lock.
+        // Use a different execution meaning to respect the pending request's one-use lock.
         options[0].parametersHash = PARAMETERS_B;
         _install(new AVAFiniteDecisionPolicy(APP, REQUEST_WORKFLOW, options));
         IAVADecisionPolicy.Request memory input = _input(keccak256("workload legal singleton recovery"));

@@ -1,6 +1,6 @@
 # Versioning and compatibility
 
-**0.2.0 is a developer preview.** The four npm packages and the Rust crate in this checkout share that version. Use the local archives built from a single source tree. Record the source revision, archive hashes and target platform alongside the deployment declaration. A version string alone cannot identify a particular build.
+**0.3.0 is a developer preview.** The four packages and the Rust crate share a release number. Install archives from one build and record the source revision, archive hashes and platform with your deployment declaration. For an existing installation, [check the changes since 0.2.0](migration-guide.md#upgrade-from-020-to-030).
 
 ## 1. Independently versioned components
 
@@ -32,24 +32,27 @@ Use Node.js 24 or later. The packages expose ES modules. Synchronous entry point
 
 From 1.0.0 onward, patch versions cover compatible fixes, documentation and internal improvements. Minor versions can add optional exports or fields. Breaking API changes, removal of deprecated exports and incompatible Core ABI changes require a major version.
 
-The default SDK browser entry must bundle without Node built-ins. The [bundle tests](../packages/ava-sdk/test/browser-bundle.test.ts) measure individual minified imports with `viem` external.
+The default SDK and `@ava-protocol/sdk/portable-rules` browser entries must bundle without Node built-ins. The [bundle tests](../packages/ava-sdk/test/browser-bundle.test.ts) and [portable-rules tests](../packages/ava-sdk/test/portable-rules.test.ts) measure individual minified imports with `viem` external.
 
 | Import | Limit |
 | --- | ---: |
 | Optional extension names | `< 500 B` |
 | `event-time` helpers | `< 4,000 B` |
-| `evaluateNoticeLifecycle` | `< 4,000 B` |
+| `evaluateNoticeLifecycle` | `< 5,000 B` (`< 2,200 B` gzip) |
 | `cross-kernel` helpers | `< 6,000 B` |
 | `historical-signature` helpers | `< 6,000 B` |
-| `optional-extensions` verifier | `< 8,000 B` |
-| `external-effects` adapter | `< 8,000 B` |
+| `readPermissionState` | `< 6,000 B` |
 | `hierarchical-delegation` helpers | `< 8,000 B` |
-| `AvaTransactionFlow` | `< 10,000 B` |
+| `optional-extensions` verifier | `< 10,000 B` (`< 4,700 B` gzip) |
+| `external-effects` adapter | `< 12,000 B` (`< 4,900 B` gzip) |
 | `offchain-substrate` primitives | `< 12,000 B` |
 | `delegation` helpers | `< 12,000 B` |
-| `AvaServiceClient` | `< 14,000 B` |
+| `AvaTransactionFlow` | `< 12,500 B` (`< 4,900 B` gzip) |
 | `workflow-runtime` helpers | `< 16,000 B` |
+| `AvaServiceClient` | `< 18,000 B` (`< 7,600 B` gzip) |
+| `@ava-protocol/sdk/portable-rules` (evaluator-only) | `< 26,000 B` |
 | `AvaSdk` | `< 65,000 B` |
+| `@ava-protocol/sdk/portable-rules` (full entry) | `< 75,000 B` |
 
 ### Rust custody and stored formats
 

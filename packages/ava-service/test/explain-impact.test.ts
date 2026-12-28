@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +8,9 @@ import {
   BaseError,
   ContractFunctionRevertedError,
   InternalRpcError,
+  createPublicClient,
+  custom,
+  decodeFunctionData,
   encodeFunctionData,
   encodeFunctionResult,
   keccak256,
@@ -35,6 +38,8 @@ import {
   type buildGrantMandateCall,
 } from '@ava-protocol/sdk';
 import { buildAvaService } from '../src/server.ts';
+import { registerExplainRoute } from '../src/explain-route.ts';
+import { WorkQueue } from '../src/work-queue.ts';
 import { artifact, bootstrapLocalApp, deployDecisionHost, deployLocalCore, localChain } from '../src/testing.ts';
 
 const APP_ID = keccak256(toHex('ava.explain.impact.e2e.app'));
@@ -441,7 +446,7 @@ test('Anvil history traces requests and effects through an upstream correction a
     assert.equal(exp1Before.challengesAndCorrections.coreChallenges.length, 0);
     assert.equal(exp1Before.challengesAndCorrections.correctionCases.length, 0);
     assert.equal(exp1Before.truncated, false);
-    assert.ok(exp1Before.limitations.some(note => note.includes('v1 AVADelegationRegistry') && note.includes('AVAHierarchicalDelegation')));
+    assert.ok(exp1Before.limitations.some(note => note.includes('single-hop AVADelegationRegistry') && note.includes('AVAHierarchicalDelegation')));
 
     // Before correction the graph has five edges to four distinct downstream states. Two paths reach State D.
     const impactBefore = await svc.impactOfCorrection(1n);
@@ -868,87 +873,24 @@ test('Anvil history traces requests and effects through an upstream correction a
       await rm(emptyDir, { recursive: true, force: true });
     }
 
-    // Beyond 200 transitions or 100 challenges, the relevant route reports its query cap and truncation.
-    const capDir = await mkdtemp(join(tmpdir(), 'ava-explain-cap-'));
-    let capService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
-    try {
-      const capDbPath = join(capDir, 'cap.sqlite');
-      // Sync and close a separate database before inserting the extra events. Reopen it to query the limits.
-      const seedService = await buildAvaService({
-        client,
-        sdk,
-        extensions,
-        databasePath: capDbPath,
-        token: SERVICE_TOKEN,
-        confirmations: 1,
-      });
-      await seedService.sync();
-      await seedService.app.close();
-
-      const seedDb = new DatabaseSync(capDbPath);
+    // Stage delegation actions and mandates once, then clone baseline SQLite DBs for the cached-DB sub-cases.
+    const withSqliteTxn = (path: string, fn: (db: DatabaseSync) => void) => {
+      const db = new DatabaseSync(path);
       try {
-        const tipRow = seedDb.prepare('SELECT height FROM q_blocks ORDER BY height DESC LIMIT 1').get() as { height: string };
-        const insertEv = seedDb.prepare('INSERT OR IGNORE INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
-        const txHash = keccak256(toHex('ava.explain.cap.synthetic.tx'));
-        for (let i = 0; i < 201; i++) {
-          insertEv.run(
-            tipRow.height,
-            10_000 + i,
-            'kernel',
-            core.addresses.kernel.toLowerCase(),
-            'RecognisedStateTransitioned',
-            JSON.stringify({ recognisedStateId: '2', transitionId: '4' }),
-            txHash,
-          );
-        }
-        for (let i = 0; i < 101; i++) {
-          insertEv.run(
-            tipRow.height,
-            20_000 + i,
-            'challenges',
-            core.addresses.challenges.toLowerCase(),
-            'ChallengeFiled',
-            JSON.stringify({ challengedRecognisedStateId: '1', challengeId: '1' }),
-            txHash,
-          );
+        db.exec('BEGIN');
+        try {
+          fn(db);
+          db.exec('COMMIT');
+        } catch (error) {
+          db.exec('ROLLBACK');
+          throw error;
         }
       } finally {
-        seedDb.close();
+        db.close();
       }
+    };
 
-      capService = await buildAvaService({
-        client,
-        sdk,
-        extensions,
-        databasePath: capDbPath,
-        token: SERVICE_TOKEN,
-        confirmations: 1,
-        readFreshness: 'cached',
-      });
-      const capUrl = await capService.app.listen({ host: '127.0.0.1', port: 0 });
-      const capSvc = new AvaServiceClient(capUrl, SERVICE_TOKEN);
-
-      const capExp = await capSvc.explainRequest(1n);
-      assert.equal(capExp.truncated, true);
-      assert.ok(
-        capExp.limitations.some(note => note.includes('RecognisedStateTransitioned lookup for state #2 reached cap (200)')),
-        `Expected transition cap limitation, got: ${JSON.stringify(capExp.limitations)}`,
-      );
-
-      const capImpact = await capSvc.impactOfCorrection(1n);
-      assert.equal(capImpact.truncated, true);
-      assert.ok(
-        capImpact.limitations.some(note => note.includes('ChallengeFiled lookup for root state #1 reached cap (100)')),
-        `Expected challenge cap limitation, got: ${JSON.stringify(capImpact.limitations)}`,
-      );
-    } finally {
-      await capService?.app.close();
-      await rm(capDir, { recursive: true, force: true });
-    }
-
-    // Attribute a request to the preceding mandate for its target. A later delegated call leaves the earlier owner request unattributed.
-    const batchDir = await mkdtemp(join(tmpdir(), 'ava-explain-delegation-batch-'));
-    let batchService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
+    const cachedBaseDir = await mkdtemp(join(tmpdir(), 'ava-explain-cached-bases-'));
     try {
       await send(admin, extensions.configureDelegatableAction({
         appId: APP_ID,
@@ -1017,133 +959,40 @@ test('Anvil history traces requests and effects through an upstream correction a
       }));
       assert.equal((await extensions.mandate(client, 1n)).id, 1n);
       assert.equal((await extensions.mandate(client, 2n)).id, 2n);
+      // Record one on-chain use of mandate #2 so its usedCount >= 1 matches explainRequestOnChain's invariant.
+      const createReqCalldata = sdk.createRequest({
+        recognisedStateId: 2n,
+        executor: executorContract,
+        responseClass: RESPONSE_CLASS,
+        parametersHash: paramsHash1,
+        burdenHash: BURDEN_HASH,
+        validUntil,
+      }, { roleKey: ROLE_ADMIN, authorityId: adminAuth }).data;
+      await send(admin, {
+        to: core.delegation!,
+        data: encodeFunctionData({
+          abi: delegationAbi,
+          functionName: 'consumeExecution',
+          args: [2n, executor.account.address, core.addresses.requests, createReqCalldata],
+        }),
+      });
+      assert.equal((await extensions.mandate(client, 2n)).usedCount, 1);
 
-      const batchDbPath = join(batchDir, 'batch-delegation.sqlite');
-      const seedBatchService = await buildAvaService({
+      const baseExtDbPath = join(cachedBaseDir, 'base-ext.sqlite');
+      const seedExt = await buildAvaService({
         client,
         sdk,
         extensions,
-        databasePath: batchDbPath,
+        databasePath: baseExtDbPath,
         token: SERVICE_TOKEN,
         confirmations: 1,
       });
-      await seedBatchService.sync();
-      await seedBatchService.app.close();
-
-      const batchDb = new DatabaseSync(batchDbPath);
       try {
-        const req1Row = batchDb.prepare(
-          "SELECT height, log_index, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
-        ).get() as { height: string; log_index: number; transaction_hash: string } | undefined;
-        const req2Row = batchDb.prepare(
-          "SELECT height, log_index, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '2'",
-        ).get() as { height: string; log_index: number; transaction_hash: string } | undefined;
-        assert.ok(req1Row && req2Row && req1Row.height !== req2Row.height);
-
-        const shiftBlockLogs = batchDb.prepare('UPDATE q_events SET log_index = 1000 + log_index WHERE height = ?');
-        const setReqLogIndex = batchDb.prepare(
-          "UPDATE q_events SET log_index = ? WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = ?",
-        );
-        const insertEv = batchDb.prepare('INSERT INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
-
-        // For request 1, the evidence mandate at log 0 precedes the request mandate at log 2 and creation at log 3.
-        shiftBlockLogs.run(req1Row.height);
-        setReqLogIndex.run(3, '1');
-        insertEv.run(
-          req1Row.height,
-          0,
-          'delegation',
-          core.delegation!.toLowerCase(),
-          'DelegatedActionExecuted',
-          JSON.stringify({
-            mandateId: '1',
-            appId: APP_ID,
-            principalSubjectId: adminAuth,
-            target: core.addresses.evidence,
-            selector: DELEGATION_SELECTORS.registerEvidence,
-          }),
-          req1Row.transaction_hash,
-        );
-        insertEv.run(
-          req1Row.height,
-          2,
-          'delegation',
-          core.delegation!.toLowerCase(),
-          'DelegatedActionExecuted',
-          JSON.stringify({
-            mandateId: '2',
-            appId: APP_ID,
-            principalSubjectId: adminAuth,
-            target: core.addresses.requests,
-            selector: DELEGATION_SELECTORS.createRequest,
-          }),
-          req1Row.transaction_hash,
-        );
-
-        // For request 2, the owner creates the request at log 0 before the delegated request call at log 2.
-        shiftBlockLogs.run(req2Row.height);
-        setReqLogIndex.run(0, '2');
-        insertEv.run(
-          req2Row.height,
-          2,
-          'delegation',
-          core.delegation!.toLowerCase(),
-          'DelegatedActionExecuted',
-          JSON.stringify({
-            mandateId: '2',
-            appId: APP_ID,
-            principalSubjectId: adminAuth,
-            target: core.addresses.requests,
-            selector: DELEGATION_SELECTORS.createRequest,
-          }),
-          req2Row.transaction_hash,
-        );
+        await seedExt.sync();
       } finally {
-        batchDb.close();
+        await seedExt.app.close();
       }
 
-      batchService = await buildAvaService({
-        client,
-        sdk,
-        extensions,
-        databasePath: batchDbPath,
-        token: SERVICE_TOKEN,
-        confirmations: 1,
-        readFreshness: 'cached',
-      });
-      const batchUrl = await batchService.app.listen({ host: '127.0.0.1', port: 0 });
-      const batchSvc = new AvaServiceClient(batchUrl, SERVICE_TOKEN);
-
-      const expBatched = await batchSvc.explainRequest(1n);
-      assert.equal(expBatched.authorityChain[0]!.role, 'creator');
-      assert.equal(
-        expBatched.authorityChain[0]!.delegation?.mandateId,
-        '2',
-        'batched tx must attribute closest preceding requests mandate #2, not earlier evidence mandate #1',
-      );
-
-      const expDirectThenDelegated = await batchSvc.explainRequest(2n);
-      assert.equal(expDirectThenDelegated.authorityChain[0]!.role, 'creator');
-      assert.equal(
-        expDirectThenDelegated.authorityChain[0]!.delegation,
-        undefined,
-        'direct owner RequestCreated at logIndex 0 must not be attributed to later delegated call at logIndex 2',
-      );
-    } finally {
-      await batchService?.app.close();
-      await rm(batchDir, { recursive: true, force: true });
-    }
-
-    // Match delegation to the operation's selector and event boundaries. Leave attribution empty for direct calls,
-    // a different selector, or multiple unmatched candidates. A delegated procedural decision alone is insufficient
-    // to attribute a direct approval.
-    const boundaryDir = await mkdtemp(join(tmpdir(), 'ava-explain-delegation-boundary-'));
-    let boundaryService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
-    let redecidedService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
-    let failedHistoricalSoloService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
-    let failedHistoricalMultiService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
-    let ambiguityService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
-    try {
       const approveFn = (requestsAbi as Abi).find(
         (item): item is AbiFunction => item.type === 'function' && item.name === 'approve',
       )!;
@@ -1195,794 +1044,1213 @@ test('Anvil history traces requests and effects through an upstream correction a
       });
       assert.equal((await extensions.mandate(client, 3n)).id, 3n);
 
-      // Combine delegated and direct creation with a procedural decision before direct approval.
-      const boundaryDbPath = join(boundaryDir, 'boundary.sqlite');
-      const seedBoundary = await buildAvaService({
+      const baseDecDbPath = join(cachedBaseDir, 'base-dec.sqlite');
+      const seedDec = await buildAvaService({
         client,
         sdk,
         extensions: extensionsWithDecisions,
-        databasePath: boundaryDbPath,
+        databasePath: baseDecDbPath,
         token: SERVICE_TOKEN,
         confirmations: 1,
       });
-      await seedBoundary.sync();
-      await seedBoundary.app.close();
-
-      const boundaryDb = new DatabaseSync(boundaryDbPath);
       try {
-        const req1Created = boundaryDb.prepare(
-          "SELECT height, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
-        ).get() as { height: string; transaction_hash: string } | undefined;
-        const req1Approved = boundaryDb.prepare(
-          "SELECT height, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestApproved' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
-        ).get() as { height: string; transaction_hash: string } | undefined;
-        assert.ok(req1Created && req1Approved && req1Created.height !== req1Approved.height);
-
-        const shiftBlockLogs = boundaryDb.prepare('UPDATE q_events SET log_index = 1000 + log_index WHERE height = ?');
-        const insertEv = boundaryDb.prepare('INSERT INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
-
-        // Log 0 is the delegated creation under mandate 2. Creation of request 1 is at log 2 and direct creation of request 2 at log 4.
-        shiftBlockLogs.run(req1Created.height);
-        boundaryDb.prepare(
-          "UPDATE q_events SET log_index = 2 WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
-        ).run();
-        boundaryDb.prepare(
-          "UPDATE q_events SET height = ?, log_index = 4, transaction_hash = ? WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '2'",
-        ).run(req1Created.height, req1Created.transaction_hash);
-        insertEv.run(
-          req1Created.height,
-          0,
-          'delegation',
-          core.delegation!.toLowerCase(),
-          'DelegatedActionExecuted',
-          JSON.stringify({
-            mandateId: '2',
-            appId: APP_ID,
-            principalSubjectId: adminAuth,
-            target: core.addresses.requests,
-            selector: DELEGATION_SELECTORS.createRequest,
-          }),
-          req1Created.transaction_hash,
-        );
-
-        // The delegated decision at logs 0 and 1 precedes the direct approval of request 1 at log 2.
-        shiftBlockLogs.run(req1Approved.height);
-        boundaryDb.prepare(
-          "UPDATE q_events SET log_index = 2 WHERE source = 'requests' AND event = 'RequestApproved' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
-        ).run();
-        insertEv.run(
-          req1Approved.height,
-          0,
-          'delegation',
-          core.delegation!.toLowerCase(),
-          'DelegatedActionExecuted',
-          JSON.stringify({
-            mandateId: '3',
-            appId: APP_ID,
-            principalSubjectId: allocatorAuth,
-            target: decisionsAddress,
-            selector: DELEGATION_SELECTORS.decisionChoose,
-          }),
-          req1Approved.transaction_hash,
-        );
-        insertEv.run(
-          req1Approved.height,
-          1,
-          'decisions',
-          decisionsAddress.toLowerCase(),
-          'DecisionChosen',
-          JSON.stringify({
-            decisionId: '1',
-            requestId: '1',
-            optionKey: keccak256(toHex('explain.procedural.pause')),
-          }),
-          req1Approved.transaction_hash,
-        );
+        await seedDec.sync();
       } finally {
-        boundaryDb.close();
+        await seedDec.app.close();
       }
 
-      boundaryService = await buildAvaService({
-        client,
-        sdk,
-        extensions: extensionsWithDecisions,
-        databasePath: boundaryDbPath,
-        token: SERVICE_TOKEN,
-        confirmations: 1,
-        readFreshness: 'cached',
-      });
-      const boundaryUrl = await boundaryService.app.listen({ host: '127.0.0.1', port: 0 });
-      const boundarySvc = new AvaServiceClient(boundaryUrl, SERVICE_TOKEN);
+      const capDbPath = join(cachedBaseDir, 'cap.sqlite');
+      const batchDbPath = join(cachedBaseDir, 'batch-delegation.sqlite');
+      const boundaryDbPath = join(cachedBaseDir, 'boundary.sqlite');
+      const failedMultiDbPath = join(cachedBaseDir, 'failed-historical-multi.sqlite');
+      const ambiguityDbPath = join(cachedBaseDir, 'ambiguity.sqlite');
+      const busyDbPath = join(cachedBaseDir, 'busy-block.sqlite');
+      await Promise.all([
+        copyFile(baseExtDbPath, capDbPath),
+        copyFile(baseExtDbPath, batchDbPath),
+        copyFile(baseExtDbPath, ambiguityDbPath),
+        copyFile(baseExtDbPath, busyDbPath),
+        copyFile(baseDecDbPath, boundaryDbPath),
+        copyFile(baseDecDbPath, failedMultiDbPath),
+      ]);
 
-      const expBatchA = await boundarySvc.explainRequest(1n);
-      assert.equal(expBatchA.authorityChain[0]!.role, 'creator');
-      assert.equal(
-        expBatchA.authorityChain[0]!.delegation?.mandateId,
-        '2',
-        'delegated createRequest A must keep its mandate #2',
-      );
-      assert.equal(expBatchA.authorityChain[1]!.role, 'allocator');
-      assert.equal(
-        expBatchA.authorityChain[1]!.delegation,
-        undefined,
-        'a preceding delegated procedural choice does not identify the actor behind direct approval',
-      );
+      // Beyond 200 transitions or 100 challenges, the relevant route reports its query cap and truncation.
+      const runCapCase = async () => {
+        let capService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
+        try {
+          withSqliteTxn(capDbPath, seedDb => {
+            const tipRow = seedDb.prepare('SELECT height FROM q_blocks ORDER BY height DESC LIMIT 1').get() as { height: string };
+            const insertEv = seedDb.prepare('INSERT OR IGNORE INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
+            const txHash = keccak256(toHex('ava.explain.cap.synthetic.tx'));
+            for (let i = 0; i < 201; i++) {
+              insertEv.run(
+                tipRow.height,
+                10_000 + i,
+                'kernel',
+                core.addresses.kernel.toLowerCase(),
+                'RecognisedStateTransitioned',
+                JSON.stringify({ recognisedStateId: '2', transitionId: '4' }),
+                txHash,
+              );
+            }
+            for (let i = 0; i < 101; i++) {
+              insertEv.run(
+                tipRow.height,
+                20_000 + i,
+                'challenges',
+                core.addresses.challenges.toLowerCase(),
+                'ChallengeFiled',
+                JSON.stringify({ challengedRecognisedStateId: '1', challengeId: '1' }),
+                txHash,
+              );
+            }
+          });
 
-      const expBatchB = await boundarySvc.explainRequest(2n);
-      assert.equal(expBatchB.authorityChain[0]!.role, 'creator');
-      assert.equal(
-        expBatchB.authorityChain[0]!.delegation,
-        undefined,
-        'direct createRequest B after earlier delegated createRequest A in same tx must not inherit A mandate',
-      );
+          capService = await buildAvaService({
+            client,
+            sdk,
+            extensions,
+            databasePath: capDbPath,
+            token: SERVICE_TOKEN,
+            confirmations: 1,
+            readFreshness: 'cached',
+          });
+          const capUrl = await capService.app.listen({ host: '127.0.0.1', port: 0 });
+          const capSvc = new AvaServiceClient(capUrl, SERVICE_TOKEN);
 
-      // Decision request 1 now points to decision 2 and execution request 2.
-      // The explanation for execution request 1 still attributes its original approval to mandate 2 using decision 1.
-      const callDecReqOf1 = encodeFunctionData({
-        abi: requestsAbi,
-        functionName: 'decisionRequestIdByExecution',
-        args: [1n],
-      }).toLowerCase();
-      const callGetDecReq1 = encodeFunctionData({
-        abi: decisionsAbi,
-        functionName: 'getRequest',
-        args: [1n],
-      }).toLowerCase();
-      const callGetDec1 = encodeFunctionData({
-        abi: decisionsAbi,
-        functionName: 'getDecision',
-        args: [1n],
-      }).toLowerCase();
-      const callGetDec2 = encodeFunctionData({
-        abi: decisionsAbi,
-        functionName: 'getDecision',
-        args: [2n],
-      }).toLowerCase();
-      const resDecReqOf1 = encodeFunctionResult({
-        abi: requestsAbi,
-        functionName: 'decisionRequestIdByExecution',
-        result: 1n,
-      });
-      const mockDecReq1 = {
-        id: 1n,
-        input: {
-          appId: APP_ID,
-          workflowKey: WORKFLOW_KEY,
-          packageId: 1n,
-          requestHash: keccak256(toHex('explain.redecided.req')),
-          executor: executorContract,
-          responseClass: RESPONSE_CLASS,
-          burdenHash: BURDEN_HASH,
-          validUntil,
-        },
-        creator: admin.account.address,
-        creatorRoleKey: ROLE_ADMIN,
-        creatorAuthorityId: adminAuth,
-        createdAt: 1n,
-        supportRevision: 1n,
-        lastDecisionId: 2n,
-        allocationDecisionId: 2n,
-        paused: false,
-        closed: false,
-      } as const;
-      const mockDec1 = {
-        id: 1n,
-        requestId: 1n,
-        option: {
-          key: keccak256(toHex('explain.redecided.optA')),
-          kind: 0,
-          actionKey: ACTION_RECORD_ALLOCATION,
-          parametersHash: paramsHash1,
-          notBefore: 0n,
-          conditionsHash: zeroHash,
-        },
-        actor: allocator.account.address,
-        roleKey: ROLE_ALLOCATOR,
-        authorityId: allocatorAuth,
-        evaluatedAt: 1n,
-        reasonHash: keccak256(toHex('explain.redecided.reasonA')),
-        previousDecisionId: 0n,
-        supportRevision: 1n,
-        witnessHash: zeroHash,
-        witness: [],
-        executionRequestId: 1n,
-      } as const;
-      const mockDec2 = {
-        id: 2n,
-        requestId: 1n,
-        option: {
-          key: keccak256(toHex('explain.redecided.optB')),
-          kind: 0,
-          actionKey: ACTION_RECORD_ALLOCATION,
-          parametersHash: paramsHash2,
-          notBefore: 0n,
-          conditionsHash: zeroHash,
-        },
-        actor: allocator.account.address,
-        roleKey: ROLE_ALLOCATOR,
-        authorityId: allocatorAuth,
-        evaluatedAt: 2n,
-        reasonHash: keccak256(toHex('explain.redecided.reasonB')),
-        previousDecisionId: 1n,
-        supportRevision: 1n,
-        witnessHash: zeroHash,
-        witness: [],
-        executionRequestId: 2n,
-      } as const;
-      const resGetDecReq1 = encodeFunctionResult({
-        abi: decisionsAbi,
-        functionName: 'getRequest',
-        result: mockDecReq1,
-      });
-      const resGetDec1 = encodeFunctionResult({
-        abi: decisionsAbi,
-        functionName: 'getDecision',
-        result: mockDec1,
-      });
-      const resGetDec2 = encodeFunctionResult({
-        abi: decisionsAbi,
-        functionName: 'getDecision',
-        result: mockDec2,
-      });
-      const redecidedClient = Object.assign(Object.create(client), {
-        call: async (params: Parameters<typeof client.call>[0]) => {
-          const toLower = typeof params.to === 'string' ? params.to.toLowerCase() : '';
-          const dataLower = typeof params.data === 'string' ? params.data.toLowerCase() : '';
-          if (toLower === core.addresses.requests.toLowerCase() && dataLower === callDecReqOf1) {
-            return { data: resDecReqOf1 };
-          }
-          if (toLower === decisionsAddress.toLowerCase()) {
-            if (dataLower === callGetDecReq1) return { data: resGetDecReq1 };
-            if (dataLower === callGetDec1) return { data: resGetDec1 };
-            if (dataLower === callGetDec2) return { data: resGetDec2 };
-          }
-          return client.call(params);
-        },
-        readContract: async (params: Parameters<typeof client.readContract>[0]) => {
-          const addrLower = typeof params.address === 'string' ? params.address.toLowerCase() : '';
-          if (
-            addrLower === core.addresses.requests.toLowerCase()
-            && params.functionName === 'decisionRequestIdByExecution'
-            && params.args?.[0] === 1n
-          ) {
-            return 1n;
-          }
-          if (addrLower === decisionsAddress.toLowerCase()) {
-            if (params.functionName === 'getRequest' && params.args?.[0] === 1n) return mockDecReq1;
-            if (params.functionName === 'getDecision' && params.args?.[0] === 1n) return mockDec1;
-            if (params.functionName === 'getDecision' && params.args?.[0] === 2n) return mockDec2;
-          }
-          return client.readContract(params);
-        },
-      });
-
-      redecidedService = await buildAvaService({
-        client: redecidedClient,
-        sdk,
-        extensions: extensionsWithDecisions,
-        databasePath: boundaryDbPath,
-        token: SERVICE_TOKEN,
-        confirmations: 1,
-        readFreshness: 'cached',
-      });
-      const redecidedUrl = await redecidedService.app.listen({ host: '127.0.0.1', port: 0 });
-      const redecidedSvc = new AvaServiceClient(redecidedUrl, SERVICE_TOKEN);
-
-      const expRedecided = await redecidedSvc.explainRequest(1n);
-      assert.equal(expRedecided.authorityChain[1]!.role, 'allocator');
-      assert.equal(
-        expRedecided.authorityChain[1]!.delegation?.mandateId,
-        '3',
-        'withdrawn and re-decided ER1 must retain its historical delegated choose mandate #3 via immutable getDecision(1)',
-      );
-      assert.equal(
-        expRedecided.decision,
-        null,
-        'current decision request allocationDecisionId #2 belongs to ER2, so ER1 decision summary stays null with limitation',
-      );
-
-      // The historical decision read fails while the current decision and execution lookup succeed.
-      // Leave the mandate unset and report the attribution uncertainty.
-      const makeFailedHistoricalClient = (mode: 'revert' | 'wrapped-rpc') => {
-        let getDecision1Calls = 0;
-        let getDecision2Calls = 0;
-        const makeCallError = () => mode === 'revert'
-          ? Object.assign(new BaseError('execution reverted'), { code: 3 })
-          : new InternalRpcError(new Error('historical decision state unavailable'));
-        const makeReadContractError = () => new ContractFunctionRevertedError({
-          abi: decisionsAbi,
-          functionName: 'getDecision',
-          message: 'execution reverted',
-          cause: makeCallError(),
-        });
-        if (mode === 'wrapped-rpc') {
-          assert.equal(
-            readRejection(makeReadContractError()),
-            undefined,
-            'wrapped-rpc fixture must exercise isRevertError without EVM code 3 or ABI revert data',
+          const capExp = await capSvc.explainRequest(1n);
+          assert.equal(capExp.truncated, true);
+          assert.ok(
+            capExp.limitations.some(note => note.includes('RecognisedStateTransitioned lookup for state #2 reached cap (200)')),
+            `Expected transition cap limitation, got: ${JSON.stringify(capExp.limitations)}`,
           );
+
+          const capImpact = await capSvc.impactOfCorrection(1n);
+          assert.equal(capImpact.truncated, true);
+          assert.ok(
+            capImpact.limitations.some(note => note.includes('ChallengeFiled lookup for root state #1 reached cap (100)')),
+            `Expected challenge cap limitation, got: ${JSON.stringify(capImpact.limitations)}`,
+          );
+        } finally {
+          await capService?.app.close();
         }
-        const wrapped = Object.assign(Object.create(client), {
-          call: async (params: Parameters<typeof client.call>[0]) => {
-            const toLower = typeof params.to === 'string' ? params.to.toLowerCase() : '';
-            const dataLower = typeof params.data === 'string' ? params.data.toLowerCase() : '';
-            if (toLower === core.addresses.requests.toLowerCase() && dataLower === callDecReqOf1) {
-              return { data: resDecReqOf1 };
-            }
-            if (toLower === decisionsAddress.toLowerCase()) {
-              if (dataLower === callGetDecReq1) return { data: resGetDecReq1 };
-              if (dataLower === callGetDec1) {
-                getDecision1Calls++;
-                throw mode === 'wrapped-rpc' ? makeReadContractError() : makeCallError();
-              }
-              if (dataLower === callGetDec2) {
-                getDecision2Calls++;
-                return { data: resGetDec2 };
-              }
-            }
-            return client.call(params);
-          },
-          readContract: async (params: Parameters<typeof client.readContract>[0]) => {
-            const addrLower = typeof params.address === 'string' ? params.address.toLowerCase() : '';
-            if (
-              addrLower === core.addresses.requests.toLowerCase()
-              && params.functionName === 'decisionRequestIdByExecution'
-              && params.args?.[0] === 1n
-            ) {
-              return 1n;
-            }
-            if (addrLower === decisionsAddress.toLowerCase()) {
-              if (params.functionName === 'getRequest' && params.args?.[0] === 1n) return mockDecReq1;
-              if (params.functionName === 'getDecision' && params.args?.[0] === 1n) {
-                getDecision1Calls++;
-                throw makeReadContractError();
-              }
-              if (params.functionName === 'getDecision' && params.args?.[0] === 2n) {
-                getDecision2Calls++;
-                return mockDec2;
-              }
-            }
-            return client.readContract(params);
-          },
-        });
-        return {
-          client: wrapped,
-          counts: () => ({ getDecision1Calls, getDecision2Calls }),
-        };
       };
 
-      // The only candidate for request 1's approval requires the unavailable historical decision.
-      const soloFailure = makeFailedHistoricalClient('revert');
-      failedHistoricalSoloService = await buildAvaService({
-        client: soloFailure.client,
-        sdk,
-        extensions: extensionsWithDecisions,
-        databasePath: boundaryDbPath,
-        token: SERVICE_TOKEN,
-        confirmations: 1,
-        readFreshness: 'cached',
-      });
-      const failedSoloUrl = await failedHistoricalSoloService.app.listen({ host: '127.0.0.1', port: 0 });
-      const failedSoloSvc = new AvaServiceClient(failedSoloUrl, SERVICE_TOKEN);
+      // Attribute a request to the preceding mandate for its target. A later delegated call leaves the earlier owner request unattributed.
+      const runBatchCase = async () => {
+        let batchService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
+        try {
+          withSqliteTxn(batchDbPath, batchDb => {
+            const req1Row = batchDb.prepare(
+              "SELECT height, log_index, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
+            ).get() as { height: string; log_index: number; transaction_hash: string } | undefined;
+            const req2Row = batchDb.prepare(
+              "SELECT height, log_index, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '2'",
+            ).get() as { height: string; log_index: number; transaction_hash: string } | undefined;
+            assert.ok(req1Row && req2Row && req1Row.height !== req2Row.height);
 
-      const expFailedSolo = await failedSoloSvc.explainRequest(1n);
-      assert.ok(soloFailure.counts().getDecision1Calls >= 1, 'historical getDecision(1) must be queried');
-      assert.ok(soloFailure.counts().getDecision2Calls >= 1, 'current getDecision(2) must succeed');
-      assert.equal(expFailedSolo.authorityChain[1]!.role, 'allocator');
-      assert.equal(
-        expFailedSolo.authorityChain[1]!.delegation,
-        undefined,
-        'leave mandateId unset when the historical decision cannot be read',
-      );
-      assert.ok(
-        expFailedSolo.limitations.some(note => /delegated execution attribution for RequestApproved.*could not be uniquely determined/i.test(note)),
-        `Expected explicit attribution limitation when historical getDecision(1) fails, got: ${JSON.stringify(expFailedSolo.limitations)}`,
-      );
+            const shiftBlockLogs = batchDb.prepare('UPDATE q_events SET log_index = 1000 + log_index WHERE height = ?');
+            const setReqLogIndex = batchDb.prepare(
+              "UPDATE q_events SET log_index = ? WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = ?",
+            );
+            const insertEv = batchDb.prepare('INSERT INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
 
-      // A readable decision and another candidate share the transaction. The failed historical read still leaves the attribution uncertain.
-      const failedMultiDbPath = join(boundaryDir, 'failed-historical-multi.sqlite');
-      const seedFailedMulti = await buildAvaService({
-        client,
-        sdk,
-        extensions: extensionsWithDecisions,
-        databasePath: failedMultiDbPath,
-        token: SERVICE_TOKEN,
-        confirmations: 1,
-      });
-      await seedFailedMulti.sync();
-      await seedFailedMulti.app.close();
+            // For request 1, the evidence mandate at log 0 precedes the request mandate at log 2 and creation at log 3.
+            shiftBlockLogs.run(req1Row.height);
+            setReqLogIndex.run(3, '1');
+            insertEv.run(
+              req1Row.height,
+              0,
+              'delegation',
+              core.delegation!.toLowerCase(),
+              'DelegatedActionExecuted',
+              JSON.stringify({
+                mandateId: '1',
+                appId: APP_ID,
+                principalSubjectId: adminAuth,
+                target: core.addresses.evidence,
+                selector: DELEGATION_SELECTORS.registerEvidence,
+              }),
+              req1Row.transaction_hash,
+            );
+            insertEv.run(
+              req1Row.height,
+              2,
+              'delegation',
+              core.delegation!.toLowerCase(),
+              'DelegatedActionExecuted',
+              JSON.stringify({
+                mandateId: '2',
+                appId: APP_ID,
+                principalSubjectId: adminAuth,
+                target: core.addresses.requests,
+                selector: DELEGATION_SELECTORS.createRequest,
+              }),
+              req1Row.transaction_hash,
+            );
 
-      const failedMultiDb = new DatabaseSync(failedMultiDbPath);
-      try {
-        const req1Approved = failedMultiDb.prepare(
-          "SELECT height, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestApproved' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
-        ).get() as { height: string; transaction_hash: string } | undefined;
-        assert.ok(req1Approved);
+            // For request 2, the owner creates the request at log 0 before the delegated request call at log 2.
+            shiftBlockLogs.run(req2Row.height);
+            setReqLogIndex.run(0, '2');
+            insertEv.run(
+              req2Row.height,
+              2,
+              'delegation',
+              core.delegation!.toLowerCase(),
+              'DelegatedActionExecuted',
+              JSON.stringify({
+                mandateId: '2',
+                appId: APP_ID,
+                principalSubjectId: adminAuth,
+                target: core.addresses.requests,
+                selector: DELEGATION_SELECTORS.createRequest,
+              }),
+              req2Row.transaction_hash,
+            );
+          });
 
-        failedMultiDb.prepare('UPDATE q_events SET log_index = 1000 + log_index WHERE height = ?').run(req1Approved.height);
-        failedMultiDb.prepare(
-          "UPDATE q_events SET log_index = 5 WHERE source = 'requests' AND event = 'RequestApproved' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
-        ).run();
-        const insertEv = failedMultiDb.prepare('INSERT INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
-        // Log 0 is a delegated approval under mandate 1.
-        insertEv.run(
-          req1Approved.height,
-          0,
-          'delegation',
-          core.delegation!.toLowerCase(),
-          'DelegatedActionExecuted',
-          JSON.stringify({
-            mandateId: '1',
-            appId: APP_ID,
-            principalSubjectId: allocatorAuth,
-            target: core.addresses.requests,
-            selector: approveSelector,
-          }),
-          req1Approved.transaction_hash,
-        );
-        // Logs 1 and 2 refer to decision 2, which the test RPC can read.
-        insertEv.run(
-          req1Approved.height,
-          1,
-          'delegation',
-          core.delegation!.toLowerCase(),
-          'DelegatedActionExecuted',
-          JSON.stringify({
-            mandateId: '1',
-            appId: APP_ID,
-            principalSubjectId: allocatorAuth,
-            target: decisionsAddress,
-            selector: DELEGATION_SELECTORS.decisionChoose,
-          }),
-          req1Approved.transaction_hash,
-        );
-        insertEv.run(
-          req1Approved.height,
-          2,
-          'decisions',
-          decisionsAddress.toLowerCase(),
-          'DecisionChosen',
-          JSON.stringify({
-            decisionId: '2',
-            requestId: '1',
-            optionKey: keccak256(toHex('explain.redecided.optB')),
-          }),
-          req1Approved.transaction_hash,
-        );
-        // Logs 3 and 4 refer to the unavailable historical decision 1.
-        insertEv.run(
-          req1Approved.height,
-          3,
-          'delegation',
-          core.delegation!.toLowerCase(),
-          'DelegatedActionExecuted',
-          JSON.stringify({
-            mandateId: '2',
-            appId: APP_ID,
-            principalSubjectId: allocatorAuth,
-            target: decisionsAddress,
-            selector: DELEGATION_SELECTORS.decisionChoose,
-          }),
-          req1Approved.transaction_hash,
-        );
-        insertEv.run(
-          req1Approved.height,
-          4,
-          'decisions',
-          decisionsAddress.toLowerCase(),
-          'DecisionChosen',
-          JSON.stringify({
-            decisionId: '1',
-            requestId: '1',
-            optionKey: keccak256(toHex('explain.redecided.optA')),
-          }),
-          req1Approved.transaction_hash,
-        );
-      } finally {
-        failedMultiDb.close();
-      }
+          batchService = await buildAvaService({
+            client,
+            sdk,
+            extensions,
+            databasePath: batchDbPath,
+            token: SERVICE_TOKEN,
+            confirmations: 1,
+            readFreshness: 'cached',
+          });
+          const batchUrl = await batchService.app.listen({ host: '127.0.0.1', port: 0 });
+          const batchSvc = new AvaServiceClient(batchUrl, SERVICE_TOKEN);
 
-      const multiFailure = makeFailedHistoricalClient('wrapped-rpc');
-      failedHistoricalMultiService = await buildAvaService({
-        client: multiFailure.client,
-        sdk,
-        extensions: extensionsWithDecisions,
-        databasePath: failedMultiDbPath,
-        token: SERVICE_TOKEN,
-        confirmations: 1,
-        readFreshness: 'cached',
-      });
-      const failedMultiUrl = await failedHistoricalMultiService.app.listen({ host: '127.0.0.1', port: 0 });
-      const failedMultiSvc = new AvaServiceClient(failedMultiUrl, SERVICE_TOKEN);
-
-      const expFailedMulti = await failedMultiSvc.explainRequest(1n);
-      assert.ok(multiFailure.counts().getDecision1Calls >= 1, 'historical getDecision(1) must be queried');
-      assert.ok(multiFailure.counts().getDecision2Calls >= 1, 'current getDecision(2) must succeed');
-      assert.equal(expFailedMulti.authorityChain[1]!.role, 'allocator');
-      assert.equal(
-        expFailedMulti.authorityChain[1]!.delegation,
-        undefined,
-        'another decision in the same transaction cannot supply a missing mandateId',
-      );
-      assert.ok(
-        expFailedMulti.limitations.some(note => /delegated execution attribution for RequestApproved.*could not be uniquely determined/i.test(note)),
-        `Expected explicit attribution limitation in multi-decision tx when historical getDecision(1) fails, got: ${JSON.stringify(expFailedMulti.limitations)}`,
-      );
-
-      // A delegated approval has a different selector from creation. Two unmatched creation events leave attribution uncertain.
-      const ambiguityDbPath = join(boundaryDir, 'ambiguity.sqlite');
-      const seedAmbiguity = await buildAvaService({
-        client,
-        sdk,
-        extensions,
-        databasePath: ambiguityDbPath,
-        token: SERVICE_TOKEN,
-        confirmations: 1,
-      });
-      await seedAmbiguity.sync();
-      await seedAmbiguity.app.close();
-
-      const ambiguityDb = new DatabaseSync(ambiguityDbPath);
-      try {
-        const req1Row = ambiguityDb.prepare(
-          "SELECT height, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
-        ).get() as { height: string; transaction_hash: string } | undefined;
-        const req2Row = ambiguityDb.prepare(
-          "SELECT height, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '2'",
-        ).get() as { height: string; transaction_hash: string } | undefined;
-        assert.ok(req1Row && req2Row && req1Row.height !== req2Row.height);
-
-        const shiftBlockLogs = ambiguityDb.prepare('UPDATE q_events SET log_index = 1000 + log_index WHERE height = ?');
-        const setReqLogIndex = ambiguityDb.prepare(
-          "UPDATE q_events SET log_index = ? WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = ?",
-        );
-        const insertEv = ambiguityDb.prepare('INSERT INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
-
-        // For request 1, delegated approval at log 0 precedes direct creation at log 2.
-        shiftBlockLogs.run(req1Row.height);
-        setReqLogIndex.run(2, '1');
-        insertEv.run(
-          req1Row.height,
-          0,
-          'delegation',
-          core.delegation!.toLowerCase(),
-          'DelegatedActionExecuted',
-          JSON.stringify({
-            mandateId: '2',
-            appId: APP_ID,
-            principalSubjectId: adminAuth,
-            target: core.addresses.requests,
-            selector: approveSelector,
-          }),
-          req1Row.transaction_hash,
-        );
-
-        // Two unmatched delegated creation logs precede creation of request 2 at log 3.
-        shiftBlockLogs.run(req2Row.height);
-        setReqLogIndex.run(3, '2');
-        insertEv.run(
-          req2Row.height,
-          0,
-          'delegation',
-          core.delegation!.toLowerCase(),
-          'DelegatedActionExecuted',
-          JSON.stringify({
-            mandateId: '1',
-            appId: APP_ID,
-            principalSubjectId: adminAuth,
-            target: core.addresses.requests,
-            selector: DELEGATION_SELECTORS.createRequest,
-          }),
-          req2Row.transaction_hash,
-        );
-        insertEv.run(
-          req2Row.height,
-          1,
-          'delegation',
-          core.delegation!.toLowerCase(),
-          'DelegatedActionExecuted',
-          JSON.stringify({
-            mandateId: '2',
-            appId: APP_ID,
-            principalSubjectId: adminAuth,
-            target: core.addresses.requests,
-            selector: DELEGATION_SELECTORS.createRequest,
-          }),
-          req2Row.transaction_hash,
-        );
-      } finally {
-        ambiguityDb.close();
-      }
-
-      ambiguityService = await buildAvaService({
-        client,
-        sdk,
-        extensions,
-        databasePath: ambiguityDbPath,
-        token: SERVICE_TOKEN,
-        confirmations: 1,
-        readFreshness: 'cached',
-      });
-      const ambiguityUrl = await ambiguityService.app.listen({ host: '127.0.0.1', port: 0 });
-      const ambiguitySvc = new AvaServiceClient(ambiguityUrl, SERVICE_TOKEN);
-
-      const expWrongSelector = await ambiguitySvc.explainRequest(1n);
-      assert.equal(expWrongSelector.authorityChain[0]!.role, 'creator');
-      assert.equal(
-        expWrongSelector.authorityChain[0]!.delegation,
-        undefined,
-        'wrong selector (approve) on requests target must not attribute RequestCreated',
-      );
-
-      const expAmbiguous = await ambiguitySvc.explainRequest(2n);
-      assert.equal(expAmbiguous.authorityChain[0]!.role, 'creator');
-      assert.equal(
-        expAmbiguous.authorityChain[0]!.delegation,
-        undefined,
-        'leave delegation unset when several creation events could match',
-      );
-      assert.ok(
-        expAmbiguous.limitations.some(note => /delegation attribution could not be uniquely determined/i.test(note)),
-        `Expected explicit delegation ambiguity limitation, got: ${JSON.stringify(expAmbiguous.limitations)}`,
-      );
-    } finally {
-      await boundaryService?.app.close();
-      await redecidedService?.app.close();
-      await failedHistoricalSoloService?.app.close();
-      await failedHistoricalMultiService?.app.close();
-      await ambiguityService?.app.close();
-      await rm(boundaryDir, { recursive: true, force: true });
-    }
-
-    // Apply the 200-event attribution cap to the request's transaction. Report truncation when that transaction exceeds the limit.
-    const busyBlockDir = await mkdtemp(join(tmpdir(), 'ava-explain-busy-block-'));
-    let busyBlockService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
-    try {
-      const busyDbPath = join(busyBlockDir, 'busy-block.sqlite');
-      const seedBusy = await buildAvaService({
-        client,
-        sdk,
-        extensions,
-        databasePath: busyDbPath,
-        token: SERVICE_TOKEN,
-        confirmations: 1,
-      });
-      await seedBusy.sync();
-      await seedBusy.app.close();
-
-      let req1Height!: bigint;
-      let req1TxHash!: Hex;
-      let req2Height!: bigint;
-      let req2TxHash!: Hex;
-      const busyDb = new DatabaseSync(busyDbPath);
-      try {
-        const req1Row = busyDb.prepare(
-          "SELECT height, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
-        ).get() as { height: string; transaction_hash: string } | undefined;
-        const req2Row = busyDb.prepare(
-          "SELECT height, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '2'",
-        ).get() as { height: string; transaction_hash: string } | undefined;
-        assert.ok(req1Row && req2Row && req1Row.height !== req2Row.height);
-        req1Height = BigInt(req1Row.height);
-        req1TxHash = req1Row.transaction_hash as Hex;
-        req2Height = BigInt(req2Row.height);
-        req2TxHash = req2Row.transaction_hash as Hex;
-
-        const shiftBlockLogs = busyDb.prepare('UPDATE q_events SET log_index = 10000 + log_index WHERE height = ?');
-        const setReqLogIndex = busyDb.prepare(
-          "UPDATE q_events SET log_index = ? WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = ?",
-        );
-        const insertEv = busyDb.prepare('INSERT INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
-
-        // 205 events from other transactions precede the request transaction, which contains mandate 2 at log 210 and creation at log 211.
-        shiftBlockLogs.run(req1Row.height);
-        setReqLogIndex.run(211, '1');
-        const otherTxHash = keccak256(toHex('ava.explain.busy-block.other-tx'));
-        for (let i = 0; i < 205; i++) {
-          insertEv.run(
-            req1Row.height,
-            i,
-            'delegation',
-            core.delegation!.toLowerCase(),
-            'DelegatedActionExecuted',
-            JSON.stringify({
-              mandateId: '1',
-              appId: APP_ID,
-              principalSubjectId: adminAuth,
-              target: core.addresses.requests,
-              selector: DELEGATION_SELECTORS.createRequest,
-            }),
-            otherTxHash,
+          const expBatched = await batchSvc.explainRequest(1n);
+          assert.equal(expBatched.authorityChain[0]!.role, 'creator');
+          assert.equal(
+            expBatched.authorityChain[0]!.delegation?.mandateId,
+            '2',
+            'batched tx must attribute closest preceding requests mandate #2, not earlier evidence mandate #1',
           );
-        }
-        insertEv.run(
-          req1Row.height,
-          210,
-          'delegation',
-          core.delegation!.toLowerCase(),
-          'DelegatedActionExecuted',
-          JSON.stringify({
-            mandateId: '2',
-            appId: APP_ID,
-            principalSubjectId: adminAuth,
-            target: core.addresses.requests,
-            selector: DELEGATION_SELECTORS.createRequest,
-          }),
-          req1Row.transaction_hash,
-        );
 
-        // The request 2 transaction has 201 delegation logs before creation at log 205.
-        shiftBlockLogs.run(req2Row.height);
-        setReqLogIndex.run(205, '2');
-        for (let i = 0; i < 201; i++) {
-          insertEv.run(
-            req2Row.height,
-            i,
-            'delegation',
-            core.delegation!.toLowerCase(),
-            'DelegatedActionExecuted',
-            JSON.stringify({
-              mandateId: '1',
-              appId: APP_ID,
-              principalSubjectId: adminAuth,
-              target: core.addresses.evidence,
-              selector: DELEGATION_SELECTORS.registerEvidence,
-            }),
-            req2Row.transaction_hash,
+          const expDirectThenDelegated = await batchSvc.explainRequest(2n);
+          assert.equal(expDirectThenDelegated.authorityChain[0]!.role, 'creator');
+          assert.equal(
+            expDirectThenDelegated.authorityChain[0]!.delegation,
+            undefined,
+            'direct owner RequestCreated at logIndex 0 must not be attributed to later delegated call at logIndex 2',
           );
+        } finally {
+          await batchService?.app.close();
         }
-      } finally {
-        busyDb.close();
-      }
+      };
 
-      busyBlockService = await buildAvaService({
-        client,
-        sdk,
-        extensions,
-        databasePath: busyDbPath,
-        token: SERVICE_TOKEN,
-        confirmations: 1,
-        readFreshness: 'cached',
-      });
-      const busyUrl = await busyBlockService.app.listen({ host: '127.0.0.1', port: 0 });
-      const busySvc = new AvaServiceClient(busyUrl, SERVICE_TOKEN);
+      // Match delegation to the operation's selector and event boundaries. Leave attribution empty for direct calls,
+      // a different selector, or multiple unmatched candidates. A delegated procedural decision alone is insufficient
+      // to attribute a direct approval.
+      const runBoundaryCase = async () => {
+        let boundaryService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
+        let redecidedService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
+        let failedHistoricalSoloService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
+        let failedHistoricalMultiService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
+        try {
+          withSqliteTxn(boundaryDbPath, boundaryDb => {
+            const req1Created = boundaryDb.prepare(
+              "SELECT height, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
+            ).get() as { height: string; transaction_hash: string } | undefined;
+            const req1Approved = boundaryDb.prepare(
+              "SELECT height, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestApproved' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
+            ).get() as { height: string; transaction_hash: string } | undefined;
+            assert.ok(req1Created && req1Approved && req1Created.height !== req1Approved.height);
 
-      // Query each request transaction directly. Only the one with 201 delegation events reaches the cap.
-      const txScopedReq1 = busyBlockService.query.sourceEventsAtBlock('delegation', 'DelegatedActionExecuted', req1Height, 200, req1TxHash);
-      assert.equal(txScopedReq1.items.length, 1);
-      assert.equal(txScopedReq1.truncated, false);
-      const txScopedReq2 = busyBlockService.query.sourceEventsAtBlock('delegation', 'DelegatedActionExecuted', req2Height, 200, req2TxHash);
-      assert.equal(txScopedReq2.items.length, 200);
-      assert.equal(txScopedReq2.truncated, true);
+            const shiftBlockLogs = boundaryDb.prepare('UPDATE q_events SET log_index = 1000 + log_index WHERE height = ?');
+            const insertEv = boundaryDb.prepare('INSERT INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
 
-      const expBusyOtherTx = await busySvc.explainRequest(1n);
-      assert.equal(expBusyOtherTx.truncated, false, 'sibling events in other transactions must not falsely truncate');
-      assert.equal(expBusyOtherTx.authorityChain[0]!.role, 'creator');
-      assert.equal(
-        expBusyOtherTx.authorityChain[0]!.delegation?.mandateId,
-        '2',
-        'busy block with >200 events in other txs must still attribute same-tx mandate #2',
-      );
+            shiftBlockLogs.run(req1Created.height);
+            boundaryDb.prepare(
+              "UPDATE q_events SET log_index = 2 WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
+            ).run();
+            boundaryDb.prepare(
+              "UPDATE q_events SET height = ?, log_index = 4, transaction_hash = ? WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '2'",
+            ).run(req1Created.height, req1Created.transaction_hash);
+            insertEv.run(
+              req1Created.height,
+              0,
+              'delegation',
+              core.delegation!.toLowerCase(),
+              'DelegatedActionExecuted',
+              JSON.stringify({
+                mandateId: '2',
+                appId: APP_ID,
+                principalSubjectId: adminAuth,
+                target: core.addresses.requests,
+                selector: DELEGATION_SELECTORS.createRequest,
+              }),
+              req1Created.transaction_hash,
+            );
 
-      const expBusySameTx = await busySvc.explainRequest(2n);
-      assert.equal(expBusySameTx.truncated, true, '>200 events in the same transaction must report truncation');
-      assert.equal(expBusySameTx.authorityChain[0]!.role, 'creator');
-      assert.equal(
-        expBusySameTx.authorityChain[0]!.delegation,
-        undefined,
-        'leave delegation unset above the 200-event limit for one transaction',
-      );
-      assert.ok(
-        expBusySameTx.limitations.some(note => /DelegatedActionExecuted lookup at block \d+ reached cap \(200\)/.test(note)),
-        `Expected same-tx truncation limitation, got: ${JSON.stringify(expBusySameTx.limitations)}`,
-      );
+            shiftBlockLogs.run(req1Approved.height);
+            boundaryDb.prepare(
+              "UPDATE q_events SET log_index = 2 WHERE source = 'requests' AND event = 'RequestApproved' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
+            ).run();
+            insertEv.run(
+              req1Approved.height,
+              0,
+              'delegation',
+              core.delegation!.toLowerCase(),
+              'DelegatedActionExecuted',
+              JSON.stringify({
+                mandateId: '3',
+                appId: APP_ID,
+                principalSubjectId: allocatorAuth,
+                target: decisionsAddress,
+                selector: DELEGATION_SELECTORS.decisionChoose,
+              }),
+              req1Approved.transaction_hash,
+            );
+            insertEv.run(
+              req1Approved.height,
+              1,
+              'decisions',
+              decisionsAddress.toLowerCase(),
+              'DecisionChosen',
+              JSON.stringify({
+                decisionId: '1',
+                requestId: '1',
+                optionKey: keccak256(toHex('explain.procedural.pause')),
+              }),
+              req1Approved.transaction_hash,
+            );
+          });
+
+          boundaryService = await buildAvaService({
+            client,
+            sdk,
+            extensions: extensionsWithDecisions,
+            databasePath: boundaryDbPath,
+            token: SERVICE_TOKEN,
+            confirmations: 1,
+            readFreshness: 'cached',
+          });
+          const boundaryUrl = await boundaryService.app.listen({ host: '127.0.0.1', port: 0 });
+          const boundarySvc = new AvaServiceClient(boundaryUrl, SERVICE_TOKEN);
+
+          const expBatchA = await boundarySvc.explainRequest(1n);
+          assert.equal(expBatchA.authorityChain[0]!.role, 'creator');
+          assert.equal(
+            expBatchA.authorityChain[0]!.delegation?.mandateId,
+            '2',
+            'delegated createRequest A must keep its mandate #2',
+          );
+          assert.equal(expBatchA.authorityChain[1]!.role, 'allocator');
+          assert.equal(
+            expBatchA.authorityChain[1]!.delegation,
+            undefined,
+            'a preceding delegated procedural choice does not identify the actor behind direct approval',
+          );
+
+          const expBatchB = await boundarySvc.explainRequest(2n);
+          assert.equal(expBatchB.authorityChain[0]!.role, 'creator');
+          assert.equal(
+            expBatchB.authorityChain[0]!.delegation,
+            undefined,
+            'direct createRequest B after earlier delegated createRequest A in same tx must not inherit A mandate',
+          );
+
+          const callDecReqOf1 = encodeFunctionData({
+            abi: requestsAbi,
+            functionName: 'decisionRequestIdByExecution',
+            args: [1n],
+          }).toLowerCase();
+          const callGetDecReq1 = encodeFunctionData({
+            abi: decisionsAbi,
+            functionName: 'getRequest',
+            args: [1n],
+          }).toLowerCase();
+          const callGetDec1 = encodeFunctionData({
+            abi: decisionsAbi,
+            functionName: 'getDecision',
+            args: [1n],
+          }).toLowerCase();
+          const callGetDec2 = encodeFunctionData({
+            abi: decisionsAbi,
+            functionName: 'getDecision',
+            args: [2n],
+          }).toLowerCase();
+          const resDecReqOf1 = encodeFunctionResult({
+            abi: requestsAbi,
+            functionName: 'decisionRequestIdByExecution',
+            result: 1n,
+          });
+          const mockDecReq1 = {
+            id: 1n,
+            input: {
+              appId: APP_ID,
+              workflowKey: WORKFLOW_KEY,
+              packageId: 1n,
+              requestHash: keccak256(toHex('explain.redecided.req')),
+              executor: executorContract,
+              responseClass: RESPONSE_CLASS,
+              burdenHash: BURDEN_HASH,
+              validUntil,
+            },
+            creator: admin.account.address,
+            creatorRoleKey: ROLE_ADMIN,
+            creatorAuthorityId: adminAuth,
+            createdAt: 1n,
+            supportRevision: 1n,
+            lastDecisionId: 2n,
+            allocationDecisionId: 2n,
+            paused: false,
+            closed: false,
+          } as const;
+          const mockDec1 = {
+            id: 1n,
+            requestId: 1n,
+            option: {
+              key: keccak256(toHex('explain.redecided.optA')),
+              kind: 0,
+              actionKey: ACTION_RECORD_ALLOCATION,
+              parametersHash: paramsHash1,
+              notBefore: 0n,
+              conditionsHash: zeroHash,
+            },
+            actor: allocator.account.address,
+            roleKey: ROLE_ALLOCATOR,
+            authorityId: allocatorAuth,
+            evaluatedAt: 1n,
+            reasonHash: keccak256(toHex('explain.redecided.reasonA')),
+            previousDecisionId: 0n,
+            supportRevision: 1n,
+            witnessHash: zeroHash,
+            witness: [],
+            executionRequestId: 1n,
+          } as const;
+          const mockDec2 = {
+            id: 2n,
+            requestId: 1n,
+            option: {
+              key: keccak256(toHex('explain.redecided.optB')),
+              kind: 0,
+              actionKey: ACTION_RECORD_ALLOCATION,
+              parametersHash: paramsHash2,
+              notBefore: 0n,
+              conditionsHash: zeroHash,
+            },
+            actor: allocator.account.address,
+            roleKey: ROLE_ALLOCATOR,
+            authorityId: allocatorAuth,
+            evaluatedAt: 2n,
+            reasonHash: keccak256(toHex('explain.redecided.reasonB')),
+            previousDecisionId: 1n,
+            supportRevision: 1n,
+            witnessHash: zeroHash,
+            witness: [],
+            executionRequestId: 2n,
+          } as const;
+          const resGetDecReq1 = encodeFunctionResult({
+            abi: decisionsAbi,
+            functionName: 'getRequest',
+            result: mockDecReq1,
+          });
+          const resGetDec1 = encodeFunctionResult({
+            abi: decisionsAbi,
+            functionName: 'getDecision',
+            result: mockDec1,
+          });
+          const resGetDec2 = encodeFunctionResult({
+            abi: decisionsAbi,
+            functionName: 'getDecision',
+            result: mockDec2,
+          });
+          const realMandate3 = await extensions.mandate(client, 3n);
+          const mockMandate3 = { ...realMandate3, usedCount: 1 };
+          const callGetMandate3 = encodeFunctionData({
+            abi: delegationAbi,
+            functionName: 'getMandate',
+            args: [3n],
+          }).toLowerCase();
+          const resGetMandate3 = encodeFunctionResult({
+            abi: delegationAbi,
+            functionName: 'getMandate',
+            result: mockMandate3,
+          });
+          const redecidedClient = Object.assign(Object.create(client), {
+            call: async (params: Parameters<typeof client.call>[0]) => {
+              const toLower = typeof params.to === 'string' ? params.to.toLowerCase() : '';
+              const dataLower = typeof params.data === 'string' ? params.data.toLowerCase() : '';
+              if (toLower === core.addresses.requests.toLowerCase() && dataLower === callDecReqOf1) {
+                return { data: resDecReqOf1 };
+              }
+              if (toLower === core.delegation!.toLowerCase() && dataLower === callGetMandate3) {
+                return { data: resGetMandate3 };
+              }
+              if (toLower === decisionsAddress.toLowerCase()) {
+                if (dataLower === callGetDecReq1) return { data: resGetDecReq1 };
+                if (dataLower === callGetDec1) return { data: resGetDec1 };
+                if (dataLower === callGetDec2) return { data: resGetDec2 };
+              }
+              return client.call(params);
+            },
+            readContract: async (params: Parameters<typeof client.readContract>[0]) => {
+              const addrLower = typeof params.address === 'string' ? params.address.toLowerCase() : '';
+              if (
+                addrLower === core.addresses.requests.toLowerCase()
+                && params.functionName === 'decisionRequestIdByExecution'
+                && params.args?.[0] === 1n
+              ) {
+                return 1n;
+              }
+              if (
+                addrLower === core.delegation!.toLowerCase()
+                && params.functionName === 'getMandate'
+                && params.args?.[0] === 3n
+              ) {
+                return mockMandate3;
+              }
+              if (addrLower === decisionsAddress.toLowerCase()) {
+                if (params.functionName === 'getRequest' && params.args?.[0] === 1n) return mockDecReq1;
+                if (params.functionName === 'getDecision' && params.args?.[0] === 1n) return mockDec1;
+                if (params.functionName === 'getDecision' && params.args?.[0] === 2n) return mockDec2;
+              }
+              return client.readContract(params);
+            },
+          });
+
+          redecidedService = await buildAvaService({
+            client: redecidedClient,
+            sdk,
+            extensions: extensionsWithDecisions,
+            databasePath: boundaryDbPath,
+            token: SERVICE_TOKEN,
+            confirmations: 1,
+            readFreshness: 'cached',
+          });
+          const redecidedUrl = await redecidedService.app.listen({ host: '127.0.0.1', port: 0 });
+          const redecidedSvc = new AvaServiceClient(redecidedUrl, SERVICE_TOKEN);
+
+          const expRedecided = await redecidedSvc.explainRequest(1n);
+          assert.equal(expRedecided.authorityChain[1]!.role, 'allocator');
+          assert.equal(
+            expRedecided.authorityChain[1]!.delegation?.mandateId,
+            '3',
+            'withdrawn and re-decided ER1 must retain its historical delegated choose mandate #3 via immutable getDecision(1)',
+          );
+          assert.equal(
+            expRedecided.decision,
+            null,
+            'current decision request allocationDecisionId #2 belongs to ER2, so ER1 decision summary stays null with limitation',
+          );
+
+          const makeFailedHistoricalClient = (mode: 'revert' | 'wrapped-rpc') => {
+            let getDecision1Calls = 0;
+            let getDecision2Calls = 0;
+            const makeCallError = () => mode === 'revert'
+              ? Object.assign(new BaseError('execution reverted'), { code: 3 })
+              : new InternalRpcError(new Error('historical decision state unavailable'));
+            const makeReadContractError = () => new ContractFunctionRevertedError({
+              abi: decisionsAbi,
+              functionName: 'getDecision',
+              message: 'execution reverted',
+              cause: makeCallError(),
+            });
+            if (mode === 'wrapped-rpc') {
+              assert.equal(
+                readRejection(makeReadContractError()),
+                undefined,
+                'wrapped-rpc fixture must exercise isRevertError without EVM code 3 or ABI revert data',
+              );
+            }
+            const wrapped = Object.assign(Object.create(client), {
+              call: async (params: Parameters<typeof client.call>[0]) => {
+                const toLower = typeof params.to === 'string' ? params.to.toLowerCase() : '';
+                const dataLower = typeof params.data === 'string' ? params.data.toLowerCase() : '';
+                if (toLower === core.addresses.requests.toLowerCase() && dataLower === callDecReqOf1) {
+                  return { data: resDecReqOf1 };
+                }
+                if (toLower === decisionsAddress.toLowerCase()) {
+                  if (dataLower === callGetDecReq1) return { data: resGetDecReq1 };
+                  if (dataLower === callGetDec1) {
+                    getDecision1Calls++;
+                    throw mode === 'wrapped-rpc' ? makeReadContractError() : makeCallError();
+                  }
+                  if (dataLower === callGetDec2) {
+                    getDecision2Calls++;
+                    return { data: resGetDec2 };
+                  }
+                }
+                return client.call(params);
+              },
+              readContract: async (params: Parameters<typeof client.readContract>[0]) => {
+                const addrLower = typeof params.address === 'string' ? params.address.toLowerCase() : '';
+                if (
+                  addrLower === core.addresses.requests.toLowerCase()
+                  && params.functionName === 'decisionRequestIdByExecution'
+                  && params.args?.[0] === 1n
+                ) {
+                  return 1n;
+                }
+                if (addrLower === decisionsAddress.toLowerCase()) {
+                  if (params.functionName === 'getRequest' && params.args?.[0] === 1n) return mockDecReq1;
+                  if (params.functionName === 'getDecision' && params.args?.[0] === 1n) {
+                    getDecision1Calls++;
+                    throw makeReadContractError();
+                  }
+                  if (params.functionName === 'getDecision' && params.args?.[0] === 2n) {
+                    getDecision2Calls++;
+                    return mockDec2;
+                  }
+                }
+                return client.readContract(params);
+              },
+            });
+            return {
+              client: wrapped,
+              counts: () => ({ getDecision1Calls, getDecision2Calls }),
+            };
+          };
+
+          const soloFailure = makeFailedHistoricalClient('revert');
+          failedHistoricalSoloService = await buildAvaService({
+            client: soloFailure.client,
+            sdk,
+            extensions: extensionsWithDecisions,
+            databasePath: boundaryDbPath,
+            token: SERVICE_TOKEN,
+            confirmations: 1,
+            readFreshness: 'cached',
+          });
+          const failedSoloUrl = await failedHistoricalSoloService.app.listen({ host: '127.0.0.1', port: 0 });
+          const failedSoloSvc = new AvaServiceClient(failedSoloUrl, SERVICE_TOKEN);
+
+          const expFailedSolo = await failedSoloSvc.explainRequest(1n);
+          assert.ok(soloFailure.counts().getDecision1Calls >= 1, 'historical getDecision(1) must be queried');
+          assert.ok(soloFailure.counts().getDecision2Calls >= 1, 'current getDecision(2) must succeed');
+          assert.equal(expFailedSolo.authorityChain[1]!.role, 'allocator');
+          assert.equal(
+            expFailedSolo.authorityChain[1]!.delegation,
+            undefined,
+            'leave mandateId unset when the historical decision cannot be read',
+          );
+          assert.ok(
+            expFailedSolo.limitations.some(note => /delegated execution attribution for RequestApproved.*could not be uniquely determined/i.test(note)),
+            `Expected explicit attribution limitation when historical getDecision(1) fails, got: ${JSON.stringify(expFailedSolo.limitations)}`,
+          );
+
+          withSqliteTxn(failedMultiDbPath, failedMultiDb => {
+            const req1Approved = failedMultiDb.prepare(
+              "SELECT height, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestApproved' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
+            ).get() as { height: string; transaction_hash: string } | undefined;
+            assert.ok(req1Approved);
+
+            failedMultiDb.prepare('UPDATE q_events SET log_index = 1000 + log_index WHERE height = ?').run(req1Approved.height);
+            failedMultiDb.prepare(
+              "UPDATE q_events SET log_index = 5 WHERE source = 'requests' AND event = 'RequestApproved' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
+            ).run();
+            const insertEv = failedMultiDb.prepare('INSERT INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
+            insertEv.run(
+              req1Approved.height,
+              0,
+              'delegation',
+              core.delegation!.toLowerCase(),
+              'DelegatedActionExecuted',
+              JSON.stringify({
+                mandateId: '1',
+                appId: APP_ID,
+                principalSubjectId: allocatorAuth,
+                target: core.addresses.requests,
+                selector: approveSelector,
+              }),
+              req1Approved.transaction_hash,
+            );
+            insertEv.run(
+              req1Approved.height,
+              1,
+              'delegation',
+              core.delegation!.toLowerCase(),
+              'DelegatedActionExecuted',
+              JSON.stringify({
+                mandateId: '1',
+                appId: APP_ID,
+                principalSubjectId: allocatorAuth,
+                target: decisionsAddress,
+                selector: DELEGATION_SELECTORS.decisionChoose,
+              }),
+              req1Approved.transaction_hash,
+            );
+            insertEv.run(
+              req1Approved.height,
+              2,
+              'decisions',
+              decisionsAddress.toLowerCase(),
+              'DecisionChosen',
+              JSON.stringify({
+                decisionId: '2',
+                requestId: '1',
+                optionKey: keccak256(toHex('explain.redecided.optB')),
+              }),
+              req1Approved.transaction_hash,
+            );
+            insertEv.run(
+              req1Approved.height,
+              3,
+              'delegation',
+              core.delegation!.toLowerCase(),
+              'DelegatedActionExecuted',
+              JSON.stringify({
+                mandateId: '2',
+                appId: APP_ID,
+                principalSubjectId: allocatorAuth,
+                target: decisionsAddress,
+                selector: DELEGATION_SELECTORS.decisionChoose,
+              }),
+              req1Approved.transaction_hash,
+            );
+            insertEv.run(
+              req1Approved.height,
+              4,
+              'decisions',
+              decisionsAddress.toLowerCase(),
+              'DecisionChosen',
+              JSON.stringify({
+                decisionId: '1',
+                requestId: '1',
+                optionKey: keccak256(toHex('explain.redecided.optA')),
+              }),
+              req1Approved.transaction_hash,
+            );
+          });
+
+          const multiRevert = makeFailedHistoricalClient('revert');
+          failedHistoricalMultiService = await buildAvaService({
+            client: multiRevert.client,
+            sdk,
+            extensions: extensionsWithDecisions,
+            databasePath: failedMultiDbPath,
+            token: SERVICE_TOKEN,
+            confirmations: 1,
+            readFreshness: 'cached',
+          });
+          const failedMultiUrl = await failedHistoricalMultiService.app.listen({ host: '127.0.0.1', port: 0 });
+          const failedMultiSvc = new AvaServiceClient(failedMultiUrl, SERVICE_TOKEN);
+
+          const expFailedMulti = await failedMultiSvc.explainRequest(1n);
+          assert.ok(multiRevert.counts().getDecision1Calls >= 1, 'historical getDecision(1) must be queried');
+          assert.ok(multiRevert.counts().getDecision2Calls >= 1, 'current getDecision(2) must succeed');
+          assert.equal(expFailedMulti.authorityChain[1]!.role, 'allocator');
+          assert.equal(
+            expFailedMulti.authorityChain[1]!.delegation,
+            undefined,
+            'another decision in the same transaction cannot supply a missing mandateId',
+          );
+          assert.ok(
+            expFailedMulti.limitations.some(note => /delegated execution attribution for RequestApproved.*could not be uniquely determined/i.test(note)),
+            `Expected explicit attribution limitation in multi-decision tx when historical getDecision(1) reverts, got: ${JSON.stringify(expFailedMulti.limitations)}`,
+          );
+
+          const multiWrappedRpc = makeFailedHistoricalClient('wrapped-rpc');
+          const wrappedRpcService = await buildAvaService({
+            client: multiWrappedRpc.client,
+            sdk,
+            extensions: extensionsWithDecisions,
+            databasePath: failedMultiDbPath,
+            token: SERVICE_TOKEN,
+            confirmations: 1,
+            readFreshness: 'cached',
+          });
+          try {
+            const wrappedRpcUrl = await wrappedRpcService.app.listen({ host: '127.0.0.1', port: 0 });
+            const wrappedRpcSvc = new AvaServiceClient(wrappedRpcUrl, SERVICE_TOKEN);
+            await assert.rejects(
+              () => wrappedRpcSvc.explainRequest(1n),
+              (err: unknown) => err instanceof AvaServiceError && err.status === 503 && err.code === 'chain_or_query_unavailable',
+            );
+            assert.ok(multiWrappedRpc.counts().getDecision1Calls >= 1, 'historical getDecision(1) must be attempted');
+          } finally {
+            await wrappedRpcService.app.close();
+          }
+        } finally {
+          await boundaryService?.app.close();
+          await redecidedService?.app.close();
+          await failedHistoricalSoloService?.app.close();
+          await failedHistoricalMultiService?.app.close();
+        }
+      };
+
+      const runAmbiguityCase = async () => {
+        let ambiguityService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
+        try {
+          withSqliteTxn(ambiguityDbPath, ambiguityDb => {
+            const req1Row = ambiguityDb.prepare(
+              "SELECT height, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
+            ).get() as { height: string; transaction_hash: string } | undefined;
+            const req2Row = ambiguityDb.prepare(
+              "SELECT height, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '2'",
+            ).get() as { height: string; transaction_hash: string } | undefined;
+            assert.ok(req1Row && req2Row && req1Row.height !== req2Row.height);
+
+            const shiftBlockLogs = ambiguityDb.prepare('UPDATE q_events SET log_index = 1000 + log_index WHERE height = ?');
+            const setReqLogIndex = ambiguityDb.prepare(
+              "UPDATE q_events SET log_index = ? WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = ?",
+            );
+            const insertEv = ambiguityDb.prepare('INSERT INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
+
+            shiftBlockLogs.run(req1Row.height);
+            setReqLogIndex.run(2, '1');
+            insertEv.run(
+              req1Row.height,
+              0,
+              'delegation',
+              core.delegation!.toLowerCase(),
+              'DelegatedActionExecuted',
+              JSON.stringify({
+                mandateId: '2',
+                appId: APP_ID,
+                principalSubjectId: adminAuth,
+                target: core.addresses.requests,
+                selector: approveSelector,
+              }),
+              req1Row.transaction_hash,
+            );
+
+            shiftBlockLogs.run(req2Row.height);
+            setReqLogIndex.run(3, '2');
+            insertEv.run(
+              req2Row.height,
+              0,
+              'delegation',
+              core.delegation!.toLowerCase(),
+              'DelegatedActionExecuted',
+              JSON.stringify({
+                mandateId: '1',
+                appId: APP_ID,
+                principalSubjectId: adminAuth,
+                target: core.addresses.requests,
+                selector: DELEGATION_SELECTORS.createRequest,
+              }),
+              req2Row.transaction_hash,
+            );
+            insertEv.run(
+              req2Row.height,
+              1,
+              'delegation',
+              core.delegation!.toLowerCase(),
+              'DelegatedActionExecuted',
+              JSON.stringify({
+                mandateId: '2',
+                appId: APP_ID,
+                principalSubjectId: adminAuth,
+                target: core.addresses.requests,
+                selector: DELEGATION_SELECTORS.createRequest,
+              }),
+              req2Row.transaction_hash,
+            );
+          });
+
+          ambiguityService = await buildAvaService({
+            client,
+            sdk,
+            extensions,
+            databasePath: ambiguityDbPath,
+            token: SERVICE_TOKEN,
+            confirmations: 1,
+            readFreshness: 'cached',
+          });
+          const ambiguityUrl = await ambiguityService.app.listen({ host: '127.0.0.1', port: 0 });
+          const ambiguitySvc = new AvaServiceClient(ambiguityUrl, SERVICE_TOKEN);
+
+          const expWrongSelector = await ambiguitySvc.explainRequest(1n);
+          assert.equal(expWrongSelector.authorityChain[0]!.role, 'creator');
+          assert.equal(
+            expWrongSelector.authorityChain[0]!.delegation,
+            undefined,
+            'wrong selector (approve) on requests target must not attribute RequestCreated',
+          );
+
+          const expAmbiguous = await ambiguitySvc.explainRequest(2n);
+          assert.equal(expAmbiguous.authorityChain[0]!.role, 'creator');
+          assert.equal(
+            expAmbiguous.authorityChain[0]!.delegation,
+            undefined,
+            'leave delegation unset when several creation events could match',
+          );
+          assert.ok(
+            expAmbiguous.limitations.some(note => /delegation attribution could not be uniquely determined/i.test(note)),
+            `Expected explicit delegation ambiguity limitation, got: ${JSON.stringify(expAmbiguous.limitations)}`,
+          );
+        } finally {
+          await ambiguityService?.app.close();
+        }
+      };
+
+      const runBusyBlockCase = async () => {
+        let busyBlockService: Awaited<ReturnType<typeof buildAvaService>> | undefined;
+        try {
+          let req1Height!: bigint;
+          let req1TxHash!: Hex;
+          let req2Height!: bigint;
+          let req2TxHash!: Hex;
+          withSqliteTxn(busyDbPath, busyDb => {
+            const req1Row = busyDb.prepare(
+              "SELECT height, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '1'",
+            ).get() as { height: string; transaction_hash: string } | undefined;
+            const req2Row = busyDb.prepare(
+              "SELECT height, transaction_hash FROM q_events WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = '2'",
+            ).get() as { height: string; transaction_hash: string } | undefined;
+            assert.ok(req1Row && req2Row && req1Row.height !== req2Row.height);
+            req1Height = BigInt(req1Row.height);
+            req1TxHash = req1Row.transaction_hash as Hex;
+            req2Height = BigInt(req2Row.height);
+            req2TxHash = req2Row.transaction_hash as Hex;
+
+            const shiftBlockLogs = busyDb.prepare('UPDATE q_events SET log_index = 10000 + log_index WHERE height = ?');
+            const setReqLogIndex = busyDb.prepare(
+              "UPDATE q_events SET log_index = ? WHERE source = 'requests' AND event = 'RequestCreated' AND CAST(json_extract(args, '$.requestId') AS TEXT) = ?",
+            );
+            const insertEv = busyDb.prepare('INSERT INTO q_events VALUES (?, ?, ?, ?, ?, ?, ?)');
+
+            shiftBlockLogs.run(req1Row.height);
+            setReqLogIndex.run(211, '1');
+            const otherTxHash = keccak256(toHex('ava.explain.busy-block.other-tx'));
+            for (let i = 0; i < 205; i++) {
+              insertEv.run(
+                req1Row.height,
+                i,
+                'delegation',
+                core.delegation!.toLowerCase(),
+                'DelegatedActionExecuted',
+                JSON.stringify({
+                  mandateId: '1',
+                  appId: APP_ID,
+                  principalSubjectId: adminAuth,
+                  target: core.addresses.requests,
+                  selector: DELEGATION_SELECTORS.createRequest,
+                }),
+                otherTxHash,
+              );
+            }
+            insertEv.run(
+              req1Row.height,
+              210,
+              'delegation',
+              core.delegation!.toLowerCase(),
+              'DelegatedActionExecuted',
+              JSON.stringify({
+                mandateId: '2',
+                appId: APP_ID,
+                principalSubjectId: adminAuth,
+                target: core.addresses.requests,
+                selector: DELEGATION_SELECTORS.createRequest,
+              }),
+              req1Row.transaction_hash,
+            );
+
+            shiftBlockLogs.run(req2Row.height);
+            setReqLogIndex.run(205, '2');
+            for (let i = 0; i < 201; i++) {
+              insertEv.run(
+                req2Row.height,
+                i,
+                'delegation',
+                core.delegation!.toLowerCase(),
+                'DelegatedActionExecuted',
+                JSON.stringify({
+                  mandateId: '1',
+                  appId: APP_ID,
+                  principalSubjectId: adminAuth,
+                  target: core.addresses.evidence,
+                  selector: DELEGATION_SELECTORS.registerEvidence,
+                }),
+                req2Row.transaction_hash,
+              );
+            }
+          });
+
+          busyBlockService = await buildAvaService({
+            client,
+            sdk,
+            extensions,
+            databasePath: busyDbPath,
+            token: SERVICE_TOKEN,
+            confirmations: 1,
+            readFreshness: 'cached',
+          });
+          const busyUrl = await busyBlockService.app.listen({ host: '127.0.0.1', port: 0 });
+          const busySvc = new AvaServiceClient(busyUrl, SERVICE_TOKEN);
+
+          const txScopedReq1 = busyBlockService.query.sourceEventsAtBlock('delegation', 'DelegatedActionExecuted', req1Height, 200, req1TxHash);
+          assert.equal(txScopedReq1.items.length, 1);
+          assert.equal(txScopedReq1.truncated, false);
+          const txScopedReq2 = busyBlockService.query.sourceEventsAtBlock('delegation', 'DelegatedActionExecuted', req2Height, 200, req2TxHash);
+          assert.equal(txScopedReq2.items.length, 200);
+          assert.equal(txScopedReq2.truncated, true);
+
+          const expBusyOtherTx = await busySvc.explainRequest(1n);
+          assert.equal(expBusyOtherTx.truncated, false, 'sibling events in other transactions must not falsely truncate');
+          assert.equal(expBusyOtherTx.authorityChain[0]!.role, 'creator');
+          assert.equal(
+            expBusyOtherTx.authorityChain[0]!.delegation?.mandateId,
+            '2',
+            'busy block with >200 events in other txs must still attribute same-tx mandate #2',
+          );
+
+          const expBusySameTx = await busySvc.explainRequest(2n);
+          assert.equal(expBusySameTx.truncated, true, '>200 events in the same transaction must report truncation');
+          assert.equal(expBusySameTx.authorityChain[0]!.role, 'creator');
+          assert.equal(
+            expBusySameTx.authorityChain[0]!.delegation,
+            undefined,
+            'leave delegation unset above the 200-event limit for one transaction',
+          );
+          assert.ok(
+            expBusySameTx.limitations.some(note => /DelegatedActionExecuted lookup at block \d+ reached cap \(200\)/.test(note)),
+            `Expected same-tx truncation limitation, got: ${JSON.stringify(expBusySameTx.limitations)}`,
+          );
+        } finally {
+          await busyBlockService?.app.close();
+        }
+      };
+
+      await Promise.all([
+        runCapCase(),
+        runBatchCase(),
+        runBoundaryCase(),
+        runAmbiguityCase(),
+        runBusyBlockCase(),
+      ]);
     } finally {
-      await busyBlockService?.app.close();
-      await rm(busyBlockDir, { recursive: true, force: true });
+      await rm(cachedBaseDir, { recursive: true, force: true });
     }
   } finally {
     await service?.app.close();
     await rm(serviceDir, { recursive: true, force: true });
     await chain.close();
+  }
+});
+
+test('explain route links a child AbortController to speculative pendingDecisionRead and aborts on decisionRequestId === 0n or early error', async () => {
+  const { default: Fastify } = await import('fastify');
+  const { AvaSdk } = await import('@ava-protocol/sdk');
+  const addresses = Object.fromEntries(
+    Object.keys(avaAbis).map((name, index) => [name, toHex(BigInt(index + 1), { size: 20 })]),
+  ) as Record<keyof typeof avaAbis, `0x${string}`>;
+  const decisionsAddress = toHex(20n, { size: 20 });
+  const delegationAddress = toHex(21n, { size: 20 });
+  const executionAddress = toHex(22n, { size: 20 });
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const extensions = new AvaExtensions(sdk, { delegation: delegationAddress, decisions: decisionsAddress });
+  const blockHash = `0x${'ab'.repeat(32)}` as Hex;
+  const txHash = `0x${'cd'.repeat(32)}` as Hex;
+  const authId = `0x${'11'.repeat(32)}` as Hex;
+  const zeroRequestEvent = {
+    source: 'requests',
+    address: addresses.requests,
+    event: 'RequestApproved',
+    args: { requestId: '1' },
+    blockNumber: '5',
+    blockHash,
+    parentHash: zeroHash,
+    transactionHash: txHash,
+    logIndex: 5,
+  };
+  const delegatedChooseEvent = {
+    source: 'delegation',
+    address: delegationAddress,
+    event: 'DelegatedActionExecuted',
+    args: {
+      mandateId: '7',
+      principalSubjectId: authId,
+      target: decisionsAddress,
+      selector: DELEGATION_SELECTORS.decisionChoose,
+    },
+    blockNumber: '5',
+    blockHash,
+    parentHash: zeroHash,
+    transactionHash: txHash,
+    logIndex: 1,
+  };
+  const decisionChosenEvent = {
+    source: 'decisions',
+    address: decisionsAddress,
+    event: 'DecisionChosen',
+    args: { decisionId: '1', requestId: '9' },
+    blockNumber: '5',
+    blockHash,
+    parentHash: zeroHash,
+    transactionHash: txHash,
+    logIndex: 2,
+  };
+  const queryStub = {
+    health: () => ({ status: 'synced', indexedBlock: '5', indexedBlockHash: blockHash }),
+    requestEventsByRequestId: (event: string) => ({
+      items: event === 'RequestApproved' ? [zeroRequestEvent] : [],
+      truncated: false,
+    }),
+    requestChallengeIds: () => ({ items: [], truncated: false }),
+    coreChallengeIdsForStates: () => new Map(),
+    recognisedStateFormedMetaForStates: () => new Map(),
+    recognisedStateTransitionIdsForStates: () => new Map(),
+    sourceEventsAtBlock: (source: string) => ({
+      items: source === 'delegation' ? [delegatedChooseEvent]
+        : source === 'decisions' ? [decisionChosenEvent]
+          : [zeroRequestEvent],
+      truncated: false,
+    }),
+  };
+  const { kernelAbi, executionAbi } = await import('@ava-protocol/sdk');
+  const abisByAddress = new Map<string, Abi>([
+    [addresses.requests.toLowerCase(), requestsAbi as Abi],
+    [addresses.kernel.toLowerCase(), kernelAbi as Abi],
+    [executionAddress.toLowerCase(), executionAbi as Abi],
+    [decisionsAddress.toLowerCase(), decisionsAbi as Abi],
+  ]);
+
+  for (const mode of ['zero-decision-id', 'early-error'] as const) {
+    let releaseDecisionRead!: () => void;
+    let decisionReadSettled = false;
+    let decisionReadStarted = false;
+    let sawAbortBeforeRelease = false;
+    let wave2Started = false;
+    let sawAbortBeforeWave2 = false;
+    const origAbort = AbortController.prototype.abort;
+    let abortCalls = 0;
+    const OrigAbortController = globalThis.AbortController;
+    globalThis.AbortController = class TrackingAbortController extends OrigAbortController {
+      override abort(reason?: unknown) {
+        abortCalls += 1;
+        if (decisionReadStarted && !decisionReadSettled) sawAbortBeforeRelease = true;
+        if (decisionReadStarted && !wave2Started) sawAbortBeforeWave2 = true;
+        return origAbort.call(this, reason);
+      }
+    };
+    const decisionGate = new Promise<void>(resolveGate => { releaseDecisionRead = resolveGate; });
+    const mockClient = createPublicClient({
+      cacheTime: 0,
+      transport: custom({
+        request: async ({ method, params }) => {
+          if (method !== 'eth_call') throw new Error(`Unexpected RPC ${method}`);
+          const call = (params as [{ to: `0x${string}`; data: Hex }])[0];
+          const abi = abisByAddress.get(call.to.toLowerCase());
+          if (!abi) throw new Error(`Unknown target ${call.to}`);
+          const decoded = decodeFunctionData({ abi, data: call.data });
+          if (call.to.toLowerCase() === decisionsAddress.toLowerCase() && decoded.functionName === 'getDecision') {
+            decisionReadStarted = true;
+            await decisionGate;
+            decisionReadSettled = true;
+            return encodeFunctionResult({
+              abi,
+              functionName: 'getDecision',
+              result: {
+                id: 1n,
+                requestId: 9n,
+                option: { key: zeroHash, kind: 0, actionKey: zeroHash, parametersHash: zeroHash, notBefore: 0n, conditionsHash: zeroHash },
+                actor: zeroAddress,
+                roleKey: zeroHash,
+                authorityId: zeroHash,
+                evaluatedAt: 0n,
+                reasonHash: zeroHash,
+                previousDecisionId: 0n,
+                supportRevision: 0n,
+                witnessHash: zeroHash,
+                witness: [],
+                executionRequestId: 0n,
+              },
+            });
+          }
+          if (decoded.functionName === 'getRequest') {
+            if (mode === 'early-error') {
+              throw new Error('simulated early explain failure');
+            }
+            return encodeFunctionResult({
+              abi,
+              functionName: 'getRequest',
+              result: {
+                id: 1n,
+                input: {
+                  recognisedStateId: 1n,
+                  executor: zeroAddress,
+                  responseClass: zeroHash,
+                  parametersHash: zeroHash,
+                  burdenHash: zeroHash,
+                  validUntil: 100n,
+                },
+                recognisedStateTransitionId: 0n,
+                supersedesRequestId: 0n,
+                appId: APP_ID,
+                workflowKey: WORKFLOW_KEY,
+                packageId: 1n,
+                subjectId: zeroHash,
+                evidenceReceiptId: 0n,
+                creator: zeroAddress,
+                creatorRoleKey: zeroHash,
+                creatorAuthorityId: zeroHash,
+                allocator: zeroAddress,
+                allocatorRoleKey: zeroHash,
+                allocatorAuthorityId: zeroHash,
+                triggeredBy: zeroAddress,
+                cancelled: false,
+                consumed: false,
+                completed: false,
+                effectHash: zeroHash,
+                createdAt: 1n,
+                approvedAt: 0n,
+                consumedAt: 0n,
+                completedAt: 0n,
+              },
+            });
+          }
+          if (decoded.functionName === 'getSupportWitness') {
+            return encodeFunctionResult({ abi, functionName: 'getSupportWitness', result: [] });
+          }
+          if (decoded.functionName === 'decisionRequestIdByExecution') {
+            return encodeFunctionResult({ abi, functionName: 'decisionRequestIdByExecution', result: 0n });
+          }
+          if (decoded.functionName === 'lastResolutionIdByRequest') {
+            return encodeFunctionResult({ abi, functionName: 'lastResolutionIdByRequest', result: 0n });
+          }
+          if (decoded.functionName === 'EXECUTION') {
+            return encodeFunctionResult({ abi, functionName: 'EXECUTION', result: executionAddress });
+          }
+          if (decoded.functionName === 'DEPENDENCIES' || decoded.functionName === 'CORRECTIONS') {
+            return encodeFunctionResult({ abi, functionName: decoded.functionName, result: zeroAddress });
+          }
+          if (decoded.functionName === 'isSplit') {
+            wave2Started = true;
+            throw new Error('stop after wave2 check');
+          }
+          throw new Error(`Unexpected function ${decoded.functionName}`);
+        },
+      }, { retryCount: 0 }),
+    });
+    const app = Fastify({ logger: false });
+    const work = new WorkQueue(4, 4);
+    try {
+      registerExplainRoute({
+        app,
+        client: mockClient as never,
+        sdk,
+        extensions,
+        hasDecisionsSource: true,
+        query: queryStub as never,
+        recordQueryWork: work,
+        positiveIdParamsSchema: { params: { type: 'object', required: ['id'], properties: { id: { type: 'string' } } } },
+        admittedQuery: async (_req, _reply, _queue, fn) => fn(new OrigAbortController().signal),
+        readSnapshot: async fn => fn(),
+      });
+      const pending = app.inject({ method: 'GET', url: '/v1/requests/1/explain' });
+      for (let i = 0; i < 100 && abortCalls === 0; i++) {
+        await new Promise(resolveTick => setTimeout(resolveTick, 5));
+      }
+      assert.equal(decisionReadStarted, true, `${mode}: expected speculative getDecision read to start`);
+      assert.ok(abortCalls >= 1, `${mode}: expected child AbortController.abort() before settled read returned`);
+      assert.equal(sawAbortBeforeRelease, true, `${mode}: child AbortController must abort before speculative read settles`);
+      if (mode === 'zero-decision-id') {
+        assert.equal(sawAbortBeforeWave2, true, 'zero-decision-id must abort speculative read inside resolveDelegationMandates before wave2');
+      }
+      releaseDecisionRead();
+      const res = await pending;
+      assert.equal(decisionReadSettled, true, `${mode}: route must await pendingDecisionRead.settled before returning`);
+      assert.equal(res.statusCode, 500);
+    } finally {
+      releaseDecisionRead();
+      globalThis.AbortController = OrigAbortController;
+      await app.close();
+    }
   }
 });

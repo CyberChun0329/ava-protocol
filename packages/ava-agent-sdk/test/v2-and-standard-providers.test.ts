@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Hex } from 'viem';
+import { encodeDecisionsCall, makeDecisionRequest } from './_decisions-mock.ts';
 import {
   AvaDecisionAgent,
   adviceReceiptHash,
@@ -79,6 +80,13 @@ function sampleSnapshot(): DecisionSnapshot {
       parametersHash: `0x${'22'.repeat(32)}`,
       notBefore: 0n,
       conditionsHash: `0x${'33'.repeat(32)}`,
+    }, {
+      key: OPT_B,
+      kind: 1,
+      actionKey: `0x${'12'.repeat(32)}`,
+      parametersHash: `0x${'23'.repeat(32)}`,
+      notBefore: 0n,
+      conditionsHash: `0x${'34'.repeat(32)}`,
     }],
     contextHash: `0x${'44'.repeat(32)}`,
   };
@@ -89,14 +97,14 @@ test('v2 canonical sorted-key hashing is invariant to property insertion order a
   // Reverse key order at both the top level and in nested fields while retaining the same snapshot values.
   const snapB = {
     contextHash: snapA.contextHash,
-    options: [{
-      conditionsHash: snapA.options[0].conditionsHash,
-      notBefore: snapA.options[0].notBefore,
-      parametersHash: snapA.options[0].parametersHash,
-      actionKey: snapA.options[0].actionKey,
-      kind: snapA.options[0].kind,
-      key: snapA.options[0].key,
-    }],
+    options: snapA.options.map(opt => ({
+      conditionsHash: opt.conditionsHash,
+      notBefore: opt.notBefore,
+      parametersHash: opt.parametersHash,
+      actionKey: opt.actionKey,
+      kind: opt.kind,
+      key: opt.key,
+    })),
     lastDecisionId: snapA.lastDecisionId,
     supportRevision: snapA.supportRevision,
     blockHash: snapA.blockHash,
@@ -291,23 +299,30 @@ test('agent events exclude raw input and provider errors', async () => {
     sdk: { deployment: { chainId: 31337 } },
     decisions: () => ({
       address: '0x0000000000000000000000000000000000000010',
-      read: {
-        getRequest: async () => ({
-          input: { appId: `0x${'aa'.repeat(32)}`, workflowKey: `0x${'bb'.repeat(32)}`, packageId: 1n },
-          supportRevision: 1n,
-          lastDecisionId: 0n,
-        }),
-      },
     }),
-    admissibleDecisions: async () => [
-      { key: OPT_A, kind: 1, actionKey: `0x${'11'.repeat(32)}`, parametersHash: `0x${'22'.repeat(32)}`, notBefore: 0n, conditionsHash: `0x${'33'.repeat(32)}` },
-      { key: OPT_B, kind: 1, actionKey: `0x${'11'.repeat(32)}`, parametersHash: `0x${'22'.repeat(32)}`, notBefore: 0n, conditionsHash: `0x${'33'.repeat(32)}` },
-    ],
   };
   const mockClient = {
     getChainId: async () => 31337,
     getBlockNumber: async () => 10n,
     getBlock: async () => ({ number: 10n, hash: `0x${'ee'.repeat(32)}`, timestamp: 1_700_000_000n }),
+    call: async ({ data }: { data: Hex }) => ({
+      data: encodeDecisionsCall(
+        data,
+        makeDecisionRequest({
+          appId: `0x${'aa'.repeat(32)}`,
+          workflowKey: `0x${'bb'.repeat(32)}`,
+          requestHash: `0x${'11'.repeat(32)}`,
+          responseClass: `0x${'22'.repeat(32)}`,
+          burdenHash: `0x${'33'.repeat(32)}`,
+          creatorRoleKey: `0x${'cc'.repeat(32)}`,
+          creatorAuthorityId: `0x${'dd'.repeat(32)}`,
+        }),
+        [
+          { key: OPT_A, kind: 1, actionKey: `0x${'11'.repeat(32)}`, parametersHash: `0x${'22'.repeat(32)}`, notBefore: 0n, conditionsHash: `0x${'33'.repeat(32)}` },
+          { key: OPT_B, kind: 1, actionKey: `0x${'11'.repeat(32)}`, parametersHash: `0x${'22'.repeat(32)}`, notBefore: 0n, conditionsHash: `0x${'33'.repeat(32)}` },
+        ],
+      ),
+    }),
   };
   const agent = new AvaDecisionAgent(
     extensions as never,

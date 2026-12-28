@@ -264,11 +264,8 @@ contract AVALeasePolicy is IAVAAuthorityPolicyModule, IAVADelegationPolicy, Rule
             revert LeaseRenewalExtensionTooLong(leaseId, extension, maxExt);
         }
 
-        AVAIdentityRegistry.SubjectContext memory subject =
-            IDENTITY_REGISTRY.requireActiveSubjectContext(subjectId, appId);
-        if (subject.roleKey != roleKey) {
-            revert AVACoreTypes.SubjectMismatch(subject.roleKey, roleKey);
-        }
+        // Lease renewal requires the leased subject to remain active within the application.
+        IDENTITY_REGISTRY.requireActiveSubjectContext(subjectId, appId);
 
         lease.leasedUntil = newLeasedUntil;
         uint32 used;

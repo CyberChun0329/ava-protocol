@@ -18,8 +18,9 @@ import {
   type CanonicalBlockPoint,
   type CanonicalReadCall,
   type CanonicalSettledReadResult,
+  type CoreContracts,
 } from '@ava-protocol/sdk';
-import { mapChunksBounded, readPair, runBounded } from './concurrency.ts';
+import { mapChunksBounded, runBounded, runLinkedPair } from './concurrency.ts';
 import { directReadCall, isRevertError } from './settled-read.ts';
 import { WorkQueueCancelledError } from './work-queue.ts';
 
@@ -27,7 +28,43 @@ export const MULTICALL_CHUNK = 128;
 export const MULTICALL_CHUNK_CONCURRENCY = 4;
 export const FALLBACK_CONCURRENCY = 8;
 
-export function enqueueCall<K>(
+const CROSS_KERNEL_EVIDENCE_ERRORS_ABI = [
+  {
+    type: 'error',
+    name: 'ForeignEvidenceNotLive',
+    inputs: [
+      { name: 'evidenceId', type: 'uint256' },
+      { name: 'reason', type: 'uint8' },
+    ],
+  },
+  {
+    type: 'error',
+    name: 'ForeignProofNotRegistered',
+    inputs: [
+      { name: 'localAppId', type: 'bytes32' },
+      { name: 'evidenceCommitment', type: 'bytes32' },
+    ],
+  },
+  {
+    type: 'error',
+    name: 'UnsupportedEvidenceType',
+    inputs: [{ name: 'evidenceTypeHash', type: 'bytes32' }],
+  },
+  {
+    type: 'error',
+    name: 'InvalidRequestPolicyContext',
+    inputs: [{ name: 'requestId', type: 'uint256' }],
+  },
+  {
+    type: 'error',
+    name: 'InnerModuleIdentityMismatch',
+    inputs: [{ name: 'module', type: 'address' }],
+  },
+] as const;
+
+export const requestsSupportAbi: Abi = [...requestsAbi, ...CROSS_KERNEL_EVIDENCE_ERRORS_ABI];
+
+function enqueueCall<K>(
   calls: CanonicalReadCall[],
   index: Map<K, number>,
   key: K,
@@ -48,19 +85,14 @@ export type CorrectionCaseItem =
   | Awaited<ReturnType<AvaSdk['correctionCase']>>
   | Awaited<ReturnType<AvaExtensions['correctionCase']>>;
 
-export async function resolveSettledSupports(
-  client: PublicClient,
-  sdk: AvaSdk,
-  requestIds: readonly bigint[],
+function classifySettledSupports(
+  requestCount: number,
   settled: readonly CanonicalSettledReadResult[],
-  point: CanonicalBlockPoint,
-  signal?: AbortSignal,
-): Promise<RequestSupportT[]> {
-  if (signal?.aborted) throw new WorkQueueCancelledError();
-  if (settled.length !== requestIds.length) throw new AvaReadError();
-  const supports = new Array<RequestSupportT>(requestIds.length);
+): { supports: RequestSupportT[]; fallbackIndices: number[] } {
+  if (settled.length !== requestCount) throw new AvaReadError();
+  const supports = new Array<RequestSupportT>(requestCount);
   const fallbackIndices: number[] = [];
-  for (let i = 0; i < requestIds.length; i++) {
+  for (let i = 0; i < requestCount; i++) {
     const res = settled[i]!;
     if (res.status === 'success') {
       supports[i] = { usable: true as const };
@@ -76,43 +108,88 @@ export async function resolveSettledSupports(
       throw new AvaReadError();
     }
   }
+  return { supports, fallbackIndices };
+}
+
+interface ResolveSupportFallbacksOptions {
+  readonly client: PublicClient;
+  readonly requestsAddress: Address;
+  readonly requestIds: readonly bigint[];
+  readonly supports: RequestSupportT[];
+  readonly fallbackIndices: readonly number[];
+  readonly point: CanonicalBlockPoint;
+  readonly signal?: AbortSignal;
+}
+
+/** Read validateCurrentSupport directly with cross-kernel error decoding. */
+export async function readRequestSupport(
+  client: PublicClient,
+  requestsAddress: Address,
+  requestId: bigint,
+  point: CanonicalBlockPoint,
+): Promise<RequestSupportT> {
+  const readDirect = directReadCall<void>(
+    client,
+    {
+      address: requestsAddress,
+      abi: requestsSupportAbi,
+      functionName: 'validateCurrentSupport',
+      args: [requestId],
+    },
+    point,
+  );
+  try {
+    await readDirect();
+    return { usable: true as const };
+  } catch (directError) {
+    const directRejection = readRejection(directError);
+    if (!directRejection) throw new AvaReadError();
+    return { usable: false as const, ...directRejection };
+  }
+}
+
+async function resolveSupportFallbacks(options: ResolveSupportFallbacksOptions): Promise<RequestSupportT[]> {
+  const { client, requestsAddress, requestIds, supports, fallbackIndices, point, signal } = options;
   if (fallbackIndices.length > 0) {
-    const requestsAddress = sdk.deployment.addresses.requests;
     await runBounded(fallbackIndices.length, FALLBACK_CONCURRENCY, async pos => {
       const idx = fallbackIndices[pos]!;
-      try {
-        await directReadCall<void>(
-          client,
-          {
-            address: requestsAddress,
-            abi: requestsAbi,
-            functionName: 'validateCurrentSupport',
-            args: [requestIds[idx]!],
-          },
-          point,
-        )();
-        supports[idx] = { usable: true as const };
-      } catch (error) {
-        const rejection = readRejection(error);
-        if (!rejection) throw new AvaReadError();
-        supports[idx] = { usable: false as const, ...rejection };
-      }
+      supports[idx] = await readRequestSupport(client, requestsAddress, requestIds[idx]!, point);
     }, signal);
   }
   return supports;
+}
+
+export async function resolveSettledSupports(
+  client: PublicClient,
+  sdk: AvaSdk,
+  requestIds: readonly bigint[],
+  settled: readonly CanonicalSettledReadResult[],
+  point: CanonicalBlockPoint,
+  signal?: AbortSignal,
+): Promise<RequestSupportT[]> {
+  if (signal?.aborted) throw new WorkQueueCancelledError();
+  const { supports, fallbackIndices } = classifySettledSupports(requestIds.length, settled);
+  return resolveSupportFallbacks({
+    client,
+    requestsAddress: sdk.deployment.addresses.requests,
+    requestIds,
+    supports,
+    fallbackIndices,
+    point,
+    signal,
+  });
 }
 
 export interface BatchReadersContext {
   readonly client: PublicClient;
   readonly sdk: AvaSdk;
   readonly extensions?: AvaExtensions;
-  readonly coreContracts: ReturnType<AvaSdk['contracts']>;
   readonly correctionsAddress: Address;
   readonly executionAddress: Address;
 }
 
 export function createBatchReaders(ctx: BatchReadersContext) {
-  const { client, sdk, extensions, coreContracts, correctionsAddress, executionAddress } = ctx;
+  const { client, sdk, extensions, correctionsAddress, executionAddress } = ctx;
   const readCanonicalChunked = (
     calls: readonly CanonicalReadCall[],
     pinned: CanonicalBlockPoint,
@@ -232,8 +309,8 @@ export function createBatchReaders(ctx: BatchReadersContext) {
   ): Promise<CoreRequestItemT[] | (CoreRequestItemT & { support: RequestSupportT })[]> {
     if (signal?.aborted) throw new WorkQueueCancelledError();
     if (requestIds.length === 0) return [];
-    type RequestT = Awaited<ReturnType<typeof coreContracts.requests.read.getRequest>>;
-    type ChallengeT = Awaited<ReturnType<typeof coreContracts.requests.read.getRequestChallenge>>;
+    type RequestT = Awaited<ReturnType<CoreContracts['requests']['read']['getRequest']>>;
+    type ChallengeT = Awaited<ReturnType<CoreContracts['requests']['read']['getRequestChallenge']>>;
     const requestsAddress = sdk.deployment.addresses.requests;
     const initialCalls: CanonicalReadCall[] = [
       { address: requestsAddress, abi: requestsAbi, functionName: 'EXECUTION' },
@@ -244,7 +321,7 @@ export function createBatchReaders(ctx: BatchReadersContext) {
         { address: requestsAddress, abi: requestsAbi, functionName: 'lastResolutionIdByRequest', args: [requestId] },
       );
       if (includeSupport) {
-        initialCalls.push({ address: requestsAddress, abi: requestsAbi, functionName: 'validateCurrentSupport', args: [requestId] });
+        initialCalls.push({ address: requestsAddress, abi: requestsSupportAbi, functionName: 'validateCurrentSupport', args: [requestId] });
       }
       initialCalls.push({ address: executionAddress, abi: executionAbi, functionName: 'isSplit', args: [requestId] });
     }
@@ -268,56 +345,70 @@ export function createBatchReaders(ctx: BatchReadersContext) {
         splitIndices.push(i);
       }
     }
-    const supportsPromise = includeSupport
-      ? resolveSettledSupports(client, sdk, requestIds, supportSettled!, pinned, signal)
-      : Promise.resolve<RequestSupportT[]>([]);
-    const detailReadsPromise = (async () => {
-      const detailCalls: CanonicalReadCall[] = [];
-      const challengeIdxById = new Map<bigint, number>();
-      for (let i = 0; i < requestIds.length; i++) {
-        const resolutionId = resolutionIds[i]!;
-        if (resolutionId !== 0n) {
-          enqueueCall(detailCalls, challengeIdxById, resolutionId, requestsAddress, requestsAbi, 'getRequestChallenge', [resolutionId]);
-        }
-      }
-      const execStartIdx = detailCalls.length;
-      if (executionMatches) {
-        for (const i of splitIndices) {
-          detailCalls.push({
-            address: actualExecution,
-            abi: executionAbi,
-            functionName: 'getDeclaration',
-            args: [requestIds[i]!],
-          });
-        }
-      } else {
-        for (const requestId of requestIds) {
-          detailCalls.push({
-            address: actualExecution,
-            abi: executionAbi,
-            functionName: 'isSplit',
-            args: [requestId],
-          });
-        }
-      }
-      const detailResults = detailCalls.length > 0
-        ? await readCanonicalChunked(detailCalls, pinned, signal)
-        : [];
-      if (signal?.aborted) throw new WorkQueueCancelledError();
-      let executions: (ExecutionRecordT | null)[];
-      if (executionMatches) {
-        const declarations = detailResults.slice(execStartIdx, execStartIdx + splitIndices.length) as ExecutionDeclarationT[];
-        executions = await readSplitExecutionDetails(actualExecution, requestIds.length, splitIndices, declarations, pinned, signal);
-      } else {
-        const actualSplitIndices: number[] = [];
+    const classifiedSupports = includeSupport
+      ? classifySettledSupports(requestIds.length, supportSettled!)
+      : undefined;
+    const [supports, detail] = await runLinkedPair(
+      legSignal => classifiedSupports && classifiedSupports.fallbackIndices.length > 0
+        ? resolveSupportFallbacks({
+            client,
+            requestsAddress,
+            requestIds,
+            supports: classifiedSupports.supports,
+            fallbackIndices: classifiedSupports.fallbackIndices,
+            point: pinned,
+            signal: legSignal,
+          })
+        : Promise.resolve(classifiedSupports?.supports ?? []),
+      async legSignal => {
+        const detailCalls: CanonicalReadCall[] = [];
+        const challengeIdxById = new Map<bigint, number>();
         for (let i = 0; i < requestIds.length; i++) {
-          if (detailResults[execStartIdx + i] as boolean) actualSplitIndices.push(i);
+          const resolutionId = resolutionIds[i]!;
+          if (resolutionId !== 0n) {
+            enqueueCall(detailCalls, challengeIdxById, resolutionId, requestsAddress, requestsAbi, 'getRequestChallenge', [resolutionId]);
+          }
         }
-        executions = await readSplitExecutions(actualExecution, requestIds, actualSplitIndices, pinned, signal);
-      }
-      return { challengeIdxById, detailResults, executions };
-    })();
-    const [supports, { challengeIdxById, detailResults, executions }] = await readPair(supportsPromise, detailReadsPromise);
+        const execStartIdx = detailCalls.length;
+        if (executionMatches) {
+          for (const i of splitIndices) {
+            detailCalls.push({
+              address: actualExecution,
+              abi: executionAbi,
+              functionName: 'getDeclaration',
+              args: [requestIds[i]!],
+            });
+          }
+        } else {
+          for (const requestId of requestIds) {
+            detailCalls.push({
+              address: actualExecution,
+              abi: executionAbi,
+              functionName: 'isSplit',
+              args: [requestId],
+            });
+          }
+        }
+        const detailResults = detailCalls.length > 0
+          ? await readCanonicalChunked(detailCalls, pinned, legSignal)
+          : [];
+        if (legSignal.aborted) throw new WorkQueueCancelledError();
+        let executions: (ExecutionRecordT | null)[];
+        if (executionMatches) {
+          const declarations = detailResults.slice(execStartIdx, execStartIdx + splitIndices.length) as ExecutionDeclarationT[];
+          executions = await readSplitExecutionDetails(actualExecution, requestIds.length, splitIndices, declarations, pinned, legSignal);
+        } else {
+          const actualSplitIndices: number[] = [];
+          for (let i = 0; i < requestIds.length; i++) {
+            if (detailResults[execStartIdx + i] as boolean) actualSplitIndices.push(i);
+          }
+          executions = await readSplitExecutions(actualExecution, requestIds, actualSplitIndices, pinned, legSignal);
+        }
+        return { challengeIdxById, detailResults, executions };
+      },
+      signal,
+    );
+    const { challengeIdxById, detailResults, executions } = detail;
     const out = new Array<CoreRequestItemT & { support?: RequestSupportT }>(requestIds.length);
     for (let i = 0; i < requestIds.length; i++) {
       const resolutionId = resolutionIds[i]!;
@@ -341,8 +432,8 @@ export function createBatchReaders(ctx: BatchReadersContext) {
     type CaseT = CoreCorrectionT['record'];
     type ReviewT = NonNullable<CoreCorrectionT['review']>;
     type FindingT = NonNullable<CoreCorrectionT['finding']>;
-    type SourceChallengeT = Awaited<ReturnType<typeof coreContracts.challenges.read.getChallenge>>;
-    type RequestChallengeT = Awaited<ReturnType<typeof coreContracts.requests.read.getRequestChallenge>>;
+    type SourceChallengeT = Awaited<ReturnType<CoreContracts['challenges']['read']['getChallenge']>>;
+    type RequestChallengeT = Awaited<ReturnType<CoreContracts['requests']['read']['getRequestChallenge']>>;
     type CompensationT = NonNullable<CoreCorrectionT['compensation']>;
     type ExtCorrectionT = Awaited<ReturnType<AvaExtensions['correctionCase']>>;
     type ProcedureOriginT = Extract<NonNullable<ExtCorrectionT['originRecord']>, { family: 'procedure' }>;
@@ -361,9 +452,9 @@ export function createBatchReaders(ctx: BatchReadersContext) {
         { address: correctionsAddress, abi: correctionsAbi, functionName: 'findingIdByCase', args: [caseId] },
       );
     }
-    const initialResults = await readCanonicalSettledChunked(initialCalls, pinned, signal);
+    const initialResults = await readCanonicalChunked(initialCalls, pinned, signal);
     if (signal?.aborted) throw new WorkQueueCancelledError();
-    const registryAddress = unwrapCanonicalResult<Address>(initialResults[0]!);
+    const registryAddress = initialResults[0] as Address;
     if (registryAddress.toLowerCase() !== correctionsAddress.toLowerCase()) {
       throw new Error('Inconsistent correction case projection');
     }
@@ -372,8 +463,8 @@ export function createBatchReaders(ctx: BatchReadersContext) {
     const findingIds = new Array<bigint>(caseIds.length);
     for (let i = 0; i < caseIds.length; i++) {
       const base = 1 + i * 2;
-      const record = unwrapCanonicalResult<CaseT>(initialResults[base]!);
-      const findingId = unwrapCanonicalResult<bigint>(initialResults[base + 1]!);
+      const record = initialResults[base] as CaseT;
+      const findingId = initialResults[base + 1] as bigint;
       if (record.id !== caseIds[i]! || record.input.appId.toLowerCase() !== appIdLower) {
         throw new Error('Inconsistent correction case projection');
       }
@@ -536,16 +627,16 @@ export function createBatchReaders(ctx: BatchReadersContext) {
       })),
       pinned,
       signal,
-    )) as Awaited<ReturnType<typeof coreContracts.kernel.read.getGovernedObject>>[];
+    )) as Awaited<ReturnType<CoreContracts['kernel']['read']['getGovernedObject']>>[];
     if (signal?.aborted) throw new WorkQueueCancelledError();
     return results;
   };
 
   const batchRecognitions = async (ids: string[], pinned: CanonicalBlockPoint, signal?: AbortSignal) => {
     if (signal?.aborted) throw new WorkQueueCancelledError();
-    type RecognisedStateT = Awaited<ReturnType<typeof coreContracts.kernel.read.getRecognisedState>>;
-    type GovernedObjectT = Awaited<ReturnType<typeof coreContracts.kernel.read.getGovernedObject>>;
-    type TransitionT = Awaited<ReturnType<typeof coreContracts.kernel.read.getRecognisedStateTransition>>;
+    type RecognisedStateT = Awaited<ReturnType<CoreContracts['kernel']['read']['getRecognisedState']>>;
+    type GovernedObjectT = Awaited<ReturnType<CoreContracts['kernel']['read']['getGovernedObject']>>;
+    type TransitionT = Awaited<ReturnType<CoreContracts['kernel']['read']['getRecognisedStateTransition']>>;
     const kernelAddress = sdk.deployment.addresses.kernel;
     const states = (await readCanonicalChunked(
       ids.map(id => ({

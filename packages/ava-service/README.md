@@ -6,7 +6,7 @@ The Node.js 24+ Local Service indexes AVA events, serves queries, and optionally
 
 ## Install
 
-For a [GitHub preview](https://github.com/CyberChun0329/ava-protocol/releases/tag/v0.2.0), download the five archives and `SHA256SUMS` to one directory. The following command verifies the complete set and installs the SDK and the service for your host. The native builds were tested on Ubuntu 24.04 x64 and macOS 15 on Apple Silicon.
+For a prebuilt installation, download all five **0.3.0** archives and `SHA256SUMS` from [GitHub Releases](https://github.com/CyberChun0329/ava-protocol/releases) to one directory. From there, verify the files and install the SDK and the service for your host.
 
 ```sh
 target=$(node -p 'process.platform + "-" + process.arch') &&
@@ -15,13 +15,13 @@ case "$target" in
   darwin-arm64) shasum -a 256 -c SHA256SUMS ;;
   *) echo "Build the service from source on a supported Unix host." >&2; false ;;
 esac &&
-npm install ./ava-protocol-sdk-0.2.0.tgz "./ava-protocol-local-service-0.2.0-$target.tgz"
+npm install ./ava-protocol-sdk-0.3.0.tgz "./ava-protocol-local-service-0.3.0-$target.tgz"
 ```
 
 When you build from source on your own host, the local archive omits the platform suffix.
 
 ```sh
-npm install ./ava-protocol-sdk-0.2.0.tgz ./ava-protocol-local-service-0.2.0.tgz
+npm install ./ava-protocol-sdk-0.3.0.tgz ./ava-protocol-local-service-0.3.0.tgz
 ```
 
 ```js
@@ -33,7 +33,7 @@ await service.app.listen({ host: '127.0.0.1', port: 8787 });
 
 Provide an RPC client, an `AvaSdk` for the deployment, a SQLite path, and a private random bearer token of 32–128 base64url characters. Close a programmatic service with `service.app.close()`.
 
-By default, GET requests can read the service without a token. Set `requireAuthOnReads: true` to require bearer authentication on GET queries while keeping `/health` and the opt-in `/metrics` route open on loopback. Non-GET requests require the bearer token. The contracts enforce application permissions when a transaction executes.
+By default, GET requests can read the service without a token. Set `requireAuthOnReads: true` to require bearer authentication on GET queries while keeping `/health` and the opt-in `/metrics` route open on loopback. Non-GET requests require the bearer token. Browser requests carrying a non-loopback `Origin` or a cross-site `Sec-Fetch-Site` header receive `403 cross_origin_forbidden`. The contracts enforce application permissions when a transaction executes.
 
 ## Indexing, chain identity and live queries
 
@@ -86,7 +86,7 @@ If a receipt disappears, keep the original hash and inspect the chain again. A f
 | `@ava-protocol/local-service` or `./server` | Build the Fastify HTTP service with `buildAvaService`. |
 | `./query` | Index canonical chain events using SQLite and `AvaQuery`. |
 | `./queue` | Run bounded FIFO work with `WorkQueue`. |
-| `./offchain` | Store signed L1 receipts and prepare Merkle batches with `AvaOffchainStore`. |
+| `./offchain` | Store signed off-chain receipts and prepare Merkle batches with `AvaOffchainStore`. |
 | `./signing-read` | Pin reads used to prepare external signing requests. |
 | `./custody` | Store encrypted material with `LocalMaterialCustody` and make recipient-bound X25519 + ML-KEM-768 transfers with `generateTransferRecipientKey`, `LocalMaterialCustody.sealTransfer`, and `openSealedTransfer`. |
 | `./custody-operator` | Run local key rotation and profile maintenance through the native Rust custody binary. |
@@ -100,7 +100,7 @@ Custody is separate from the query and transaction relay. The custody helper's `
 
 For latency-sensitive uploads, create one `LocalMaterialCustody` instance per configuration. Run `await custody.verifyConfiguration()` before accepting uploads and reuse that instance for `stage`. If the check fails, keep writes disabled. The check loads the configured credentials, can create the Vault directory and confirms v2 write support. To check access to existing material, read a known receipt.
 
-Without this startup step, the first `stage` waits for the same check. After three seconds of inactivity the service shuts down the worker. Each replacement worker must pass the same check before receiving material for storage.
+Without this startup step, the first `stage` waits for the same check. After 3,000 ms of inactivity by default (configurable via `workerIdleMs`, `50–2,147,483,647` ms), the service shuts down the worker. Clean idle respawns reuse the verified check while the binary's path and file metadata are unchanged; binary changes or worker faults trigger a fresh check before storing material.
 
 Stop Vault writers before running `prepare`, `activate`, or `install-profile`. Pass `--stopped` to the custody operator CLI after the operation's project-local JSON path to acknowledge the pause. The operator relies on that acknowledgement. The flag is optional for `inspect` and `export-profile`.
 

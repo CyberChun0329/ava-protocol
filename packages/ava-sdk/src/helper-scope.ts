@@ -1,11 +1,12 @@
 import type { Address, Hex, PublicClient } from 'viem';
-import { isBytes32Hex } from './validation.js';
+import { isBytes32Hex, isNonZeroAddress } from './validation.js';
 
 export type CanonicalBlockPoint = Readonly<{ blockHash: Hex; requireCanonical: true }>;
 type FixedHelperName = 'corrections' | 'execution' | 'dependencies';
 
 interface HelperScopeStore {
   readonly blockHash: Hex;
+  readonly blockNumber?: bigint;
   readonly clients: WeakMap<PublicClient, Map<string, Promise<Address>>>;
 }
 
@@ -47,8 +48,13 @@ export function memoizeInFlight<T>(
   return pending;
 }
 
+/** Return the pinned canonical block number recorded on `point`, if available. */
+export function getPinnedBlockNumber(point: unknown): bigint | undefined {
+  return getHelperScopeStore(point)?.blockNumber;
+}
+
 /** Create a fresh, immutable block-hash ReadPoint carrying a private per-operation helper cache. */
-export function createPinnedHelperPoint(point: CanonicalBlockPoint): CanonicalBlockPoint {
+export function createPinnedHelperPoint(point: CanonicalBlockPoint, blockNumber?: bigint): CanonicalBlockPoint {
   if (!isCanonicalBlockPoint(point)) {
     throw new Error('Pinned helper scope requires a canonical blockHash read point');
   }
@@ -56,9 +62,13 @@ export function createPinnedHelperPoint(point: CanonicalBlockPoint): CanonicalBl
     blockHash: point.blockHash,
     requireCanonical: true as const,
   });
+  const resolvedBlockNumber = blockNumber ?? getPinnedBlockNumber(point);
   scopes.set(scoped, {
     blockHash: point.blockHash.toLowerCase() as Hex,
     clients: new WeakMap(),
+    ...(typeof resolvedBlockNumber === 'bigint' && resolvedBlockNumber >= 0n
+      ? { blockNumber: resolvedBlockNumber }
+      : {}),
   });
   return scoped;
 }
@@ -111,6 +121,23 @@ export function peekScopedHelper(
   return getHelperScopeStore(point)?.clients.get(client)?.get(`${helper}:${hostAddress.toLowerCase()}`);
 }
 
+/** Resolve and validate a cached non-zero helper address from an active pinned block-hash scope. */
+export async function peekValidScopedHelper(
+  point: unknown,
+  client: PublicClient,
+  helper: FixedHelperName,
+  hostAddress: Address,
+): Promise<Address | undefined> {
+  const cached = peekScopedHelper(point, client, helper, hostAddress);
+  if (!cached) return undefined;
+  try {
+    const addr = await cached;
+    return isNonZeroAddress(addr) ? addr : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Store a resolved immutable helper address in an active pinned block-hash scope. */
 export function storeScopedHelper(
   point: unknown,
@@ -143,6 +170,20 @@ export function registerScopedHelper(
   });
   tracked.catch(() => {});
   cache.set(key, tracked);
+}
+
+/** Evict a helper entry from an active pinned block-hash scope if it still matches `expected`. */
+export function evictScopedHelper(
+  point: unknown,
+  client: PublicClient,
+  helper: FixedHelperName,
+  hostAddress: Address,
+  expected: Promise<Address>,
+): void {
+  const cache = getHelperScopeStore(point)?.clients.get(client);
+  if (!cache) return;
+  const key = `${helper}:${hostAddress.toLowerCase()}`;
+  if (cache.get(key) === expected) cache.delete(key);
 }
 
 /** Return whether the client or batch options can execute Multicall3 calls. */

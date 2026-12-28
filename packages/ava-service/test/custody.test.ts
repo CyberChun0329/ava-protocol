@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { Socket } from 'node:net';
 import { join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
 import {
@@ -18,7 +19,7 @@ async function fixture() {
   return { rootDirectory, vaultPath, masterKeyFile, appId: id(1) };
 }
 
-describe('local material custody isolated host tests', { concurrency: 3 }, () => {
+describe('local material custody isolated host tests', { concurrency: 4 }, () => {
 test('public custody stages encrypted material in its host directory and reads it after reopening', async t => {
   const options = await fixture();
   t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
@@ -95,84 +96,6 @@ test('wrong keys, unsafe key and Vault modes refuse and a corrected host can sti
   await assert.rejects(store.read(receipt), MaterialCustodyUnavailableError);
   await chmod(ciphertext, 0o600);
   assert.equal((await store.read(receipt)).payload.toString(), 'Synthetic recoverable statement');
-});
-});
-
-test('the host root confines Vault and key paths, rejects symlink escapes and overrides inherited environment', async t => {
-  const options = await fixture(), outside = await fixture();
-  t.after(() => Promise.all([options, outside].map(f => rm(f.rootDirectory, { recursive: true, force: true }))));
-  const outsideVault = new LocalMaterialCustody({ ...options, vaultPath: outside.vaultPath });
-  await assert.rejects(outsideVault.stage(id(2), id(3), Buffer.from('Never written outside root'), {}), MaterialCustodyUnavailableError);
-  await assert.rejects(stat(outside.vaultPath), { code: 'ENOENT' });
-  const store = new LocalMaterialCustody(options);
-  const receipt = await store.stage(id(2), id(3), Buffer.from('Synthetic confined statement'), { rootDirectory: outside.rootDirectory });
-  await assert.rejects(new LocalMaterialCustody({ ...options, masterKeyFile: outside.masterKeyFile }).read(receipt), MaterialCustodyUnavailableError);
-  await assert.rejects(new LocalMaterialCustody({ ...options, vaultPath: '../outside-vault' })
-    .stage(id(2), id(3), Buffer.from('Never written through traversal'), {}), MaterialCustodyUnavailableError);
-  const linked = join(options.rootDirectory, 'linked');
-  await symlink(outside.rootDirectory, linked);
-  await assert.rejects(new LocalMaterialCustody({ ...options, vaultPath: join(linked, 'vault') })
-    .stage(id(2), id(3), Buffer.from('Never written through symlink'), {}), MaterialCustodyUnavailableError);
-  const inherited = process.env.AVA_CUSTODY_ROOT;
-  try {
-    process.env.AVA_CUSTODY_ROOT = outside.rootDirectory;
-    assert.equal((await store.read(receipt)).payload.toString(), 'Synthetic confined statement');
-  } finally {
-    if (inherited === undefined) delete process.env.AVA_CUSTODY_ROOT;
-    else process.env.AVA_CUSTODY_ROOT = inherited;
-  }
-});
-
-test('the default host root is captured from cwd and accepts relative data paths', async t => {
-  const options = await fixture();
-  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
-  const cwd = process.cwd();
-  let store: LocalMaterialCustody;
-  try {
-    process.chdir(options.rootDirectory);
-    store = new LocalMaterialCustody({ appId: id(1), vaultPath: 'vault', masterKeyFile: 'master.key' });
-  } finally { process.chdir(cwd); }
-  const receipt = await store.stage(id(2), id(3), Buffer.from('Synthetic cwd-scoped statement'), {});
-  assert.equal((await store.read(receipt)).payload.toString(), 'Synthetic cwd-scoped statement');
-  await assert.rejects(store.stage(id(2), id(3), Buffer.alloc(2 * 1024 * 1024 + 1), {}), MaterialCustodyUnavailableError);
-  assert.equal((await store.read(receipt)).payload.toString(), 'Synthetic cwd-scoped statement');
-});
-
-test('an invalid custody binary override blocks the operation without falling back to the bundled binary', async t => {
-  const options = await fixture();
-  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
-  const missingBin = join(options.rootDirectory, 'missing-ava-custody');
-  const nonExecBin = join(options.rootDirectory, 'not-executable-ava-custody');
-  await writeFile(nonExecBin, '#!/bin/sh\nexit 0\n', { mode: 0o600 });
-
-  await assert.rejects(new LocalMaterialCustody({ ...options, custodyBin: missingBin })
-    .stage(id(2), id(3), Buffer.from('Must fail closed on missing custodyBin'), {}), MaterialCustodyUnavailableError);
-  await assert.rejects(new LocalMaterialCustody({ ...options, custodyBin: nonExecBin })
-    .stage(id(2), id(3), Buffer.from('Must fail closed on non-executable custodyBin'), {}), MaterialCustodyUnavailableError);
-  await assert.rejects(new LocalMaterialCustody({ ...options, custodyBin: '   ' })
-    .stage(id(2), id(3), Buffer.from('Must fail closed on blank custodyBin'), {}), MaterialCustodyUnavailableError);
-  await assert.rejects(runCustodyOperator({ vaultPath: options.vaultPath, rootDirectory: options.rootDirectory, custodyBin: missingBin },
-    { operation: 'inspect' }), MaterialCustodyUnavailableError);
-  assert.throws(() => resolveCustodyBinary(missingBin), MaterialCustodyUnavailableError);
-  assert.throws(() => resolveCustodyBinary(nonExecBin), MaterialCustodyUnavailableError);
-  assert.throws(() => resolveCustodyBinary(''), MaterialCustodyUnavailableError);
-
-  const inherited = process.env.AVA_CUSTODY_BIN;
-  try {
-    process.env.AVA_CUSTODY_BIN = missingBin;
-    assert.throws(() => resolveCustodyBinary(), MaterialCustodyUnavailableError);
-    await assert.rejects(new LocalMaterialCustody(options)
-      .stage(id(2), id(3), Buffer.from('Must fail closed on missing AVA_CUSTODY_BIN'), {}), MaterialCustodyUnavailableError);
-    await assert.rejects(runCustodyOperator({ vaultPath: options.vaultPath, rootDirectory: options.rootDirectory },
-      { operation: 'inspect' }), MaterialCustodyUnavailableError);
-  } finally {
-    if (inherited === undefined) delete process.env.AVA_CUSTODY_BIN;
-    else process.env.AVA_CUSTODY_BIN = inherited;
-  }
-
-  const bundled = new LocalMaterialCustody(options);
-  const receipt = await bundled.stage(id(2), id(3), Buffer.from('Bundled binary recovered'), {});
-  assert.equal((await bundled.read(receipt)).payload.toString(), 'Bundled binary recovered');
 });
 
 test('the operator stops an unresponsive child after excess output', async t => {
@@ -588,6 +511,480 @@ rl.on('line', (line) => {
   ]);
 });
 
+test('an unsupported or malformed writeVaultVersion blocks verification and staging before any put', async t => {
+  const options = await fixture();
+  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
+
+  const versionFile = join(options.rootDirectory, 'check-version.json');
+  const opsLogFile = join(options.rootDirectory, 'bad-version-ops.log');
+  const mockBin = join(options.rootDirectory, 'bad-version-custody.mjs');
+  await writeFile(
+    mockBin,
+    `#!${process.execPath}
+import { appendFileSync, readFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const versionFile = ${JSON.stringify(versionFile)};
+const opsLogFile = ${JSON.stringify(opsLogFile)};
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  appendFileSync(opsLogFile, String(req.operation) + '\\n', 'utf8');
+  if (req.operation === 'check') {
+    const cfg = JSON.parse(readFileSync(versionFile, 'utf8'));
+    process.stdout.write(JSON.stringify({ ok: true, result: { mode: 'legacy', writeVaultVersion: cfg.version } }) + '\\n');
+    return;
+  }
+  process.stdout.write('{"ok":false}\\n');
+});
+`,
+    { mode: 0o700 },
+  );
+
+  const store = new LocalMaterialCustody({ ...options, custodyBin: mockBin });
+  for (const badVersion of [1, '2', null, 3]) {
+    await writeFile(versionFile, JSON.stringify({ version: badVersion }), 'utf8');
+    await assert.rejects(store.verifyConfiguration(), MaterialCustodyUnavailableError);
+    await assert.rejects(
+      store.stage(id(2), id(3), Buffer.from(`Reject version ${String(badVersion)}`), {}),
+      MaterialCustodyUnavailableError,
+    );
+  }
+
+  const recordedOps = (await readFile(opsLogFile, 'utf8')).trim().split('\n');
+  assert.equal(recordedOps.length, 8);
+  assert.ok(recordedOps.every(op => op === 'check'), 'malformed writeVaultVersion must never send put');
+});
+
+test('stage freezes payload and metadata synchronously before writeVaultVersion check on cold and warm workers', async t => {
+  const options = await fixture();
+  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
+
+  const custody = new LocalMaterialCustody(options);
+
+  // On the first write, mutate the caller's inputs while the worker checks its vault version.
+  const coldPayload = Buffer.from('draft-A');
+  const coldMetadata = { label: 'A', nested: { rev: 1 } };
+  const coldPending = custody.stage(id(2), id(3), coldPayload, coldMetadata);
+  coldPayload.fill(0x42);
+  coldPayload.write('draft-B');
+  coldMetadata.label = 'B';
+  coldMetadata.nested.rev = 2;
+
+  const coldReceipt = await coldPending;
+  const coldDisk = JSON.parse(
+    await readFile(join(options.vaultPath, `${coldReceipt.resourceId.slice(2)}.json`), 'utf8'),
+  );
+  assert.equal(coldDisk.version, 2);
+  assert.equal(typeof coldDisk.keyCommitment, 'string');
+  const coldOpened = await custody.read(coldReceipt);
+  assert.equal(coldOpened.payload.toString('utf8'), 'draft-A');
+  assert.deepEqual(coldOpened.metadata, { label: 'A', nested: { rev: 1 } });
+
+  const status = await custody.verifyConfiguration();
+  assert.equal(status.mode, 'legacy');
+  assert.equal(status.writeVaultVersion, 2);
+
+  // Repeat the mutation test after the worker has verified that it writes version 2.
+  const warmPayload = Buffer.from('draft-A');
+  const warmMetadata = { label: 'A', nested: { rev: 1 } };
+  const warmPending = custody.stage(id(4), id(5), warmPayload, warmMetadata);
+  warmPayload.fill(0x42);
+  warmPayload.write('draft-B');
+  warmMetadata.label = 'B';
+  warmMetadata.nested.rev = 2;
+
+  const warmReceipt = await warmPending;
+  const warmDisk = JSON.parse(
+    await readFile(join(options.vaultPath, `${warmReceipt.resourceId.slice(2)}.json`), 'utf8'),
+  );
+  assert.equal(warmDisk.version, 2);
+  assert.equal(typeof warmDisk.keyCommitment, 'string');
+  const warmOpened = await custody.read(warmReceipt);
+  assert.equal(warmOpened.payload.toString('utf8'), 'draft-A');
+  assert.deepEqual(warmOpened.metadata, { label: 'A', nested: { rev: 1 } });
+
+  // Invalid metadata rejects before the worker is spawned or checked.
+  const spyLogFile = join(options.rootDirectory, 'unserializable-spy.log');
+  const spyBin = join(options.rootDirectory, 'unserializable-spy.mjs');
+  await writeFile(
+    spyBin,
+    `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(spyLogFile)}, 'spawned\\n', 'utf8');
+process.exitCode = 1;
+`,
+    { mode: 0o700 },
+  );
+  const spyCustody = new LocalMaterialCustody({ ...options, custodyBin: spyBin });
+  const circular: Record<string, unknown> = { label: 'loop' };
+  circular.self = circular;
+  await assert.rejects(
+    spyCustody.stage(id(6), id(7), Buffer.from('never-sent'), circular),
+    MaterialCustodyUnavailableError,
+  );
+  await assert.rejects(stat(spyLogFile), { code: 'ENOENT' });
+});
+
+test('runCustodyOperator rejects non-string mode values', async t => {
+  const options = await fixture();
+  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
+  const stubBin = join(options.rootDirectory, 'non-string-mode.mjs');
+  await writeFile(
+    stubBin,
+    `#!${process.execPath}
+process.stdin.resume();
+process.stdin.on('end', () => {
+  process.stdout.write(JSON.stringify({ mode: ['legacy'] }));
+});
+`,
+    { mode: 0o700 },
+  );
+  await assert.rejects(
+    runCustodyOperator(
+      { vaultPath: options.vaultPath, rootDirectory: options.rootDirectory, custodyBin: stubBin },
+      { operation: 'inspect' },
+    ),
+    MaterialCustodyUnavailableError,
+  );
+});
+
+test('LocalMaterialCustody constructor fails closed with MaterialCustodyUnavailableError on invalid options', () => {
+  const base = { appId: id(1), vaultPath: 'vault', masterKeyFile: 'master.key' };
+  for (const invalid of [
+    null,
+    undefined,
+    'not-an-object',
+    { ...base, vaultPath: '' },
+    { ...base, vaultPath: 123 },
+    { ...base, rootDirectory: 42 },
+  ]) {
+    assert.throws(
+      () => new LocalMaterialCustody(invalid as never),
+      error => error instanceof MaterialCustodyUnavailableError
+        && error.name === 'DraftCustodyUnavailableError'
+        && error.message === 'Draft custody request failed (E_CUSTODY)',
+    );
+  }
+});
+
+test('runCustodyOperator rejects invalid options and operation inputs with MaterialCustodyUnavailableError', async () => {
+  for (const [opts, op] of [
+    [null, { operation: 'inspect' }],
+    [{}, { operation: 'inspect' }],
+    [{ vaultPath: '' }, { operation: 'inspect' }],
+    [{ vaultPath: 'vault', custodyBin: 123 }, { operation: 'inspect' }],
+    [{ vaultPath: 'vault', rootDirectory: 123 }, { operation: 'inspect' }],
+    [{ vaultPath: 'vault' }, null],
+    [{ vaultPath: 'vault' }, {}],
+    [{ vaultPath: 'vault' }, { operation: '' }],
+    [{ vaultPath: 'vault' }, { operation: 42 }],
+  ] as const) {
+    await assert.rejects(
+      () => runCustodyOperator(opts as never, op as never),
+      MaterialCustodyUnavailableError,
+    );
+  }
+});
+
+test('LocalMaterialCustody.close terminates the worker, rejects in-flight and queued requests, and is idempotent', async t => {
+  const options = await fixture();
+  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
+  const pidFile = join(options.rootDirectory, 'worker.pid');
+  const stubBin = join(options.rootDirectory, 'hanging-worker.mjs');
+  await writeFile(
+    stubBin,
+    `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8');
+process.stdin.resume();
+setInterval(() => {}, 60_000);
+`,
+    { mode: 0o700 },
+  );
+
+  const store = new LocalMaterialCustody({ ...options, custodyBin: stubBin });
+  const resourceId = id(0x901);
+  const receipt: MaterialReceipt = {
+    appId: options.appId,
+    caseId: id(2),
+    ciphertextHash: id(0x902),
+    materialClass: id(3),
+    policyId: 1,
+    resourceId,
+    uri: `ava-private:v1:${resourceId.slice(2)}`,
+  };
+  const activeReq = store.read(receipt);
+  const queuedReq = store.read(receipt);
+
+  const deadline = Date.now() + 5_000;
+  let pid: number | undefined;
+  while (Date.now() < deadline) {
+    try {
+      const text = (await readFile(pidFile, 'utf8')).trim();
+      if (text) { pid = Number(text); break; }
+    } catch {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
+  assert.ok(pid && Number.isSafeInteger(pid), 'worker stub must record its PID');
+
+  store.close();
+  store.close(); // idempotent
+
+  await assert.rejects(() => activeReq, MaterialCustodyUnavailableError);
+  await assert.rejects(() => queuedReq, MaterialCustodyUnavailableError);
+  await assert.rejects(() => store.read(receipt), MaterialCustodyUnavailableError);
+
+  const exitDeadline = Date.now() + 5_000;
+  let alive = true;
+  while (Date.now() < exitDeadline) {
+    try {
+      process.kill(pid!, 0);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
+        alive = false;
+        break;
+      }
+      throw error;
+    }
+  }
+  if (alive) {
+    try { process.kill(pid!, 'SIGKILL'); } catch { /* ignore */ }
+  }
+  assert.equal(alive, false, 'close() must terminate the active worker process');
+});
+
+test('graceful idle respawn skips redundant check only while binary metadata matches and verifyConfiguration stays live', async t => {
+  const options = await fixture();
+  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
+
+  const createIdleMock = async (label: string) => {
+    const spawnCountFile = join(options.rootDirectory, `${label}-spawn.txt`);
+    const pidFile = join(options.rootDirectory, `${label}-pid.txt`);
+    const opsLogFile = join(options.rootDirectory, `${label}-ops.log`);
+    const mockBin = join(options.rootDirectory, `${label}-custody.mjs`);
+    await writeFile(
+      mockBin,
+      `#!${process.execPath}
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const spawnCountFile = ${JSON.stringify(spawnCountFile)};
+const pidFile = ${JSON.stringify(pidFile)};
+const opsLogFile = ${JSON.stringify(opsLogFile)};
+const spawnId = existsSync(spawnCountFile) ? Number(readFileSync(spawnCountFile, 'utf8').trim()) + 1 : 1;
+writeFileSync(spawnCountFile, String(spawnId), 'utf8');
+writeFileSync(pidFile, String(process.pid), 'utf8');
+let putCounter = 0;
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('close', () => process.exit(0));
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  appendFileSync(opsLogFile, \`spawn:\${spawnId}:\${req.operation}\\n\`, 'utf8');
+  if (req.operation === 'check') {
+    process.stdout.write('{"ok":true,"result":{"mode":"legacy","writeVaultVersion":2}}\\n');
+    return;
+  }
+  if (req.operation === 'put') {
+    putCounter += 1;
+    const resourceId = '0x' + (0xd00 + putCounter).toString(16).padStart(64, '0');
+    process.stdout.write(JSON.stringify({
+      ok: true,
+      result: {
+        appId: req.appId,
+        caseId: req.caseId,
+        ciphertextHash: '0x' + (0xe00 + putCounter).toString(16).padStart(64, '0'),
+        materialClass: req.materialClass,
+        policyId: 1,
+        resourceId,
+        uri: \`ava-private:v1:\${resourceId.slice(2)}\`,
+      },
+    }) + '\\n');
+    return;
+  }
+  process.stdout.write('{"ok":false}\\n');
+});
+`,
+      { mode: 0o700 },
+    );
+    return {
+      mockBin,
+      pidFile,
+      opsLogFile,
+      store: new LocalMaterialCustody({ ...options, custodyBin: mockBin, workerIdleMs: 100 }),
+    };
+  };
+
+  const waitForPidExit = async (pid: number) => {
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(pid, 0);
+        await new Promise(resolveTick => setTimeout(resolveTick, 15));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+        throw error;
+      }
+    }
+    throw new Error(`Timed out waiting for idle worker ${pid} to exit`);
+  };
+
+  const unchanged = await createIdleMock('idle-same');
+  const modified = await createIdleMock('idle-changed');
+  t.after(() => {
+    unchanged.store.close();
+    modified.store.close();
+  });
+
+  await Promise.all([
+    (async () => {
+      await unchanged.store.stage(id(2), id(3), Buffer.from('same-1'), {});
+      await waitForPidExit(Number((await readFile(unchanged.pidFile, 'utf8')).trim()));
+      await unchanged.store.stage(id(2), id(3), Buffer.from('same-2'), {});
+      assert.deepEqual(
+        (await readFile(unchanged.opsLogFile, 'utf8')).trim().split('\n'),
+        ['spawn:1:check', 'spawn:1:put', 'spawn:2:put'],
+      );
+      await unchanged.store.verifyConfiguration();
+      assert.deepEqual(
+        (await readFile(unchanged.opsLogFile, 'utf8')).trim().split('\n'),
+        ['spawn:1:check', 'spawn:1:put', 'spawn:2:put', 'spawn:2:check'],
+      );
+    })(),
+    (async () => {
+      await modified.store.stage(id(2), id(3), Buffer.from('changed-1'), {});
+      await waitForPidExit(Number((await readFile(modified.pidFile, 'utf8')).trim()));
+      const future = new Date(Date.now() + 5_000);
+      await utimes(modified.mockBin, future, future);
+      await modified.store.stage(id(2), id(3), Buffer.from('changed-2'), {});
+      assert.deepEqual(
+        (await readFile(modified.opsLogFile, 'utf8')).trim().split('\n'),
+        ['spawn:1:check', 'spawn:1:put', 'spawn:2:check', 'spawn:2:put'],
+      );
+    })(),
+  ]);
+});
+
+test('external custody override still enforces strict canonical base64 on read payloadBase64', async t => {
+  const options = await fixture();
+  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
+  const badB64Bin = join(options.rootDirectory, 'bad-b64-custody.mjs');
+  await writeFile(
+    badB64Bin,
+    `#!${process.execPath}
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', () => {
+  process.stdout.write(JSON.stringify({ ok: true, result: { metadata: {}, payloadBase64: 'YR==' } }) + '\\n');
+});
+`,
+    { mode: 0o700 },
+  );
+  const store = new LocalMaterialCustody({ ...options, custodyBin: badB64Bin });
+  t.after(() => store.close());
+  const resourceId = id(0xf01);
+  const receipt: MaterialReceipt = {
+    appId: options.appId,
+    caseId: id(2),
+    ciphertextHash: id(0xf02),
+    materialClass: id(3),
+    policyId: 1,
+    resourceId,
+    uri: `ava-private:v1:${resourceId.slice(2)}`,
+  };
+  await assert.rejects(() => store.read(receipt), MaterialCustodyUnavailableError);
+});
+
+test('LocalMaterialCustody rejects out-of-range or non-integer workerIdleMs', async t => {
+  const options = await fixture();
+  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
+  for (const workerIdleMs of [0, 49, -1, 100.5, Number.NaN, 2_147_483_648]) {
+    assert.throws(() => new LocalMaterialCustody({ ...options, workerIdleMs }), MaterialCustodyUnavailableError);
+  }
+});
+});
+
+test('the host root confines Vault and key paths, rejects symlink escapes and overrides inherited environment', async t => {
+  const options = await fixture(), outside = await fixture();
+  t.after(() => Promise.all([options, outside].map(f => rm(f.rootDirectory, { recursive: true, force: true }))));
+  const outsideVault = new LocalMaterialCustody({ ...options, vaultPath: outside.vaultPath });
+  await assert.rejects(outsideVault.stage(id(2), id(3), Buffer.from('Never written outside root'), {}), MaterialCustodyUnavailableError);
+  await assert.rejects(stat(outside.vaultPath), { code: 'ENOENT' });
+  const store = new LocalMaterialCustody(options);
+  const receipt = await store.stage(id(2), id(3), Buffer.from('Synthetic confined statement'), { rootDirectory: outside.rootDirectory });
+  await assert.rejects(new LocalMaterialCustody({ ...options, masterKeyFile: outside.masterKeyFile }).read(receipt), MaterialCustodyUnavailableError);
+  await assert.rejects(new LocalMaterialCustody({ ...options, vaultPath: '../outside-vault' })
+    .stage(id(2), id(3), Buffer.from('Never written through traversal'), {}), MaterialCustodyUnavailableError);
+  const linked = join(options.rootDirectory, 'linked');
+  await symlink(outside.rootDirectory, linked);
+  await assert.rejects(new LocalMaterialCustody({ ...options, vaultPath: join(linked, 'vault') })
+    .stage(id(2), id(3), Buffer.from('Never written through symlink'), {}), MaterialCustodyUnavailableError);
+  const inherited = process.env.AVA_CUSTODY_ROOT;
+  try {
+    process.env.AVA_CUSTODY_ROOT = outside.rootDirectory;
+    assert.equal((await store.read(receipt)).payload.toString(), 'Synthetic confined statement');
+  } finally {
+    if (inherited === undefined) delete process.env.AVA_CUSTODY_ROOT;
+    else process.env.AVA_CUSTODY_ROOT = inherited;
+  }
+});
+
+test('the default host root is captured from cwd and accepts relative data paths', async t => {
+  const options = await fixture();
+  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
+  const cwd = process.cwd();
+  let store: LocalMaterialCustody;
+  try {
+    process.chdir(options.rootDirectory);
+    store = new LocalMaterialCustody({ appId: id(1), vaultPath: 'vault', masterKeyFile: 'master.key' });
+  } finally { process.chdir(cwd); }
+  const receipt = await store.stage(id(2), id(3), Buffer.from('Synthetic cwd-scoped statement'), {});
+  assert.equal((await store.read(receipt)).payload.toString(), 'Synthetic cwd-scoped statement');
+  await assert.rejects(store.stage(id(2), id(3), Buffer.alloc(2 * 1024 * 1024 + 1), {}), MaterialCustodyUnavailableError);
+  assert.equal((await store.read(receipt)).payload.toString(), 'Synthetic cwd-scoped statement');
+});
+
+test('an invalid custody binary override blocks the operation without falling back to the bundled binary', async t => {
+  const options = await fixture();
+  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
+  const missingBin = join(options.rootDirectory, 'missing-ava-custody');
+  const nonExecBin = join(options.rootDirectory, 'not-executable-ava-custody');
+  await writeFile(nonExecBin, '#!/bin/sh\nexit 0\n', { mode: 0o600 });
+
+  await assert.rejects(new LocalMaterialCustody({ ...options, custodyBin: missingBin })
+    .stage(id(2), id(3), Buffer.from('Must fail closed on missing custodyBin'), {}), MaterialCustodyUnavailableError);
+  await assert.rejects(new LocalMaterialCustody({ ...options, custodyBin: nonExecBin })
+    .stage(id(2), id(3), Buffer.from('Must fail closed on non-executable custodyBin'), {}), MaterialCustodyUnavailableError);
+  await assert.rejects(new LocalMaterialCustody({ ...options, custodyBin: '   ' })
+    .stage(id(2), id(3), Buffer.from('Must fail closed on blank custodyBin'), {}), MaterialCustodyUnavailableError);
+  await assert.rejects(runCustodyOperator({ vaultPath: options.vaultPath, rootDirectory: options.rootDirectory, custodyBin: missingBin },
+    { operation: 'inspect' }), MaterialCustodyUnavailableError);
+  assert.throws(() => resolveCustodyBinary(missingBin), MaterialCustodyUnavailableError);
+  assert.throws(() => resolveCustodyBinary(nonExecBin), MaterialCustodyUnavailableError);
+  assert.throws(() => resolveCustodyBinary(''), MaterialCustodyUnavailableError);
+
+  const inherited = process.env.AVA_CUSTODY_BIN;
+  try {
+    process.env.AVA_CUSTODY_BIN = missingBin;
+    assert.throws(() => resolveCustodyBinary(), MaterialCustodyUnavailableError);
+    await assert.rejects(new LocalMaterialCustody(options)
+      .stage(id(2), id(3), Buffer.from('Must fail closed on missing AVA_CUSTODY_BIN'), {}), MaterialCustodyUnavailableError);
+    await assert.rejects(runCustodyOperator({ vaultPath: options.vaultPath, rootDirectory: options.rootDirectory },
+      { operation: 'inspect' }), MaterialCustodyUnavailableError);
+  } finally {
+    if (inherited === undefined) delete process.env.AVA_CUSTODY_BIN;
+    else process.env.AVA_CUSTODY_BIN = inherited;
+  }
+
+  const bundled = new LocalMaterialCustody(options);
+  const receipt = await bundled.stage(id(2), id(3), Buffer.from('Bundled binary recovered'), {});
+  assert.equal((await bundled.read(receipt)).payload.toString(), 'Bundled binary recovered');
+});
+
 test('concurrent writes share one capability check and recover from a worker crash without unhandled rejections', async t => {
   const options = await fixture();
   const unhandled: unknown[] = [];
@@ -679,141 +1076,75 @@ rl.on('line', (line) => {
   ]);
 });
 
-test('an unsupported or malformed writeVaultVersion blocks verification and staging before any put', async t => {
+test('runCustodyOperator zeroes serialized input buffer when child exits 0 before consuming stdin', async t => {
   const options = await fixture();
   t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
-
-  const versionFile = join(options.rootDirectory, 'check-version.json');
-  const opsLogFile = join(options.rootDirectory, 'bad-version-ops.log');
-  const mockBin = join(options.rootDirectory, 'bad-version-custody.mjs');
-  await writeFile(
-    mockBin,
-    `#!${process.execPath}
-import { appendFileSync, readFileSync } from 'node:fs';
-import { createInterface } from 'node:readline';
-
-const versionFile = ${JSON.stringify(versionFile)};
-const opsLogFile = ${JSON.stringify(opsLogFile)};
-
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', (line) => {
-  const req = JSON.parse(line);
-  appendFileSync(opsLogFile, String(req.operation) + '\\n', 'utf8');
-  if (req.operation === 'check') {
-    const cfg = JSON.parse(readFileSync(versionFile, 'utf8'));
-    process.stdout.write(JSON.stringify({ ok: true, result: { mode: 'legacy', writeVaultVersion: cfg.version } }) + '\\n');
-    return;
-  }
-  process.stdout.write('{"ok":false}\\n');
-});
-`,
-    { mode: 0o700 },
-  );
-
-  const store = new LocalMaterialCustody({ ...options, custodyBin: mockBin });
-  for (const badVersion of [1, '2', null, 3]) {
-    await writeFile(versionFile, JSON.stringify({ version: badVersion }), 'utf8');
-    await assert.rejects(store.verifyConfiguration(), MaterialCustodyUnavailableError);
-    await assert.rejects(
-      store.stage(id(2), id(3), Buffer.from(`Reject version ${String(badVersion)}`), {}),
-      MaterialCustodyUnavailableError,
-    );
-  }
-
-  const recordedOps = (await readFile(opsLogFile, 'utf8')).trim().split('\n');
-  assert.equal(recordedOps.length, 8);
-  assert.ok(recordedOps.every(op => op === 'check'), 'malformed writeVaultVersion must never send put');
-});
-
-test('stage freezes payload and metadata synchronously before writeVaultVersion check on cold and warm workers', async t => {
-  const options = await fixture();
-  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
-
-  const custody = new LocalMaterialCustody(options);
-
-  // On the first write, mutate the caller’s inputs while the worker checks its vault version.
-  const coldPayload = Buffer.from('draft-A');
-  const coldMetadata = { label: 'A', nested: { rev: 1 } };
-  const coldPending = custody.stage(id(2), id(3), coldPayload, coldMetadata);
-  coldPayload.fill(0x42);
-  coldPayload.write('draft-B');
-  coldMetadata.label = 'B';
-  coldMetadata.nested.rev = 2;
-
-  const coldReceipt = await coldPending;
-  const coldDisk = JSON.parse(
-    await readFile(join(options.vaultPath, `${coldReceipt.resourceId.slice(2)}.json`), 'utf8'),
-  );
-  assert.equal(coldDisk.version, 2);
-  assert.equal(typeof coldDisk.keyCommitment, 'string');
-  const coldOpened = await custody.read(coldReceipt);
-  assert.equal(coldOpened.payload.toString('utf8'), 'draft-A');
-  assert.deepEqual(coldOpened.metadata, { label: 'A', nested: { rev: 1 } });
-
-  const status = await custody.verifyConfiguration();
-  assert.equal(status.mode, 'legacy');
-  assert.equal(status.writeVaultVersion, 2);
-
-  // Repeat the mutation test after the worker has verified that it writes version 2.
-  const warmPayload = Buffer.from('draft-A');
-  const warmMetadata = { label: 'A', nested: { rev: 1 } };
-  const warmPending = custody.stage(id(4), id(5), warmPayload, warmMetadata);
-  warmPayload.fill(0x42);
-  warmPayload.write('draft-B');
-  warmMetadata.label = 'B';
-  warmMetadata.nested.rev = 2;
-
-  const warmReceipt = await warmPending;
-  const warmDisk = JSON.parse(
-    await readFile(join(options.vaultPath, `${warmReceipt.resourceId.slice(2)}.json`), 'utf8'),
-  );
-  assert.equal(warmDisk.version, 2);
-  assert.equal(typeof warmDisk.keyCommitment, 'string');
-  const warmOpened = await custody.read(warmReceipt);
-  assert.equal(warmOpened.payload.toString('utf8'), 'draft-A');
-  assert.deepEqual(warmOpened.metadata, { label: 'A', nested: { rev: 1 } });
-
-  // Invalid metadata rejects before the worker is spawned or checked.
-  const spyLogFile = join(options.rootDirectory, 'unserializable-spy.log');
-  const spyBin = join(options.rootDirectory, 'unserializable-spy.mjs');
-  await writeFile(
-    spyBin,
-    `#!${process.execPath}
-import { appendFileSync } from 'node:fs';
-appendFileSync(${JSON.stringify(spyLogFile)}, 'spawned\\n', 'utf8');
-process.exitCode = 1;
-`,
-    { mode: 0o700 },
-  );
-  const spyCustody = new LocalMaterialCustody({ ...options, custodyBin: spyBin });
-  const circular: Record<string, unknown> = { label: 'loop' };
-  circular.self = circular;
-  await assert.rejects(
-    spyCustody.stage(id(6), id(7), Buffer.from('never-sent'), circular),
-    MaterialCustodyUnavailableError,
-  );
-  await assert.rejects(stat(spyLogFile), { code: 'ENOENT' });
-});
-
-test('runCustodyOperator rejects non-string mode values', async t => {
-  const options = await fixture();
-  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
-  const stubBin = join(options.rootDirectory, 'non-string-mode.mjs');
+  const stubBin = join(options.rootDirectory, 'early-exit-custody.mjs');
   await writeFile(
     stubBin,
     `#!${process.execPath}
-process.stdin.resume();
-process.stdin.on('end', () => {
-  process.stdout.write(JSON.stringify({ mode: ['legacy'] }));
-});
+process.stdout.write('{"mode":"legacy"}\\n', () => process.exit(0));
 `,
     { mode: 0o700 },
   );
-  await assert.rejects(
-    runCustodyOperator(
-      { vaultPath: options.vaultPath, rootDirectory: options.rootDirectory, custodyBin: stubBin },
-      { operation: 'inspect' },
-    ),
-    MaterialCustodyUnavailableError,
+
+  const sentinel = `early-exit-sentinel-${randomBytes(8).toString('hex')}`;
+  const originalFrom = Buffer.from;
+  const originalEnd = Socket.prototype.end;
+  const captured: Buffer[] = [];
+  let endIntercepted = false;
+  Buffer.from = function patchedFrom(this: typeof Buffer, value: unknown, ...args: unknown[]) {
+    const buf = Reflect.apply(originalFrom, this, [value, ...args]) as Buffer;
+    if (typeof value === 'string' && value.includes(sentinel)) captured.push(buf);
+    return buf;
+  } as typeof Buffer.from;
+  Socket.prototype.end = function patchedEnd(this: Socket, chunk?: unknown, ...args: unknown[]) {
+    if (Buffer.isBuffer(chunk) && captured.includes(chunk)) {
+      endIntercepted = true;
+      return originalEnd.call(this, chunk);
+    }
+    return Reflect.apply(originalEnd, this, [chunk, ...args]) as Socket;
+  } as typeof Socket.prototype.end;
+  t.after(() => {
+    Buffer.from = originalFrom;
+    Socket.prototype.end = originalEnd;
+  });
+
+  const status = await runCustodyOperator(
+    { vaultPath: options.vaultPath, rootDirectory: options.rootDirectory, custodyBin: stubBin },
+    { operation: 'activate', generationId: sentinel },
   );
+  assert.equal(status.mode, 'legacy');
+  assert.equal(captured.length, 1);
+  assert.equal(endIntercepted, true);
+  assert.equal(captured[0]!.every(byte => byte === 0), true, 'input buffer must be zeroed on early exit 0');
+});
+
+test('stage rejects non-plain metadata objects (Map, Set, Date, class instance) fail-closed before spawning worker', async t => {
+  const options = await fixture();
+  t.after(() => rm(options.rootDirectory, { recursive: true, force: true }));
+  const markerPath = join(options.rootDirectory, 'spawned.txt');
+  const mockBin = join(options.rootDirectory, 'never-spawn.mjs');
+  await writeFile(
+    mockBin,
+    `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(markerPath)}, 'spawned');
+process.exit(1);
+`,
+    { mode: 0o700 },
+  );
+  class CustomMeta { label = 'x'; }
+  const store = new LocalMaterialCustody({ ...options, custodyBin: mockBin });
+  try {
+    for (const badMeta of [new Map([['a', 1]]), new Set(['a']), new Date(), new CustomMeta()]) {
+      await assert.rejects(
+        () => store.stage(id(2), id(3), Buffer.from('payload'), badMeta as unknown as Record<string, unknown>),
+        MaterialCustodyUnavailableError,
+      );
+    }
+    await assert.rejects(() => readFile(markerPath), { code: 'ENOENT' });
+  } finally {
+    store.close();
+  }
 });

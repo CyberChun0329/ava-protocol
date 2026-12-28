@@ -36,11 +36,29 @@ import {IAVARequestPolicy} from "../src/core/interfaces/IAVARequestPolicy.sol";
 import {RequestAllocationFixture} from "./helpers/RequestAllocationFixture.sol";
 import {PermissiveApplicationModule} from "./helpers/PermissiveApplicationModule.sol";
 
+interface ExactRevertVm {
+    function expectRevert(bytes calldata data) external;
+}
+
 contract DelegatedAllocationRegistryStub {
     address public immutable REQUEST_ALLOCATION;
 
     constructor(address requestAllocation_) {
         REQUEST_ALLOCATION = requestAllocation_;
+    }
+}
+
+contract SupportAddressStub {
+    address public immutable SUPPORT;
+
+    constructor(address support_) {
+        SUPPORT = support_;
+    }
+}
+
+contract ZeroIdentityProcedurePolicy {
+    function moduleIdentityHash() external pure returns (bytes32) {
+        return bytes32(0);
     }
 }
 
@@ -154,6 +172,28 @@ contract EIP7702AndBatchEvidenceTest is RequestAllocationFixture {
         DelegatedAllocationRegistryStub stub = new DelegatedAllocationRegistryStub(DELEGATED_EOA);
         requestVm.expectRevert(AVARecognisedDecisionPolicy.InvalidDecisionBinding.selector);
         new AVARecognisedDecisionPolicy(IAVADecisionRegistry(address(stub)));
+
+        SupportAddressStub zeroSupport = new SupportAddressStub(address(0));
+        DelegatedAllocationRegistryStub zeroSupportRegistry = new DelegatedAllocationRegistryStub(address(zeroSupport));
+        requestVm.expectRevert(AVARecognisedDecisionPolicy.InvalidDecisionBinding.selector);
+        new AVARecognisedDecisionPolicy(IAVADecisionRegistry(address(zeroSupportRegistry)));
+
+        SupportAddressStub eoaSupport = new SupportAddressStub(address(0xBEEF));
+        DelegatedAllocationRegistryStub eoaSupportRegistry = new DelegatedAllocationRegistryStub(address(eoaSupport));
+        requestVm.expectRevert(AVARecognisedDecisionPolicy.InvalidDecisionBinding.selector);
+        new AVARecognisedDecisionPolicy(IAVADecisionRegistry(address(eoaSupportRegistry)));
+
+        SupportAddressStub delegatedSupport = new SupportAddressStub(DELEGATED_EOA);
+        DelegatedAllocationRegistryStub delegatedSupportRegistry =
+            new DelegatedAllocationRegistryStub(address(delegatedSupport));
+        requestVm.expectRevert(AVARecognisedDecisionPolicy.InvalidDecisionBinding.selector);
+        new AVARecognisedDecisionPolicy(IAVADecisionRegistry(address(delegatedSupportRegistry)));
+
+        ZeroIdentityProcedurePolicy zeroIdentityPolicy = new ZeroIdentityProcedurePolicy();
+        ExactRevertVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, 0)
+        );
+        new AVAProcedureAdjudication(decisions, IAVAProcedurePolicy(address(zeroIdentityPolicy)));
 
         requestVm.expectRevert(AVACoreTypes.EmptyValue.selector);
         new AVADecisionRegistry(AVAGovernanceKernel(DELEGATED_EOA), requestAllocation);
@@ -563,5 +603,170 @@ contract EIP7702AndBatchEvidenceTest is RequestAllocationFixture {
             "cross-app disclosure reuse must revert"
         );
         require(evidenceRegistry.nextEvidenceId() == nextBefore, "failed cross-app disclosure must roll back first item");
+    }
+
+    function _registerTypedEvidence(
+        address actor,
+        bytes32 subjectId,
+        uint256 packageId,
+        bytes32 evidenceTypeHash,
+        bytes32 commitment
+    ) private returns (uint256) {
+        requestVm.prank(actor);
+        return evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: packageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: subjectId,
+                commitment: commitment,
+                evidenceTypeHash: evidenceTypeHash,
+                disclosurePolicyId: requestPolicyId,
+                authorityId: subjectId,
+                uri: "ava://fast-path-evidence"
+            })
+        );
+    }
+
+    function testEvidenceAvailabilityFastPathExitReentryAndMultiWordBitmaskMatchSingle() public {
+        authorityMatrix.setPermission(APP, ROLE_SOURCE, evidenceRegistry.ACTION_REGISTER_CORRECTION_EVIDENCE(), true);
+        address activeOtherActor = address(0x50C1);
+        bytes32 activeOtherSubject = keccak256("eip7702.fastpath.subject.active");
+        address inactiveOtherActor = address(0x50C2);
+        bytes32 inactiveOtherSubject = keccak256("eip7702.fastpath.subject.inactive");
+        identityRegistry.assignSubject(activeOtherActor, APP, ROLE_SOURCE, activeOtherSubject, "ava://fp-active");
+        identityRegistry.assignSubject(inactiveOtherActor, APP, ROLE_SOURCE, inactiveOtherSubject, "ava://fp-inactive");
+
+        uint256 targetPkg = requestPackageId;
+        bytes32 sourceSubject = _authority(ROLE_SOURCE);
+        bytes32 secondTypeHash = keccak256("eip7702.fastpath.type.second");
+        bytes32 customTypeHash = keccak256("eip7702.fastpath.type.custom");
+
+        // Establish defaultTypeSlot=1 (EVIDENCE_TYPE), defaultTypeSlot=2 (secondTypeHash), and typeSlot=0 (customTypeHash).
+        uint256 ordDefault =
+            _registerTypedEvidence(SOURCE_ACTOR, sourceSubject, targetPkg, EVIDENCE_TYPE, keccak256("fp.ord.1"));
+        uint256 secondType =
+            _registerTypedEvidence(SOURCE_ACTOR, sourceSubject, targetPkg, secondTypeHash, keccak256("fp.type.2"));
+        uint256 customType =
+            _registerTypedEvidence(SOURCE_ACTOR, sourceSubject, targetPkg, customTypeHash, keccak256("fp.type.custom"));
+        uint256 customSubjectActive = _registerTypedEvidence(
+            activeOtherActor, activeOtherSubject, targetPkg, EVIDENCE_TYPE, keccak256("fp.subj.active")
+        );
+        uint256 customSubjectInactive = _registerTypedEvidence(
+            inactiveOtherActor, inactiveOtherSubject, targetPkg, EVIDENCE_TYPE, keccak256("fp.subj.inactive")
+        );
+        uint256 revoked =
+            _registerTypedEvidence(SOURCE_ACTOR, sourceSubject, targetPkg, EVIDENCE_TYPE, keccak256("fp.revoked"));
+        uint256 ordDefault2 =
+            _registerTypedEvidence(SOURCE_ACTOR, sourceSubject, targetPkg, EVIDENCE_TYPE, keccak256("fp.ord.2"));
+        uint256 ordDefault3 =
+            _registerTypedEvidence(SOURCE_ACTOR, sourceSubject, targetPkg, EVIDENCE_TYPE, keccak256("fp.ord.3"));
+
+        // Supersede package to admit ordinary correction evidence against targetPkg.
+        uint256 admissionPkg = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                APP,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                2,
+                keccak256("request.compatibility"),
+                "ava://fp-admission-v2"
+            ),
+            targetPkg,
+            _coreBindings(new PermissiveApplicationModule(APP))
+        );
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 corrDefault = evidenceRegistry.registerCorrectionEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: targetPkg,
+                roleKey: ROLE_SOURCE,
+                subjectId: sourceSubject,
+                commitment: keccak256("fp.corr.default"),
+                evidenceTypeHash: EVIDENCE_TYPE,
+                disclosurePolicyId: requestPolicyId,
+                authorityId: sourceSubject,
+                uri: "ava://fp-corr"
+            }),
+            admissionPkg,
+            keccak256("fp.corr.reason")
+        );
+
+        identityRegistry.deactivateSubject(inactiveOtherSubject);
+        requestVm.prank(SOURCE_ACTOR);
+        evidenceRegistry.recordEvidenceLifecycle(
+            revoked,
+            ROLE_SOURCE,
+            sourceSubject,
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("fp.revoke"),
+            "ava://fp-revoke"
+        );
+
+        // (a) Mixed batch exercising SLOT0_FAST_MASK exit and re-entry across every flag branch.
+        uint256[] memory mixedIds = new uint256[](9);
+        mixedIds[0] = ordDefault;
+        mixedIds[1] = corrDefault;
+        mixedIds[2] = secondType;
+        mixedIds[3] = customType;
+        mixedIds[4] = customSubjectActive;
+        mixedIds[5] = customSubjectInactive;
+        mixedIds[6] = revoked;
+        mixedIds[7] = ordDefault2;
+        mixedIds[8] = ordDefault3;
+        uint256[] memory mixedPkgs = new uint256[](9);
+        for (uint256 i; i < 9; ++i) {
+            mixedPkgs[i] = targetPkg;
+        }
+        bool[9] memory expectedMixed = [true, true, true, true, true, false, false, true, true];
+        bool[] memory mixedAvail = evidenceRegistry.areEvidenceAvailableForPackages(mixedIds, mixedPkgs);
+        uint256[] memory mixedMask = evidenceRegistry.areEvidenceAvailableForPackagesBitmask(mixedIds, mixedPkgs);
+        require(mixedAvail.length == 9 && mixedMask.length == 1, "mixed batch shape mismatch");
+        for (uint256 i; i < 9; ++i) {
+            bool single = evidenceRegistry.isEvidenceAvailableForPackage(mixedIds[i], mixedPkgs[i]);
+            bool bit = ((mixedMask[0] >> i) & 1) == 1;
+            require(single == expectedMixed[i], "mixed single expectation mismatch");
+            require(mixedAvail[i] == single && bit == single, "mixed differential mismatch");
+        }
+        require((mixedMask[0] >> 9) == 0, "mixed upper bitmask bits must be zero");
+
+        // (b) Multi-word bitmask batch (260 items > 256) crossing word 0 -> word 1 inside the fast path
+        //     and mixing slow-path misses/hits across both words.
+        uint256 multiLen = 260;
+        uint256[] memory multiIds = new uint256[](multiLen);
+        uint256[] memory multiPkgs = new uint256[](multiLen);
+        for (uint256 i; i < multiLen; ++i) {
+            multiIds[i] = ordDefault;
+            multiPkgs[i] = targetPkg;
+        }
+        multiIds[10] = revoked;
+        multiIds[11] = corrDefault;
+        multiIds[128] = customSubjectInactive;
+        multiIds[129] = ordDefault2;
+        // 253 exits fast path (secondType), 254 restores defaultType on slow path,
+        // 255 re-enters fast path at word 0, and 256 crosses word 0 -> word 1 inside the fast path.
+        multiIds[253] = secondType;
+        multiIds[254] = ordDefault;
+        multiIds[255] = ordDefault;
+        multiIds[256] = ordDefault;
+        multiIds[257] = revoked;
+        multiIds[258] = ordDefault2;
+        multiIds[259] = ordDefault3;
+
+        bool[] memory multiAvail = evidenceRegistry.areEvidenceAvailableForPackages(multiIds, multiPkgs);
+        uint256[] memory multiMask = evidenceRegistry.areEvidenceAvailableForPackagesBitmask(multiIds, multiPkgs);
+        require(multiAvail.length == multiLen && multiMask.length == 2, "multi-word batch shape mismatch");
+        for (uint256 i; i < multiLen; ++i) {
+            bool single = evidenceRegistry.isEvidenceAvailableForPackage(multiIds[i], multiPkgs[i]);
+            bool bit = ((multiMask[i >> 8] >> (i & 255)) & 1) == 1;
+            require(multiAvail[i] == single && bit == single, "multi-word differential mismatch");
+        }
+        require((multiMask[0] & 1) == 1 && ((multiMask[0] >> 255) & 1) == 1, "word 0 boundary bits");
+        require(((multiMask[0] >> 10) & 1) == 0 && ((multiMask[0] >> 128) & 1) == 0, "word 0 misses");
+        require(multiMask[1] == uint256(1 | (1 << 2) | (1 << 3)), "word 1 exact bit pattern");
     }
 }

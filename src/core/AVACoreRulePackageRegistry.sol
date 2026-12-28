@@ -17,53 +17,43 @@ contract AVACoreRulePackageRegistry {
     bytes32 private constant EXECUTION_APPROVAL_CAPABILITY = keccak256("ava.extension.request.execution-approval.v1");
     bytes private constant CANONICAL_CAPABILITY_KEYS =
         hex"02dcdbf8899b0ff1201be96580cd2e73a957cdcf3ff4c3969cc518363d67a3d5" // 1: STANDING_COMPUTATION
-        hex"03a055ef813b03efbf29ba7a74cfdc1156c3ccb6b84dd9ce134c96739dbfd9bc" // 2: STANDING_ZK_CREDENTIAL
-        hex"18bfb3f6b018275635547f82a50e12c27793d0b831993907fcf8480ff9a1f773" // 3: SETTLEMENT_RECEIPT
-        hex"1a00e3d65476d48482246cd26dd70a6dc7177f7bc5caa8296d6b74a9b6c1e746" // 4: STANDING
-        hex"21762cbf3a499189f3c5162f59340dedd23f0ccb2a94eef0a72fb85bc274d733" // 5: ALLOCATION
-        hex"240c72cda9932aee39eb64093b88116f2a1eae84392dbb4fd8d166a2d3cd38f7" // 6: CONSEQUENCE
-        hex"287538de0b9ef2f09de1b0221b4e916f44927ada38bea5ea5bcb0cf48f7066a1" // 7: EVIDENCE_POLICY
-        hex"2d29dca02ab80183532ac959b9718dd4a49b08c22ae3ff8a641be0719e4b2a92" // 8: PRIVACY_PROOF
-        hex"2fc202922a4e5201a1a638fc2615d4d659ad55c827df1f20e5bba26ceafac18e" // 9: PENALTY
-        hex"3080410a09e319634843ea3a5b1b31a1c5eb49ea130df69c3bce4b1f0f950b30" // 10: TRANSITION_RULE
-        hex"30a0eeb4742f15b5b5f45009279a9e2d821364ce05d76c1d7277a4f88fd1fbef" // 11: PRIORITY
-        hex"439d82972e86780694ea9474e5a5a96e0d8f017c1f99ac69fe680b5955ef79a6" // 12: EVIDENCE_LIFECYCLE
-        hex"5033a06bf072eb0926c921f1ab235edd0bbba27c3c5dc2fb919511b199e9d668" // 13: VERIFICATION
-        hex"57165c042ea2a4b819b648c43d1dd77ebcf6a804b5c4b22f003dbce0706e8686" // 14: ATTRIBUTION
-        hex"581ff73fd1e822c200eb677c9b997fc5b01ab13b583a50fd2e5b520fb815b322" // 15: ANTI_ABUSE
-        hex"714b9cbe34eaba2967daca89ca34ca54179b0bb2ec09465b4fb5d82e8319c7a3" // 16: AUDIT_RECEIPT
-        hex"725d31a4129eb080818977702039b3a10cf51b3e25714ea17fae3f5a51815fbc" // 17: DISCLOSURE_RECEIPT
-        hex"8004a59876e5635381759b452765514bfabb7bb18fee464aa3387a2103b56deb" // 18: STANDING_PROVENANCE
-        hex"81413cfdc134a5e04821c38376b13a8bf50340858ba610d1f9c2b6e2d0b74502" // 19: RESTORATION
-        hex"8753f86d8cff7abf3dcbe00a1410171a195d8ce0886799df9e4cf2d36350bd17" // 20: PACKAGE_LIFECYCLE
-        hex"877cdb5b1a42a65ea0374b2f3160a6d2b9e3c5d63593c2a30ef2e0ab937aae8c" // 21: CHALLENGE_POLICY
-        hex"8b3c2c2c7d9f304f2ed8a3ace2558372eec29f7cb5b7a40affae079789f4cac5" // 22: FIELD_POLICY
-        hex"95e4b8753f6b69347274501e13b807e762951f4ca6da5cec65d7845dc0597436" // 23: AUTHORITY_POLICY
-        hex"9ec8140760357b3c4576e89fd666877c499a4a1f9da90a6c608f5260190ef961" // 24: REWARD
-        hex"ae3e6ec1b52b95cde954fcf7e58e93d5a0c33ad7bcdeae33f71bf8d132899186" // 25: AUTHORITY_APPROVAL
-        hex"c520532d73366e19d7886282698641abd413c6fecc23e65c09c48635d4302b60" // 26: STANDING_CREDENTIAL
-        hex"e1b43fabb41e83dfe991e8719b935e0a83136883eff162fe3576b4fb5052800f" // 27: DISCLOSURE_POLICY
-        hex"e551711221e1e0a130551e51f05db7a9c779330ed7e74bcd997ac45425ed9462" // 28: EXTERNAL_OPERATION
-        hex"e9aecaf3c1b45424084a09b76b41fe75aa712fa926489247250330fa64dbc4f4" // 29: DECISION_SET
-        hex"ecf22fe6c8237f14b8a04927edb78bb2ddbb8fc991dfc6e94098c4029badf4ff" // 30: APPLICATION
-        hex"f784a315d3c86c2811836d0eb7e74118c5d2466cde03727988a58599a3fa7008" // 31: EXECUTION_APPROVAL_CAPABILITY
-        hex"f9e16b634fd4e9cf3e40dfd9259370ec50ece5a42849d29e7c025168a713d180" // 32: PROCEDURE_REVIEW
-        hex"fadf823fc5163c70657a9f7684f149f20a826a0ad8eba51624b55a4a8edf9b52" // 33: VALUE_EXECUTION
-        hex"fb3adf6aa3b8104bafee50a586d48639b4a735e73505f86d1dde03b08717b428" // 34: RULE_REVISION
-        hex"fc71747126deb18e747002ec602717bec1e1351108d5ba3aeac2f3b6f8b25049"; // 35: STANDING_ZK_PROOF
+        hex"1a00e3d65476d48482246cd26dd70a6dc7177f7bc5caa8296d6b74a9b6c1e746" // 2: STANDING
+        hex"21762cbf3a499189f3c5162f59340dedd23f0ccb2a94eef0a72fb85bc274d733" // 3: ALLOCATION
+        hex"240c72cda9932aee39eb64093b88116f2a1eae84392dbb4fd8d166a2d3cd38f7" // 4: CONSEQUENCE
+        hex"287538de0b9ef2f09de1b0221b4e916f44927ada38bea5ea5bcb0cf48f7066a1" // 5: EVIDENCE_POLICY
+        hex"2fc202922a4e5201a1a638fc2615d4d659ad55c827df1f20e5bba26ceafac18e" // 6: PENALTY
+        hex"3080410a09e319634843ea3a5b1b31a1c5eb49ea130df69c3bce4b1f0f950b30" // 7: TRANSITION_RULE
+        hex"30a0eeb4742f15b5b5f45009279a9e2d821364ce05d76c1d7277a4f88fd1fbef" // 8: PRIORITY
+        hex"439d82972e86780694ea9474e5a5a96e0d8f017c1f99ac69fe680b5955ef79a6" // 9: EVIDENCE_LIFECYCLE
+        hex"5033a06bf072eb0926c921f1ab235edd0bbba27c3c5dc2fb919511b199e9d668" // 10: VERIFICATION
+        hex"57165c042ea2a4b819b648c43d1dd77ebcf6a804b5c4b22f003dbce0706e8686" // 11: ATTRIBUTION
+        hex"581ff73fd1e822c200eb677c9b997fc5b01ab13b583a50fd2e5b520fb815b322" // 12: ANTI_ABUSE
+        hex"81413cfdc134a5e04821c38376b13a8bf50340858ba610d1f9c2b6e2d0b74502" // 13: RESTORATION
+        hex"877cdb5b1a42a65ea0374b2f3160a6d2b9e3c5d63593c2a30ef2e0ab937aae8c" // 14: CHALLENGE_POLICY
+        hex"8b3c2c2c7d9f304f2ed8a3ace2558372eec29f7cb5b7a40affae079789f4cac5" // 15: FIELD_POLICY
+        hex"95e4b8753f6b69347274501e13b807e762951f4ca6da5cec65d7845dc0597436" // 16: AUTHORITY_POLICY
+        hex"9ec8140760357b3c4576e89fd666877c499a4a1f9da90a6c608f5260190ef961" // 17: REWARD
+        hex"c520532d73366e19d7886282698641abd413c6fecc23e65c09c48635d4302b60" // 18: STANDING_CREDENTIAL
+        hex"e1b43fabb41e83dfe991e8719b935e0a83136883eff162fe3576b4fb5052800f" // 19: DISCLOSURE_POLICY
+        hex"e9aecaf3c1b45424084a09b76b41fe75aa712fa926489247250330fa64dbc4f4" // 20: DECISION_SET
+        hex"ecf22fe6c8237f14b8a04927edb78bb2ddbb8fc991dfc6e94098c4029badf4ff" // 21: APPLICATION
+        hex"f784a315d3c86c2811836d0eb7e74118c5d2466cde03727988a58599a3fa7008" // 22: EXECUTION_APPROVAL_CAPABILITY
+        hex"f9e16b634fd4e9cf3e40dfd9259370ec50ece5a42849d29e7c025168a713d180" // 23: PROCEDURE_REVIEW
+        hex"fadf823fc5163c70657a9f7684f149f20a826a0ad8eba51624b55a4a8edf9b52" // 24: VALUE_EXECUTION
+        hex"fb3adf6aa3b8104bafee50a586d48639b4a735e73505f86d1dde03b08717b428"; // 25: RULE_REVISION
 
-    uint256 private constant SHIFT_ALLOCATION = 28;
-    uint256 private constant SHIFT_EVIDENCE_POLICY = 42;
-    uint256 private constant SHIFT_TRANSITION_RULE = 63;
-    uint256 private constant SHIFT_EVIDENCE_LIFECYCLE = 77;
-    uint256 private constant SHIFT_VERIFICATION = 84;
-    uint256 private constant SHIFT_ATTRIBUTION = 91;
-    uint256 private constant SHIFT_ANTI_ABUSE = 98;
-    uint256 private constant SHIFT_CHALLENGE_POLICY = 140;
-    uint256 private constant SHIFT_FIELD_POLICY = 147;
-    uint256 private constant SHIFT_AUTHORITY_POLICY = 154;
-    uint256 private constant SHIFT_DISCLOSURE_POLICY = 182;
-    uint256 private constant SHIFT_APPLICATION = 203;
+    uint256 private constant SHIFT_ALLOCATION = 14;
+    uint256 private constant SHIFT_EVIDENCE_POLICY = 28;
+    uint256 private constant SHIFT_TRANSITION_RULE = 42;
+    uint256 private constant SHIFT_EVIDENCE_LIFECYCLE = 56;
+    uint256 private constant SHIFT_VERIFICATION = 63;
+    uint256 private constant SHIFT_ATTRIBUTION = 70;
+    uint256 private constant SHIFT_ANTI_ABUSE = 77;
+    uint256 private constant SHIFT_CHALLENGE_POLICY = 91;
+    uint256 private constant SHIFT_FIELD_POLICY = 98;
+    uint256 private constant SHIFT_AUTHORITY_POLICY = 105;
+    uint256 private constant SHIFT_DISCLOSURE_POLICY = 126;
+    uint256 private constant SHIFT_APPLICATION = 140;
 
     struct ModuleBinding {
         bytes32 capabilityKey;
@@ -85,8 +75,9 @@ contract AVACoreRulePackageRegistry {
         bool active;
     }
 
-    /// @notice Fixed-size package context for contract-to-contract hot paths.
+    /// @notice Fixed-size package context for contract-to-contract verification calls.
     /// @dev Full package metadata, including URI and registrar, remains available through getRulePackageById.
+    // ABI layout coupled to assembly returndatacopy callers (e.g. AVAGovernanceKernel.inheritGovernedPackageBindings).
     struct VerifiedPackageContext {
         uint256 packageId;
         bytes32 appId;
@@ -96,8 +87,9 @@ contract AVACoreRulePackageRegistry {
         bytes32 authorityId;
     }
 
-    /// @notice Fixed-layout module set used by recognised-state formation and transition hot paths.
+    /// @notice Fixed-layout module set used by recognised-state formation and transition validation.
     /// @dev The generic capability-key reader remains available for application and future extension capabilities.
+    // ABI layout coupled to assembly writers in getVerifiedWorkflowPolicyModules.
     struct WorkflowPolicyModules {
         address application;
         address verification;
@@ -110,7 +102,8 @@ contract AVACoreRulePackageRegistry {
         address antiAbusePolicy;
     }
 
-    /// @notice Fixed-layout module set used by challenge policy validation hot paths.
+    /// @notice Fixed-layout module set used by challenge policy validation.
+    // ABI layout coupled to assembly writers in getVerifiedChallengePolicyModules.
     struct ChallengePolicyModules {
         address challengePolicy;
         address disclosurePolicy;
@@ -241,18 +234,8 @@ contract AVACoreRulePackageRegistry {
         external
         returns (uint256 packageId)
     {
-        bytes32 workflowPointerKey = _workflowKey(input.appId, input.workflowKey);
-        if (
-            input.appId == bytes32(0) || input.workflowKey == bytes32(0) || input.roleKey == bytes32(0)
-                || input.authorityId == bytes32(0) || input.version != 1 || input.compatibilityKey == bytes32(0)
-                || activePackageByApplicationWorkflow[workflowPointerKey] != 0
-        ) {
-            revert AVACoreTypes.InvalidState(0);
-        }
-        _requireRegistrar(input.appId, input.roleKey, input.authorityId);
-        BindingCommitmentBuffer memory emptyPrecomputed;
-        packageId = _storePackage(input, bindings, 0, emptyPrecomputed);
-        activePackageByApplicationWorkflow[workflowPointerKey] = packageId;
+        bindings;
+        return _registerOrSupersede(input);
     }
 
     function supersedeRulePackage(
@@ -260,42 +243,81 @@ contract AVACoreRulePackageRegistry {
         uint256 previousPackageId,
         ModuleBinding[] calldata bindings
     ) external returns (uint256 packageId) {
-        if (
-            input.appId == bytes32(0) || input.workflowKey == bytes32(0) || input.roleKey == bytes32(0)
-                || input.authorityId == bytes32(0) || previousPackageId == 0
-        ) {
-            revert AVACoreTypes.EmptyValue();
+        previousPackageId;
+        bindings;
+        return _registerOrSupersede(input);
+    }
+
+    function _registerOrSupersede(PackageRegistrationInput calldata input) private returns (uint256 packageId) {
+        bool isSupersede = msg.sig == this.supersedeRulePackage.selector;
+        uint256 previousPackageId;
+        ModuleBinding[] calldata bindings;
+        // ABI head-offset coupling: PackageRegistrationInput must remain a dynamic struct
+        // (1 head word at 0x04). registerRulePackage places bindings offset at 0x24;
+        // supersedeRulePackage places previousPackageId at 0x24 and bindings offset at 0x44.
+        assembly ("memory-safe") {
+            let bindSlot := 0x24
+            if isSupersede {
+                previousPackageId := calldataload(0x24)
+                bindSlot := 0x44
+            }
+            let bindPtr := add(0x04, calldataload(bindSlot))
+            bindings.length := calldataload(bindPtr)
+            bindings.offset := add(bindPtr, 0x20)
         }
         bytes32 pointerKey = _workflowKey(input.appId, input.workflowKey);
-        GovernanceBinding storage governance = governanceByWorkflow[pointerKey];
-        address controller = governance.controller;
+        uint256 rootPackageId;
         BindingCommitmentBuffer memory precomputed;
-        if (controller == address(0)) {
+        if (!isSupersede) {
+            if (
+                input.appId == bytes32(0) || input.workflowKey == bytes32(0) || input.roleKey == bytes32(0)
+                    || input.authorityId == bytes32(0) || input.version != 1 || input.compatibilityKey == bytes32(0)
+                    || activePackageByApplicationWorkflow[pointerKey] != 0
+            ) {
+                revert AVACoreTypes.InvalidState(0);
+            }
             _requireRegistrar(input.appId, input.roleKey, input.authorityId);
         } else {
             if (
-                msg.sender != controller
-                    || IAVARuleGovernance(msg.sender).moduleIdentityHash() != governance.identityHash
+                input.appId == bytes32(0) || input.workflowKey == bytes32(0) || input.roleKey == bytes32(0)
+                    || input.authorityId == bytes32(0) || previousPackageId == 0
             ) {
-                revert AVACoreTypes.NotAuthorised(msg.sender, AVACoreTypes.ACTION_REGISTER_RULE_PACKAGE);
+                revert AVACoreTypes.EmptyValue();
             }
-            precomputed = _collectModuleIdentities(bindings);
-            IAVARuleGovernance(msg.sender)
-                .validateRuleRevision(_hashRevisionCommitment(input, previousPackageId, bindings, precomputed.identities));
+            GovernanceBinding storage governance = governanceByWorkflow[pointerKey];
+            address controller = governance.controller;
+            if (controller == address(0)) {
+                _requireRegistrar(input.appId, input.roleKey, input.authorityId);
+            } else {
+                if (
+                    msg.sender != controller
+                        || IAVARuleGovernance(msg.sender).moduleIdentityHash() != governance.identityHash
+                ) {
+                    revert AVACoreTypes.NotAuthorised(msg.sender, AVACoreTypes.ACTION_REGISTER_RULE_PACKAGE);
+                }
+                precomputed = _collectModuleIdentities(bindings);
+                IAVARuleGovernance(msg.sender)
+                    .validateRuleRevision(
+                        _hashRevisionCommitment(input, previousPackageId, bindings, precomputed.identities)
+                    );
+            }
+            if (activePackageByApplicationWorkflow[pointerKey] != previousPackageId) {
+                revert AVACoreTypes.InvalidState(previousPackageId);
+            }
+            (StoredRulePackage storage previous, uint256 prevRootId,,,) = _verifyPackageCore(previousPackageId);
+            if (
+                input.version != uint64(previous.version) + 1
+                    || input.compatibilityKey != workflowScopes[prevRootId].compatibilityKey
+            ) {
+                revert AVACoreTypes.InvalidState(previousPackageId);
+            }
+            rootPackageId = prevRootId;
         }
-        if (activePackageByApplicationWorkflow[pointerKey] != previousPackageId) {
-            revert AVACoreTypes.InvalidState(previousPackageId);
-        }
-        (StoredRulePackage storage previous, uint256 prevRootId,,,) = _verifyPackageCore(previousPackageId);
-        if (
-            input.version != uint64(previous.version) + 1
-                || input.compatibilityKey != workflowScopes[prevRootId].compatibilityKey
-        ) {
-            revert AVACoreTypes.InvalidState(previousPackageId);
-        }
-        packageId = _storePackage(input, bindings, prevRootId, precomputed);
+        packageId = _storePackage(input, bindings, rootPackageId, precomputed);
         activePackageByApplicationWorkflow[pointerKey] = packageId;
-        emit RulePackageSuperseded(input.appId, input.workflowKey, previousPackageId, packageId, msg.sender);
+        if (isSupersede) {
+            emit RulePackageSuperseded(input.appId, input.workflowKey, previousPackageId, packageId, msg.sender);
+        }
     }
 
     /// @notice One-way enrollment of an explicitly accepted bootstrap. Administrators cannot unseal or replace it.
@@ -419,8 +441,9 @@ contract AVACoreRulePackageRegistry {
 
     /// @notice Returns the immutable application and workflow scope for a registered package without calling modules.
     function getPackageScope(uint256 packageId) external view returns (bytes32 appId, bytes32 workflowKey) {
-        if (packageId == 0 || packageId >= nextPackageId) revert AVACoreTypes.UnknownReference(packageId);
-        WorkflowScope storage scope = workflowScopes[rulePackages[packageId].rootPackageId];
+        uint256 rootId = rulePackages[packageId].rootPackageId;
+        if (rootId == 0) revert AVACoreTypes.UnknownReference(packageId);
+        WorkflowScope storage scope = workflowScopes[rootId];
         return (scope.appId, scope.workflowKey);
     }
 
@@ -429,8 +452,8 @@ contract AVACoreRulePackageRegistry {
     ///      revert data, and a successful call returning fewer than 32 bytes causes an empty revert;
     ///      neither failure establishes verified drift.
     function hasVerifiedPackageDrift(uint256 packageId) external view returns (bool drifted) {
-        _verifyPackageCore(packageId);
-        return false;
+        (, uint256 rootId,,,) = _verifyPackageCore(packageId);
+        return rootId == 0;
     }
 
     function getModule(uint256 packageId, bytes32 capabilityKey) external view returns (address module) {
@@ -526,11 +549,12 @@ contract AVACoreRulePackageRegistry {
         address registeredBy = stored.registeredBy;
         bool withRegistrar = msg.sig == this.getVerifiedPackageContextWithRegistrar.selector;
         assembly ("memory-safe") {
+            let retSize := 0xc0
             if withRegistrar {
                 mstore(add(out, 0xc0), registeredBy)
-                return(out, 0xe0)
+                retSize := 0xe0
             }
-            return(out, 0xc0)
+            return(out, retSize)
         }
     }
 
@@ -755,7 +779,6 @@ contract AVACoreRulePackageRegistry {
         uint256 rootPackageId,
         BindingCommitmentBuffer memory precomputed
     ) private returns (uint256 packageId) {
-        APPLICATION_REGISTRY.requireApplicationReference(input.appId);
         if (bindings.length == 0) revert AVACoreTypes.EmptyValue();
         if (bindings.length > MAX_CAPABILITIES_PER_PACKAGE) revert AVACoreTypes.InvalidState(bindings.length);
         packageId = nextPackageId++;
@@ -764,7 +787,9 @@ contract AVACoreRulePackageRegistry {
         }
         BindingCommitments memory commitments = _storeBindings(packageId, bindings, precomputed);
         _requireExecutableCoreProfile(packageId, commitments.packedModules);
-        _requireApplicationId(commitments.applicationModule, input.appId, packageId);
+        if (!_applicationIdMatches(commitments.applicationModule, input.appId)) {
+            revert AVACoreTypes.InvalidState(packageId);
+        }
         uint256 resolvedRootId;
         bool sameAuthority;
         if (rootPackageId == 0) {
@@ -985,6 +1010,7 @@ contract AVACoreRulePackageRegistry {
         }
         bytes32 fpDomain = MODULE_IDENTITY_FINGERPRINT_DOMAIN;
         bytes32 fingerprint = fpDomain;
+        bool zeroIdentityDrift = false;
         {
             bytes4 identitySelector = IRuleModuleIdentity.moduleIdentityHash.selector;
             bytes4 invalidStateSelector = AVACoreTypes.InvalidState.selector;
@@ -998,7 +1024,8 @@ contract AVACoreRulePackageRegistry {
                     endPtr := add(endPtr, bytesLen)
                 }
                 mstore(0x40, endPtr)
-                for { let i := 0 } lt(i, len) { i := add(i, 1) } {
+                let i := 0
+                for {} lt(i, len) { i := add(i, 1) } {
                     let module
                     switch isPacked
                     case 0 {
@@ -1023,8 +1050,7 @@ contract AVACoreRulePackageRegistry {
                     let identity := mload(0x00)
                     if iszero(identity) {
                         if eq(shl(224, shr(224, calldataload(0))), driftSelector) {
-                            mstore(0x00, 1)
-                            return(0x00, 0x20)
+                            break
                         }
                         mstore(0x00, invalidStateSelector)
                         mstore(0x04, packageId)
@@ -1038,29 +1064,35 @@ contract AVACoreRulePackageRegistry {
                     mstore(add(endPtr, 0x40), identity)
                     fingerprint := keccak256(endPtr, 0x60)
                 }
-                mstore(endPtr, fpDomain)
-                mstore(add(endPtr, 0x20), len)
-                mstore(add(endPtr, 0x40), fingerprint)
-                fingerprint := keccak256(endPtr, 0x60)
+                switch eq(i, len)
+                case 1 {
+                    mstore(endPtr, fpDomain)
+                    mstore(add(endPtr, 0x20), len)
+                    mstore(add(endPtr, 0x40), fingerprint)
+                    fingerprint := keccak256(endPtr, 0x60)
+                }
+                default {
+                    zeroIdentityDrift := 1
+                }
             }
         }
-        if (fingerprint != expectedFingerprint) {
+        if (zeroIdentityDrift || fingerprint != expectedFingerprint) {
             if (msg.sig == this.hasVerifiedPackageDrift.selector) {
-                assembly ("memory-safe") {
-                    mstore(0x00, 1)
-                    return(0x00, 0x20)
-                }
+                return (rulePackage, 0, bytes32(0), 0, 0, 0, 0);
             }
             revert AVACoreTypes.InvalidState(packageId);
         }
         address applicationAddr = _unpackCanonicalPtr(packedModules, modulesPtr, SHIFT_APPLICATION);
-        _requireApplicationId(applicationAddr, appId, packageId);
+        if (!_applicationIdMatches(applicationAddr, appId)) {
+            if (msg.sig == this.hasVerifiedPackageDrift.selector) {
+                return (rulePackage, 0, bytes32(0), 0, 0, 0, 0);
+            }
+            revert AVACoreTypes.InvalidState(packageId);
+        }
     }
 
-    function _requireApplicationId(address applicationAddr, bytes32 expectedAppId, uint256 packageId) private view {
+    function _applicationIdMatches(address applicationAddr, bytes32 expectedAppId) private view returns (bool matched) {
         bytes4 selector = IAVAApplicationModule.applicationId.selector;
-        bytes4 invalidStateSelector = AVACoreTypes.InvalidState.selector;
-        bytes4 driftSelector = this.hasVerifiedPackageDrift.selector;
         assembly ("memory-safe") {
             mstore(0x00, selector)
             let ok := staticcall(gas(), applicationAddr, 0x00, 0x04, 0x00, 0x20)
@@ -1072,15 +1104,7 @@ contract AVACoreRulePackageRegistry {
             if lt(returndatasize(), 0x20) {
                 revert(0x00, 0x00)
             }
-            if iszero(eq(mload(0x00), expectedAppId)) {
-                if eq(shl(224, shr(224, calldataload(0))), driftSelector) {
-                    mstore(0x00, 1)
-                    return(0x00, 0x20)
-                }
-                mstore(0x00, invalidStateSelector)
-                mstore(0x04, packageId)
-                revert(0x00, 0x24)
-            }
+            matched := eq(mload(0x00), expectedAppId)
         }
     }
 
@@ -1312,71 +1336,49 @@ contract AVACoreRulePackageRegistry {
     }
 
     function _canonicalCapabilityId(bytes32 key) private pure returns (uint256) {
-        if (key < AVACapabilityKeys.STANDING_PROVENANCE) {
-            if (key < AVACapabilityKeys.PENALTY) {
-                if (key < AVACapabilityKeys.STANDING) {
-                    if (key < AVACapabilityKeys.STANDING_ZK_CREDENTIAL) {
+        if (key < AVACapabilityKeys.RESTORATION) {
+            if (key < AVACapabilityKeys.TRANSITION_RULE) {
+                if (key < AVACapabilityKeys.CONSEQUENCE) {
+                    if (key < AVACapabilityKeys.STANDING) {
                         return key == AVACapabilityKeys.STANDING_COMPUTATION ? 1 : 0;
                     }
-                    if (key == AVACapabilityKeys.STANDING_ZK_CREDENTIAL) return 2;
-                    return key == AVACapabilityKeys.SETTLEMENT_RECEIPT ? 3 : 0;
+                    if (key == AVACapabilityKeys.STANDING) return 2;
+                    return key == AVACapabilityKeys.ALLOCATION ? 3 : 0;
                 }
-                if (key == AVACapabilityKeys.STANDING) return 4;
-                if (key < AVACapabilityKeys.CONSEQUENCE) {
-                    return key == AVACapabilityKeys.ALLOCATION ? 5 : 0;
-                }
-                if (key == AVACapabilityKeys.CONSEQUENCE) return 6;
-                if (key == AVACapabilityKeys.EVIDENCE_POLICY) return 7;
-                return key == AVACapabilityKeys.PRIVACY_PROOF ? 8 : 0;
+                if (key == AVACapabilityKeys.CONSEQUENCE) return 4;
+                if (key == AVACapabilityKeys.EVIDENCE_POLICY) return 5;
+                return key == AVACapabilityKeys.PENALTY ? 6 : 0;
             }
-            if (key == AVACapabilityKeys.PENALTY) return 9;
+            if (key == AVACapabilityKeys.TRANSITION_RULE) return 7;
             if (key < AVACapabilityKeys.VERIFICATION) {
-                if (key < AVACapabilityKeys.PRIORITY) {
-                    return key == AVACapabilityKeys.TRANSITION_RULE ? 10 : 0;
-                }
-                if (key == AVACapabilityKeys.PRIORITY) return 11;
-                return key == AVACapabilityKeys.EVIDENCE_LIFECYCLE ? 12 : 0;
+                if (key == AVACapabilityKeys.PRIORITY) return 8;
+                return key == AVACapabilityKeys.EVIDENCE_LIFECYCLE ? 9 : 0;
             }
-            if (key == AVACapabilityKeys.VERIFICATION) return 13;
-            if (key < AVACapabilityKeys.ANTI_ABUSE) {
-                return key == AVACapabilityKeys.ATTRIBUTION ? 14 : 0;
-            }
-            if (key == AVACapabilityKeys.ANTI_ABUSE) return 15;
-            if (key == AVACapabilityKeys.AUDIT_RECEIPT) return 16;
-            return key == AVACapabilityKeys.DISCLOSURE_RECEIPT ? 17 : 0;
+            if (key == AVACapabilityKeys.VERIFICATION) return 10;
+            if (key == AVACapabilityKeys.ATTRIBUTION) return 11;
+            return key == AVACapabilityKeys.ANTI_ABUSE ? 12 : 0;
         }
-        if (key == AVACapabilityKeys.STANDING_PROVENANCE) return 18;
-        if (key < AVACapabilityKeys.DISCLOSURE_POLICY) {
-            if (key < AVACapabilityKeys.FIELD_POLICY) {
-                if (key < AVACapabilityKeys.PACKAGE_LIFECYCLE) {
-                    return key == AVACapabilityKeys.RESTORATION ? 19 : 0;
-                }
-                if (key == AVACapabilityKeys.PACKAGE_LIFECYCLE) return 20;
-                return key == AVACapabilityKeys.CHALLENGE_POLICY ? 21 : 0;
-            }
-            if (key == AVACapabilityKeys.FIELD_POLICY) return 22;
+        if (key == AVACapabilityKeys.RESTORATION) return 13;
+        if (key < AVACapabilityKeys.DECISION_SET) {
             if (key < AVACapabilityKeys.REWARD) {
-                return key == AVACapabilityKeys.AUTHORITY_POLICY ? 23 : 0;
+                if (key < AVACapabilityKeys.FIELD_POLICY) {
+                    return key == AVACapabilityKeys.CHALLENGE_POLICY ? 14 : 0;
+                }
+                if (key == AVACapabilityKeys.FIELD_POLICY) return 15;
+                return key == AVACapabilityKeys.AUTHORITY_POLICY ? 16 : 0;
             }
-            if (key == AVACapabilityKeys.REWARD) return 24;
-            if (key == AVACapabilityKeys.AUTHORITY_APPROVAL) return 25;
-            return key == AVACapabilityKeys.STANDING_CREDENTIAL ? 26 : 0;
+            if (key == AVACapabilityKeys.REWARD) return 17;
+            if (key == AVACapabilityKeys.STANDING_CREDENTIAL) return 18;
+            return key == AVACapabilityKeys.DISCLOSURE_POLICY ? 19 : 0;
         }
-        if (key == AVACapabilityKeys.DISCLOSURE_POLICY) return 27;
-        if (key < EXECUTION_APPROVAL_CAPABILITY) {
-            if (key < AVACapabilityKeys.DECISION_SET) {
-                return key == AVACapabilityKeys.EXTERNAL_OPERATION ? 28 : 0;
-            }
-            if (key == AVACapabilityKeys.DECISION_SET) return 29;
-            return key == AVACapabilityKeys.APPLICATION ? 30 : 0;
+        if (key == AVACapabilityKeys.DECISION_SET) return 20;
+        if (key < AVACapabilityKeys.PROCEDURE_REVIEW) {
+            if (key == AVACapabilityKeys.APPLICATION) return 21;
+            return key == EXECUTION_APPROVAL_CAPABILITY ? 22 : 0;
         }
-        if (key == EXECUTION_APPROVAL_CAPABILITY) return 31;
-        if (key < AVACapabilityKeys.VALUE_EXECUTION) {
-            return key == AVACapabilityKeys.PROCEDURE_REVIEW ? 32 : 0;
-        }
-        if (key == AVACapabilityKeys.VALUE_EXECUTION) return 33;
-        if (key == AVACapabilityKeys.RULE_REVISION) return 34;
-        return key == AVACapabilityKeys.STANDING_ZK_PROOF ? 35 : 0;
+        if (key == AVACapabilityKeys.PROCEDURE_REVIEW) return 23;
+        if (key == AVACapabilityKeys.VALUE_EXECUTION) return 24;
+        return key == AVACapabilityKeys.RULE_REVISION ? 25 : 0;
     }
 
     function _canonicalCapabilityKeyFromTable(bytes memory capTable, uint256 capId)
@@ -1384,7 +1386,6 @@ contract AVACoreRulePackageRegistry {
         pure
         returns (bytes32 key)
     {
-        if (capId == 0 || capId > 35) revert AVACoreTypes.InvalidState(capId);
         assembly ("memory-safe") {
             key := mload(add(add(capTable, 0x20), shl(5, sub(capId, 1))))
         }

@@ -38,7 +38,7 @@ contract AVALocalRuleRevisionPolicy is IAVARuleRevisionPolicy, RuleModuleIdentit
         }
         for (uint256 i; i < allowedSubjectIds.length; ++i) {
             bytes32 subjectId = allowedSubjectIds[i];
-            identityRegistry.requireActiveSubjectContext(subjectId, appId);
+            identityRegistry.requireActiveSubjectReference(subjectId, appId);
             if (isAllowedSubject[subjectId]) revert AVACoreTypes.InvalidState(uint256(subjectId));
             isAllowedSubject[subjectId] = true;
         }

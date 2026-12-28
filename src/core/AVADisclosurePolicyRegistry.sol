@@ -70,7 +70,6 @@ contract AVADisclosurePolicyRegistry {
         ) {
             revert AVACoreTypes.EmptyValue();
         }
-        APPLICATION_REGISTRY.requireApplicationReference(appId);
         AUTHORITY_MATRIX.requireAuthorisedSubject(
             msg.sender, appId, roleKey, AVACoreTypes.ACTION_REGISTER_DISCLOSURE_POLICY, authorityId
         );
@@ -115,7 +114,8 @@ contract AVADisclosurePolicyRegistry {
             appId: policy.appId,
             policyKey: policy.policyKey,
             authorityId: policy.authorityId,
-            active: policy.active
+            // Policies are append-only and registered with active = true, so existence guarantees active.
+            active: true
         });
     }
 

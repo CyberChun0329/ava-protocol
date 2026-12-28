@@ -8,13 +8,8 @@ import {
 } from 'viem';
 import { copyFields, hashStr, isNonZeroAddress, isRecord } from './validation.js';
 
-type Split<S extends string, Acc extends readonly string[] = []> =
-  S extends `${infer H} ${infer T}` ? Split<T, readonly [...Acc, H]> : readonly [...Acc, S];
-function split<const S extends string>(s: S): Split<S>;
-function split(s: string): readonly string[] { return s.split(' '); }
-
-const COMPENSABILITY_VALUES = /*#__PURE__*/ split('Compensable Irreversible ExternallyAuditable');
-const RISK_TIERS = /*#__PURE__*/ split('Low Medium High Critical');
+const COMPENSABILITY_VALUES = ['Compensable', 'Irreversible', 'ExternallyAuditable'] as const;
+const RISK_TIERS = ['Low', 'Medium', 'High', 'Critical'] as const;
 export type ExternalEffectCompensability = (typeof COMPENSABILITY_VALUES)[number];
 export type ExternalEffectRiskTier = (typeof RISK_TIERS)[number];
 
@@ -252,36 +247,12 @@ type FencedErrorMeta = {
   readonly idempotencyKey?: Hex;
 };
 
-// Shared wire and store property names.
-const absent = undefined;
-const NIL = null;
-const [
-  FROZEN, COMPLETED, LATEST_ATTEMPT, LATEST_REPORT, LATEST_KIND, EFFECT_HASH, PENDING_RECORD,
-  IN_FLIGHT_RECORD, COMPENSABILITY, EXPECTED_REPORT, HAS_IDEMPOTENCY_KEY, IDEMPOTENCY_KEY,
-  ATTEMPT_ID, REPORT_HASH, REQUEST_ID, RETRY, CORRECTION, RECOVERY_ID, RECOVERY,
-  REQUIRE_CONFIRMATION, PROVEN_ABSENT, EXTERNAL_RECEIPT, NO_EFFECT, UNKNOWN, IN_FLIGHT, FINAL,
-  COMPLETION, ATTEMPT_BUSY, INVALID_DESCRIPTOR, RECOVERY_AUTH, RESPONSE_CLASS, PARAMETERS_HASH,
-  STATUS, PREVIOUS_STATUS, COMMITTED, DESCRIPTOR, READ_ACTIVE, HAS_RECOVERY,
-  GET_REQ, COMPLETED_KIND, RESTORED, EFF_DOMAIN, STORE,
-] = /*#__PURE__*/ split(
-  `${'frozen completed latestAttemptId latestReportId latestReportKind effectHash pendingFinalization'} ${
-    'inFlight compensability expectedReportId hasIdempotencyKey idempotencyKey'} ${
-    'attemptId reportHash requestId retryAdmissible requiresIndependentCorrection recoveryId recovery'} ${
-    'requiresCrossKernelConfirmation provenNoEffect externalReceiptId no_effect unknown in_flight finalization'} ${
-    'completion attempt_already_in_flight invalid_descriptor recovery_authorisation responseClass parametersHash'} ${
-    'status previousStatus committed descriptor readActiveAttempt hasConsumedRecovery'} ${
-    'getRequest Completed restored ava.external-effect. store'}`,
-);
-const FAILED_NO_EFFECT = `failed_${NO_EFFECT}` as const;
-const FINAL_TYPE = `${FINAL}Type` as const;
-const PENDING = `pending_${FINAL}` as const;
-
 const fenceMeta = (
   frozen: boolean,
   retryAdmissible: boolean,
   requiresIndependentCorrection = frozen,
-  pending: PendingFinalizationRecord | null = NIL,
-) => ({ [FROZEN]: frozen, [RETRY]: retryAdmissible, [CORRECTION]: requiresIndependentCorrection, [PENDING_RECORD]: pending });
+  pendingFinalization: PendingFinalizationRecord | null = null,
+) => ({ frozen, retryAdmissible, requiresIndependentCorrection, pendingFinalization });
 
 /** Set `provenNoEffect` only when the transport or downstream system establishes that no effect occurred. */
 export class ExternalEffectError extends Error {
@@ -291,12 +262,12 @@ export class ExternalEffectError extends Error {
   constructor(message: string, opts: { provenNoEffect?: boolean; reportHash?: Hex } = {}) {
     super(message);
     this.name = 'ExternalEffectError';
-    this[PROVEN_ABSENT] = opts[PROVEN_ABSENT] === true;
-    this[REPORT_HASH] = opts[REPORT_HASH];
+    this.provenNoEffect = opts.provenNoEffect === true;
+    this.reportHash = opts.reportHash;
   }
 
   static noEffect(message: string, reportHash?: Hex): ExternalEffectError {
-    return new this(message, { [PROVEN_ABSENT]: true, [REPORT_HASH]: reportHash });
+    return new this(message, { provenNoEffect: true, reportHash });
   }
 }
 
@@ -312,22 +283,22 @@ export class FencedExecutionError extends Error {
     super(message);
     Object.assign(
       this,
-      { name: 'FencedExecutionError', code, [IDEMPOTENCY_KEY]: meta[IDEMPOTENCY_KEY] },
-      fenceMeta(!!meta[FROZEN], !!meta[RETRY], meta[CORRECTION], meta[PENDING_RECORD]),
+      { name: 'FencedExecutionError', code, idempotencyKey: meta.idempotencyKey },
+      fenceMeta(!!meta.frozen, !!meta.retryAdmissible, meta.requiresIndependentCorrection, meta.pendingFinalization),
     );
   }
 }
 
-export const EFFECT_IDEMPOTENCY_DOMAIN: Hex = /*#__PURE__*/ hashStr(`${EFF_DOMAIN}idempotency.v1`);
-const REPORT_DOMAIN: Hex = /*#__PURE__*/ hashStr(`${EFF_DOMAIN}report.v1`);
+export const EFFECT_IDEMPOTENCY_DOMAIN: Hex = /*#__PURE__*/ hashStr('ava.external-effect.idempotency.v1');
+const REPORT_DOMAIN: Hex = /*#__PURE__*/ hashStr('ava.external-effect.report.v1');
 
 const KIND_NAMES = /*#__PURE__*/ Object.keys(SplitReportKind);
 // Index 0 is completion. The other entries follow AVAExecutionLifecycle.ReportKind.
 type OutcomeTags<T> = readonly [completed: T, failedNoEffect: T, partial: T, unknown: T, contradictory: T];
 const RESULTS: OutcomeTags<ExternalExecutionRawResult['status']> =
-  [COMPLETED, FAILED_NO_EFFECT, 'partial_effect', `outcome_${UNKNOWN}`, 'contradictory_effect'];
+  ['completed', 'failed_no_effect', 'partial_effect', 'outcome_unknown', 'contradictory_effect'];
 const PROBES: OutcomeTags<ExternalStateProbe['state']> =
-  [`confirmed_${COMPLETED}`, `confirmed_${NO_EFFECT}`, 'confirmed_partial_effect', UNKNOWN, 'contradictory'];
+  ['confirmed_completed', 'confirmed_no_effect', 'confirmed_partial_effect', 'unknown', 'contradictory'];
 const freeze = Object.freeze;
 const BYTES32 = { type: 'bytes32' } as const;
 const UINT256 = { type: 'uint256' } as const;
@@ -339,25 +310,25 @@ const low = (value?: string | null) => value?.toLowerCase() ?? '';
 const isNonzeroHash = (v: unknown): v is Hex => isStr(v) && isHash(v) && v !== zeroHash;
 const isPositiveUint64 = (v: unknown): v is bigint => typeof v === 'bigint' && v > 0n && v < (1n << 64n);
 const toReason = (v: unknown): string | undefined =>
-  (isStr(v) ? v : v instanceof Error ? `${v.name}: ${v.message}` : '').trim().slice(0, 256) || absent;
+  (isStr(v) ? v : v instanceof Error ? `${v.name}: ${v.message}` : '').trim().slice(0, 256) || undefined;
 const failFence: (code: FencedExecutionErrorCode, meta?: FencedErrorMeta, reason?: string) => never = (code, meta, reason) => {
   throw new FencedExecutionError(code, reason, meta);
 };
 const omitUndefined = <T extends Record<string, unknown>>(obj: T): T => {
-  for (const k in obj) if (obj[k] === absent) delete obj[k];
+  for (const k in obj) if (obj[k] === undefined) delete obj[k];
   return obj;
 };
-const attemptKeys = <Id extends bigint | null, Key extends Hex | null>(attemptId: Id, key: Key) =>
-  ({ [ATTEMPT_ID]: attemptId, [IDEMPOTENCY_KEY]: key });
+const attemptKeys = <Id extends bigint | null, Key extends Hex | null>(attemptId: Id, idempotencyKey: Key) =>
+  ({ attemptId, idempotencyKey });
 
 export const isFreezingSplitReportKind = (kind: SplitReportKind): boolean => kind > 1 && kind < 5;
 
 const fenceParams = (descriptor: ExternalEffectDescriptor, recovery?: RecoveryAuthorization) =>
-  omitUndefined({ [DESCRIPTOR]: descriptor, [RECOVERY]: recovery });
+  omitUndefined({ descriptor, recovery });
 
-const REQUEST_FIELDS = ['chainId', 'requestsAddress', 'appId', REQUEST_ID, RESPONSE_CLASS, PARAMETERS_HASH] as const;
+const REQUEST_FIELDS = ['chainId', 'requestsAddress', 'appId', 'requestId', 'responseClass', 'parametersHash'] as const;
 const DESCRIPTOR_FIELDS = [
-  ...REQUEST_FIELDS, COMPENSABILITY, 'riskTier', 'externalTarget', REQUIRE_CONFIRMATION,
+  ...REQUEST_FIELDS, 'compensability', 'riskTier', 'externalTarget', 'requiresCrossKernelConfirmation',
 ] as const;
 
 const keyParts = (input: Omit<EffectIdempotencyKeyInput, 'attemptId'>) => {
@@ -371,10 +342,10 @@ const requestKey = (descriptor: ExternalEffectDescriptor): string => {
   const parts = keyParts(descriptor);
   if (
     !parts
-    || !COMPENSABILITY_VALUES.includes(descriptor[COMPENSABILITY])
+    || !COMPENSABILITY_VALUES.includes(descriptor.compensability)
     || !RISK_TIERS.includes(descriptor.riskTier)
   ) {
-    failFence(INVALID_DESCRIPTOR);
+    failFence('invalid_descriptor');
   }
   // Attempts share a lock across changes to response or parameters.
   return low(parts.slice(0, 4).join(':'));
@@ -388,7 +359,7 @@ export const validateExternalEffectDescriptor = (descriptor: ExternalEffectDescr
  * `(chainId, requestsAddress, appId, requestId, attemptId, responseClass, parametersHash)`.
  */
 export const deriveEffectIdempotencyKey = (input: EffectIdempotencyKeyInput): Hex =>
-  keyForAttempt(input, input?.[ATTEMPT_ID]);
+  keyForAttempt(input, input?.attemptId);
 
 const keyForAttempt = (input: Omit<EffectIdempotencyKeyInput, 'attemptId'>, attemptId: bigint): Hex => {
   const parts = keyParts(input);
@@ -415,14 +386,14 @@ const makeReport = (
 ): Exclude<ExternalEffectOutcome, { readonly kind: 'Completed' }> => {
   return omitUndefined({
     kind: KIND_NAMES[kind],
-    [REPORT_HASH]: isNonzeroHash(providedHash) ? providedHash : deriveEffectReportHash(kind, key, reason),
-    [PROVEN_ABSENT]: kind === 1 || absent,
+    reportHash: isNonzeroHash(providedHash) ? providedHash : deriveEffectReportHash(kind, key, reason),
+    provenNoEffect: kind === 1 || undefined,
     reason,
   }) as Exclude<ExternalEffectOutcome, { readonly kind: 'Completed' }>;
 };
 
 const makeCompleted = (effectHash: Hex, receiptId?: unknown): Extract<ExternalEffectOutcome, { readonly kind: 'Completed' }> =>
-  omitUndefined({ kind: COMPLETED_KIND, [EFFECT_HASH]: effectHash, [EXTERNAL_RECEIPT]: (isStr(receiptId) && receiptId) || absent });
+  omitUndefined({ kind: 'Completed', effectHash, externalReceiptId: (isStr(receiptId) && receiptId) || undefined });
 
 /**
  * Classify an execution result or a probe of the external system.
@@ -432,50 +403,58 @@ export const classifyExternalEffectOutcome = (
   input: unknown,
   context: ClassifyOutcomeContext = {},
 ): ExternalEffectOutcome => {
-  const ctx = isRecord(context) ? context as ClassifyOutcomeContext : absent;
-  const key = ctx?.[IDEMPOTENCY_KEY];
+  const ctx = isRecord(context) ? context as ClassifyOutcomeContext : undefined;
+  const key = ctx?.idempotencyKey;
   const isObj = isRecord(input);
-  const raw = isObj && isStr(input[STATUS]);
-  const wrapper = !raw && isObj && Object.hasOwn(input, 'error') ? input : absent;
+  const raw = isObj && isStr(input.status);
+  const wrapper = !raw && isObj && Object.hasOwn(input, 'error') ? input : undefined;
   const value = wrapper ? wrapper.error : input;
-  const payload = raw ? input : wrapper?.probe ?? ctx?.probe;
-  const reason = raw ? absent : toReason(value);
+  const payload = raw
+    ? input
+    : wrapper && Object.hasOwn(wrapper, 'probe') && wrapper.probe !== undefined
+      ? wrapper.probe
+      : ctx?.probe;
+  const reason = raw ? undefined : toReason(value);
+  if (!raw && payload !== undefined && !isRecord(payload)) {
+    return makeReport(3, 0, key, reason ?? 'invalid_probe');
+  }
   if (isRecord(payload)) {
     const tags: readonly unknown[] = raw ? RESULTS : PROBES;
-    const code = tags.indexOf(raw ? input[STATUS] : payload.state);
+    const code = tags.indexOf(raw ? input.status : payload.state);
     if (code === 0) {
-      const hash = payload[EFFECT_HASH];
+      const hash = payload.effectHash;
       return isNonzeroHash(hash)
-        ? makeCompleted(hash, payload[EXTERNAL_RECEIPT])
+        ? makeCompleted(hash, payload.externalReceiptId)
         : makeReport(3, 0, key, 'missing_effect_hash');
     }
     if (code > 0) {
       // Only FailedNoEffect (1) permits recovery. Without proof, record OutcomeUnknown (3).
-      const unproven = code === 1 && payload[PROVEN_ABSENT] !== true;
-      return makeReport(unproven ? 3 : code as NonZeroSplitReportKind, payload[REPORT_HASH], key,
-        toReason(payload.reason) ?? reason ?? (unproven ? `unproven_${NO_EFFECT}` : absent));
+      const unproven = code === 1 && payload.provenNoEffect !== true;
+      return makeReport(unproven ? 3 : code as NonZeroSplitReportKind, payload.reportHash, key,
+        toReason(payload.reason) ?? reason ?? (unproven ? 'unproven_no_effect' : undefined));
     }
+    if (!raw) return makeReport(3, 0, key, reason ?? 'invalid_probe');
   }
-  if (value instanceof ExternalEffectError && value[PROVEN_ABSENT] === true) {
-    return makeReport(1, value[REPORT_HASH], key, reason ?? NO_EFFECT);
+  if (value instanceof ExternalEffectError && value.provenNoEffect === true) {
+    return makeReport(1, value.reportHash, key, reason ?? 'no_effect');
   }
-  return makeReport(3, 0, key, reason ?? UNKNOWN);
+  return makeReport(3, 0, key, reason ?? 'unknown');
 };
 
 // The two fixed-width hashes bind the terms before the driver returns an attempt ID.
 const requestTerms = (descriptor: ExternalEffectDescriptor) =>
-  low(descriptor[RESPONSE_CLASS] + descriptor[PARAMETERS_HASH]);
+  low(descriptor.responseClass + descriptor.parametersHash);
 
 const IDLE: FencedRequestRecord = /*#__PURE__*/ freeze({
-  [STATUS]: 'idle', [FROZEN]: false, [COMPLETED]: false, [LATEST_ATTEMPT]: NIL, [LATEST_REPORT]: NIL, [LATEST_KIND]: NIL,
-  [EFFECT_HASH]: NIL, [PENDING_RECORD]: NIL, [IN_FLIGHT_RECORD]: NIL,
+  status: 'idle', frozen: false, completed: false, latestAttemptId: null, latestReportId: null, latestReportKind: null,
+  effectHash: null, pendingFinalization: null, inFlight: null,
 });
 
 const STORE_LOCKS = /*#__PURE__*/ new WeakMap<FencedExecutionStore, Set<string>>();
 
 const syncOnly = <T>(v: MaybePromise<T>): T => {
   if (typeof (v as PromiseLike<unknown> | undefined)?.then === 'function') {
-    (v as PromiseLike<unknown>).then(absent, () => {});
+    (v as PromiseLike<unknown>).then(undefined, () => {});
     failFence('async_store_unsupported');
   }
   return v as T;
@@ -498,23 +477,23 @@ const withLock = async <T>(
   const key = requestKey(descriptor);
   let locked = STORE_LOCKS.get(store);
   if (!locked) STORE_LOCKS.set(store, (locked = new Set()));
-  if (locked.has(key)) failFence(ATTEMPT_BUSY);
+  if (locked.has(key)) failFence('attempt_already_in_flight');
   locked.add(key);
   try {
-    const current = (await store[GET_REQ](key)) ?? IDLE;
+    const current = (await store.getRequest(key)) ?? IDLE;
     const save: SaveFn = async (status, changes, previous = current) => {
-      const next = { ...previous, [STATUS]: status, [PENDING_RECORD]: NIL, [IN_FLIGHT_RECORD]: NIL, ...changes };
+      const next = { ...previous, status, pendingFinalization: null, inFlight: null, ...changes };
       await store.setRequest(key, next);
       return next;
     };
-    const pending = current[PENDING_RECORD];
-    const flight = current[IN_FLIGHT_RECORD];
-    const saved = pending || (flight?.[COMMITTED] && flight);
+    const pending = current.pendingFinalization;
+    const flight = current.inFlight;
+    const saved = pending || (flight?.committed && flight);
     // The store key identifies the request. The attempt key also binds its response and parameters.
     if ((flight?.terms && flight.terms !== requestTerms(descriptor))
-      || (pending && pending[REQUEST_ID] !== descriptor[REQUEST_ID])
-      || (saved && (!saved[ATTEMPT_ID] || low(saved[IDEMPOTENCY_KEY]) !== keyForAttempt(descriptor, saved[ATTEMPT_ID])))) {
-      failFence(INVALID_DESCRIPTOR);
+      || (pending && pending.requestId !== descriptor.requestId)
+      || (saved && (!saved.attemptId || low(saved.idempotencyKey) !== keyForAttempt(descriptor, saved.attemptId)))) {
+      failFence('invalid_descriptor');
     }
     return await run(current, save, key, store, descriptor);
   } finally { locked.delete(key); }
@@ -525,21 +504,21 @@ const makeContext = (
   attemptId: bigint,
   key: Hex,
   recoveryId?: bigint,
-) => freeze(omitUndefined({ [DESCRIPTOR]: descriptor, ...attemptKeys(attemptId, key), [RECOVERY_ID]: recoveryId }));
+) => freeze(omitUndefined({ descriptor, ...attemptKeys(attemptId, key), recoveryId }));
 
 const checkFence = (
   fence: AttemptFence | undefined, previousAttempt: bigint | null, recoveryId?: bigint, adopting?: boolean,
 ): bigint => {
-  const attemptId = fence?.[ATTEMPT_ID];
-  const actualRecovery = fence?.[RECOVERY_ID];
+  const attemptId = fence?.attemptId;
+  const actualRecovery = fence?.recoveryId;
   if (!isPositiveUint64(attemptId) || (previousAttempt && attemptId <= previousAttempt)) failFence('invalid_attempt_id');
-  if ((adopting || actualRecovery !== absent) && actualRecovery !== recoveryId) failFence('recovery_mismatch');
+  if ((adopting || actualRecovery !== undefined) && actualRecovery !== recoveryId) failFence('recovery_mismatch');
   return attemptId;
 };
 // A new attempt already checked both keys under the lock. A restarted worker may have saved only one.
 const markUsed = async (store: FencedExecutionStore, requestKey: string, key: Hex, recoveryId?: bigint, resuming?: boolean) => {
-  if (!resuming || !(await store[HAS_IDEMPOTENCY_KEY](key))) await store.markIdempotencyKeyUsed(key);
-  if (recoveryId && (!resuming || !(await store[HAS_RECOVERY](requestKey, recoveryId)))) await store.markRecoveryConsumed(requestKey, recoveryId);
+  if (!resuming || !(await store.hasIdempotencyKey(key))) await store.markIdempotencyKeyUsed(key);
+  if (recoveryId && (!resuming || !(await store.hasConsumedRecovery(requestKey, recoveryId)))) await store.markRecoveryConsumed(requestKey, recoveryId);
 };
 
 const probeOutcome = async (
@@ -556,14 +535,14 @@ const toPending = (
   context: ExternalExecutionContext,
   outcome: ExternalEffectOutcome,
 ): PendingFinalizationRecord => {
-  const { kind, [PROVEN_ABSENT]: _, ...rest } = outcome as ExternalEffectOutcome & { provenNoEffect?: boolean };
-  const isCompletion = kind === COMPLETED_KIND;
+  const { kind, provenNoEffect: _, ...rest } = outcome as ExternalEffectOutcome & { provenNoEffect?: boolean };
+  const isCompletion = kind === 'Completed';
   return omitUndefined({
-    [REQUEST_ID]: context[DESCRIPTOR][REQUEST_ID],
-    ...attemptKeys(context[ATTEMPT_ID], context[IDEMPOTENCY_KEY]),
+    requestId: context.descriptor.requestId,
+    ...attemptKeys(context.attemptId, context.idempotencyKey),
     ...rest,
-    [FINAL_TYPE]: isCompletion ? COMPLETION : 'report',
-    reportKind: isCompletion ? absent : SplitReportKind[kind],
+    finalizationType: isCompletion ? 'completion' : 'report',
+    reportKind: isCompletion ? undefined : SplitReportKind[kind],
   }) as PendingFinalizationRecord;
 };
 
@@ -583,44 +562,44 @@ const finalize = async (
   pending: PendingFinalizationRecord,
   driver: Pick<FencedExecutionDriver, 'recordCompletion' | 'reportAttempt'>,
 ): Promise<readonly [FencedExecutionResult, FencedRequestRecord]> => {
-  const isCompletion = pending[FINAL_TYPE] === COMPLETION;
-  const effectHash = (pending as unknown as Record<string, Hex>)[EFFECT_HASH]!;
-  const reportHash = (pending as unknown as Record<string, Hex>)[REPORT_HASH]!;
-  const reportKind = isCompletion ? absent : (pending as { readonly reportKind: NonZeroSplitReportKind }).reportKind;
-  const ids = copyFields(pending, [REQUEST_ID, ATTEMPT_ID, IDEMPOTENCY_KEY]);
+  const isCompletion = pending.finalizationType === 'completion';
+  const effectHash = (pending as unknown as Record<string, Hex>).effectHash!;
+  const reportHash = (pending as unknown as Record<string, Hex>).reportHash!;
+  const reportKind = isCompletion ? undefined : (pending as { readonly reportKind: NonZeroSplitReportKind }).reportKind;
+  const ids = copyFields(pending, ['requestId', 'attemptId', 'idempotencyKey']);
   const outcome = isCompletion
-    ? makeCompleted(effectHash, (pending as unknown as Record<string, string | undefined>)[EXTERNAL_RECEIPT])
-    : makeReport(reportKind!, reportHash, ids[IDEMPOTENCY_KEY], (pending as { readonly reason?: string }).reason);
+    ? makeCompleted(effectHash, (pending as unknown as Record<string, string | undefined>).externalReceiptId)
+    : makeReport(reportKind!, reportHash, ids.idempotencyKey, (pending as { readonly reason?: string }).reason);
   const freezing = isFreezingSplitReportKind(reportKind ?? 0);
-  const latest = { [LATEST_ATTEMPT]: ids[ATTEMPT_ID], [LATEST_KIND]: reportKind ?? previous[LATEST_KIND] };
+  const latest = { latestAttemptId: ids.attemptId, latestReportKind: reportKind ?? previous.latestReportKind };
   // Persist the outcome before the driver reports it on-chain.
-  const saved = previous[STATUS] === PENDING && !previous[IN_FLIGHT_RECORD]
+  const saved = previous.status === 'pending_finalization' && !previous.inFlight
     ? previous
-    : await save(PENDING, {
-        ...latest, [FROZEN]: freezing || previous[FROZEN], [PENDING_RECORD]: pending,
+    : await save('pending_finalization', {
+        ...latest, frozen: freezing || previous.frozen, pendingFinalization: pending,
       });
   const result = (
     status: FencedExecutionResult['status'],
     extra?: Record<string, unknown>,
-  ): FencedExecutionResult => omitUndefined({ ...ids, [STATUS]: status, outcome, ...fenceMeta(freezing, status === FAILED_NO_EFFECT), ...extra }) as FencedExecutionResult;
+  ): FencedExecutionResult => omitUndefined({ ...ids, status, outcome, ...fenceMeta(freezing, status === 'failed_no_effect'), ...extra }) as FencedExecutionResult;
 
   try {
     const receipt = isCompletion
-      ? await driver.recordCompletion({ ...ids, [EFFECT_HASH]: effectHash })
-      : await driver.reportAttempt({ ...ids, kind: reportKind!, [REPORT_HASH]: reportHash });
-    const reportId = isCompletion ? absent : (receipt as { readonly reportId?: bigint } | undefined)?.reportId;
-    const status = isCompletion ? COMPLETED : freezing ? FROZEN : FAILED_NO_EFFECT;
+      ? await driver.recordCompletion({ ...ids, effectHash })
+      : await driver.reportAttempt({ ...ids, kind: reportKind!, reportHash });
+    const reportId = isCompletion ? undefined : (receipt as { readonly reportId?: bigint } | undefined)?.reportId;
+    const status = isCompletion ? 'completed' : freezing ? 'frozen' : 'failed_no_effect';
     return [
       result(status, { reportId, txHash: receipt?.txHash }),
       await save(status, {
-        ...latest, [FROZEN]: freezing,
+        ...latest, frozen: freezing,
         ...(isCompletion
-          ? { [COMPLETED]: true, [EFFECT_HASH]: effectHash }
-          : { [LATEST_REPORT]: reportId ?? NIL }),
+          ? { completed: true, effectHash }
+          : { latestReportId: reportId ?? null }),
       }, isCompletion ? saved : IDLE),
     ];
   } catch (err) {
-    return [result(PENDING, { [PENDING_RECORD]: pending, [`${FINAL}Error`]: toReason(err) ?? `${FINAL}_failed` }), saved];
+    return [result('pending_finalization', { pendingFinalization: pending, finalizationError: toReason(err) ?? 'finalization_failed' }), saved];
   }
 };
 
@@ -632,27 +611,27 @@ export class FencedExecutionAdapter {
   declare readonly store: FencedExecutionStore;
 
   constructor(store: FencedExecutionStore = new InMemoryFencedExecutionStore()) {
-    this[STORE] = store;
+    this.store = store;
   }
 
   /** Synchronously read request state (throws `async_store_unsupported` if store is async). */
   getState(descriptor: ExternalEffectDescriptor): FencedRequestRecord {
-    return syncOnly(this[STORE][GET_REQ](requestKey(descriptor))) ?? IDLE;
+    return syncOnly(this.store.getRequest(requestKey(descriptor))) ?? IDLE;
   }
 
   /** Read request state from either a synchronous or asynchronous store. */
   async getStateAsync(descriptor: ExternalEffectDescriptor): Promise<FencedRequestRecord> {
-    return (await this[STORE][GET_REQ](requestKey(descriptor))) ?? IDLE;
+    return (await this.store.getRequest(requestKey(descriptor))) ?? IDLE;
   }
 
   /** Synchronously check idempotency key usage (throws `async_store_unsupported` if store is async). */
   isIdempotencyKeyUsed(idempotencyKey: Hex): boolean {
-    return syncOnly(this[STORE][HAS_IDEMPOTENCY_KEY](idempotencyKey));
+    return syncOnly(this.store.hasIdempotencyKey(idempotencyKey));
   }
 
   /** Check idempotency key usage against either a synchronous or asynchronous store. */
   async isIdempotencyKeyUsedAsync(idempotencyKey: Hex): Promise<boolean> {
-    return this[STORE][HAS_IDEMPOTENCY_KEY](idempotencyKey);
+    return this.store.hasIdempotencyKey(idempotencyKey);
   }
 
   /**
@@ -664,44 +643,44 @@ export class FencedExecutionAdapter {
   execute(
     input: ExternalEffectDescriptor,
     driver: FencedExecutionDriver,
-    { [RECOVERY]: rawRec, crossKernelConfirmed: ckc, allocator: al, executor: ex, checkDuplicateIdempotencyKey: checkDup }: Omit<FencedExecutionOptions, 'adapter' | 'store'> = {},
+    { recovery: rawRec, crossKernelConfirmed: ckc, allocator: al, executor: ex, checkDuplicateIdempotencyKey: checkDup }: Omit<FencedExecutionOptions, 'adapter' | 'store'> = {},
   ): Promise<FencedExecutionResult> {
-    const authorization = rawRec && freeze(copyFields(rawRec, [RECOVERY_ID, EXPECTED_REPORT, 'authoriser']));
-    return withLock(this[STORE], input, async (current, save, keyForRequest, store, descriptor) => {
-      if (descriptor[REQUIRE_CONFIRMATION] && ckc !== true) {
+    const authorization = rawRec && freeze(copyFields(rawRec, ['recoveryId', 'expectedReportId', 'authoriser']));
+    return withLock(this.store, input, async (current, save, keyForRequest, store, descriptor) => {
+      if (descriptor.requiresCrossKernelConfirmation && ckc !== true) {
         failFence('cross_kernel_confirmation_required');
       }
 
-      const { [FROZEN]: frozen, [STATUS]: status, [PENDING_RECORD]: pending, [LATEST_ATTEMPT]: previousAttempt } = current;
-      if (pending) failFence(`${PENDING}_required`, { [FROZEN]: frozen, [PENDING_RECORD]: pending, [IDEMPOTENCY_KEY]: pending[IDEMPOTENCY_KEY] });
-      if (frozen) failFence(`request_${FROZEN}`, { [FROZEN]: true });
-      if (current[COMPLETED]) failFence(`request_already_${COMPLETED}`);
-      if (status === IN_FLIGHT) failFence(ATTEMPT_BUSY);
+      const { frozen, status, pendingFinalization: pending, latestAttemptId: previousAttempt } = current;
+      if (pending) failFence('pending_finalization_required', { frozen, pendingFinalization: pending, idempotencyKey: pending.idempotencyKey });
+      if (frozen) failFence('request_frozen', { frozen: true });
+      if (current.completed) failFence('request_already_completed');
+      if (status === 'in_flight') failFence('attempt_already_in_flight');
 
-      const recoveryId = authorization?.[RECOVERY_ID];
-      const latestReport = current[LATEST_REPORT];
-      if (status === FAILED_NO_EFFECT) {
-        if (!authorization) failFence(`${RECOVERY_AUTH}_required`, { [RETRY]: true });
-        const { authoriser, [EXPECTED_REPORT]: expectedReportId } = authorization;
+      const recoveryId = authorization?.recoveryId;
+      const latestReport = current.latestReportId;
+      if (status === 'failed_no_effect') {
+        if (!authorization) failFence('recovery_authorisation_required', { retryAdmissible: true });
+        const { authoriser, expectedReportId } = authorization;
         const authLo = low(authoriser);
         if (
           !isPositiveUint64(recoveryId) || !isPositiveUint64(expectedReportId) || !isNonZeroAddress(authoriser)
           || low(al) === authLo
           || low(ex) === authLo
-          || (latestReport !== NIL && expectedReportId !== latestReport)
-        ) failFence(`invalid_${RECOVERY_AUTH}`);
-        if (await store[HAS_RECOVERY](keyForRequest, recoveryId)) failFence('recovery_already_consumed');
-      } else if (authorization !== absent) {
-        failFence(`unexpected_${RECOVERY_AUTH}`);
+          || (latestReport !== null && expectedReportId !== latestReport)
+        ) failFence('invalid_recovery_authorisation');
+        if (await store.hasConsumedRecovery(keyForRequest, recoveryId)) failFence('recovery_already_consumed');
+      } else if (authorization !== undefined) {
+        failFence('unexpected_recovery_authorisation');
       }
 
-      const saveFlight = (attemptId: bigint | null = NIL, key: Hex | null = NIL) =>
-        save(IN_FLIGHT, {
-          [LATEST_ATTEMPT]: attemptId ?? previousAttempt,
-          [IN_FLIGHT_RECORD]: omitUndefined({
-            ...attemptKeys(attemptId, key), [COMMITTED]: !!attemptId, [PREVIOUS_STATUS]: status,
-            [RECOVERY_ID]: recoveryId, [RECOVERY]: authorization,
-            terms: attemptId ? absent : requestTerms(descriptor),
+      const saveFlight = (attemptId: bigint | null = null, key: Hex | null = null) =>
+        save('in_flight', {
+          latestAttemptId: attemptId ?? previousAttempt,
+          inFlight: omitUndefined({
+            ...attemptKeys(attemptId, key), committed: !!attemptId, previousStatus: status,
+            recoveryId, recovery: authorization,
+            terms: attemptId ? undefined : requestTerms(descriptor),
           }),
         });
       await saveFlight();
@@ -713,16 +692,16 @@ export class FencedExecutionAdapter {
           const support = await driver.checkSupport(descriptor);
           if (support?.usable !== true) throw support?.reason;
         } catch (e) {
-          failFence('support_unavailable', absent, toReason(e));
+          failFence('support_unavailable', undefined, toReason(e));
         }
 
         const params = fenceParams(descriptor, authorization);
-        const active = await driver[READ_ACTIVE]?.(params);
-        const attemptId = checkFence(active ?? (await driver.beginAttempt(params)), previousAttempt, recoveryId, active != NIL);
+        const active = await driver.readActiveAttempt?.(params);
+        const attemptId = checkFence(active ?? (await driver.beginAttempt(params)), previousAttempt, recoveryId, active != null);
 
         const key = keyForAttempt(descriptor, attemptId);
-        if ((await store[HAS_IDEMPOTENCY_KEY](key)) || (await checkDup?.(key))) {
-          failFence('duplicate_idempotency_key', { [IDEMPOTENCY_KEY]: key });
+        if ((await store.hasIdempotencyKey(key)) || (await checkDup?.(key))) {
+          failFence('duplicate_idempotency_key', { idempotencyKey: key });
         }
 
         committed = await saveFlight(attemptId, key);
@@ -751,9 +730,9 @@ export class FencedExecutionAdapter {
     descriptor: ExternalEffectDescriptor,
     driver: Pick<FencedExecutionDriver, 'recordCompletion' | 'reportAttempt'>,
   ): Promise<FencedExecutionResult> {
-    return withLock(this[STORE], descriptor, async (current, save) => {
-      const pending = current[PENDING_RECORD];
-      if (!pending) failFence(current[STATUS] === IN_FLIGHT ? ATTEMPT_BUSY : `no_${PENDING}`);
+    return withLock(this.store, descriptor, async (current, save) => {
+      const pending = current.pendingFinalization;
+      if (!pending) failFence(current.status === 'in_flight' ? 'attempt_already_in_flight' : 'no_pending_finalization');
       return (await finalize(save, current, pending, driver))[0];
     });
   }
@@ -769,7 +748,7 @@ export class FencedExecutionAdapter {
     input: ExternalEffectDescriptor,
     driver: Pick<FencedExecutionDriver, 'recordCompletion' | 'reportAttempt' | 'probeExternalState' | 'readActiveAttempt'>,
   ): Promise<ReconcileInFlightResult> {
-    return withLock(this[STORE], input, async (current, save, keyForRequest, store, descriptor) => {
+    return withLock(this.store, input, async (current, save, keyForRequest, store, descriptor) => {
       const done = (
         action: ReconcileInFlightResult['action'],
         state: FencedRequestRecord = current,
@@ -777,33 +756,33 @@ export class FencedExecutionAdapter {
       ): ReconcileInFlightResult => omitUndefined({ action, state, result });
       const finish = (pending: PendingFinalizationRecord) =>
         finalize(save, current, pending, driver).then(([result, state]) =>
-          done(result[STATUS] === PENDING ? PENDING : 'finalized', state, result));
-      const pending = current[PENDING_RECORD];
+          done(result.status === 'pending_finalization' ? 'pending_finalization' : 'finalized', state, result));
+      const pending = current.pendingFinalization;
       if (pending) return finish(pending);
-      if (current[STATUS] !== IN_FLIGHT) return done('noop');
-      const flight = current[IN_FLIGHT_RECORD];
-      const prior = (current[LATEST_REPORT] ?? current[LATEST_KIND]) != NIL;
-      const latestAttempt = current[LATEST_ATTEMPT];
-      let attemptId = flight ? flight[ATTEMPT_ID] : (prior ? NIL : latestAttempt);
-      const recoveryId = flight?.[RECOVERY_ID];
-      if (flight && !flight[COMMITTED]) {
-        const active = await driver[READ_ACTIVE]?.(
-          fenceParams(descriptor, flight[RECOVERY] ?? (recoveryId ? ({ [RECOVERY_ID]: recoveryId } as RecoveryAuthorization) : absent)),
+      if (current.status !== 'in_flight') return done('noop');
+      const flight = current.inFlight;
+      const prior = (current.latestReportId ?? current.latestReportKind) != null;
+      const latestAttempt = current.latestAttemptId;
+      let attemptId = flight ? flight.attemptId : (prior ? null : latestAttempt);
+      const recoveryId = flight?.recoveryId;
+      if (flight && !flight.committed) {
+        const active = await driver.readActiveAttempt?.(
+          fenceParams(descriptor, flight.recovery ?? (recoveryId ? ({ recoveryId } as RecoveryAuthorization) : undefined)),
         );
-        if (!active) return active === NIL ? done(RESTORED, await save(flight[PREVIOUS_STATUS])) : done(IN_FLIGHT);
+        if (!active) return active === null ? done('restored', await save(flight.previousStatus)) : done('in_flight');
         attemptId = checkFence(active, latestAttempt, recoveryId, true);
       }
       // withLock checked the committed key against this descriptor.
       const key: Hex = attemptId
-        ? (flight?.[COMMITTED] ? flight[IDEMPOTENCY_KEY]! : keyForAttempt(descriptor, attemptId))
+        ? (flight?.committed ? flight.idempotencyKey! : keyForAttempt(descriptor, attemptId))
         : zeroHash;
       if (attemptId) await markUsed(store, keyForRequest, key, recoveryId, true);
       const context = makeContext(descriptor, attemptId ?? 0n, key, recoveryId);
-      const outcome = await probeOutcome(driver, context, `reconcile_${IN_FLIGHT}`);
+      const outcome = await probeOutcome(driver, context, 'reconcile_in_flight');
       if (!attemptId) {
         const k = KIND_NAMES.indexOf(outcome.kind);
-        if (k === 1) return done(RESTORED, await save(prior ? FAILED_NO_EFFECT : 'idle'));
-        return done(FROZEN, await save(FROZEN, { [FROZEN]: true, [LATEST_KIND]: (k > 1 ? k : 3) as SplitReportKind }));
+        if (k === 1) return done('restored', await save(prior ? 'failed_no_effect' : 'idle'));
+        return done('frozen', await save('frozen', { frozen: true, latestReportKind: (k > 1 ? k : 3) as SplitReportKind }));
       }
       return finish(toPending(context, outcome));
     });
@@ -816,4 +795,4 @@ export const runFencedExternalEffect = (
   driver: FencedExecutionDriver,
   options: FencedExecutionOptions = {},
 ): Promise<FencedExecutionResult> =>
-  (options.adapter ?? new FencedExecutionAdapter(options[STORE])).execute(descriptor, driver, options);
+  (options.adapter ?? new FencedExecutionAdapter(options.store)).execute(descriptor, driver, options);

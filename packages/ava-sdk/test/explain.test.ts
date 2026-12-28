@@ -125,7 +125,7 @@ function makeMockClient(onCall: (to: Address, fnName: string, args: readonly unk
         }
         throw new Error(`Unexpected mock RPC method: ${method}`);
       },
-    }),
+    }, { retryCount: 0 }),
   });
 }
 
@@ -720,7 +720,7 @@ test('review history supplies the disposition without activeDisposition and prop
         }
         throw new Error(`Unexpected RPC method: ${method}`);
       },
-    }),
+    }, { retryCount: 0 }),
   });
 
   const corr = await readChallengesAndCorrectionsAtPoint(
@@ -758,7 +758,7 @@ test('review history supplies the disposition without activeDisposition and prop
         }
         throw new Error(`Unexpected method: ${method}`);
       },
-    }),
+    }, { retryCount: 0 }),
   });
   await assert.rejects(
     () => explainRequestOnChain(rootRevertClient, sdk, 999n),
@@ -816,7 +816,7 @@ test('review history supplies the disposition without activeDisposition and prop
         }
         throw new Error(`Unexpected method: ${method}`);
       },
-    }),
+    }, { retryCount: 0 }),
   });
   await assert.rejects(
     () => explainRequestOnChain(mandateOutageClient, sdk, 1n, {
@@ -952,7 +952,7 @@ test('explainRequestOnChain verifies decision.executionRequestId === requestId a
         }
         throw new Error(`Unexpected method: ${method}`);
       },
-    }),
+    }, { retryCount: 0 }),
   });
 
   // Without an allocation decision, a latest decision for another request leaves attribution unresolved.
@@ -969,8 +969,8 @@ test('explainRequestOnChain verifies decision.executionRequestId === requestId a
     `Expected decision mismatch limitation, got: ${JSON.stringify(mismatchExp.limitations)}`,
   );
   assert.ok(
-    mismatchExp.limitations.some(note => note.includes('v1 AVADelegationRegistry') && note.includes('AVAHierarchicalDelegation')),
-    'Expected v1/v2 delegation scope disclosure when delegation registry is configured',
+    mismatchExp.limitations.some(note => note.includes('single-hop AVADelegationRegistry') && note.includes('AVAHierarchicalDelegation')),
+    'Expected single-hop/hierarchical delegation scope disclosure when delegation registry is configured',
   );
 
   // A latest decision for this request can provide attribution when there is no allocation decision.
@@ -1208,7 +1208,7 @@ function makeMulticallWaveClient(onCall: (to: Address, fnName: string, args: rea
         }
         throw new Error(`Unexpected mock RPC method: ${method}`);
       },
-    }),
+    }, { retryCount: 0 }),
   });
   return { client, waves, waveCalls };
 }
@@ -1243,7 +1243,7 @@ function noDependenciesClient(approved: boolean) {
     if (fn === 'isMandateActive') return true;
     if (fn === 'getMandate') return [
       args[0], APP_ID, WF_KEY, ROLE_CREATOR, zeroHash, AUTH_CREATOR, zeroHash, zeroHash, zeroHash,
-      CREATOR_ADDR, 1n, 10, ALLOCATOR_ADDR, 1n, 1, zeroAddress, '0x00000000', 999n, zeroAddress, 0n, false, false, false,
+      CREATOR_ADDR, 1n, 10, ALLOCATOR_ADDR, 1n, 1, ADDRESSES.requests, '0x00000000', 999n, zeroAddress, 0n, false, false, false,
     ];
     if (fn === 'getSubject') {
       return { subjectId: AUTH_CREATOR, appId: APP_ID, roleKey: ROLE_CREATOR, account: CREATOR_ADDR, uri: '', active: true, assignedAt: 1n, deactivatedAt: 0n };
@@ -1920,7 +1920,7 @@ test('a pinned read skips the initial block lookup but still detects a reorg aft
           }
           throw new Error(`Unexpected mock RPC method: ${method}`);
         },
-      }),
+      }, { retryCount: 0 }),
     });
 
     return {
@@ -2755,12 +2755,12 @@ test('explainRequestOnChain guards allocator mandates when unapproved, validates
         if (id === 1n) {
           return [
             1n, override.appId, override.workflowKey, override.roleKey, zeroHash, override.subjectId, zeroHash, zeroHash, zeroHash,
-            override.account, 1n, 10, ALLOCATOR_ADDR, 1n, 1, zeroAddress, '0x00000000', 999n, zeroAddress, 0n, false, false, false,
+            override.account, 1n, 10, ALLOCATOR_ADDR, 1n, 1, ADDRESSES.requests, '0x00000000', 999n, zeroAddress, 0n, false, false, false,
           ];
         }
         return [
           2n, APP_ID, WF_KEY, ROLE_ALLOCATOR, zeroHash, AUTH_ALLOCATOR, zeroHash, zeroHash, zeroHash,
-          ALLOCATOR_ADDR, 1n, 10, CREATOR_ADDR, 1n, 1, zeroAddress, '0x00000000', 999n, zeroAddress, 0n, false, false, false,
+          ALLOCATOR_ADDR, 1n, 10, CREATOR_ADDR, 1n, 1, ADDRESSES.requests, '0x00000000', 999n, zeroAddress, 0n, false, false, false,
         ];
       }
       if (fn === 'getSubject') {
@@ -3121,4 +3121,402 @@ test('buildUpstreamDependencyTrace rejects invalid dependenciesAddress before is
   const trace = await pendingTrace;
   assert.equal(trace.nodes.length, 0);
   assert.deepEqual(calledTargets.map(a => a.toLowerCase()), [DEPS_ADDR.toLowerCase()]);
+});
+
+test('explainRequestOnChain decodes UnknownReference and InvalidState reverts inside Multicall3 aggregate3', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses: ADDRESSES }, { multicallAddress: MULTICALL3_ADDR });
+  const DELEGATION_ADDR: Address = '0x0000000000000000000000000000000000000013';
+  const DECISIONS_ADDR: Address = '0x0000000000000000000000000000000000000014';
+  const ext = new AvaExtensions(sdk, { delegation: DELEGATION_ADDR, decisions: DECISIONS_ADDR });
+  const customErrAbi = parseAbi([
+    'error UnknownReference(uint256)',
+    'error InvalidState(uint256)',
+  ]);
+  const decisionsMockAbi = parseAbi([
+    'struct DecisionRequestInput { bytes32 appId; bytes32 workflowKey; uint256 packageId; bytes32 requestHash; address executor; bytes32 responseClass; bytes32 burdenHash; uint64 validUntil; }',
+    'struct DecisionRequestRecord { uint256 id; DecisionRequestInput input; address creator; bytes32 creatorRoleKey; bytes32 creatorAuthorityId; uint64 createdAt; uint256 supportRevision; uint256 lastDecisionId; uint256 allocationDecisionId; bool paused; bool closed; }',
+    'struct DecisionOption { bytes32 key; uint8 kind; bytes32 actionKey; bytes32 parametersHash; uint64 notBefore; bytes32 conditionsHash; }',
+    'struct RecognitionScope { bytes32 claimHash; bytes32 useHash; bytes32 burdenHash; }',
+    'struct ResolvedWitness { uint256 recognisedStateId; uint256 transitionId; uint256 governedObjectId; uint256 packageId; bytes32 objectTypeKey; bytes32 subjectId; uint256 evidenceReceiptId; RecognitionScope scope; }',
+    'struct DecisionRecord { uint256 id; uint256 requestId; DecisionOption option; address actor; bytes32 roleKey; bytes32 authorityId; uint64 evaluatedAt; bytes32 reasonHash; uint256 previousDecisionId; uint256 supportRevision; bytes32 witnessHash; ResolvedWitness[] witness; uint256 executionRequestId; }',
+    'function getRequest(uint256 id) view returns (DecisionRequestRecord)',
+    'function getDecision(uint256 id) view returns (DecisionRecord)',
+    'function procedureDisposition(uint256 id) view returns (uint256)',
+    'function procedureReviewIdByDecision(uint256 id) view returns (uint256)',
+    'function constitutionalReviewIdByDecision(uint256 id) view returns (uint256)',
+    'function isProcedureCurrent(uint256 decisionId) view returns (bool)',
+  ]);
+
+  const unknownReqData = encodeErrorResult({ abi: customErrAbi, errorName: 'UnknownReference', args: [999n] });
+  const unknownMandateData = encodeErrorResult({ abi: customErrAbi, errorName: 'UnknownReference', args: [1n] });
+  const invalidProcData = encodeErrorResult({ abi: customErrAbi, errorName: 'InvalidState', args: [9n] });
+
+  const makeClient = (revertRoot: boolean) => createPublicClient({
+    transport: custom({
+      async request({ method, params }) {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getBlockByNumber' || method === 'eth_getBlockByHash') {
+          return { number: '0x64', hash: BLOCK_HASH, parentHash: zeroHash, timestamp: '0x65f00000', transactions: [] };
+        }
+        if (method === 'eth_call') {
+          const [callObj] = params as [{ to: Address; data: Hex }];
+          assert.equal(callObj.to.toLowerCase(), MULTICALL3_ADDR, 'expected Multicall3 aggregate3 path');
+          const decodedMc = decodeFunctionData({ abi: multicall3MockAbi, data: callObj.data });
+          assert.equal(decodedMc.functionName, 'aggregate3');
+          const results = decodedMc.args[0].map(({ target, callData }) => {
+            const to = target.toLowerCase();
+            if (to === DECISIONS_ADDR) {
+              const inner = decodeFunctionData({ abi: decisionsMockAbi, data: callData });
+              if (inner.functionName === 'isProcedureCurrent') {
+                return { success: false, returnData: invalidProcData };
+              }
+              if (inner.functionName === 'getRequest') {
+                return {
+                  success: true,
+                  returnData: encodeFunctionResult({
+                    abi: decisionsMockAbi,
+                    functionName: 'getRequest',
+                    result: {
+                      id: 5n,
+                      input: {
+                        appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, requestHash: zeroHash,
+                        executor: EXECUTOR_ADDR, responseClass: zeroHash, burdenHash: zeroHash, validUntil: 999999n,
+                      },
+                      creator: CREATOR_ADDR, creatorRoleKey: ROLE_CREATOR, creatorAuthorityId: AUTH_CREATOR,
+                      createdAt: 90n, supportRevision: 1n, lastDecisionId: 9n, allocationDecisionId: 9n,
+                      paused: false, closed: false,
+                    },
+                  }),
+                };
+              }
+              if (inner.functionName === 'getDecision') {
+                return {
+                  success: true,
+                  returnData: encodeFunctionResult({
+                    abi: decisionsMockAbi,
+                    functionName: 'getDecision',
+                    result: {
+                      id: 9n, requestId: 5n,
+                      option: { key: keccak256(stringToHex('opt.allocate')), kind: 1, actionKey: zeroHash, parametersHash: zeroHash, notBefore: 0n, conditionsHash: zeroHash },
+                      actor: ALLOCATOR_ADDR, roleKey: ROLE_ALLOCATOR, authorityId: AUTH_ALLOCATOR,
+                      evaluatedAt: 105n, reasonHash: zeroHash, previousDecisionId: 0n, supportRevision: 1n,
+                      witnessHash: zeroHash, witness: [], executionRequestId: 1n,
+                    },
+                  }),
+                };
+              }
+              return {
+                success: true,
+                returnData: encodeFunctionResult({ abi: decisionsMockAbi, functionName: inner.functionName as 'procedureDisposition', result: 0n }),
+              };
+            }
+            const inner = decodeFunctionData({ abi: mockAbi, data: callData });
+            const fn = inner.functionName;
+            const args = inner.args ?? [];
+            if (revertRoot && fn === 'getRequest') return { success: false, returnData: unknownReqData };
+            if (fn === 'getMandate' || fn === 'isMandateActive') return { success: false, returnData: unknownMandateData };
+            let result: unknown;
+            if (fn === 'DEPENDENCIES') result = DEPS_ADDR;
+            else if (fn === 'CORRECTIONS') result = CORR_ADDR;
+            else if (fn === 'EXECUTION') result = EXEC_ADDR;
+            else if (fn === 'isSplit') result = false;
+            else if (fn === 'decisionRequestIdByExecution') result = revertRoot ? 0n : 5n;
+            else if (fn === 'lastResolutionIdByRequest') result = 0n;
+            else if (fn === 'getSupportWitness') result = [];
+            else if (fn === 'getDependencies') result = [];
+            else if (fn === 'dependenciesCurrentBatch') result = (args[0] as readonly bigint[]).map(() => true);
+            else if (fn === 'areEvidenceAvailableForPackages') result = (args[0] as readonly bigint[]).map(() => true);
+            else if (fn === 'getActivePackageId') result = 1n;
+            else if (fn === 'getRequest') {
+              result = {
+                id: 1n,
+                input: { recognisedStateId: 1n, executor: EXECUTOR_ADDR, responseClass: zeroHash, parametersHash: zeroHash, burdenHash: zeroHash, validUntil: 999999n },
+                recognisedStateTransitionId: 10n, supersedesRequestId: 0n, appId: APP_ID, workflowKey: WF_KEY,
+                packageId: 1n, subjectId: AUTH_CREATOR, evidenceReceiptId: 1n,
+                creator: CREATOR_ADDR, creatorRoleKey: ROLE_CREATOR, creatorAuthorityId: AUTH_CREATOR,
+                allocator: ALLOCATOR_ADDR, allocatorRoleKey: ROLE_ALLOCATOR, allocatorAuthorityId: AUTH_ALLOCATOR,
+                triggeredBy: ALLOCATOR_ADDR, cancelled: false, consumed: false, completed: false,
+                effectHash: zeroHash, createdAt: 100n, approvedAt: 110n, consumedAt: 0n, completedAt: 0n,
+              };
+            } else if (fn === 'getSubject') {
+              result = { subjectId: args[0] as Hex, appId: APP_ID, roleKey: ROLE_CREATOR, account: CREATOR_ADDR, uri: '', active: true, assignedAt: 1n, deactivatedAt: 0n };
+            } else if (fn === 'getRecognisedState') {
+              result = makeState(1n, 1n, { lastTransitionId: 10n, evidenceReceiptId: 1n });
+            } else if (fn === 'getEvidenceReference') {
+              result = { id: 1n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, commitment: COMMITMENT_A, evidenceTypeHash: zeroHash, subjectId: AUTH_CREATOR, disclosurePolicyId: 1n, authorityId: AUTH_CREATOR, status: 1, lastLifecycleRecordId: 0n, replacementEvidenceId: 0n };
+            } else if (fn === 'getRecognisedStateTransition') {
+              result = { id: 10n, recognisedStateId: 1n, governedObjectId: 1n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, decisionPackageId: 1n, sourceRecordId: 0n, fromStatus: 2, toStatus: 5, kind: 2, evidenceReceiptId: 1n, decisionEvidenceReceiptId: 0n, authorityId: AUTH_CREATOR, reasonHash: zeroHash, reasonURI: '', createdBy: CREATOR_ADDR, createdAt: 95n };
+            } else if (fn === 'getRulePackageById') {
+              result = { packageId: 1n, appId: APP_ID, workflowKey: WF_KEY, modulesHash: zeroHash, modulesIdentityHash: zeroHash, modulesIdentityFingerprint: zeroHash, version: 1n, compatibilityKey: zeroHash, uri: 'ava://pkg/1', authorityId: AUTH_CREATOR, registeredBy: CREATOR_ADDR, active: true };
+            } else {
+              throw new Error(`Unhandled fn: ${fn}`);
+            }
+            return { success: true, returnData: encodeFunctionResult({ abi: mockAbi, functionName: fn as never, result: result as never }) };
+          });
+          return encodeFunctionResult({ abi: multicall3MockAbi, functionName: 'aggregate3', result: results });
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    }, { retryCount: 0 }),
+  });
+
+  await assert.rejects(
+    () => explainRequestOnChain(makeClient(true), sdk, 999n),
+    (err: unknown) => err instanceof ExplainTargetNotFoundError && err.kind === 'request' && err.id === 999n,
+  );
+
+  const exp = await explainRequestOnChain(makeClient(false), sdk, 1n, {
+    extensions: ext,
+    supplemental: { resolveDelegationMandates: () => ({ creatorMandateId: 1n }) },
+  });
+  assert.equal(exp.authorityChain[0]!.delegation, undefined);
+  assert.ok(
+    exp.limitations.some(note => note.includes('Delegation mandate #1') && note.includes('creator') && note.includes('no attributable delegation reported')),
+    `expected limitation note when getMandate reverts, got ${JSON.stringify(exp.limitations)}`,
+  );
+  assert.ok(exp.decision !== null);
+  assert.equal(exp.decision.procedureCurrent, null);
+});
+
+test('explainRequestOnChain rejects off-chain receipt mandates and unused mandates with delegationLimitations notes', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses: ADDRESSES }, { multicallAddress: MULTICALL3_ADDR });
+  const extensions = new AvaExtensions(sdk, { delegation: '0x0000000000000000000000000000000000000013' });
+
+  for (const [label, usedCount, allowOffchainReceipts] of [
+    ['allowOffchainReceipts=true', 1, true],
+    ['usedCount=0', 0, false],
+  ] as const) {
+    const { client } = makeMulticallWaveClient((_to, fn, args) => {
+      if (fn === 'DEPENDENCIES') return DEPS_ADDR;
+      if (fn === 'CORRECTIONS') return CORR_ADDR;
+      if (fn === 'EXECUTION') return EXEC_ADDR;
+      if (fn === 'isSplit') return false;
+      if (fn === 'decisionRequestIdByExecution') return 0n;
+      if (fn === 'lastResolutionIdByRequest') return 0n;
+      if (fn === 'getSupportWitness') return [];
+      if (fn === 'getDependencies') return [];
+      if (fn === 'dependenciesCurrentBatch') return (args[0] as readonly bigint[]).map(() => true);
+      if (fn === 'areEvidenceAvailableForPackages') return (args[0] as readonly bigint[]).map(() => true);
+      if (fn === 'getRequest') {
+        return {
+          id: 1n,
+          input: { recognisedStateId: 1n, executor: EXECUTOR_ADDR, responseClass: zeroHash, parametersHash: zeroHash, burdenHash: zeroHash, validUntil: 999999n },
+          recognisedStateTransitionId: 10n, supersedesRequestId: 0n, appId: APP_ID, workflowKey: WF_KEY,
+          packageId: 1n, subjectId: AUTH_CREATOR, evidenceReceiptId: 1n,
+          creator: CREATOR_ADDR, creatorRoleKey: ROLE_CREATOR, creatorAuthorityId: AUTH_CREATOR,
+          allocator: zeroAddress, allocatorRoleKey: zeroHash, allocatorAuthorityId: zeroHash,
+          triggeredBy: zeroAddress, cancelled: false, consumed: false, completed: false,
+          effectHash: zeroHash, createdAt: 100n, approvedAt: 0n, consumedAt: 0n, completedAt: 0n,
+        };
+      }
+      if (fn === 'isMandateActive') return true;
+      if (fn === 'getMandate') {
+        return [
+          1n, APP_ID, WF_KEY, ROLE_CREATOR, zeroHash, AUTH_CREATOR, zeroHash, zeroHash, zeroHash,
+          CREATOR_ADDR, 1n, allowOffchainReceipts ? 0 : 10, ALLOCATOR_ADDR, 1n, usedCount,
+          ADDRESSES.requests, '0x00000000', 999n, zeroAddress, 0n, allowOffchainReceipts, false, false,
+        ];
+      }
+      if (fn === 'getSubject') {
+        return { subjectId: args[0], appId: APP_ID, roleKey: ROLE_CREATOR, account: CREATOR_ADDR, uri: '', active: true, assignedAt: 1n, deactivatedAt: 0n };
+      }
+      if (fn === 'getRecognisedState') return makeState(1n, 1n, { lastTransitionId: 10n, evidenceReceiptId: 1n });
+      if (fn === 'getEvidenceReference') {
+        return { id: 1n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, commitment: COMMITMENT_A, evidenceTypeHash: zeroHash, subjectId: AUTH_CREATOR, disclosurePolicyId: 1n, authorityId: AUTH_CREATOR, status: 1, lastLifecycleRecordId: 0n, replacementEvidenceId: 0n };
+      }
+      if (fn === 'getRecognisedStateTransition') {
+        return { id: 10n, recognisedStateId: 1n, governedObjectId: 1n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, decisionPackageId: 1n, sourceRecordId: 0n, fromStatus: 2, toStatus: 5, kind: 2, evidenceReceiptId: 1n, decisionEvidenceReceiptId: 0n, authorityId: AUTH_CREATOR, reasonHash: zeroHash, reasonURI: '', createdBy: CREATOR_ADDR, createdAt: 95n };
+      }
+      if (fn === 'getRulePackageById') {
+        return { packageId: 1n, appId: APP_ID, workflowKey: WF_KEY, modulesHash: zeroHash, modulesIdentityHash: zeroHash, modulesIdentityFingerprint: zeroHash, version: 1n, compatibilityKey: zeroHash, uri: 'ava://pkg/1', authorityId: AUTH_CREATOR, registeredBy: CREATOR_ADDR, active: true };
+      }
+      if (fn === 'getActivePackageId') return 1n;
+      throw new Error(`Unhandled fn: ${fn}`);
+    });
+    const exp = await explainRequestOnChain(client, sdk, 1n, {
+      extensions,
+      supplemental: { resolveDelegationMandates: () => ({ creatorMandateId: 1n }) },
+    });
+    assert.equal(exp.authorityChain[0]!.delegation, undefined, label);
+    assert.ok(
+      exp.limitations.some(note => note.includes('Delegation mandate #1') && note.includes('creator') && note.includes('no attributable delegation reported')),
+      `${label}: expected limitation note, got ${JSON.stringify(exp.limitations)}`,
+    );
+  }
+});
+
+test('explainRequestOnChain throws AvaReadError when getMandate returns a mismatched mandate ID', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses: ADDRESSES }, { multicallAddress: MULTICALL3_ADDR });
+  const extensions = new AvaExtensions(sdk, { delegation: '0x0000000000000000000000000000000000000013' });
+
+  for (const returnedId of [0n, 2n]) {
+    const { client } = makeMulticallWaveClient((_to, fn, args) => {
+      if (fn === 'DEPENDENCIES') return DEPS_ADDR;
+      if (fn === 'CORRECTIONS') return CORR_ADDR;
+      if (fn === 'EXECUTION') return EXEC_ADDR;
+      if (fn === 'isSplit') return false;
+      if (fn === 'decisionRequestIdByExecution') return 0n;
+      if (fn === 'lastResolutionIdByRequest') return 0n;
+      if (fn === 'getSupportWitness') return [];
+      if (fn === 'getDependencies') return [];
+      if (fn === 'dependenciesCurrentBatch') return (args[0] as readonly bigint[]).map(() => true);
+      if (fn === 'areEvidenceAvailableForPackages') return (args[0] as readonly bigint[]).map(() => true);
+      if (fn === 'getRequest') {
+        return {
+          id: 1n,
+          input: { recognisedStateId: 1n, executor: EXECUTOR_ADDR, responseClass: zeroHash, parametersHash: zeroHash, burdenHash: zeroHash, validUntil: 999999n },
+          recognisedStateTransitionId: 10n, supersedesRequestId: 0n, appId: APP_ID, workflowKey: WF_KEY,
+          packageId: 1n, subjectId: AUTH_CREATOR, evidenceReceiptId: 1n,
+          creator: CREATOR_ADDR, creatorRoleKey: ROLE_CREATOR, creatorAuthorityId: AUTH_CREATOR,
+          allocator: zeroAddress, allocatorRoleKey: zeroHash, allocatorAuthorityId: zeroHash,
+          triggeredBy: zeroAddress, cancelled: false, consumed: false, completed: false,
+          effectHash: zeroHash, createdAt: 100n, approvedAt: 0n, consumedAt: 0n, completedAt: 0n,
+        };
+      }
+      if (fn === 'isMandateActive') return true;
+      if (fn === 'getMandate') {
+        return [
+          returnedId, APP_ID, WF_KEY, ROLE_CREATOR, zeroHash, AUTH_CREATOR, zeroHash, zeroHash, zeroHash,
+          CREATOR_ADDR, 1n, 10, ALLOCATOR_ADDR, 1n, 1,
+          ADDRESSES.requests, '0x00000000', 999n, zeroAddress, 0n, false, false, false,
+        ];
+      }
+      if (fn === 'getSubject') {
+        return { subjectId: args[0], appId: APP_ID, roleKey: ROLE_CREATOR, account: CREATOR_ADDR, uri: '', active: true, assignedAt: 1n, deactivatedAt: 0n };
+      }
+      if (fn === 'getRecognisedState') return makeState(1n, 1n, { lastTransitionId: 10n, evidenceReceiptId: 1n });
+      if (fn === 'getEvidenceReference') {
+        return { id: 1n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, commitment: COMMITMENT_A, evidenceTypeHash: zeroHash, subjectId: AUTH_CREATOR, disclosurePolicyId: 1n, authorityId: AUTH_CREATOR, status: 1, lastLifecycleRecordId: 0n, replacementEvidenceId: 0n };
+      }
+      if (fn === 'getRecognisedStateTransition') {
+        return { id: 10n, recognisedStateId: 1n, governedObjectId: 1n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, decisionPackageId: 1n, sourceRecordId: 0n, fromStatus: 2, toStatus: 5, kind: 2, evidenceReceiptId: 1n, decisionEvidenceReceiptId: 0n, authorityId: AUTH_CREATOR, reasonHash: zeroHash, reasonURI: '', createdBy: CREATOR_ADDR, createdAt: 95n };
+      }
+      if (fn === 'getRulePackageById') {
+        return { packageId: 1n, appId: APP_ID, workflowKey: WF_KEY, modulesHash: zeroHash, modulesIdentityHash: zeroHash, modulesIdentityFingerprint: zeroHash, version: 1n, compatibilityKey: zeroHash, uri: 'ava://pkg/1', authorityId: AUTH_CREATOR, registeredBy: CREATOR_ADDR, active: true };
+      }
+      if (fn === 'getActivePackageId') return 1n;
+      throw new Error(`Unhandled fn: ${fn}`);
+    });
+    await assert.rejects(
+      () => explainRequestOnChain(client, sdk, 1n, {
+        extensions,
+        supplemental: { resolveDelegationMandates: () => ({ creatorMandateId: 1n }) },
+      }),
+      AvaReadError,
+      `returned mandate ID ${returnedId} must fail with AvaReadError`,
+    );
+  }
+});
+
+test('explainRequestOnChain rejects delegation mandates targeting an unexpected contract', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses: ADDRESSES }, { multicallAddress: MULTICALL3_ADDR });
+  const decisionsAddr = '0x0000000000000000000000000000000000000014' as Address;
+  const wrongTarget = '0x000000000000000000000000000000000000dead' as Address;
+  const extensions = new AvaExtensions(sdk, {
+    delegation: '0x0000000000000000000000000000000000000013',
+    decisions: decisionsAddr,
+  });
+
+  const runCase = async (creatorTarget: Address, allocatorTarget: Address, decisionRequestId: bigint) => {
+    const decisionGetReqAbi = parseAbi([
+      'function getRequest(uint) view returns ((uint,(bytes32,bytes32,uint,bytes32,address,bytes32,bytes32,uint64),address,bytes32,bytes32,uint64,uint,uint,uint,bool,bool))',
+    ]);
+    const client = createPublicClient({
+      transport: custom({
+        async request({ method, params }) {
+          if (method === 'eth_chainId') return '0x7a69';
+          if (method === 'eth_getBlockByNumber' || method === 'eth_getBlockByHash') {
+            return { number: '0x64', hash: BLOCK_HASH, parentHash: zeroHash, timestamp: '0x65f00000', transactions: [] };
+          }
+          if (method === 'eth_call') {
+            const [callObj] = params as [{ to: Address; data: Hex }];
+            if (callObj.to.toLowerCase() === MULTICALL3_ADDR) {
+              const decodedMc = decodeFunctionData({ abi: multicall3MockAbi, data: callObj.data });
+              const results = decodedMc.args[0].map(({ target, callData }) => {
+                const to = target.toLowerCase() as Address;
+                if (to === decisionsAddr.toLowerCase()) {
+                  return {
+                    success: true,
+                    returnData: encodeFunctionResult({
+                      abi: decisionGetReqAbi,
+                      functionName: 'getRequest',
+                      result: [decisionRequestId, [APP_ID, WF_KEY, 1n, zeroHash, EXECUTOR_ADDR, zeroHash, zeroHash, 999n], CREATOR_ADDR, ROLE_CREATOR, AUTH_CREATOR, 90n, 1n, 0n, 0n, false, false] as never,
+                    }),
+                  };
+                }
+                const inner = decodeFunctionData({ abi: mockAbi, data: callData });
+                const args = inner.args ?? [];
+                const fn = inner.functionName;
+                let result: unknown;
+                if (fn === 'DEPENDENCIES') result = DEPS_ADDR;
+                else if (fn === 'CORRECTIONS') result = CORR_ADDR;
+                else if (fn === 'EXECUTION') result = EXEC_ADDR;
+                else if (fn === 'isSplit') result = false;
+                else if (fn === 'decisionRequestIdByExecution') result = decisionRequestId;
+                else if (fn === 'lastResolutionIdByRequest') result = 0n;
+                else if (fn === 'getSupportWitness') result = [];
+                else if (fn === 'getDependencies') result = [];
+                else if (fn === 'dependenciesCurrentBatch') result = (args[0] as readonly bigint[]).map(() => true);
+                else if (fn === 'areEvidenceAvailableForPackages') result = (args[0] as readonly bigint[]).map(() => true);
+                else if (fn === 'getRequest') result = {
+                  id: 1n,
+                  input: { recognisedStateId: 1n, executor: EXECUTOR_ADDR, responseClass: zeroHash, parametersHash: zeroHash, burdenHash: zeroHash, validUntil: 999999n },
+                  recognisedStateTransitionId: 10n, supersedesRequestId: 0n, appId: APP_ID, workflowKey: WF_KEY,
+                  packageId: 1n, subjectId: AUTH_CREATOR, evidenceReceiptId: 1n,
+                  creator: CREATOR_ADDR, creatorRoleKey: ROLE_CREATOR, creatorAuthorityId: AUTH_CREATOR,
+                  allocator: ALLOCATOR_ADDR, allocatorRoleKey: ROLE_ALLOCATOR, allocatorAuthorityId: AUTH_ALLOCATOR,
+                  triggeredBy: zeroAddress, cancelled: false, consumed: false, completed: false,
+                  effectHash: zeroHash, createdAt: 100n, approvedAt: 101n, consumedAt: 0n, completedAt: 0n,
+                };
+                else if (fn === 'isMandateActive') result = true;
+                else if (fn === 'getMandate') {
+                  result = (args[0] as bigint) === 1n
+                    ? [1n, APP_ID, WF_KEY, ROLE_CREATOR, zeroHash, AUTH_CREATOR, zeroHash, zeroHash, zeroHash,
+                        CREATOR_ADDR, 1n, 10, EXECUTOR_ADDR, 1n, 1, creatorTarget, '0x00000000', 999n, zeroAddress, 0n, false, false, false]
+                    : [2n, APP_ID, WF_KEY, ROLE_ALLOCATOR, zeroHash, AUTH_ALLOCATOR, zeroHash, zeroHash, zeroHash,
+                        ALLOCATOR_ADDR, 1n, 10, EXECUTOR_ADDR, 1n, 1, allocatorTarget, '0x00000000', 999n, zeroAddress, 0n, false, false, false];
+                } else if (fn === 'getSubject') {
+                  result = { subjectId: args[0], appId: APP_ID, roleKey: ROLE_CREATOR, account: CREATOR_ADDR, uri: '', active: true, assignedAt: 1n, deactivatedAt: 0n };
+                } else if (fn === 'getRecognisedState') result = makeState(1n, 1n, { lastTransitionId: 10n, evidenceReceiptId: 1n });
+                else if (fn === 'getEvidenceReference') result = { id: 1n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, commitment: COMMITMENT_A, evidenceTypeHash: zeroHash, subjectId: AUTH_CREATOR, disclosurePolicyId: 1n, authorityId: AUTH_CREATOR, status: 1, lastLifecycleRecordId: 0n, replacementEvidenceId: 0n };
+                else if (fn === 'getRecognisedStateTransition') result = { id: 10n, recognisedStateId: 1n, governedObjectId: 1n, appId: APP_ID, workflowKey: WF_KEY, packageId: 1n, decisionPackageId: 1n, sourceRecordId: 0n, fromStatus: 2, toStatus: 5, kind: 2, evidenceReceiptId: 1n, decisionEvidenceReceiptId: 0n, authorityId: AUTH_CREATOR, reasonHash: zeroHash, reasonURI: '', createdBy: CREATOR_ADDR, createdAt: 95n };
+                else if (fn === 'getRulePackageById') result = { packageId: 1n, appId: APP_ID, workflowKey: WF_KEY, modulesHash: zeroHash, modulesIdentityHash: zeroHash, modulesIdentityFingerprint: zeroHash, version: 1n, compatibilityKey: zeroHash, uri: 'ava://pkg/1', authorityId: AUTH_CREATOR, registeredBy: CREATOR_ADDR, active: true };
+                else if (fn === 'getActivePackageId') result = 1n;
+                else throw new Error(`Unhandled fn: ${fn}`);
+                return { success: true, returnData: encodeFunctionResult({ abi: mockAbi, functionName: fn as never, result: result as never }) };
+              });
+              return encodeFunctionResult({ abi: multicall3MockAbi, functionName: 'aggregate3', result: results });
+            }
+            const decoded = decodeFunctionData({ abi: mockAbi, data: callObj.data });
+            const fn = decoded.functionName;
+            const res = fn === 'DEPENDENCIES' ? DEPS_ADDR : fn === 'CORRECTIONS' ? CORR_ADDR : fn === 'EXECUTION' ? EXEC_ADDR : undefined;
+            if (res === undefined) throw new Error(`Unhandled direct fn: ${fn}`);
+            return encodeFunctionResult({ abi: mockAbi, functionName: fn as never, result: res as never });
+          }
+          throw new Error(`Unexpected RPC method: ${method}`);
+        },
+      }, { retryCount: 0 }),
+    });
+    return explainRequestOnChain(client, sdk, 1n, {
+      extensions,
+      supplemental: { resolveDelegationMandates: () => ({ creatorMandateId: 1n, allocatorMandateId: 2n }) },
+    });
+  };
+
+  // Wrong target for creator (including decisionsAddr) and allocator without a decision request must be rejected.
+  const bad = await runCase(decisionsAddr, wrongTarget, 0n);
+  assert.equal(bad.authorityChain[0]!.delegation, undefined);
+  assert.equal(bad.authorityChain[1]!.delegation, undefined);
+  assert.ok(bad.limitations.some(note => note.includes('Delegation mandate #1')));
+  assert.ok(bad.limitations.some(note => note.includes('Delegation mandate #2')));
+
+  // Allocator targeting decisionsAddr without decisionRequestId is rejected.
+  const noDecision = await runCase(ADDRESSES.requests, decisionsAddr, 0n);
+  assert.equal(noDecision.authorityChain[0]!.delegation?.mandateId, '1');
+  assert.equal(noDecision.authorityChain[1]!.delegation, undefined);
+
+  // Allocator targeting decisionsAddr WITH decisionRequestId > 0n is accepted.
+  const withDecision = await runCase(ADDRESSES.requests, decisionsAddr, 5n);
+  assert.equal(withDecision.authorityChain[0]!.delegation?.mandateId, '1');
+  assert.equal(withDecision.authorityChain[1]!.delegation?.mandateId, '2');
 });

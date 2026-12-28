@@ -7,12 +7,12 @@ import {
   type Hex,
   type PublicClient,
 } from 'viem';
-import { readContractsCanonical, type CanonicalReadCall } from './canonical-batch.js';
+import { readContractsCanonical, readContractsCanonicalSettled, unwrapCanonicalResult, type CanonicalReadCall } from './canonical-batch.js';
 import { recognitionDependenciesAbi } from './dependencies-abi.js';
 import type { AvaExtensions } from './extensions.js';
-import { peekScopedHelper, storeScopedHelper } from './helper-scope.js';
+import { peekValidScopedHelper, storeScopedHelper } from './helper-scope.js';
 import type { AvaSdk, ReadPoint } from './index.js';
-import { AvaReadError } from './read-errors.js';
+import { AvaReadError, readRejection } from './read-errors.js';
 import { assertValidReadPoint, withVerifiedCanonicalSnapshot, type CanonicalSnapshot } from './read-point.js';
 import {
   indexWorkflowSubstratePolicy,
@@ -166,6 +166,15 @@ const ELIGIBLE_RECOGNITION_STATUSES: ReadonlySet<number> = /*#__PURE__*/ new Set
 
 const NODE_STRING_FIELDS = ['outcome', 'l1ReceiptDigest', 'l1Signer', 'l1ParentReceiptHash'] as const;
 const NODE_BIGINT_FIELDS = ['governedObjectId', 'recognisedStateId', 'transitionId', 'mandateId'] as const;
+const PENDING_FORBIDDEN_FIELDS = [
+  'outcome',
+  'governedObjectId',
+  'recognisedStateId',
+  'transitionId',
+  'l1ReceiptDigest',
+  'l1Signer',
+  'l1ParentReceiptHash',
+] as const;
 
 const DEPENDENCY_BATCH_CHUNK_SIZE = 128;
 
@@ -174,7 +183,48 @@ const workflowSyncAbi = /*#__PURE__*/ parseAbi([
   'function getRecognisedStateReference(uint256 id) view returns ((uint256 id, uint256 governedObjectId, bytes32 appId, bytes32 workflowKey, uint256 packageId, uint8 stage, uint8 status, bytes32 subjectId, uint256 evidenceReceiptId, uint256 disclosurePolicyId, uint256 lastTransitionId) stateRef)',
   'function isReceiptRevoked(bytes32 appId, address signer, bytes32 digest) view returns (bool)',
   'function isMandateActive(uint256 mandateId) view returns (bool)',
+  'function getMandate(uint256 mandateId) view returns ((uint256 id, bytes32 appId, bytes32 workflowKey, bytes32 roleKey, bytes32 actionKey, bytes32 principalSubjectId, bytes32 scopeHash, bytes32 exactCallHash, bytes32 policyModuleIdentityHash, address principalAccount, uint64 principalEpoch, uint32 maxUses, address delegate, uint64 validAfter, uint32 usedCount, address target, bytes4 selector, uint64 validUntil, address policyModule, uint64 grantedAt, bool allowOffchainReceipts, bool revoked, bool frozen) mandate)',
 ]);
+
+function chunkBigInts(ids: readonly bigint[]): bigint[][] {
+  const chunks: bigint[][] = [];
+  for (let i = 0; i < ids.length; i += DEPENDENCY_BATCH_CHUNK_SIZE) {
+    chunks.push(ids.slice(i, i + DEPENDENCY_BATCH_CHUNK_SIZE));
+  }
+  return chunks;
+}
+
+function coerceUint256(value: unknown): bigint | undefined {
+  if (typeof value === 'bigint') {
+    return value >= 0n && value <= MAX_UINT256 ? value : undefined;
+  }
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    return BigInt(value);
+  }
+  return undefined;
+}
+
+function resolveNodeSubstrate(
+  policy: WorkflowSubstratePolicy,
+  rulesByKey: ReadonlyMap<string, SubstrateActionRule>,
+  spec: WorkflowNodeSpec,
+): SubstrateResolution {
+  return resolveActionSubstrateIndexed(policy, rulesByKey, {
+    actionKey: spec.actionKey,
+    multiPartyRecognisedStateChange: spec.substrate?.multiPartyRecognisedStateChange ?? (spec.stage === 'verification'),
+    triggersAllocationGate: spec.substrate?.triggersAllocationGate ?? (spec.stage === 'allocation'),
+    entersDisputeOrCorrection: spec.substrate?.entersDisputeOrCorrection,
+  });
+}
+
+function makeDepBatchCalls(depsAddr: Address, chunks: readonly (readonly bigint[])[]): CanonicalReadCall[] {
+  return chunks.map(chunk => ({
+    address: depsAddr,
+    abi: recognitionDependenciesAbi,
+    functionName: 'dependenciesCurrentBatch',
+    args: [chunk],
+  }));
+}
 
 function isSafeIdentifier(value: unknown): value is string {
   return typeof value === 'string' && NODE_ID_RE.test(value) && !RESERVED_KEYS.has(value) && !(value in Object.prototype);
@@ -371,6 +421,13 @@ function assertValidNodeState(nodeId: string, nodeState: WorkflowNodeState): voi
   if (!nodeState || (nodeState.status !== 'pending' && nodeState.status !== 'completed')) {
     throw new Error(`Invalid status for workflow node ${nodeId}`);
   }
+  if (nodeState.status === 'pending') {
+    for (const field of PENDING_FORBIDDEN_FIELDS) {
+      if (nodeState[field] !== undefined) {
+        throw new Error(`Pending workflow node ${nodeId} must not carry completion field ${field}`);
+      }
+    }
+  }
   if (nodeState.outcome !== undefined && (typeof nodeState.outcome !== 'string' || nodeState.outcome.length === 0)) {
     throw new Error(`Invalid outcome for workflow node ${nodeId}`);
   }
@@ -419,7 +476,7 @@ function assertSpaceEnvelope(
     throw new Error('Workflow space graphHash mismatch');
   }
   if (!isRecord(obj.nodes)) throw new Error('Invalid workflow space nodes');
-  return { spaceId: obj.spaceId, graphHash: obj.graphHash, nodes: obj.nodes };
+  return { spaceId: obj.spaceId, graphHash: validated.graphHash, nodes: obj.nodes };
 }
 
 function assertAllNodesPresent(validated: ValidatedWorkflowGraph, nodes: Record<string, unknown>): void {
@@ -489,7 +546,9 @@ export function recordWorkflowNodeCompletion(
   const nextNode = pickNodeState('completed', completion as Record<string, unknown>) as unknown as WorkflowNodeState;
   assertValidNodeState(nodeId, nextNode);
   return {
-    ...state,
+    version: 'ava.workflow-space.v1',
+    spaceId: state.spaceId,
+    graphHash: validated.graphHash,
     nodes: {
       ...state.nodes,
       [nodeId]: nextNode,
@@ -525,7 +584,7 @@ function deriveNodeParentReceiptHashValidated(
   );
 }
 
-/** Derive the canonical L1 parentReceiptHash for a node from its completed upstream L1 receipts. */
+/** Derive the canonical off-chain receipt parentReceiptHash for a node from its completed upstream off-chain receipts. */
 export function deriveNodeParentReceiptHash(
   graph: WorkflowGraph,
   state: WorkflowSpaceState,
@@ -574,6 +633,7 @@ function evaluateWorkflowSpaceValidated(
   policy: WorkflowSubstratePolicy,
   rulesByKey: ReadonlyMap<string, SubstrateActionRule>,
   liveChecks: WorkflowLiveChecks,
+  resolvedObjectIdByStateId?: ReadonlyMap<string, bigint>,
 ): WorkflowEvaluationResult {
 
   const ready: WorkflowReadyNode[] = [];
@@ -630,16 +690,18 @@ function evaluateWorkflowSpaceValidated(
           );
         }
       }
-      if (!directInvalidationByNode.has(nodeId) && nodeState.governedObjectId !== undefined) {
-        if (liveChecks.dependencyCurrentByObjectId?.[nodeState.governedObjectId.toString()] === false) {
-          markInvalidated(nodeId, 'dependency_invalidated', `governedObject ${nodeState.governedObjectId} dependenciesCurrent=false`);
+      const effectiveObjectId = nodeState.governedObjectId
+        ?? (nodeState.recognisedStateId !== undefined ? resolvedObjectIdByStateId?.get(nodeState.recognisedStateId.toString()) : undefined);
+      if (!directInvalidationByNode.has(nodeId) && effectiveObjectId !== undefined) {
+        if (liveChecks.dependencyCurrentByObjectId?.[effectiveObjectId.toString()] === false) {
+          markInvalidated(nodeId, 'dependency_invalidated', `governedObject ${effectiveObjectId} dependenciesCurrent=false`);
         }
       }
       if (!directInvalidationByNode.has(nodeId) && nodeState.l1ReceiptDigest !== undefined && revokedL1Set) {
         const digestLower = nodeState.l1ReceiptDigest.toLowerCase();
         const scopedKey = nodeState.l1Signer !== undefined ? `${nodeState.l1Signer.toLowerCase()}:${digestLower}` : undefined;
         if ((scopedKey !== undefined && revokedL1Set.has(scopedKey)) || revokedL1Set.has(digestLower)) {
-          markInvalidated(nodeId, 'l1_receipt_revoked', `L1 receipt ${nodeState.l1ReceiptDigest} revoked`);
+          markInvalidated(nodeId, 'l1_receipt_revoked', `Off-chain receipt ${nodeState.l1ReceiptDigest} revoked`);
         }
       }
 
@@ -753,12 +815,7 @@ function evaluateWorkflowSpaceValidated(
       continue;
     }
 
-    const substrate = resolveActionSubstrateIndexed(policy, rulesByKey, {
-      actionKey: spec.actionKey,
-      multiPartyRecognisedStateChange: spec.substrate?.multiPartyRecognisedStateChange ?? (spec.stage === 'verification'),
-      triggersAllocationGate: spec.substrate?.triggersAllocationGate ?? (spec.stage === 'allocation'),
-      entersDisputeOrCorrection: spec.substrate?.entersDisputeOrCorrection,
-    });
+    const substrate = resolveNodeSubstrate(policy, rulesByKey, spec);
 
     ready.push({
       nodeId,
@@ -831,13 +888,27 @@ export async function syncWorkflowSpace(
 
   const objectIdSet = new Set<bigint>();
   const recognisedStateIdSet = new Set<bigint>();
+  const pinnedObjectIdsByStateId = new Map<string, Set<bigint>>();
   const seenL1Keys = new Set<string>();
   const l1Checks: { digest: Hex; signer: Address }[] = [];
   const pendingMandateIdSet = new Set<bigint>();
-  for (const node of Object.values(state.nodes)) {
+  const pendingMandateActionKeys = new Map<string, Set<string>>();
+  const pendingMandateExpectedOffchain = new Map<string, boolean | null>();
+  for (const [nodeId, node] of Object.entries(state.nodes)) {
     if (node.status === 'completed') {
       if (node.governedObjectId !== undefined) objectIdSet.add(node.governedObjectId);
-      if (node.recognisedStateId !== undefined) recognisedStateIdSet.add(node.recognisedStateId);
+      if (node.recognisedStateId !== undefined) {
+        recognisedStateIdSet.add(node.recognisedStateId);
+        if (node.governedObjectId !== undefined) {
+          const stateKey = node.recognisedStateId.toString();
+          let pinned = pinnedObjectIdsByStateId.get(stateKey);
+          if (!pinned) {
+            pinned = new Set<bigint>();
+            pinnedObjectIdsByStateId.set(stateKey, pinned);
+          }
+          pinned.add(node.governedObjectId);
+        }
+      }
       if (node.l1ReceiptDigest !== undefined && node.l1Signer !== undefined) {
         const key = `${node.l1Signer.toLowerCase()}:${node.l1ReceiptDigest.toLowerCase()}`;
         if (!seenL1Keys.has(key)) {
@@ -847,6 +918,25 @@ export async function syncWorkflowSpace(
       }
     } else if (node.mandateId !== undefined) {
       pendingMandateIdSet.add(node.mandateId);
+      const spec = validated.nodesById[nodeId]!;
+      const mandateKey = node.mandateId.toString();
+      let actions = pendingMandateActionKeys.get(mandateKey);
+      if (!actions) {
+        actions = new Set<string>();
+        pendingMandateActionKeys.set(mandateKey, actions);
+      }
+      actions.add(spec.actionKey.toLowerCase());
+      const substrate = resolveNodeSubstrate(policy, rulesByKey, spec);
+      const expectedOffchain: boolean | null = substrate.tier === 'onchain'
+        ? false
+        : substrate.tier === 'signed-receipt' || substrate.tier === 'anchored-receipt'
+          ? true
+          : null;
+      const prior = pendingMandateExpectedOffchain.get(mandateKey);
+      pendingMandateExpectedOffchain.set(
+        mandateKey,
+        prior === undefined ? expectedOffchain : prior === expectedOffchain ? prior : null,
+      );
     }
   }
   const objectIds = [...objectIdSet];
@@ -854,7 +944,7 @@ export async function syncWorkflowSpace(
   const pendingMandateIds = [...pendingMandateIdSet];
 
   if (l1Checks.length > 0 && !offchainAnchorAddress) {
-    throw new Error('syncWorkflowSpace requires options.extensions.addresses.offchainAnchor to verify L1 receipts');
+    throw new Error('syncWorkflowSpace requires options.extensions.addresses.offchainAnchor to verify off-chain receipts');
   }
   if (pendingMandateIds.length > 0 && !delegationAddress) {
     throw new Error('syncWorkflowSpace requires options.extensions.addresses.delegation to verify pending mandates');
@@ -869,43 +959,40 @@ export async function syncWorkflowSpace(
 
     const dependencyCurrentByObjectId: Record<string, boolean> = {};
     const recognisedStateById: Record<string, { readonly status: number; readonly lastTransitionId: bigint }> = {};
+    const resolvedObjectIdByStateId = new Map<string, bigint>();
     const revokedL1Digests = new Set<string>();
     const activeMandateById: Record<string, boolean> = {};
 
-    const objectIdChunks: bigint[][] = [];
-    for (let i = 0; i < objectIds.length; i += DEPENDENCY_BATCH_CHUNK_SIZE) {
-      objectIdChunks.push(objectIds.slice(i, i + DEPENDENCY_BATCH_CHUNK_SIZE));
-    }
+    const objectIdChunks = chunkBigInts(objectIds);
+    const extraObjectIdSet = new Set<bigint>();
 
-    const applyDepChunk = (chunkIds: readonly bigint[], depResults: unknown) => {
-      if (!Array.isArray(depResults) || depResults.length !== chunkIds.length || !depResults.every(v => typeof v === 'boolean')) {
-        throw new AvaReadError();
-      }
-      for (let i = 0; i < chunkIds.length; i++) {
-        dependencyCurrentByObjectId[chunkIds[i]!.toString()] = depResults[i]!;
+    const applyDepChunks = (chunks: readonly (readonly bigint[])[], getChunkResult: (i: number) => unknown) => {
+      for (let i = 0; i < chunks.length; i++) {
+        const chunkIds = chunks[i]!;
+        const depResults = getChunkResult(i);
+        if (!Array.isArray(depResults) || depResults.length !== chunkIds.length || !depResults.every(v => typeof v === 'boolean')) {
+          throw new AvaReadError();
+        }
+        for (let j = 0; j < chunkIds.length; j++) {
+          dependencyCurrentByObjectId[chunkIds[j]!.toString()] = depResults[j]!;
+        }
       }
     };
 
     try {
-      let cachedDepsAddr: Address | undefined;
-      if (objectIds.length > 0) {
-        const cachedPromise = peekScopedHelper(requestedPoint, client, 'dependencies', kernelAddress);
-        if (cachedPromise) {
-          try {
-            const addr = await cachedPromise;
-            if (isNonZeroAddress(addr)) cachedDepsAddr = addr;
-          } catch { /* fall through to live DEPENDENCIES() read */ }
-        }
-      }
+      const needsDepsHost = objectIds.length > 0 || recognisedStateIds.length > 0;
+      const cachedDepsAddr = needsDepsHost
+        ? await peekValidScopedHelper(requestedPoint, client, 'dependencies', kernelAddress)
+        : undefined;
 
       const batchCalls: CanonicalReadCall[] = [];
       let depsCallIdx = -1;
       let depsBatchOffset = -1;
-      if (objectIds.length > 0) {
+      if (needsDepsHost) {
         if (cachedDepsAddr !== undefined) {
-          depsBatchOffset = batchCalls.length;
-          for (const chunk of objectIdChunks) {
-            batchCalls.push({ address: cachedDepsAddr, abi: recognitionDependenciesAbi, functionName: 'dependenciesCurrentBatch', args: [chunk] });
+          if (objectIds.length > 0) {
+            depsBatchOffset = batchCalls.length;
+            batchCalls.push(...makeDepBatchCalls(cachedDepsAddr, objectIdChunks));
           }
         } else {
           depsCallIdx = batchCalls.length;
@@ -925,60 +1012,65 @@ export async function syncWorkflowSpace(
       const mandateOffset = batchCalls.length;
       if (pendingMandateIds.length > 0 && delegationAddress) {
         for (const id of pendingMandateIds) {
-          batchCalls.push({ address: delegationAddress, abi: workflowSyncAbi, functionName: 'isMandateActive', args: [id] });
+          batchCalls.push(
+            { address: delegationAddress, abi: workflowSyncAbi, functionName: 'isMandateActive', args: [id] },
+            { address: delegationAddress, abi: workflowSyncAbi, functionName: 'getMandate', args: [id] },
+          );
         }
       }
 
       if (batchCalls.length > 0) {
-        const results = await readContractsCanonical(client, batchCalls, point, sdk.batchOptions);
-        if (!Array.isArray(results) || results.length !== batchCalls.length) {
+        const settled = await readContractsCanonicalSettled(client, batchCalls, point, sdk.batchOptions);
+        if (!Array.isArray(settled) || settled.length !== batchCalls.length) {
           throw new AvaReadError();
         }
+        const getResult = (index: number): unknown => unwrapCanonicalResult(settled[index]!);
         for (let i = 0; i < recognisedStateIds.length; i++) {
           const expectedId = recognisedStateIds[i]!;
-          const ref = results[recognisedOffset + i] as {
+          const ref = getResult(recognisedOffset + i) as {
             id?: unknown;
+            governedObjectId?: unknown;
             appId?: unknown;
             workflowKey?: unknown;
             status?: unknown;
             lastTransitionId?: unknown;
           } | null | undefined;
-          const refId = typeof ref?.id === 'bigint'
-            ? ref.id
-            : typeof ref?.id === 'number' && Number.isSafeInteger(ref.id)
-              ? BigInt(ref.id)
-              : undefined;
-          const refStatus = typeof ref?.status === 'number' && Number.isSafeInteger(ref.status) && ref.status >= 0 && ref.status <= 255
-            ? ref.status
-            : typeof ref?.status === 'bigint' && ref.status >= 0n && ref.status <= 255n
-              ? Number(ref.status)
-              : undefined;
-          const refLastTransitionId = typeof ref?.lastTransitionId === 'bigint'
-            && ref.lastTransitionId >= 0n && ref.lastTransitionId <= MAX_UINT256
-            ? ref.lastTransitionId
-            : typeof ref?.lastTransitionId === 'number' && Number.isSafeInteger(ref.lastTransitionId) && ref.lastTransitionId >= 0
-              ? BigInt(ref.lastTransitionId)
-              : undefined;
+          const refId = coerceUint256(ref?.id);
+          const refGovernedObjectId = coerceUint256(ref?.governedObjectId);
+          const rawStatus = coerceUint256(ref?.status);
+          const refStatus = rawStatus !== undefined && rawStatus <= 255n ? Number(rawStatus) : undefined;
+          const refLastTransitionId = coerceUint256(ref?.lastTransitionId);
           if (
             !ref
             || refId !== expectedId
+            || refGovernedObjectId === undefined
             || !isBytes32Hex(ref.appId)
             || !isBytes32Hex(ref.workflowKey)
             || refStatus === undefined
             || refLastTransitionId === undefined
+            || (refStatus !== 0 && refGovernedObjectId === 0n)
           ) {
             throw new AvaReadError();
           }
+          const stateKey = expectedId.toString();
+          const pinnedObjIds = pinnedObjectIdsByStateId.get(stateKey);
+          const objectMatches = !pinnedObjIds || (pinnedObjIds.size === 1 && pinnedObjIds.has(refGovernedObjectId));
           const scopeMatches = ref.appId.toLowerCase() === graph.appId.toLowerCase()
             && ref.workflowKey.toLowerCase() === graph.workflowKey.toLowerCase();
-          recognisedStateById[expectedId.toString()] = {
-            status: scopeMatches ? refStatus : 0,
+          recognisedStateById[stateKey] = {
+            status: scopeMatches && objectMatches ? refStatus : 0,
             lastTransitionId: refLastTransitionId,
           };
+          if (scopeMatches && refGovernedObjectId > 0n) {
+            resolvedObjectIdByStateId.set(stateKey, refGovernedObjectId);
+            if (!objectIdSet.has(refGovernedObjectId)) {
+              extraObjectIdSet.add(refGovernedObjectId);
+            }
+          }
         }
         if (offchainAnchorAddress) {
           for (let i = 0; i < l1Checks.length; i++) {
-            const flag = results[l1Offset + i];
+            const flag = getResult(l1Offset + i);
             if (typeof flag !== 'boolean') throw new AvaReadError();
             if (flag) {
               const item = l1Checks[i]!;
@@ -988,40 +1080,81 @@ export async function syncWorkflowSpace(
         }
         if (delegationAddress) {
           for (let i = 0; i < pendingMandateIds.length; i++) {
-            const flag = results[mandateOffset + i];
+            const expectedId = pendingMandateIds[i]!;
+            const mandateKey = expectedId.toString();
+            const flag = getResult(mandateOffset + i * 2);
             if (typeof flag !== 'boolean') throw new AvaReadError();
-            activeMandateById[pendingMandateIds[i]!.toString()] = flag;
+            const mandateEntry = settled[mandateOffset + i * 2 + 1]!;
+            if (!flag && mandateEntry.status === 'failure' && readRejection(mandateEntry.error)) {
+              activeMandateById[mandateKey] = false;
+              continue;
+            }
+            const mandate = unwrapCanonicalResult(mandateEntry) as {
+              id?: unknown;
+              appId?: unknown;
+              workflowKey?: unknown;
+              actionKey?: unknown;
+              allowOffchainReceipts?: unknown;
+            } | null | undefined;
+            const mandateId = coerceUint256(mandate?.id);
+            if (
+              !mandate
+              || mandateId !== expectedId
+              || !isBytes32Hex(mandate.appId)
+              || !isBytes32Hex(mandate.workflowKey)
+              || !isBytes32Hex(mandate.actionKey)
+              || typeof mandate.allowOffchainReceipts !== 'boolean'
+            ) {
+              throw new AvaReadError();
+            }
+            const expectedActions = pendingMandateActionKeys.get(mandateKey);
+            const scopeMatches = mandate.appId.toLowerCase() === graph.appId.toLowerCase()
+              && mandate.workflowKey.toLowerCase() === graph.workflowKey.toLowerCase()
+              && expectedActions !== undefined
+              && expectedActions.size === 1
+              && expectedActions.has(mandate.actionKey.toLowerCase());
+            const expectedOffchain = pendingMandateExpectedOffchain.get(mandateKey);
+            const typeMatches = expectedOffchain !== null && expectedOffchain !== undefined
+              && mandate.allowOffchainReceipts === expectedOffchain;
+            activeMandateById[mandateKey] = flag && scopeMatches && typeMatches;
           }
         }
-        if (depsBatchOffset >= 0) {
-          for (let i = 0; i < objectIdChunks.length; i++) {
-            applyDepChunk(objectIdChunks[i]!, results[depsBatchOffset + i]);
+        const extraObjectIds = [...extraObjectIdSet];
+        if (cachedDepsAddr !== undefined) {
+          if (depsBatchOffset >= 0) {
+            applyDepChunks(objectIdChunks, i => getResult(depsBatchOffset + i));
+          }
+          if (extraObjectIds.length > 0) {
+            const extraChunks = chunkBigInts(extraObjectIds);
+            const extraCalls = makeDepBatchCalls(cachedDepsAddr, extraChunks);
+            const extraResults = await readContractsCanonical(client, extraCalls, point, sdk.batchOptions);
+            if (!Array.isArray(extraResults) || extraResults.length !== extraCalls.length) {
+              throw new AvaReadError();
+            }
+            applyDepChunks(extraChunks, i => extraResults[i]);
           }
         } else if (depsCallIdx >= 0) {
-          const depsAddr = results[depsCallIdx];
-          if (!isNonZeroAddress(depsAddr)) {
-            throw new AvaReadError();
-          }
-          const depCalls: CanonicalReadCall[] = [
-            { address: depsAddr, abi: recognitionDependenciesAbi, functionName: 'GOVERNANCE_KERNEL' },
-            ...objectIdChunks.map(chunk => ({
-              address: depsAddr,
-              abi: recognitionDependenciesAbi,
-              functionName: 'dependenciesCurrentBatch',
-              args: [chunk],
-            })),
-          ];
-          const depReadResults = await readContractsCanonical(client, depCalls, point, sdk.batchOptions);
-          if (!Array.isArray(depReadResults) || depReadResults.length !== depCalls.length) {
-            throw new AvaReadError();
-          }
-          const depsKernel = depReadResults[0];
-          if (!isNonZeroAddress(depsKernel) || depsKernel.toLowerCase() !== kernelAddress.toLowerCase()) {
-            throw new AvaReadError();
-          }
-          verifiedDepsAddr = depsAddr;
-          for (let i = 0; i < objectIdChunks.length; i++) {
-            applyDepChunk(objectIdChunks[i]!, depReadResults[1 + i]);
+          const allObjectIds = extraObjectIds.length > 0 ? [...objectIds, ...extraObjectIds] : objectIds;
+          if (allObjectIds.length > 0) {
+            const depsAddr = getResult(depsCallIdx);
+            if (!isNonZeroAddress(depsAddr)) {
+              throw new AvaReadError();
+            }
+            const allObjectChunks = chunkBigInts(allObjectIds);
+            const depCalls: CanonicalReadCall[] = [
+              { address: depsAddr, abi: recognitionDependenciesAbi, functionName: 'GOVERNANCE_KERNEL' },
+              ...makeDepBatchCalls(depsAddr, allObjectChunks),
+            ];
+            const depReadResults = await readContractsCanonical(client, depCalls, point, sdk.batchOptions);
+            if (!Array.isArray(depReadResults) || depReadResults.length !== depCalls.length) {
+              throw new AvaReadError();
+            }
+            const depsKernel = depReadResults[0];
+            if (!isNonZeroAddress(depsKernel) || depsKernel.toLowerCase() !== kernelAddress.toLowerCase()) {
+              throw new AvaReadError();
+            }
+            verifiedDepsAddr = depsAddr;
+            applyDepChunks(allObjectChunks, i => depReadResults[1 + i]);
           }
         }
       }
@@ -1036,7 +1169,7 @@ export async function syncWorkflowSpace(
       revokedL1Digests,
       activeMandateById,
     };
-    const evaluation = evaluateWorkflowSpaceValidated(validated, state, policy, rulesByKey, liveChecks);
+    const evaluation = evaluateWorkflowSpaceValidated(validated, state, policy, rulesByKey, liveChecks, resolvedObjectIdByStateId);
     return { snapshot, liveChecks, evaluation };
   };
 

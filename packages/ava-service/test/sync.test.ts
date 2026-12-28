@@ -7,7 +7,7 @@ import { describe, test } from 'node:test';
 import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionResult,
   keccak256, zeroHash, type Abi, type Address, type Hex } from 'viem';
 import { AvaServiceClient, AvaServiceError, AvaSdk, avaAbis, correctionsAbi, executionAbi, kernelAbi, localClient, type CoreAddresses } from '@ava-protocol/sdk';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { buildAvaService } from '../src/server.ts';
 
 const token = 'local-test-token-with-at-least-32-characters';
@@ -568,7 +568,7 @@ test('HTTP disconnect and graceful close retain an accepted transaction for reco
   try {
     const origin = await f.service.app.listen({ host: '127.0.0.1', port: 0 });
     const remote = new AvaServiceClient(origin, token);
-    const account = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+    const account = privateKeyToAccount(generatePrivateKey());
     const raw = await account.signTransaction({ chainId: 31337, to: addresses.kernel,
       nonce: 0, gas: 21000n, gasPrice: 1n, type: 'legacy' });
     f.delayBroadcast(async () => { entered.resolve(); await release.promise; throw new Error('synthetic lost reply'); });

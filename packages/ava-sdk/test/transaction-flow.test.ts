@@ -4,7 +4,7 @@ import {
   createPublicClient, createWalletClient, custom, encodeAbiParameters, encodeEventTopics, keccak256, parseAbi,
   zeroHash, type Address, type Hex,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { foundry } from 'viem/chains';
 import {
   AvaSdk, AvaExtensions, AvaReceiptError, AvaServiceError, AvaTransactionFlow, avaAbis, avaExtensionAbis,
@@ -15,7 +15,7 @@ const address = (n: number) => `0x${n.toString(16).padStart(40, '0')}` as Addres
 const addresses = Object.fromEntries(Object.keys(avaAbis).map((name, i) => [name, address(i + 1)])) as CoreAddresses;
 const decisionsAddress = address(20);
 const appContractAddress = address(30);
-const account = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+const account = privateKeyToAccount(generatePrivateKey());
 const blockHash = `0x${'55'.repeat(32)}` as Hex;
 
 const appAbi = parseAbi([
@@ -38,6 +38,7 @@ function mockClient(receiptLogs: (hash: Hex) => unknown[] = () => []) {
         return {
           number: num === 'latest' ? '0x2' : num,
           hash: blockHash,
+          timestamp: '0x1',
           baseFeePerGas: '0x1',
           transactions: lastReceiptHash ? [lastReceiptHash] : [],
         };
@@ -940,4 +941,611 @@ test('AvaTransactionFlow.recover forwards acceptedHashes to service.recoverSubmi
   assert.equal(recovered.outcome, 'confirmed');
   assert.equal(recovered.originalHash, captured.hash);
   assert.equal(recovered.hash, replacementHash);
+});
+
+test('validation rejects negative bigint fields and unplaced observations with nonzero confirmations', async () => {
+  const { parseBigIntField, validObservation } = await import('../src/validation.ts');
+  assert.equal(parseBigIntField(0n, 'x'), 0n);
+  assert.equal(parseBigIntField(42n, 'x'), 42n);
+  assert.equal(parseBigIntField('42', 'x'), 42n);
+  assert.throws(() => parseBigIntField(-1n, 'x'), /Invalid serialized bigint field x/);
+  assert.throws(() => parseBigIntField('-1', 'x'), /Invalid serialized bigint field x/);
+
+  const unplaced = makeRecord('tx:unplaced', keccak256('0x01'), 'pending');
+  assert.equal(validObservation(unplaced), true);
+  assert.equal(validObservation({ ...unplaced, confirmations: 1 }), false);
+  assert.equal(validObservation({ ...unplaced, status: 'unknown', confirmations: 0 }), true);
+  assert.equal(validObservation({ ...unplaced, status: 'unknown', confirmations: 1 }), false);
+  assert.equal(validObservation({ ...unplaced, blockNumber: '1', blockHash, confirmations: 2 }), true);
+});
+
+test('AvaTransactionFlow enforces pre-abort checks, shared submit/settle deadline, and abort during readId', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const { client, wallet, signCount } = mockClient();
+  const call = sdk.allocate(1n, { roleKey: zeroHash, authorityId: zeroHash });
+
+  // 1. Pre-aborted execute() skips sign, lazy key, onSigned, and submit.
+  let keyCalls = 0;
+  let onSignedCalls = 0;
+  let submitCalls = 0;
+  let observeCalls = 0;
+  let observedTimeout: number | undefined;
+  let submitDelayMs = 0;
+
+  const flow = new AvaTransactionFlow({
+    sdk,
+    client,
+    service: {
+      submit: async (key: string, serialized: Hex) => {
+        submitCalls++;
+        if (submitDelayMs > 0) await new Promise(resolve => setTimeout(resolve, submitDelayMs));
+        return makeRecord(key, keccak256(serialized), 'pending');
+      },
+      recoverSubmit: async () => { throw new Error('unexpected recoverSubmit'); },
+      observeTransaction: async ({ key, hash }: Pick<TransactionRecord, 'key' | 'hash'>, options?: { timeoutMs?: number }) => {
+        observeCalls++;
+        observedTimeout = options?.timeoutMs;
+        return makeRecord(key, hash, 'confirmed');
+      },
+    },
+  });
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(
+    flow.execute({
+      wallet,
+      key: () => { keyCalls++; return 'flow:pre-aborted'; },
+      call,
+      signal: preAborted.signal,
+      onSigned: () => { onSignedCalls++; },
+    }),
+    error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_cancelled',
+  );
+  assert.equal(signCount(), 0);
+  assert.equal(keyCalls, 0);
+  assert.equal(onSignedCalls, 0);
+  assert.equal(submitCalls, 0);
+
+  // 2. Shared deadline passes remaining budget to observeTransaction and fails immediately once exhausted.
+  submitDelayMs = 20;
+  await flow.execute({ wallet, key: 'flow:shared-budget', call, timeoutMs: 150, onSigned: () => {} });
+  assert.equal(observeCalls, 1);
+  assert.ok(observedTimeout !== undefined && observedTimeout >= 1 && observedTimeout < 150);
+
+  submitDelayMs = 40;
+  const observeBeforeExhausted = observeCalls;
+  await assert.rejects(
+    flow.execute({ wallet, key: 'flow:exhausted-budget', call, timeoutMs: 25, onSigned: () => {} }),
+    error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_timeout',
+  );
+  assert.equal(observeCalls, observeBeforeExhausted);
+
+  // 3. Pre-aborted observe() skips observeTransaction and readId; abort during readId rejects promptly.
+  let enteredReadId!: () => void;
+  let releaseReadId!: () => void;
+  const readIdStarted = new Promise<void>(resolve => { enteredReadId = resolve; });
+  const readIdHold = new Promise<never>((_resolve, reject) => {
+    releaseReadId = () => reject(new Error('cleanup'));
+  });
+  readIdHold.catch(() => {});
+  let receiptCalls = 0;
+  const hangingClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getTransactionReceipt') {
+          receiptCalls++;
+          enteredReadId();
+          return readIdHold;
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+    }, { retryCount: 0 }),
+  });
+  const createdId = { kind: 'core' as const, source: 'evidence' as const, eventName: 'EvidenceRegistered', idField: 'evidenceId' };
+  const hangingFlow = new AvaTransactionFlow({
+    sdk,
+    client: hangingClient,
+    service: {
+      submit: async () => { throw new Error('unexpected submit'); },
+      recoverSubmit: async () => { throw new Error('unexpected recoverSubmit'); },
+      observeTransaction: async ({ key, hash }: Pick<TransactionRecord, 'key' | 'hash'>) => makeRecord(key, hash, 'confirmed'),
+    },
+  });
+  await assert.rejects(
+    hangingFlow.observe({ key: 'flow:obs-pre-aborted', hash: `0x${'22'.repeat(32)}`, signal: preAborted.signal, createdId }),
+    error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_cancelled',
+  );
+  assert.equal(receiptCalls, 0);
+
+  const ac = new AbortController();
+  const pending = hangingFlow.observe({ key: 'flow:abort-read-id', hash: `0x${'33'.repeat(32)}`, signal: ac.signal, createdId });
+  try {
+    await readIdStarted;
+    ac.abort();
+    await assert.rejects(
+      pending,
+      error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_cancelled',
+    );
+  } finally {
+    releaseReadId();
+  }
+});
+
+test('AvaTransactionFlow handles pre-aborted recover, mid-flight execute aborts, and TimeoutError abort reason', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const call = sdk.allocate(1n, { roleKey: zeroHash, authorityId: zeroHash });
+  const { client, wallet } = mockClient();
+  const serializedTx = (await sdk.sign(client, wallet, call)).serializedTransaction;
+  const timeoutReason = () => new DOMException('request timed out', 'TimeoutError');
+
+  // 1. Pre-aborted recover() skips recoverSubmit and observeTransaction.
+  let recoverCalls = 0;
+  let observeCalls = 0;
+  const recoverFlow = new AvaTransactionFlow({
+    sdk,
+    client,
+    service: {
+      submit: async () => { throw new Error('unexpected submit'); },
+      recoverSubmit: async () => { recoverCalls++; throw new Error('should not call recoverSubmit'); },
+      observeTransaction: async () => { observeCalls++; throw new Error('should not call observeTransaction'); },
+    },
+  });
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(
+    recoverFlow.recover({ key: 'flow:recover-pre-aborted', serializedTransaction: serializedTx, signal: preAborted.signal }),
+    error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_cancelled',
+  );
+  const preTimedOut = new AbortController();
+  preTimedOut.abort(timeoutReason());
+  await assert.rejects(
+    recoverFlow.recover({ key: 'flow:recover-pre-timeout', serializedTransaction: serializedTx, signal: preTimedOut.signal }),
+    error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_timeout',
+  );
+  assert.equal(recoverCalls, 0);
+  assert.equal(observeCalls, 0);
+
+  // 2. Mid-flight abort during sdk.sign() skips key allocation, onSigned, and submit.
+  {
+    const signAc = new AbortController();
+    const { client: signClient, wallet: signWallet, signCount } = mockClient();
+    const abortingSignSdk = Object.assign(Object.create(sdk), {
+      sign: async (...args: Parameters<AvaSdk['sign']>) => {
+        const result = await sdk.sign(...args);
+        signAc.abort();
+        return result;
+      },
+    }) as AvaSdk;
+    let keyCalls = 0;
+    let onSignedCalls = 0;
+    let submitCalls = 0;
+    const flow = new AvaTransactionFlow({
+      sdk: abortingSignSdk,
+      client: signClient,
+      service: {
+        submit: async () => { submitCalls++; throw new Error('unexpected submit'); },
+        recoverSubmit: async () => { throw new Error('unexpected recoverSubmit'); },
+        observeTransaction: async () => { throw new Error('unexpected observeTransaction'); },
+      },
+    });
+    await assert.rejects(
+      flow.execute({
+        wallet: signWallet,
+        key: () => { keyCalls++; return 'flow:abort-during-sign'; },
+        call,
+        signal: signAc.signal,
+        onSigned: () => { onSignedCalls++; },
+      }),
+      error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_cancelled',
+    );
+    assert.equal(keyCalls, 0);
+    assert.equal(onSignedCalls, 0);
+    assert.equal(submitCalls, 0);
+    assert.equal(signCount(), 1);
+  }
+
+  // 3. Mid-flight abort during onSigned() skips submit.
+  {
+    const signedAc = new AbortController();
+    const { client: signedClient, wallet: signedWallet, signCount } = mockClient();
+    let submitCalls = 0;
+    const flow = new AvaTransactionFlow({
+      sdk,
+      client: signedClient,
+      service: {
+        submit: async () => { submitCalls++; throw new Error('unexpected submit'); },
+        recoverSubmit: async () => { throw new Error('unexpected recoverSubmit'); },
+        observeTransaction: async () => { throw new Error('unexpected observeTransaction'); },
+      },
+    });
+    await assert.rejects(
+      flow.execute({
+        wallet: signedWallet,
+        key: 'flow:abort-during-on-signed',
+        call,
+        signal: signedAc.signal,
+        onSigned: async () => { signedAc.abort(); },
+      }),
+      error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_cancelled',
+    );
+    assert.equal(submitCalls, 0);
+    assert.equal(signCount(), 1);
+  }
+
+  // 4. Mid-flight abort during service.submit() skips observeTransaction.
+  {
+    const submitAc = new AbortController();
+    const { client: submitClient, wallet: submitWallet, signCount } = mockClient();
+    let obsCalls = 0;
+    const flow = new AvaTransactionFlow({
+      sdk,
+      client: submitClient,
+      service: {
+        submit: async (key: string, serialized: Hex) => {
+          submitAc.abort();
+          return makeRecord(key, keccak256(serialized), 'pending');
+        },
+        recoverSubmit: async () => { throw new Error('unexpected recoverSubmit'); },
+        observeTransaction: async () => { obsCalls++; throw new Error('unexpected observeTransaction'); },
+      },
+    });
+    await assert.rejects(
+      flow.execute({
+        wallet: submitWallet,
+        key: 'flow:abort-during-submit',
+        call,
+        signal: submitAc.signal,
+        onSigned: () => {},
+      }),
+      error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_cancelled',
+    );
+    assert.equal(obsCalls, 0);
+    assert.equal(signCount(), 1);
+  }
+
+  // 5. TimeoutError abort reason during readId maps to observation_timeout.
+  {
+    let enteredReadId!: () => void;
+    let releaseReadId!: () => void;
+    const readIdStarted = new Promise<void>(resolve => { enteredReadId = resolve; });
+    const readIdHold = new Promise<never>((_resolve, reject) => {
+      releaseReadId = () => reject(new Error('cleanup'));
+    });
+    readIdHold.catch(() => {});
+    const hangingClient = createPublicClient({
+      cacheTime: 0,
+      transport: custom({
+        request: async ({ method }) => {
+          if (method === 'eth_chainId') return '0x7a69';
+          if (method === 'eth_getTransactionReceipt') {
+            enteredReadId();
+            return readIdHold;
+          }
+          throw new Error(`Unexpected RPC ${method}`);
+        },
+      }, { retryCount: 0 }),
+    });
+    const flow = new AvaTransactionFlow({
+      sdk,
+      client: hangingClient,
+      service: {
+        submit: async () => { throw new Error('unexpected submit'); },
+        recoverSubmit: async () => { throw new Error('unexpected recoverSubmit'); },
+        observeTransaction: async ({ key, hash }: Pick<TransactionRecord, 'key' | 'hash'>) => makeRecord(key, hash, 'confirmed'),
+      },
+    });
+    const ac = new AbortController();
+    const pending = flow.observe({
+      key: 'flow:timeout-read-id',
+      hash: `0x${'44'.repeat(32)}`,
+      signal: ac.signal,
+      createdId: { kind: 'core', source: 'evidence', eventName: 'EvidenceRegistered', idField: 'evidenceId' },
+    });
+    try {
+      await readIdStarted;
+      ac.abort(timeoutReason());
+      await assert.rejects(
+        pending,
+        error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_timeout',
+      );
+    } finally {
+      releaseReadId();
+    }
+  }
+});
+
+test('AvaTransactionFlow enforces timeoutMs and remaining deadline budget on createdId reads', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const txHash = `0x${'66'.repeat(32)}` as Hex;
+  let releaseReadId!: () => void;
+  const readIdHold = new Promise<never>((_resolve, reject) => {
+    releaseReadId = () => reject(new Error('cleanup'));
+  });
+  readIdHold.catch(() => {});
+
+  const hangingClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getTransactionReceipt') return readIdHold;
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+    }, { retryCount: 0 }),
+  });
+
+  const observeFlow = new AvaTransactionFlow({
+    sdk,
+    client: hangingClient,
+    service: {
+      submit: async () => { throw new Error('unexpected submit'); },
+      recoverSubmit: async () => { throw new Error('unexpected recoverSubmit'); },
+      observeTransaction: async ({ key, hash }: Pick<TransactionRecord, 'key' | 'hash'>) => makeRecord(key, hash, 'confirmed'),
+    },
+  });
+
+  const t0 = Date.now();
+  try {
+    await assert.rejects(
+      observeFlow.observe({
+        key: 'flow:observe-timeout-read-id',
+        hash: txHash,
+        timeoutMs: 30,
+        createdId: { kind: 'core', source: 'evidence', eventName: 'EvidenceRegistered', idField: 'evidenceId' },
+      }),
+      error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_timeout',
+    );
+    assert.ok(Date.now() - t0 < 500, 'observe() must time out promptly when createdId read stalls');
+  } finally {
+    releaseReadId();
+  }
+
+  let receiptCalls = 0;
+  const countingClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getTransactionReceipt') {
+          receiptCalls += 1;
+          return new Promise(() => {});
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+    }, { retryCount: 0 }),
+  });
+  const exhaustedFlow = new AvaTransactionFlow({
+    sdk,
+    client: countingClient,
+    service: {
+      submit: async () => { throw new Error('unexpected submit'); },
+      recoverSubmit: async () => { throw new Error('unexpected recoverSubmit'); },
+      observeTransaction: async ({ key, hash }: Pick<TransactionRecord, 'key' | 'hash'>) => {
+        await new Promise(resolve => setTimeout(resolve, 40));
+        return makeRecord(key, hash, 'confirmed');
+      },
+    },
+  });
+  await assert.rejects(
+    exhaustedFlow.observe({
+      key: 'flow:observe-exhausted-before-read-id',
+      hash: txHash,
+      timeoutMs: 25,
+      createdId: { kind: 'core', source: 'evidence', eventName: 'EvidenceRegistered', idField: 'evidenceId' },
+    }),
+    error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_timeout',
+  );
+  assert.equal(receiptCalls, 0, 'createdId read must be skipped once the timeout budget is exhausted');
+});
+
+test('AvaTransactionFlow fails closed on timeoutMs: 0 and enforces deadline on fast-path readId without unhandled rejections', async () => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const { wallet } = mockClient();
+  const call = sdk.allocate(1n, { roleKey: zeroHash, authorityId: zeroHash });
+  const createdId = { kind: 'core' as const, source: 'evidence' as const, eventName: 'EvidenceRegistered', idField: 'evidenceId' };
+  const txHash = `0x${'77'.repeat(32)}` as Hex;
+
+  // 1. timeoutMs: 0 must fail closed before both observeTransaction and readId even if a custom adapter would return confirmed.
+  let zeroObserveCalls = 0;
+  let zeroReceiptCalls = 0;
+  const zeroClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getTransactionReceipt') {
+          zeroReceiptCalls += 1;
+          return new Promise(() => {});
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+    }, { retryCount: 0 }),
+  });
+  const zeroFlow = new AvaTransactionFlow({
+    sdk,
+    client: zeroClient,
+    service: {
+      submit: async () => { throw new Error('unexpected submit'); },
+      recoverSubmit: async () => { throw new Error('unexpected recoverSubmit'); },
+      observeTransaction: async ({ key, hash }: Pick<TransactionRecord, 'key' | 'hash'>) => {
+        zeroObserveCalls += 1;
+        return makeRecord(key, hash, 'confirmed');
+      },
+    },
+  });
+  const tZero = Date.now();
+  await assert.rejects(
+    zeroFlow.observe({ key: 'flow:timeout-zero', hash: txHash, timeoutMs: 0, createdId }),
+    error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_timeout',
+  );
+  assert.ok(Date.now() - tZero < 250, 'timeoutMs: 0 must reject immediately');
+  assert.equal(zeroObserveCalls, 0);
+  assert.equal(zeroReceiptCalls, 0);
+
+  // 2. execute() and recover() fast paths enforce deadline on readId and emit zero unhandledRejection when losing readId rejects late.
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    let fastObserveCalls = 0;
+    let captured!: { key: string; hash: Hex; serializedTransaction: Hex };
+    const lateRejectClient = createPublicClient({
+      cacheTime: 0,
+      transport: custom({
+        request: async ({ method, params }) => {
+          if (method === 'eth_chainId') return '0x7a69';
+          if (method === 'eth_call') return '0x';
+          if (method === 'eth_getTransactionCount') return '0x0';
+          if (method === 'eth_estimateGas') return '0x186a0';
+          if (method === 'eth_maxPriorityFeePerGas') return '0x1';
+          if (method === 'eth_getBlockByNumber') {
+            const [num] = params as [string];
+            return {
+              number: num === 'latest' ? '0x2' : num,
+              hash: blockHash,
+              timestamp: '0x1',
+              baseFeePerGas: '0x1',
+              transactions: [],
+            };
+          }
+          if (method === 'eth_getTransactionReceipt') {
+            return new Promise((_resolve, reject) => {
+              setTimeout(() => reject(new Error('late-rpc-failure')), 60);
+            });
+          }
+          throw new Error(`Unexpected RPC ${method}`);
+        },
+      }, { retryCount: 0 }),
+    });
+    const fastFlow = new AvaTransactionFlow({
+      sdk,
+      client: lateRejectClient,
+      service: {
+        submit: async (key: string, serialized: Hex) => makeRecord(key, keccak256(serialized), 'confirmed'),
+        recoverSubmit: async (key: string, serialized: Hex) => makeRecord(key, keccak256(serialized), 'confirmed'),
+        observeTransaction: async () => {
+          fastObserveCalls += 1;
+          throw new Error('fast path must skip observeTransaction');
+        },
+      },
+    });
+
+    const tExec = Date.now();
+    await assert.rejects(
+      fastFlow.execute({
+        wallet,
+        key: 'flow:fast-exec-timeout',
+        call,
+        timeoutMs: 25,
+        createdId,
+        onSigned: s => { captured = s; },
+      }),
+      error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_timeout',
+    );
+    assert.ok(Date.now() - tExec < 500, 'execute() fast path must time out promptly on stalled readId');
+
+    const tRecover = Date.now();
+    await assert.rejects(
+      fastFlow.recover({
+        key: captured.key,
+        serializedTransaction: captured.serializedTransaction,
+        expectedHash: captured.hash,
+        timeoutMs: 25,
+        createdId,
+      }),
+      error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_timeout',
+    );
+    assert.ok(Date.now() - tRecover < 500, 'recover() fast path must time out promptly on stalled readId');
+    assert.equal(fastObserveCalls, 0);
+
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(unhandled.length, 0, 'late rejection of losing readId promise must not emit unhandledRejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('execute and recover fail fast on timeoutMs: 0 before signing or broadcasting, and deadlines use monotonic clock', async t => {
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const { client, wallet, signCount } = mockClient();
+  const call = sdk.allocate(1n, { roleKey: zeroHash, authorityId: zeroHash });
+  const signedSample = await sdk.sign(client, wallet, call);
+  const initialSigns = signCount();
+  let onSignedCalls = 0;
+  let submitCalls = 0;
+  let recoverCalls = 0;
+  const flow = new AvaTransactionFlow({
+    sdk,
+    client,
+    service: {
+      submit: async () => { submitCalls += 1; throw new Error('must not submit'); },
+      recoverSubmit: async () => { recoverCalls += 1; throw new Error('must not recoverSubmit'); },
+      observeTransaction: async () => { throw new Error('must not observe'); },
+    },
+  });
+
+  await assert.rejects(
+    flow.execute({ wallet, key: 'flow:exec-zero', call, timeoutMs: 0, onSigned: () => { onSignedCalls += 1; } }),
+    error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_timeout',
+  );
+  assert.equal(signCount(), initialSigns, 'execute(timeoutMs: 0) must reject before sdk.sign');
+  assert.equal(onSignedCalls, 0);
+  assert.equal(submitCalls, 0);
+
+  await assert.rejects(
+    flow.recover({ key: 'flow:recover-zero', serializedTransaction: signedSample.serializedTransaction, expectedHash: signedSample.hash, timeoutMs: 0 }),
+    error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_timeout',
+  );
+  assert.equal(recoverCalls, 0, 'recover(timeoutMs: 0) must reject before recoverSubmit');
+
+  // Monotonic deadline survives wall-clock jump backwards and clamps forwarded timeoutMs <= original timeoutMs.
+  let monoNow = 1000;
+  let wallNow = 1_700_000_000_000;
+  t.mock.method(performance, 'now', () => monoNow);
+  t.mock.method(Date, 'now', () => wallNow);
+  const seenObserveTimeouts: (number | undefined)[] = [];
+  const monoFlow = new AvaTransactionFlow({
+    sdk,
+    client,
+    service: {
+      submit: async () => { throw new Error('unexpected'); },
+      recoverSubmit: async (key: string) => {
+        monoNow += 30.2;
+        wallNow -= 60_000;
+        return makeRecord(key, signedSample.hash, 'pending');
+      },
+      observeTransaction: async ({ key, hash }: Pick<TransactionRecord, 'key' | 'hash'>, options?: { timeoutMs?: number }) => {
+        seenObserveTimeouts.push(options?.timeoutMs);
+        return makeRecord(key, hash, 'confirmed');
+      },
+    },
+  });
+  await monoFlow.recover({
+    key: 'flow:mono-budget',
+    serializedTransaction: signedSample.serializedTransaction,
+    expectedHash: signedSample.hash,
+    timeoutMs: 100,
+  });
+  assert.deepEqual(seenObserveTimeouts, [70]);
+
+  const monoSubmitFlow = new AvaTransactionFlow({
+    sdk,
+    client,
+    service: {
+      submit: async (key: string) => {
+        monoNow += 120;
+        wallNow -= 60_000;
+        return makeRecord(key, signedSample.hash, 'pending');
+      },
+      recoverSubmit: async () => { throw new Error('unexpected'); },
+      observeTransaction: async () => { throw new Error('must not observe past monotonic deadline'); },
+    },
+  });
+  await assert.rejects(
+    monoSubmitFlow.execute({ wallet, key: 'flow:mono-expired', call, timeoutMs: 100, onSigned: () => {} }),
+    error => error instanceof AvaServiceError && error.kind === 'cancelled' && error.code === 'observation_timeout',
+  );
 });

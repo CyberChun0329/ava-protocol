@@ -5,22 +5,22 @@
 //! wraps the data encryption key. The envelope preserves the exact canonical record bytes
 //! whose SHA-256 digest appears in `receipt.ciphertextHash`.
 
-use crate::json::{has_exact_keys, json_obj, JsonValue};
+use crate::json::{has_exact_keys, json_obj, JsonValue, ZeroizingJsonGuard};
 use crate::private_files::{
     b64_decode, b64_decode_array, b64_decode_zeroizing_array, b64_encode, b64_encode_into,
-    b64_encode_slice, b64_encoded_len, ct_eq, entry_exists_at, fill_random, hex_encode_0x,
-    hmac_sha256, open_parent_dir_fd, publish_private_file_excl_at, read_private_zeroizing_at,
-    sha256, sha256_hex_0x, validate_hex32, AtomicPublishError, ProjectRoot, RECEIPT_FIELDS,
+    b64_encode_slice, b64_encoded_len, ct_eq, entry_exists_at, fill_random, hmac_sha256,
+    open_parent_dir_fd, publish_private_file_excl_at, read_private_zeroizing_at, sha256,
+    sha256_hex_0x_buf, validate_hex32, AtomicPublishError, Hex32Buf, PrivateFileError, ProjectRoot,
+    StackBuf, RECEIPT_FIELDS,
 };
 use crate::vault::{
-    AuthorizerRef, CustodyError, KeyBytes, RecordVersion, TransferValidatorFn, Vault,
-    MAX_RECORD_BYTES,
+    AuthorizerRef, CustodyError, DecodedCrypto, KeyBytes, ParsedRecordHeader, ReceiptCanonicalBuf,
+    RecordVersion, TransferValidatorFn, Vault, MAX_RECORD_BYTES,
 };
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
 use ml_kem::{Decapsulate, DecapsulationKey, EncapsulationKey, KeyExport, MlKem768, Seed, B32};
 use sha2::{Digest, Sha256};
-#[cfg(test)]
 use std::collections::BTreeMap;
 use std::path::Path;
 use subtle::{Choice, ConstantTimeEq};
@@ -39,7 +39,7 @@ pub const WRAP_NONCE_BYTES: usize = 12;
 pub const WRAPPED_DEK_BYTES: usize = 48;
 pub const MAX_RECIPIENT_KEY_FILE_BYTES: usize = 4096;
 
-const MAX_ENVELOPE_B64_LEN: usize = MAX_RECORD_BYTES.div_ceil(3) * 4;
+const MAX_ENVELOPE_B64_LEN: usize = b64_encoded_len(MAX_RECORD_BYTES);
 
 const HKDF_SALT: &[u8; 32] = b"ava-transfer:v1:x25519-mlkem768\0";
 const HKDF_INFO_PREFIX: &[u8; 36] = b"ava-transfer:v1:x25519-mlkem768:kek\0";
@@ -87,7 +87,7 @@ pub struct ValidatedRecipientKey {
 }
 
 struct LoadedRecipientKey {
-    recipient_key_id: String,
+    recipient_key_id: Hex32Buf,
     x25519_sk: StaticSecret,
     x25519_pk_bytes: [u8; X25519_KEY_BYTES],
     mlkem_dk: DecapsulationKey<MlKem768>,
@@ -157,7 +157,7 @@ fn is_contributory_x25519_pk(pk: &PublicKey) -> bool {
 fn compute_recipient_key_id_from_b64_bytes(
     x25519_pk_b64: &[u8],
     mlkem_ek_b64: &[u8],
-) -> Result<String, CustodyError> {
+) -> Result<Hex32Buf, CustodyError> {
     let mut hasher = Sha256::new();
     // The canonical JSON preimage uses the sorted keys mlkem768PublicKeyBase64, suite,
     // version, and x25519PublicKeyBase64.
@@ -166,24 +166,27 @@ fn compute_recipient_key_id_from_b64_bytes(
     hasher.update(b"\",\"suite\":\"x25519-mlkem768\",\"version\":1,\"x25519PublicKeyBase64\":\"");
     hasher.update(x25519_pk_b64);
     hasher.update(b"\"}");
-    let digest = hasher.finalize();
+    let digest: [u8; 32] = hasher.finalize().into();
     if is_all_zero(&digest) {
         return Err(CustodyError::vault("Invalid recipient key identifier"));
     }
-    Ok(hex_encode_0x(&digest))
+    Ok(Hex32Buf::from_bytes(&digest))
 }
 
+#[cfg(test)]
 fn compute_recipient_key_id(
     x25519_pk_b64: &str,
     mlkem_ek_b64: &str,
 ) -> Result<String, CustodyError> {
-    compute_recipient_key_id_from_b64_bytes(x25519_pk_b64.as_bytes(), mlkem_ek_b64.as_bytes())
+    let buf =
+        compute_recipient_key_id_from_b64_bytes(x25519_pk_b64.as_bytes(), mlkem_ek_b64.as_bytes())?;
+    Ok(buf.as_str().to_string())
 }
 
 fn compute_recipient_key_id_bytes(
     x25519_pk_bytes: &[u8; X25519_KEY_BYTES],
     mlkem_ek_bytes: &[u8; MLKEM768_EK_BYTES],
-) -> Result<String, CustodyError> {
+) -> Result<Hex32Buf, CustodyError> {
     let mut x25519_pk_b64 = [0u8; X25519_KEY_B64_LEN];
     let mut mlkem_ek_b64 = [0u8; MLKEM768_EK_B64_LEN];
     let x_written = b64_encode_slice(x25519_pk_bytes, &mut x25519_pk_b64);
@@ -278,10 +281,13 @@ pub(crate) fn derive_recipient_keypair_from_seeds(
         mlkem_seed_bytes,
         "Invalid X25519 public key",
     )?;
-    let file_bytes =
-        format_recipient_key_file(x25519_sk_bytes, mlkem_seed_bytes, &mat.recipient_key_id);
+    let file_bytes = format_recipient_key_file(
+        x25519_sk_bytes,
+        mlkem_seed_bytes,
+        mat.recipient_key_id.as_str(),
+    );
     let public_bundle = build_recipient_public_key_json(
-        &mat.recipient_key_id,
+        mat.recipient_key_id.as_str(),
         b64_encode(&mat.x25519_pk_bytes),
         b64_encode(&mat.mlkem_ek_bytes),
     );
@@ -362,7 +368,8 @@ pub fn validate_recipient_public_key(
         let mlkem_ek_bytes = b64_decode_array::<MLKEM768_EK_BYTES>(mlkem_ek_b64).map_err(|_| ())?;
 
         let expected_key_id =
-            compute_recipient_key_id(x25519_pk_b64, mlkem_ek_b64).map_err(|_| ())?;
+            compute_recipient_key_id_from_b64_bytes(x25519_pk_b64.as_bytes(), mlkem_ek_b64.as_bytes())
+                .map_err(|_| ())?;
         if !ct_eq(expected_key_id.as_bytes(), recipient_key_id.as_bytes()) {
             return Err(());
         }
@@ -482,11 +489,14 @@ struct KekTranscript<'a> {
     recipient_key_id: &'a str,
 }
 
+// Max canonical DEK AAD: 36 B prefix + 11 B + 587 B receipt + 19 B + 66 B key ID + 2 B = 721 B.
+const MAX_DEK_AAD_BYTES: usize = 768;
+
 fn derive_kek_and_aad(
     ss_mlkem: &[u8; MLKEM768_SS_BYTES],
     ss_x25519: &[u8; X25519_KEY_BYTES],
     transcript: &KekTranscript<'_>,
-) -> (KeyBytes, Vec<u8>) {
+) -> (KeyBytes, StackBuf<MAX_DEK_AAD_BYTES>) {
     debug_assert_eq!(transcript.recipient_key_id.len(), 66);
     let receipt_digest = sha256(transcript.receipt_canonical);
     let info: [&[u8]; 7] = [
@@ -504,12 +514,13 @@ fn derive_kek_and_aad(
     (kek, dek_aad)
 }
 
-fn build_dek_aad_from_canonical(receipt_canonical: &[u8], recipient_key_id: &str) -> Vec<u8> {
+fn build_dek_aad_from_canonical(
+    receipt_canonical: &[u8],
+    recipient_key_id: &str,
+) -> StackBuf<MAX_DEK_AAD_BYTES> {
     debug_assert!(validate_hex32(recipient_key_id, false));
     // "receipt" < "recipientKeyId" lexicographically and recipient_key_id is canonical ASCII hex.
-    let mut aad = Vec::with_capacity(
-        DEK_AAD_PREFIX.len() + 11 + receipt_canonical.len() + 19 + recipient_key_id.len() + 2,
-    );
+    let mut aad = StackBuf::new();
     aad.extend_from_slice(DEK_AAD_PREFIX);
     aad.extend_from_slice(b"{\"receipt\":");
     aad.extend_from_slice(receipt_canonical);
@@ -721,6 +732,44 @@ pub(crate) fn seal_envelope_deterministic(
     ))
 }
 
+pub(crate) fn seal_opened_transfer_json(
+    validated: &ValidatedRecipientKey,
+    receipt: JsonValue,
+    receipt_canonical: &[u8],
+    encoded_record: &[u8],
+    dek: &KeyBytes,
+) -> Result<JsonValue, CustodyError> {
+    let crypto = seal_crypto_random(validated, receipt_canonical, dek)?;
+    Ok(build_sealed_bundle_json(
+        &validated.recipient_key_id,
+        receipt,
+        encoded_record,
+        &crypto,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn seal_opened_transfer_to_canonical_bytes(
+    validated: &ValidatedRecipientKey,
+    receipt_canonical: &[u8],
+    encoded_record: &[u8],
+    dek: &KeyBytes,
+    prefix: &[u8],
+    suffix: &[u8],
+    max_total_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, CustodyError> {
+    let crypto = seal_crypto_random(validated, receipt_canonical, dek)?;
+    format_sealed_bundle_bytes(
+        &validated.recipient_key_id,
+        receipt_canonical,
+        encoded_record,
+        &crypto,
+        prefix,
+        suffix,
+        max_total_bytes,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn seal_transfer_with_validated_key(
     vault: &Vault,
@@ -740,47 +789,12 @@ pub(crate) fn seal_transfer_with_validated_key(
         authorizer,
         validator,
     )?;
-    let crypto = seal_crypto_random(validated, &opened.receipt_canonical, &opened.dek)?;
-    Ok(build_sealed_bundle_json(
-        &validated.recipient_key_id,
+    seal_opened_transfer_json(
+        validated,
         opened.receipt,
-        &opened.encoded,
-        &crypto,
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn seal_transfer_to_canonical_bytes(
-    vault: &Vault,
-    resource_id: &str,
-    persona: &str,
-    role: &str,
-    purpose: &str,
-    authorizer: Option<AuthorizerRef<'_>>,
-    validator: Option<TransferValidatorFn<'_>>,
-    validated: &ValidatedRecipientKey,
-    prefix: &[u8],
-    suffix: &[u8],
-    max_total_bytes: usize,
-) -> Result<Zeroizing<Vec<u8>>, CustodyError> {
-    let opened = vault.open_record_for_transfer(
-        resource_id,
-        persona,
-        role,
-        purpose,
-        authorizer,
-        validator,
-    )?;
-    drop(opened.receipt);
-    let crypto = seal_crypto_random(validated, &opened.receipt_canonical, &opened.dek)?;
-    format_sealed_bundle_bytes(
-        &validated.recipient_key_id,
         &opened.receipt_canonical,
         &opened.encoded,
-        &crypto,
-        prefix,
-        suffix,
-        max_total_bytes,
+        &opened.dek,
     )
 }
 
@@ -873,25 +887,24 @@ pub fn open_transfer(
     )
 }
 
-struct ParsedSealedBundle<'a> {
-    bundle_recipient_key_id: &'a str,
-    receipt_val: &'a JsonValue,
-    resource_id: &'a str,
-    receipt_ct_hash: &'a str,
-    eph_x25519_pk_bytes: [u8; X25519_KEY_BYTES],
+struct SealedTransferCryptoFields {
     eph_x25519_pk: PublicKey,
     ct_mlkem_bytes: [u8; MLKEM768_CT_BYTES],
     wrap_nonce: [u8; WRAP_NONCE_BYTES],
     wrapped_dek: [u8; WRAPPED_DEK_BYTES],
-    envelope_bytes: Vec<u8>,
 }
 
-fn parse_sealed_bundle<'a>(
-    bundle: &'a JsonValue,
+struct OwnedBundleMeta {
+    recipient_key_id: Hex32Buf,
+    resource_id: Hex32Buf,
+    receipt_ct_hash: Hex32Buf,
+}
+
+fn parse_sealed_bundle_fixed(
+    obj: &BTreeMap<String, JsonValue>,
     require_default_policy: bool,
-) -> Result<ParsedSealedBundle<'a>, CustodyError> {
+) -> Result<(OwnedBundleMeta, SealedTransferCryptoFields), CustodyError> {
     let invalid = || CustodyError::vault("Invalid transfer bundle");
-    let obj = bundle.as_object().ok_or_else(invalid)?;
     if !has_exact_keys(obj, &SEALED_BUNDLE_FIELDS)
         || !obj["version"].is_int_eq("1")
         || obj["suite"].as_str() != Some(TRANSFER_SUITE)
@@ -899,12 +912,13 @@ fn parse_sealed_bundle<'a>(
         return Err(invalid());
     }
     let bundle_recipient_key_id = obj["recipientKeyId"].as_str().ok_or_else(invalid)?;
-    if !validate_hex32(bundle_recipient_key_id, false) {
-        return Err(invalid());
-    }
+    let recipient_key_id =
+        Hex32Buf::try_from_0x(bundle_recipient_key_id, false).ok_or_else(invalid)?;
     let receipt_val = &obj["receipt"];
-    let (resource_id, receipt_ct_hash) =
+    let (resource_id_str, receipt_ct_hash_str) =
         validate_bundle_receipt(receipt_val, require_default_policy).map_err(|_| invalid())?;
+    let resource_id = Hex32Buf::try_from_0x(resource_id_str, false).ok_or_else(invalid)?;
+    let receipt_ct_hash = Hex32Buf::try_from_0x(receipt_ct_hash_str, true).ok_or_else(invalid)?;
     let eph_b64 = obj["x25519EphemeralPublicKeyBase64"]
         .as_str()
         .ok_or_else(invalid)?;
@@ -930,34 +944,195 @@ fn parse_sealed_bundle<'a>(
             .ok_or_else(invalid)?,
     )
     .map_err(|_| invalid())?;
-    let envelope_bytes = b64_decode(
-        obj["envelopeBase64"].as_str().ok_or_else(invalid)?,
-        None,
-        Some(MAX_ENVELOPE_B64_LEN),
-    )
-    .map_err(|_| invalid())?;
-    if envelope_bytes.len() > MAX_RECORD_BYTES {
-        return Err(CustodyError::vault("Encrypted record too large"));
-    }
 
-    Ok(ParsedSealedBundle {
-        bundle_recipient_key_id,
-        receipt_val,
-        resource_id,
-        receipt_ct_hash,
-        eph_x25519_pk_bytes,
-        eph_x25519_pk,
-        ct_mlkem_bytes,
-        wrap_nonce,
-        wrapped_dek,
-        envelope_bytes,
+    Ok((
+        OwnedBundleMeta {
+            recipient_key_id,
+            resource_id,
+            receipt_ct_hash,
+        },
+        SealedTransferCryptoFields {
+            eph_x25519_pk,
+            ct_mlkem_bytes,
+            wrap_nonce,
+            wrapped_dek,
+        },
+    ))
+}
+
+fn decode_envelope_base64(value: &str) -> Result<Vec<u8>, CustodyError> {
+    b64_decode(value, None, Some(MAX_ENVELOPE_B64_LEN)).map_err(|e| match e {
+        PrivateFileError::TooLarge => CustodyError::vault("Encrypted record too large"),
+        _ => CustodyError::vault("Invalid transfer bundle"),
     })
 }
 
+pub(crate) struct VerifiedSealedTransfer {
+    bundle_recipient_key_id: Hex32Buf,
+    crypto: SealedTransferCryptoFields,
+    envelope_bytes: Vec<u8>,
+    header: ParsedRecordHeader,
+    receipt_canonical: ReceiptCanonicalBuf,
+}
+
+fn verify_sealed_transfer_envelope(
+    meta: OwnedBundleMeta,
+    receipt_val: &JsonValue,
+    crypto: SealedTransferCryptoFields,
+    envelope_bytes: Vec<u8>,
+    allow_legacy_v1: bool,
+) -> Result<VerifiedSealedTransfer, CustodyError> {
+    // Check the envelope commitment and canonical Vault record header without decoding ciphertext.
+    let actual_hash_buf = sha256_hex_0x_buf(&envelope_bytes);
+    let actual_hash = actual_hash_buf.as_str();
+    if !ct_eq(actual_hash.as_bytes(), meta.receipt_ct_hash.as_bytes()) {
+        return Err(CustodyError::vault("Transfer envelope commitment mismatch"));
+    }
+
+    let header =
+        Vault::parse_and_verify_record_header(&envelope_bytes, Some(meta.resource_id.as_str()))?;
+    if !header.matches_receipt(receipt_val, actual_hash) {
+        return Err(CustodyError::vault("Transfer receipt mismatch"));
+    }
+    if !allow_legacy_v1 && matches!(header.version, RecordVersion::V1) {
+        return Err(CustodyError::vault(
+            "Legacy vault v1 transfer requires explicit opt-in",
+        ));
+    }
+    let receipt_canonical =
+        Vault::encode_receipt_from_ctx_json(&header.ctx_json, meta.receipt_ct_hash.as_str());
+    Ok(VerifiedSealedTransfer {
+        bundle_recipient_key_id: meta.recipient_key_id,
+        crypto,
+        envelope_bytes,
+        header,
+        receipt_canonical,
+    })
+}
+
+/// Validate a transfer object, take ownership of `envelopeBase64` so it is zeroized and
+/// freed immediately after base64 decoding, and verify the envelope commitment, canonical
+/// header, receipt, and version before the caller drops the request and opens the key file.
+pub(crate) fn prepare_open_transfer_owned(
+    obj: &mut BTreeMap<String, JsonValue>,
+    require_default_policy: bool,
+    allow_legacy_v1: bool,
+) -> Result<VerifiedSealedTransfer, CustodyError> {
+    let (meta, crypto) = parse_sealed_bundle_fixed(obj, require_default_policy)?;
+    let envelope_b64 = match obj.remove("envelopeBase64") {
+        Some(JsonValue::String(s)) => Zeroizing::new(s),
+        other => {
+            if let Some(v) = other {
+                drop(ZeroizingJsonGuard(v));
+            }
+            return Err(CustodyError::vault("Invalid transfer bundle"));
+        }
+    };
+    let envelope_bytes = decode_envelope_base64(&envelope_b64)?;
+    drop(envelope_b64);
+
+    let receipt_val = obj
+        .get("receipt")
+        .ok_or_else(|| CustodyError::vault("Invalid transfer bundle"))?;
+    verify_sealed_transfer_envelope(meta, receipt_val, crypto, envelope_bytes, allow_legacy_v1)
+}
+
+fn decapsulate_and_decode(
+    project_root: &ProjectRoot,
+    key_file: &Path,
+    verified: VerifiedSealedTransfer,
+) -> Result<(ReceiptCanonicalBuf, DecodedCrypto, KeyBytes), CustodyError> {
+    // Load the recipient key file and verify its key ID.
+    let recip = load_recipient_private_key(project_root, key_file)?;
+    if !ct_eq(
+        recip.recipient_key_id.as_bytes(),
+        verified.bundle_recipient_key_id.as_bytes(),
+    ) {
+        return Err(CustodyError::vault("Transfer recipient key mismatch"));
+    }
+
+    // Report decapsulation and DEK unwrap failures with the same authentication error.
+    let dek: KeyBytes = (|| -> Result<KeyBytes, ()> {
+        let ss_x25519 = recip.x25519_sk.diffie_hellman(&verified.crypto.eph_x25519_pk);
+        if !ss_x25519.was_contributory() {
+            return Err(());
+        }
+
+        let ct_arr = ml_kem::array::Array::try_from(verified.crypto.ct_mlkem_bytes.as_slice())
+            .map_err(|_| ())?;
+        let mut ss_mlkem_raw = recip.mlkem_dk.decapsulate(&ct_arr);
+        let mut ss_mlkem = Zeroizing::new([0u8; MLKEM768_SS_BYTES]);
+        ss_mlkem.copy_from_slice(ss_mlkem_raw.as_slice());
+        ss_mlkem_raw.as_mut_slice().zeroize();
+
+        let (kek, dek_aad) = derive_kek_and_aad(
+            &ss_mlkem,
+            ss_x25519.as_bytes(),
+            &KekTranscript {
+                ct_mlkem: &verified.crypto.ct_mlkem_bytes,
+                eph_x25519_pk: verified.crypto.eph_x25519_pk.as_bytes(),
+                recip_mlkem_ek: &recip.mlkem_ek_bytes,
+                recip_x25519_pk: &recip.x25519_pk_bytes,
+                receipt_canonical: &verified.receipt_canonical,
+                recipient_key_id: recip.recipient_key_id.as_str(),
+            },
+        );
+        let kek_cipher = Aes256Gcm::new((&*kek).into());
+        let mut dek: KeyBytes = Zeroizing::new([0u8; 32]);
+        dek.copy_from_slice(&verified.crypto.wrapped_dek[..32]);
+        kek_cipher
+            .decrypt_in_place_detached(
+                Nonce::from_slice(&verified.crypto.wrap_nonce),
+                &dek_aad,
+                &mut *dek,
+                Tag::from_slice(&verified.crypto.wrapped_dek[32..]),
+            )
+            .map_err(|_| ())?;
+        Ok(dek)
+    })()
+    .map_err(|()| CustodyError::vault("Transfer authentication failed"))?;
+
+    // Defer the up-to-2 MiB ciphertext base64 decode until receipt, version, key-ID,
+    // and DEK unwrap all succeed. `parse_and_verify_record_header` already validated
+    // canonical base64 syntax and length.
+    let decoded = verified.header.decode(&verified.envelope_bytes)?;
+    drop(verified.envelope_bytes);
+    Ok((verified.receipt_canonical, decoded, dek))
+}
+
+fn map_transfer_auth_err(err: CustodyError) -> CustodyError {
+    if err == CustodyError::vault("Encrypted record authentication failed") {
+        CustodyError::vault("Transfer authentication failed")
+    } else {
+        err
+    }
+}
+
 pub(crate) struct OpenedTransfer {
-    pub receipt_canonical: Vec<u8>,
     pub payload: Zeroizing<Vec<u8>>,
     pub metadata: JsonValue,
+}
+
+pub(crate) struct OpenedTransferWire {
+    pub receipt_canonical: ReceiptCanonicalBuf,
+    pub payload: Zeroizing<Vec<u8>>,
+    pub encoded_meta: Zeroizing<Vec<u8>>,
+}
+
+pub(crate) fn finish_open_transfer_wire(
+    project_root: &ProjectRoot,
+    key_file: &Path,
+    verified: VerifiedSealedTransfer,
+) -> Result<OpenedTransferWire, CustodyError> {
+    let (receipt_canonical, decoded, dek) =
+        decapsulate_and_decode(project_root, key_file, verified)?;
+    let content =
+        Vault::decrypt_content_wire_with_dek(decoded, &dek).map_err(map_transfer_auth_err)?;
+    Ok(OpenedTransferWire {
+        receipt_canonical,
+        payload: content.payload,
+        encoded_meta: content.encoded_meta,
+    })
 }
 
 pub(crate) fn open_transfer_core(
@@ -968,92 +1143,25 @@ pub(crate) fn open_transfer_core(
     allow_legacy_v1: bool,
 ) -> Result<OpenedTransfer, CustodyError> {
     // Validate the bundle structure and reject a low-order ephemeral public key before loading secrets.
-    let parsed = parse_sealed_bundle(bundle, require_default_policy)?;
-
-    // Check the envelope commitment and canonical Vault record.
-    let actual_hash = sha256_hex_0x(&parsed.envelope_bytes);
-    if !ct_eq(actual_hash.as_bytes(), parsed.receipt_ct_hash.as_bytes()) {
-        return Err(CustodyError::vault("Transfer envelope commitment mismatch"));
-    }
-
-    let decoded = Vault::parse_and_verify_record(&parsed.envelope_bytes, Some(parsed.resource_id))?;
-    drop(parsed.envelope_bytes);
-    if !decoded.matches_receipt(parsed.receipt_val, &actual_hash) {
-        return Err(CustodyError::vault("Transfer receipt mismatch"));
-    }
-    if !allow_legacy_v1 && matches!(decoded.version, RecordVersion::V1) {
-        return Err(CustodyError::vault(
-            "Legacy vault v1 transfer requires explicit opt-in",
-        ));
-    }
-    let actual_receipt_canonical =
-        Vault::encode_receipt_from_ctx_json(&decoded.ctx_json, parsed.receipt_ct_hash);
-
-    // Load the recipient key file and verify its key ID.
-    let recip = load_recipient_private_key(project_root, key_file)?;
-    if !ct_eq(
-        recip.recipient_key_id.as_bytes(),
-        parsed.bundle_recipient_key_id.as_bytes(),
-    ) {
-        return Err(CustodyError::vault("Transfer recipient key mismatch"));
-    }
-
-    // Report decapsulation and DEK unwrap failures with the same authentication error.
-    let dek: KeyBytes = (|| -> Result<KeyBytes, ()> {
-        let ss_x25519 = recip.x25519_sk.diffie_hellman(&parsed.eph_x25519_pk);
-        if !ss_x25519.was_contributory() {
-            return Err(());
-        }
-
-        let ct_arr =
-            ml_kem::array::Array::try_from(parsed.ct_mlkem_bytes.as_slice()).map_err(|_| ())?;
-        let mut ss_mlkem_raw = recip.mlkem_dk.decapsulate(&ct_arr);
-        let mut ss_mlkem = Zeroizing::new([0u8; MLKEM768_SS_BYTES]);
-        ss_mlkem.copy_from_slice(ss_mlkem_raw.as_slice());
-        ss_mlkem_raw.as_mut_slice().zeroize();
-
-        let (kek, dek_aad) = derive_kek_and_aad(
-            &ss_mlkem,
-            ss_x25519.as_bytes(),
-            &KekTranscript {
-                ct_mlkem: &parsed.ct_mlkem_bytes,
-                eph_x25519_pk: &parsed.eph_x25519_pk_bytes,
-                recip_mlkem_ek: &recip.mlkem_ek_bytes,
-                recip_x25519_pk: &recip.x25519_pk_bytes,
-                receipt_canonical: &actual_receipt_canonical,
-                recipient_key_id: &recip.recipient_key_id,
-            },
-        );
-        let kek_cipher = Aes256Gcm::new((&*kek).into());
-        let mut dek: KeyBytes = Zeroizing::new([0u8; 32]);
-        dek.copy_from_slice(&parsed.wrapped_dek[..32]);
-        kek_cipher
-            .decrypt_in_place_detached(
-                Nonce::from_slice(&parsed.wrap_nonce),
-                &dek_aad,
-                &mut *dek,
-                Tag::from_slice(&parsed.wrapped_dek[32..]),
-            )
-            .map_err(|_| ())?;
-        Ok(dek)
-    })()
-    .map_err(|()| CustodyError::vault("Transfer authentication failed"))?;
+    let obj = bundle
+        .as_object()
+        .ok_or_else(|| CustodyError::vault("Invalid transfer bundle"))?;
+    let (meta, crypto) = parse_sealed_bundle_fixed(obj, require_default_policy)?;
+    let receipt_val = &obj["receipt"];
+    let envelope_b64 = obj["envelopeBase64"]
+        .as_str()
+        .ok_or_else(|| CustodyError::vault("Invalid transfer bundle"))?;
+    let envelope_bytes = decode_envelope_base64(envelope_b64)?;
+    let verified =
+        verify_sealed_transfer_envelope(meta, receipt_val, crypto, envelope_bytes, allow_legacy_v1)?;
+    let (_, decoded, dek) = decapsulate_and_decode(project_root, key_file, verified)?;
 
     // Decrypt the content and check the canonical metadata framing. Use one transfer
     // authentication error so callers cannot distinguish key commitment and GCM tag
     // mismatches from the key unwrap error.
-    let (payload, metadata) = Vault::decrypt_content_with_dek(decoded, &dek).map_err(|err| {
-        if err == CustodyError::vault("Encrypted record authentication failed") {
-            CustodyError::vault("Transfer authentication failed")
-        } else {
-            err
-        }
-    })?;
-    Ok(OpenedTransfer {
-        receipt_canonical: actual_receipt_canonical,
-        payload,
-        metadata,
-    })
+    let (payload, metadata) =
+        Vault::decrypt_content_with_dek(decoded, &dek).map_err(map_transfer_auth_err)?;
+    Ok(OpenedTransfer { payload, metadata })
 }
 
 /// Verify and open a nine-field `SealedTransferBundle` using a recipient private key
@@ -1088,7 +1196,7 @@ pub fn open_transfer_with_options(
 mod tests {
     use super::*;
     use crate::json::parse_unique_json;
-    use crate::private_files::{fchmod, openat_file_excl, random_bytes, write_all_fd};
+    use crate::private_files::{fchmod, openat_file_excl, random_bytes, sha256_hex_0x, write_all_fd};
     use crate::vault::{encode_canonical_json, test_counters};
     use aes_gcm::aead::{Aead, Payload};
     use std::cell::Cell;
@@ -1307,8 +1415,9 @@ mod tests {
         expected_aad
             .extend_from_slice(&encode_canonical_json(&JsonValue::Object(aad_map)).unwrap());
         assert_eq!(
-            expected_aad,
+            expected_aad.as_slice(),
             build_dek_aad_from_canonical(&encode_canonical_json(&receipt).unwrap(), key_id)
+                .as_slice()
         );
         let expected_wrapped = Aes256Gcm::new((&*expected_kek).into())
             .encrypt(
@@ -1892,6 +2001,32 @@ mod tests {
             compute_recipient_key_id(&x25519_b64, &mlkem_b64).unwrap(),
             expected
         );
+
+        // Verify stack DEK AAD matches canonical JSON at the 78-digit max-u256 policyId bound.
+        const MAX_U256: &str =
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+        let max_receipt = json_obj! {
+            "appId" => JsonValue::String(id(1)),
+            "caseId" => JsonValue::String(id(2)),
+            "ciphertextHash" => JsonValue::String(id(3)),
+            "materialClass" => JsonValue::String(id(4)),
+            "policyId" => JsonValue::Int(MAX_U256.to_string()),
+            "resourceId" => JsonValue::String(id(5)),
+            "uri" => JsonValue::String(format!("ava-private:v1:{}", &id(5)[2..])),
+        };
+        let max_receipt_canonical = encode_canonical_json(&max_receipt).unwrap();
+        assert_eq!(max_receipt_canonical.len(), 587);
+        let stack_dek_aad = build_dek_aad_from_canonical(&max_receipt_canonical, &expected);
+        assert_eq!(stack_dek_aad.len(), 721);
+        let mut expected_dek_aad = DEK_AAD_PREFIX.to_vec();
+        expected_dek_aad.extend_from_slice(
+            &encode_canonical_json(&json_obj! {
+                "receipt" => max_receipt,
+                "recipientKeyId" => JsonValue::String(expected),
+            })
+            .unwrap(),
+        );
+        assert_eq!(stack_dek_aad.as_slice(), expected_dek_aad.as_slice());
     }
 
     #[test]
@@ -2257,5 +2392,15 @@ mod tests {
         let err_v1 = open_transfer_with_options(&td.root, &key_path, &bad_v1_bundle, true, true)
             .unwrap_err();
         assert_eq!(err_v1.to_string(), "Transfer authentication failed");
+
+        // Oversized envelopeBase64 returns "Encrypted record too large" instead of "Invalid transfer bundle".
+        let mut oversized_bundle = valid_bundle;
+        oversized_bundle.as_object_mut().unwrap().insert(
+            "envelopeBase64".to_string(),
+            JsonValue::String("A".repeat(MAX_ENVELOPE_B64_LEN + 4)),
+        );
+        let err_oversized =
+            open_transfer(&td.root, &key_path, &oversized_bundle, true).unwrap_err();
+        assert_eq!(err_oversized.to_string(), "Encrypted record too large");
     }
 }

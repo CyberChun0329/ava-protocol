@@ -1,17 +1,11 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
-import { dirname, resolve } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { createPublicClient, createWalletClient, custom, decodeFunctionData, encodeFunctionResult, http,
-  keccak256, stringToHex, zeroHash, type Abi, type Address, type Chain, type Hex } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { createPublicClient, custom, decodeFunctionData, encodeFunctionResult,
+  keccak256, stringToHex, zeroHash, type Abi, type Address, type Hex } from 'viem';
 import { AvaSdk, AvaReadError, avaAbis, readPermissionState,
   type CoreAddresses, type ReadPoint } from '../src/index.ts';
 import { CanonicalSnapshotChanged } from '../src/read-point.ts';
+import { loadForgeArtifact, startAnvil } from './_anvil-helper.ts';
 
 const address = (n: number) => `0x${n.toString(16).padStart(40, '0')}` as Address;
 const hash = (byte: string) => `0x${byte.repeat(32)}` as Hex;
@@ -797,118 +791,18 @@ test('bigint block heights reject same-height reorgs and succeed on retry for re
   });
 });
 
-const ANVIL_ROOT = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
-const FORGE_OUT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..', '.build/out');
-
-interface ForgeArtifact {
-  abi: Abi;
-  bytecode: Hex;
-  linkReferences: Record<string, Record<string, { start: number; length: number }[]>>;
-}
-
-async function loadForgeArtifact(solFile: string, contractName: string): Promise<ForgeArtifact> {
-  const path = resolve(FORGE_OUT, solFile, `${contractName}.json`);
-  assert.ok(existsSync(path), `Missing forge artifact ${path}; run forge build first`);
-  const parsed = JSON.parse(await readFile(path, 'utf8')) as {
-    abi: Abi;
-    bytecode: { object: Hex; linkReferences?: Record<string, Record<string, { start: number; length: number }[]>> };
-  };
-  return { abi: parsed.abi, bytecode: parsed.bytecode.object, linkReferences: parsed.bytecode.linkReferences ?? {} };
-}
-
-function linkBytecode(artifact: ForgeArtifact, linked: Record<string, Address>): Hex {
-  let hex = artifact.bytecode.startsWith('0x') ? artifact.bytecode.slice(2) : artifact.bytecode;
-  for (const [srcPath, libs] of Object.entries(artifact.linkReferences)) {
-    for (const [libName, refs] of Object.entries(libs)) {
-      const target = linked[`${srcPath}:${libName}`];
-      assert.ok(target, `Missing linked library ${srcPath}:${libName}`);
-      const clean = target.slice(2).toLowerCase();
-      for (const { start, length } of refs) {
-        assert.equal(length, 20);
-        hex = hex.slice(0, start * 2) + clean + hex.slice(start * 2 + 40);
-      }
-    }
-  }
-  assert.equal(hex.includes('__$'), false, 'Unresolved link placeholder');
-  return `0x${hex}` as Hex;
-}
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const srv = createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr === 'string') return reject(new Error('Failed to bind ephemeral port'));
-      srv.close(err => (err ? reject(err) : resolvePort(addr.port)));
-    });
-  });
-}
-
-async function waitForAnvil(rpcUrl: string, expectedChainId: number): Promise<void> {
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(rpcUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }),
-      });
-      if (res.ok) {
-        const body = (await res.json()) as { result?: Hex };
-        if (body.result && Number(BigInt(body.result)) === expectedChainId) return;
-      }
-    } catch {}
-    await new Promise(r => setTimeout(r, 50));
-  }
-  throw new Error(`Timed out waiting for Anvil at ${rpcUrl}`);
-}
-
 test('readPermissionState observes exact live AVAAuthorityMatrix transitions and pinned points on Anvil', async () => {
-  const port = await getFreePort();
-  const rpcUrl = `http://127.0.0.1:${port}`;
-  const anvil = spawn(
-    'anvil',
-    ['--host', '127.0.0.1', '--port', String(port), '--chain-id', '31337', '--hardfork', 'cancun', '--silent'],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
-  );
-  let stderr = '';
-  anvil.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
-
-  const stopAnvil = async () => {
-    if (anvil.exitCode !== null) return;
-    await new Promise<void>(resolveExit => {
-      const timer = setTimeout(() => {
-        try { anvil.kill('SIGKILL'); } catch {}
-        resolveExit();
-      }, 3_000);
-      anvil.once('exit', () => { clearTimeout(timer); resolveExit(); });
-      try { anvil.kill('SIGTERM'); } catch { clearTimeout(timer); resolveExit(); }
-    });
-  };
+  const anvil = await startAnvil({ chainId: 31337, name: 'anvil-permission-state' });
+  const { publicClient, walletClient, deploy, rootAccount: ANVIL_ROOT } = anvil;
 
   try {
-    await waitForAnvil(rpcUrl, 31337);
-    const chain: Chain = {
-      id: 31337,
-      name: 'anvil-permission-state',
-      nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
-      rpcUrls: { default: { http: [rpcUrl] } },
-    };
-    const publicClient = createPublicClient({ cacheTime: 0, chain, transport: http(rpcUrl) });
-    const walletClient = createWalletClient({ account: ANVIL_ROOT, chain, transport: http(rpcUrl) });
-
     const [
-      correctionLibArt, objValLibArt, reqCompLibArt, reqSupportLibArt, challengeValLibArt,
+      correctionLibArt, objValLibArt,
       applicationsArt, identitiesArt, authorityArt, packagesArt, disclosureArt,
-      evidenceArt, routerArt, kernelArt, requestsArt, challengesArt,
+      evidenceArt, routerArt, kernelArt,
     ] = await Promise.all([
       loadForgeArtifact('AVACorrectionDeployment.sol', 'AVACorrectionDeployment'),
       loadForgeArtifact('AVAGovernedObjectValidation.sol', 'AVAGovernedObjectValidation'),
-      loadForgeArtifact('AVARequestAllocation.sol', 'AVARequestCompensation'),
-      loadForgeArtifact('AVARequestSupportDeployment.sol', 'AVARequestSupportDeployment'),
-      loadForgeArtifact('AVAChallengePolicyValidation.sol', 'AVAChallengePolicyValidation'),
       loadForgeArtifact('AVAApplicationRegistry.sol', 'AVAApplicationRegistry'),
       loadForgeArtifact('AVAIdentityRegistry.sol', 'AVAIdentityRegistry'),
       loadForgeArtifact('AVAAuthorityMatrix.sol', 'AVAAuthorityMatrix'),
@@ -917,28 +811,11 @@ test('readPermissionState observes exact live AVAAuthorityMatrix transitions and
       loadForgeArtifact('AVAEvidenceRegistry.sol', 'AVAEvidenceRegistry'),
       loadForgeArtifact('AVAWorkflowPolicyRouter.sol', 'AVAWorkflowPolicyRouter'),
       loadForgeArtifact('AVAGovernanceKernel.sol', 'AVAGovernanceKernel'),
-      loadForgeArtifact('AVARequestAllocation.sol', 'AVARequestAllocation'),
-      loadForgeArtifact('AVAChallengeExtension.sol', 'AVAChallengeExtension'),
     ]);
-
-    const deploy = async (artifact: ForgeArtifact, args: readonly unknown[] = [], linked: Record<string, Address> = {}): Promise<Address> => {
-      const hash = await walletClient.deployContract({
-        abi: artifact.abi,
-        bytecode: linkBytecode(artifact, linked),
-        args: args as never,
-      });
-      const receipt = await publicClient.waitForTransactionReceipt({ hash });
-      assert.equal(receipt.status, 'success');
-      assert.ok(receipt.contractAddress);
-      return receipt.contractAddress;
-    };
 
     const linked: Record<string, Address> = {
       'src/core/AVACorrectionDeployment.sol:AVACorrectionDeployment': await deploy(correctionLibArt),
       'src/core/AVAGovernedObjectValidation.sol:AVAGovernedObjectValidation': await deploy(objValLibArt),
-      'src/extensions/requests/AVARequestAllocation.sol:AVARequestCompensation': await deploy(reqCompLibArt),
-      'src/extensions/requests/AVARequestSupportDeployment.sol:AVARequestSupportDeployment': await deploy(reqSupportLibArt),
-      'src/extensions/challenge/AVAChallengePolicyValidation.sol:AVAChallengePolicyValidation': await deploy(challengeValLibArt),
     };
 
     const applications = await deploy(applicationsArt, [ANVIL_ROOT.address]);
@@ -949,12 +826,10 @@ test('readPermissionState observes exact live AVAAuthorityMatrix transitions and
     const evidence = await deploy(evidenceArt, [authority, identities, packages, disclosure]);
     const router = await deploy(routerArt, [packages, evidence, disclosure]);
     const kernel = await deploy(kernelArt, [authority, identities, packages, evidence, disclosure, router], linked);
-    const requests = await deploy(requestsArt, [kernel], linked);
-    const challenges = await deploy(challengesArt, [kernel, authority, identities, packages, evidence], linked);
 
     const liveSdk = new AvaSdk({
       chainId: 31337,
-      addresses: { applications, identities, authority, packages, disclosure, evidence, kernel, requests, challenges },
+      addresses: { applications, identities, authority, packages, disclosure, evidence, kernel, requests: address(8), challenges: address(9) },
     });
 
     const liveApp = keccak256(stringToHex('ava.sdk.permission-epoch.app'));
@@ -1051,10 +926,11 @@ test('readPermissionState observes exact live AVAAuthorityMatrix transitions and
     });
     await assert.rejects(mismatchedSdk.readPermissionState(publicClient, liveQuery), AvaReadError);
   } catch (err) {
+    const stderr = anvil.getStderr();
     if (stderr) throw new Error(`${err instanceof Error ? err.message : String(err)}\nAnvil stderr: ${stderr}`);
     throw err;
   } finally {
-    await stopAnvil();
+    await anvil.stop();
   }
 });
 

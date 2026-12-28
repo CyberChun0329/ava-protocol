@@ -1,18 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
-import { dirname, resolve } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import {
   createPublicClient,
-  createWalletClient,
   custom,
   decodeFunctionData,
   encodeFunctionResult,
-  http,
   keccak256,
   parseAbi,
   stringToHex,
@@ -20,16 +12,18 @@ import {
   zeroHash,
   type Abi,
   type Address,
-  type Chain,
   type Hex,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { loadForgeArtifact, startAnvil } from './_anvil-helper.ts';
 import {
+  AvaExtensions,
   AvaSdk,
   OPTIONAL_EXTENSION_CONTRACT_NAMES,
   avaAbis,
   correctionsAbi,
   executionAbi,
+  hasDeployedContractCode,
+  verifyInstallation,
   verifyOptionalExtensions,
   type AvaDeployment,
   type AvaOptionalExtensionAddresses,
@@ -1156,114 +1150,11 @@ test('verifyOptionalExtensions overlaps eth_chainId with resolveReadPoint when p
 
 // Live Anvil fixture for Core, all six optional extensions and their inner modules.
 
-const ROOT_ADMIN = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
-const TEST_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(TEST_DIR, '../../..');
-const FORGE_OUT = resolve(REPO_ROOT, '.build/out');
-
-interface ForgeArtifact {
-  abi: Abi;
-  bytecode: Hex;
-  linkReferences: Record<string, Record<string, { start: number; length: number }[]>>;
-}
-
-async function loadForgeArtifact(solFile: string, contractName: string): Promise<ForgeArtifact> {
-  const path = resolve(FORGE_OUT, solFile, `${contractName}.json`);
-  assert.ok(existsSync(path), `Missing forge artifact ${path}; run forge build first`);
-  const parsed = JSON.parse(await readFile(path, 'utf8')) as {
-    abi: Abi;
-    bytecode: { object: Hex; linkReferences?: Record<string, Record<string, { start: number; length: number }[]>> };
-  };
-  return {
-    abi: parsed.abi,
-    bytecode: parsed.bytecode.object,
-    linkReferences: parsed.bytecode.linkReferences ?? {},
-  };
-}
-
-function linkBytecode(artifact: ForgeArtifact, linked: Record<string, Address>): Hex {
-  let hex = artifact.bytecode.startsWith('0x') ? artifact.bytecode.slice(2) : artifact.bytecode;
-  for (const [srcPath, libs] of Object.entries(artifact.linkReferences)) {
-    for (const [libName, refs] of Object.entries(libs)) {
-      const target = linked[`${srcPath}:${libName}`];
-      assert.ok(target, `Missing linked library ${srcPath}:${libName}`);
-      const clean = target.slice(2).toLowerCase();
-      for (const { start, length } of refs) {
-        assert.equal(length, 20);
-        hex = hex.slice(0, start * 2) + clean + hex.slice(start * 2 + 40);
-      }
-    }
-  }
-  assert.equal(hex.includes('__$'), false, 'Unresolved link placeholder');
-  return `0x${hex}` as Hex;
-}
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const srv = createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const a = srv.address();
-      if (!a || typeof a === 'string') return reject(new Error('Failed to bind ephemeral port'));
-      srv.close(err => (err ? reject(err) : resolvePort(a.port)));
-    });
-  });
-}
-
-async function waitForAnvil(rpcUrl: string, expectedChainId: number): Promise<void> {
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(rpcUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }),
-      });
-      if (res.ok) {
-        const body = (await res.json()) as { result?: Hex };
-        if (body.result && Number(BigInt(body.result)) === expectedChainId) return;
-      }
-    } catch {}
-    await new Promise(r => setTimeout(r, 50));
-  }
-  throw new Error(`Timed out waiting for Anvil at ${rpcUrl}`);
-}
-
 test('verifyOptionalExtensions checks all six extensions and their modules on Anvil', async () => {
-  const port = await getFreePort();
-  const rpcUrl = `http://127.0.0.1:${port}`;
-  const anvil = spawn(
-    'anvil',
-    ['--host', '127.0.0.1', '--port', String(port), '--chain-id', '31337', '--hardfork', 'cancun', '--silent'],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
-  );
-  let stderr = '';
-  anvil.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
-
-  const stopAnvil = async () => {
-    if (anvil.exitCode !== null) return;
-    await new Promise<void>(resolveExit => {
-      const timer = setTimeout(() => {
-        try { anvil.kill('SIGKILL'); } catch {}
-        resolveExit();
-      }, 3_000);
-      anvil.once('exit', () => { clearTimeout(timer); resolveExit(); });
-      try { anvil.kill('SIGTERM'); } catch { clearTimeout(timer); resolveExit(); }
-    });
-  };
+  const anvil = await startAnvil({ chainId: 31337, name: 'anvil-optional-extensions' });
+  const { publicClient, deploy, rootAccount: ROOT_ADMIN } = anvil;
 
   try {
-    await waitForAnvil(rpcUrl, 31337);
-    const chain: Chain = {
-      id: 31337,
-      name: 'anvil-optional-extensions',
-      nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
-      rpcUrls: { default: { http: [rpcUrl] } },
-    };
-    const publicClient = createPublicClient({ cacheTime: 0, chain, transport: http(rpcUrl) });
-    const walletClient = createWalletClient({ account: ROOT_ADMIN, chain, transport: http(rpcUrl) });
-
     const [
       correctionLibArt,
       objValLibArt,
@@ -1315,18 +1206,6 @@ test('verifyOptionalExtensions checks all six extensions and their modules on An
       loadForgeArtifact('AVACrossKernelAnchor.sol', 'AVACrossKernelAnchor'),
       loadForgeArtifact('AVACrossKernelEvidencePolicy.sol', 'AVACrossKernelEvidencePolicy'),
     ]);
-
-    const deploy = async (artifact: ForgeArtifact, args: readonly unknown[] = [], linked: Record<string, Address> = {}): Promise<Address> => {
-      const hash = await walletClient.deployContract({
-        abi: artifact.abi,
-        bytecode: linkBytecode(artifact, linked),
-        args: args as never,
-      });
-      const receipt = await publicClient.waitForTransactionReceipt({ hash });
-      assert.equal(receipt.status, 'success');
-      assert.ok(receipt.contractAddress);
-      return receipt.contractAddress;
-    };
 
     const linked: Record<string, Address> = {
       'src/core/AVACorrectionDeployment.sol:AVACorrectionDeployment': await deploy(correctionLibArt),
@@ -1469,9 +1348,77 @@ test('verifyOptionalExtensions checks all six extensions and their modules on An
       /No code at leasePolicy/,
     );
   } catch (err) {
+    const stderr = anvil.getStderr();
     if (stderr) throw new Error(`${err instanceof Error ? err.message : String(err)}\nAnvil stderr: ${stderr}`);
     throw err;
   } finally {
-    await stopAnvil();
+    await anvil.stop();
+  }
+});
+
+test('hasDeployedContractCode rejects malformed non-byte hex strings without crashing optional extensions or installation checks', async () => {
+  for (const invalid of [undefined, '0x', '0x0', '0x123', 'not-hex', `0X${'60'.repeat(4)}`, eip7702DelegatedEoa, eip7702DelegatedEoaUpper] as const) {
+    assert.equal(hasDeployedContractCode(invalid as Hex | undefined), false, String(invalid));
+  }
+  assert.equal(hasDeployedContractCode('0x6000'), true);
+  assert.equal(hasDeployedContractCode(non7702Bytecode23), true);
+  assert.equal(hasDeployedContractCode(bytecode24StartingWith7702), true);
+
+  for (const badCode of ['0x0', 'not-hex'] as const) {
+    const entries = makeEntries();
+    await assert.rejects(
+      verifyOptionalExtensions(
+        deployment,
+        mockRpc(entries, { [optionalAddrs.crossKernelAnchor]: badCode as Hex }),
+        { crossKernelAnchor: optionalAddrs.crossKernelAnchor },
+        { point: fixedPoint, expectedCodeHashes: { crossKernelAnchor: word(1) } },
+      ),
+      /No code at crossKernelAnchor/,
+    );
+
+    const ext = new AvaExtensions(sdk, {});
+    const origin = addr(250);
+    const installEntries = makeEntries();
+    installEntries[coreAddresses.applications] = {
+      abi: parseAbi(['function getApplication(bytes32) view returns ((bytes32 appId, bytes32 applicationIdentityHash, bytes32 authorityId, string uri, address registeredBy))']),
+      values: { getApplication: { appId: word(1), applicationIdentityHash: word(2), authorityId: word(3), uri: '', registeredBy: addr(10) } },
+    };
+    installEntries[coreAddresses.packages] = {
+      abi: parseAbi([
+        'function getActivePackageId(bytes32, bytes32) view returns (uint256)',
+        'function getVerifiedPackageContext(uint256) view returns ((uint256 packageId, bytes32 appId, bytes32 workflowKey, uint64 version, bytes32 compatibilityKey, bytes32 authorityId))',
+      ]),
+      values: {
+        getActivePackageId: 1n,
+        getVerifiedPackageContext: { packageId: 1n, appId: word(1), workflowKey: word(2), version: 1n, compatibilityKey: word(3), authorityId: word(4) },
+      },
+    };
+    installEntries[correctionAddr] = {
+      abi: parseAbi([
+        'function GOVERNANCE_KERNEL() view returns (address)',
+        'function requestOriginCodeHash(bytes32, address) view returns (bytes32)',
+        'function requestOriginDisabled(bytes32, address) view returns (bool)',
+      ]),
+      values: {
+        GOVERNANCE_KERNEL: coreAddresses.kernel,
+        requestOriginCodeHash: zeroHash,
+        requestOriginDisabled: false,
+      },
+    };
+    installEntries[origin] = {
+      abi: parseAbi(['function GOVERNANCE_KERNEL() view returns (address)']),
+      values: { GOVERNANCE_KERNEL: coreAddresses.kernel },
+    };
+    const report = await verifyInstallation(
+      ext,
+      mockRpc(installEntries, { [origin]: badCode as Hex }),
+      { appId: word(1), workflowKey: word(2), activePackageId: 1n, correctionOrigins: [origin] },
+      fixedPoint,
+    );
+    assert.equal(report.ready, false);
+    assert.ok(
+      report.findings.some(f => f.check === `correctionOrigin:${origin}:code` && f.status === 'missing'),
+      `expected missing code finding for ${badCode}, got ${JSON.stringify(report.findings)}`,
+    );
   }
 });

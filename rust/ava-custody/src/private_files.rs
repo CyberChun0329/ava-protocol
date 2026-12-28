@@ -12,8 +12,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
 use std::path::{Component, Path, PathBuf};
 use subtle::ConstantTimeEq;
-#[cfg(test)]
-use zeroize::Zeroize;
 use zeroize::Zeroizing;
 
 pub const RECEIPT_FIELDS: [&str; 7] = [
@@ -451,10 +449,6 @@ pub(crate) fn read_all_bounded_hint(
     Ok(out)
 }
 
-pub fn read_all_bounded(fd: RawFd, max_bytes: usize) -> io::Result<Vec<u8>> {
-    read_all_bounded_hint(fd, max_bytes, None)
-}
-
 pub fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
     while !data.is_empty() {
         let to_write = data.len().min(0x7fff_f000);
@@ -610,21 +604,27 @@ pub fn project_relative_parts(
     Ok((normalized, parts))
 }
 
+pub(crate) fn has_dir_syntax_suffix(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    bytes == b"." || bytes.ends_with(b"/") || bytes.ends_with(b"/.")
+}
+
 pub(crate) fn project_parts_no_symlinks(
     root: &ProjectRoot,
     value: impl AsRef<Path>,
 ) -> Result<(PathBuf, Vec<OsString>), PrivateFileError> {
     let (path, parts) = project_relative_parts(root, value)?;
-    let mut cur = path.as_path();
-    while cur != root.as_path() {
-        if let Ok(meta) = std::fs::symlink_metadata(cur) {
-            if meta.file_type().is_symlink() {
-                return Err(PrivateFileError::SymlinkForbidden);
+    let mut cur = root.as_path().to_path_buf();
+    for part in &parts {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PrivateFileError::SymlinkForbidden);
+                }
             }
-        }
-        match cur.parent() {
-            Some(p) => cur = p,
-            None => break,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(PrivateFileError::from_io(err)),
         }
     }
     Ok((path, parts))
@@ -635,6 +635,19 @@ pub fn project_path(
     value: impl AsRef<Path>,
 ) -> Result<PathBuf, PrivateFileError> {
     project_parts_no_symlinks(root, value).map(|(path, _)| path)
+}
+
+pub(crate) fn project_file_path(
+    root: &ProjectRoot,
+    value: impl AsRef<Path>,
+) -> Result<PathBuf, PrivateFileError> {
+    let raw = value.as_ref();
+    if has_dir_syntax_suffix(raw) {
+        return Err(PrivateFileError::InvalidPath(
+            "path must stay inside this project",
+        ));
+    }
+    project_path(root, raw)
 }
 
 /// Make an absolute path lexically (without following symlinks) and reject `..` or `/`.
@@ -656,6 +669,71 @@ pub fn absolute_no_dotdot(path: &Path) -> Result<PathBuf, PrivateFileError> {
     Ok(normalized)
 }
 
+fn is_owned_dir(info: &libc::stat) -> bool {
+    (info.st_mode & libc::S_IFMT) == libc::S_IFDIR && info.st_uid == getuid()
+}
+
+fn is_owned_reg(info: &libc::stat) -> bool {
+    (info.st_mode & libc::S_IFMT) == libc::S_IFREG && info.st_uid == getuid()
+}
+
+fn is_owned_reg_unique(info: &libc::stat) -> bool {
+    is_owned_reg(info) && info.st_nlink == 1
+}
+
+/// State of a newly created filesystem entry's identity for safe rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RollbackIdentity {
+    Pending,
+    DoNotUnlink,
+    Verified(libc::dev_t, libc::ino_t),
+}
+
+/// Open a freshly `mkdirat`-created directory without following symlinks, verify it is a
+/// directory owned by the current user before recording its `(st_dev, st_ino)`, strip any
+/// inherited permission bits (such as `S_ISGID`) via `fchmod(0o700)`, and verify with `fstat`
+/// that mode/ownership is strictly `0o700`. On failure, roll back only a verified owned dir.
+fn finish_created_dir_0700_at(
+    parent_fd: RawFd,
+    name: &OsStr,
+) -> io::Result<(OwnedFd, (libc::dev_t, libc::ino_t))> {
+    let mut identity = RollbackIdentity::Pending;
+    let res = (|| -> io::Result<(OwnedFd, (libc::dev_t, libc::ino_t))> {
+        let child = openat_dir(parent_fd, name, true)?;
+        let pre = fstat(child.as_raw_fd())?;
+        if !is_owned_dir(&pre) {
+            identity = RollbackIdentity::DoNotUnlink;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "directory not owned by current user",
+            ));
+        }
+        let id = (pre.st_dev, pre.st_ino);
+        identity = RollbackIdentity::Verified(id.0, id.1);
+        enforce_dir_0700_prechecked(child.as_raw_fd(), &pre)?;
+        Ok((child, id))
+    })();
+    match res {
+        Ok(pair) => Ok(pair),
+        Err(e) => {
+            rollback_created_entry_at(parent_fd, name, true, identity, true);
+            Err(e)
+        }
+    }
+}
+
+/// Create `name` exclusively under `parent_fd` with mode `0o700`, open it without following
+/// symlinks, strip any inherited permission bits via `fchmod(0o700)`, and return its descriptor
+/// alongside `(st_dev, st_ino)`. Rolls back on failure after `mkdirat`. Callers are responsible
+/// for `fsync(parent_fd)` when durability of the directory entry is required.
+pub(crate) fn create_dir_0700_excl_at(
+    parent_fd: RawFd,
+    name: &OsStr,
+) -> io::Result<(OwnedFd, (libc::dev_t, libc::ino_t))> {
+    mkdirat(parent_fd, name, 0o700)?;
+    finish_created_dir_0700_at(parent_fd, name)
+}
+
 /// Create `name` under `parent_fd` with mode `0o700` if absent, open it without following
 /// symlinks, strip any inherited permission bits (such as `S_ISGID`) via `fchmod(0o700)` before
 /// `fsync(parent_fd)`, and roll back the newly created directory on `openat_dir`/`fchmod`/`fstat`/
@@ -666,37 +744,59 @@ pub(crate) fn ensure_dir_0700_at(parent_fd: RawFd, name: &OsStr) -> io::Result<O
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(e),
     };
-    let mut created_identity: Option<(libc::dev_t, libc::ino_t)> = None;
-    let next = match (|| -> io::Result<OwnedFd> {
-        let child = openat_dir(parent_fd, name, true)?;
-        if created {
-            let info = fstat(child.as_raw_fd())?;
-            created_identity = Some((info.st_dev, info.st_ino));
-            fchmod(child.as_raw_fd(), 0o700)?;
-        }
-        Ok(child)
-    })() {
-        Ok(fd) => fd,
-        Err(e) => {
-            if created {
-                if let Some((dev, ino)) = created_identity {
-                    unlink_if_same_dir_at(parent_fd, name, dev, ino, true);
-                } else {
-                    let _ = unlinkat(parent_fd, name, true);
-                    let _ = fsync(parent_fd);
-                }
-            }
-            return Err(e);
-        }
-    };
-    if let Some((dev, ino)) = created_identity {
-        if let Err(e) = fsync(parent_fd) {
-            drop(next);
-            unlink_if_same_dir_at(parent_fd, name, dev, ino, true);
-            return Err(e);
-        }
+    if !created {
+        return openat_dir(parent_fd, name, true);
+    }
+    let (next, (dev, ino)) = finish_created_dir_0700_at(parent_fd, name)?;
+    if let Err(e) = fsync(parent_fd) {
+        drop(next);
+        unlink_if_same_dir_at(parent_fd, name, dev, ino, true);
+        return Err(e);
     }
     Ok(next)
+}
+
+fn validate_anchored_abs_dir(abs: &Path) -> Result<(), &'static str> {
+    if !abs.is_absolute() || abs.as_os_str().as_bytes().contains(&0) {
+        return Err("unsafe path");
+    }
+    let mut saw_normal = false;
+    for comp in abs.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => continue,
+            Component::ParentDir | Component::Prefix(_) => return Err("unsafe path"),
+            Component::Normal(_) => saw_normal = true,
+        }
+    }
+    if !saw_normal {
+        return Err("unsafe path");
+    }
+    Ok(())
+}
+
+fn open_anchored_abs_dir_fd_validated(abs: &Path, create_leaf: bool) -> io::Result<OwnedFd> {
+    let mut parts = abs
+        .components()
+        .filter_map(|comp| match comp {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .peekable();
+    let mut fd = open_dir_path(Path::new("/"), true)?;
+    while let Some(part) = parts.next() {
+        fd = if create_leaf && parts.peek().is_none() {
+            ensure_dir_0700_at(fd.as_raw_fd(), part)?
+        } else {
+            openat_dir(fd.as_raw_fd(), part, true)?
+        };
+    }
+    Ok(fd)
+}
+
+fn open_anchored_abs_dir_fd_io(abs: &Path, create_leaf: bool) -> io::Result<OwnedFd> {
+    validate_anchored_abs_dir(abs)
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    open_anchored_abs_dir_fd_validated(abs, create_leaf)
 }
 
 /// Open every component of an already-normalized absolute path (no `..`, not `/`) from `/`
@@ -705,47 +805,16 @@ pub(crate) fn open_anchored_abs_dir_fd(
     abs: &Path,
     create_leaf: bool,
 ) -> Result<OwnedFd, PrivateFileError> {
-    if !abs.is_absolute() || abs.as_os_str().as_bytes().contains(&0) {
-        return Err(PrivateFileError::InvalidPath("unsafe path"));
-    }
-    let mut parts = abs.components().peekable();
-    let mut fd = open_dir_path(Path::new("/"), true).map_err(PrivateFileError::from_io)?;
-    let mut saw_normal = false;
-    while let Some(comp) = parts.next() {
-        match comp {
-            Component::RootDir | Component::CurDir => continue,
-            Component::ParentDir | Component::Prefix(_) => {
-                return Err(PrivateFileError::InvalidPath("unsafe path"));
-            }
-            Component::Normal(part) => {
-                saw_normal = true;
-                fd = if create_leaf && parts.peek().is_none() {
-                    ensure_dir_0700_at(fd.as_raw_fd(), part).map_err(PrivateFileError::from_io)?
-                } else {
-                    openat_dir(fd.as_raw_fd(), part, true).map_err(PrivateFileError::from_io)?
-                };
-            }
-        }
-    }
-    if !saw_normal {
-        return Err(PrivateFileError::InvalidPath("unsafe path"));
-    }
-    Ok(fd)
-}
-
-/// Open an absolute path from `/` without following symlinks.
-/// Library and backup callers can use this for directories outside `ProjectRoot`.
-pub fn open_anchored_dir_fd(
-    path: impl AsRef<Path>,
-    create_leaf: bool,
-) -> Result<(PathBuf, OwnedFd), PrivateFileError> {
-    let abs = absolute_no_dotdot(path.as_ref())?;
-    let fd = open_anchored_abs_dir_fd(&abs, create_leaf)?;
-    Ok((abs, fd))
+    validate_anchored_abs_dir(abs).map_err(PrivateFileError::InvalidPath)?;
+    open_anchored_abs_dir_fd_validated(abs, create_leaf).map_err(PrivateFileError::from_io)
 }
 
 pub fn open_dir_fd_parts(root: &ProjectRoot, parts: &[OsString]) -> io::Result<OwnedFd> {
-    let mut fd = open_dir_path(root.as_path(), false)?;
+    let mut fd = if root.as_path() == Path::new("/") {
+        open_dir_path(Path::new("/"), true)?
+    } else {
+        open_anchored_abs_dir_fd_io(root.as_path(), false)?
+    };
     for part in parts {
         fd = openat_dir(fd.as_raw_fd(), part, true)?;
     }
@@ -764,7 +833,13 @@ pub fn open_parent_dir_fd(
     root: &ProjectRoot,
     path: impl AsRef<Path>,
 ) -> Result<(OwnedFd, OsString), PrivateFileError> {
-    let (_, parts) = project_relative_parts(root, path)?;
+    let raw = path.as_ref();
+    if has_dir_syntax_suffix(raw) {
+        return Err(PrivateFileError::InvalidPath(
+            "path must stay inside this project",
+        ));
+    }
+    let (_, parts) = project_relative_parts(root, raw)?;
     let Some((leaf, parent_parts)) = parts.split_last() else {
         return Err(PrivateFileError::InvalidPath(
             "path must stay inside this project",
@@ -867,6 +942,119 @@ impl TempName {
     }
 }
 
+fn enforce_dir_0700_prechecked(fd: RawFd, pre: &libc::stat) -> io::Result<()> {
+    if !is_owned_dir(pre) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "directory not owned by current user",
+        ));
+    }
+    fchmod(fd, 0o700)?;
+    let post = fstat(fd)?;
+    if !is_mode_dir_0700(&post) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "directory mode not 0700",
+        ));
+    }
+    Ok(())
+}
+
+/// Enforce mode `0o700` on `fd` after checking ownership and directory type, then verify via
+/// `fstat(2)` that it is a directory owned by the current user with strict mode `0o700`.
+pub(crate) fn enforce_dir_0700(fd: RawFd) -> io::Result<()> {
+    let pre = fstat(fd)?;
+    enforce_dir_0700_prechecked(fd, &pre)
+}
+
+fn enforce_reg_0600_unique_prechecked(fd: RawFd, pre: &libc::stat) -> io::Result<()> {
+    if !is_owned_reg_unique(pre) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "created file not owned by current user or not unique",
+        ));
+    }
+    fchmod(fd, 0o600)?;
+    let post = fstat(fd)?;
+    if !is_mode_reg_0600_unique(&post) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "created file mode not 0600",
+        ));
+    }
+    Ok(())
+}
+
+/// Enforce mode `0o600` on `fd` after checking type, ownership, and `st_nlink == 1`, then
+/// verify via `fstat(2)` that it is a regular file owned by the current user with mode `0o600`
+/// and a single hard link.
+pub(crate) fn enforce_reg_0600_unique(fd: RawFd) -> io::Result<()> {
+    let pre = fstat(fd)?;
+    enforce_reg_0600_unique_prechecked(fd, &pre)
+}
+
+/// Verify `fd` is a regular file owned by the current user, record its `(st_dev, st_ino)` in
+/// `identity` (or set `RollbackIdentity::DoNotUnlink` otherwise), and enforce unique mode `0o600`.
+pub(crate) fn capture_and_enforce_reg_0600_unique(
+    fd: RawFd,
+    identity: &mut RollbackIdentity,
+) -> io::Result<(libc::dev_t, libc::ino_t)> {
+    let pre = fstat(fd)?;
+    if !is_owned_reg(&pre) {
+        *identity = RollbackIdentity::DoNotUnlink;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "created file not owned by current user",
+        ));
+    }
+    let id = (pre.st_dev, pre.st_ino);
+    *identity = RollbackIdentity::Verified(id.0, id.1);
+    enforce_reg_0600_unique_prechecked(fd, &pre)?;
+    Ok(id)
+}
+
+fn rollback_created_entry_at(
+    parent_fd: RawFd,
+    name: &OsStr,
+    is_dir: bool,
+    identity: RollbackIdentity,
+    fsync_on_unlink: bool,
+) {
+    match identity {
+        RollbackIdentity::Verified(dev, ino) => {
+            unlink_if_same_entry_at(parent_fd, name, is_dir, dev, ino, fsync_on_unlink);
+        }
+        RollbackIdentity::DoNotUnlink => {}
+        RollbackIdentity::Pending => {
+            if let Ok(info) = fstatat_nofollow(parent_fd, name) {
+                let owned = if is_dir {
+                    is_owned_dir(&info)
+                } else {
+                    is_owned_reg(&info)
+                };
+                if owned {
+                    let _ = unlinkat(parent_fd, name, is_dir);
+                    if fsync_on_unlink {
+                        let _ = fsync(parent_fd);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Roll back a newly created regular file under `parent_fd`, unlinking only when the entry
+/// matches `identity` or (if `fstat` never completed) `fstatat(AT_SYMLINK_NOFOLLOW)` confirms
+/// it is a regular file owned by the current user.
+pub(crate) fn rollback_created_reg_at(
+    parent_fd: RawFd,
+    name: &OsStr,
+    identity: RollbackIdentity,
+    fsync_on_unlink: bool,
+) {
+    rollback_created_entry_at(parent_fd, name, false, identity, fsync_on_unlink);
+}
+
 fn write_and_sync_file_at(
     dir_fd: RawFd,
     name: &OsStr,
@@ -874,12 +1062,9 @@ fn write_and_sync_file_at(
     data: &[u8],
     fsync_on_unlink: bool,
 ) -> io::Result<(libc::dev_t, libc::ino_t)> {
-    let mut identity: Option<(libc::dev_t, libc::ino_t)> = None;
+    let mut identity = RollbackIdentity::Pending;
     let res = (|| -> io::Result<(libc::dev_t, libc::ino_t)> {
-        let info = fstat(fd.as_raw_fd())?;
-        let id = (info.st_dev, info.st_ino);
-        identity = Some(id);
-        fchmod(fd.as_raw_fd(), 0o600)?;
+        let id = capture_and_enforce_reg_0600_unique(fd.as_raw_fd(), &mut identity)?;
         write_all_fd(fd.as_raw_fd(), data)?;
         fsync(fd.as_raw_fd())?;
         Ok(id)
@@ -888,17 +1073,22 @@ fn write_and_sync_file_at(
     match res {
         Ok(id) => Ok(id),
         Err(e) => {
-            if let Some((dev, ino)) = identity {
-                unlink_if_same_reg_at(dir_fd, name, dev, ino, fsync_on_unlink);
-            } else {
-                let _ = unlinkat(dir_fd, name, false);
-                if fsync_on_unlink {
-                    let _ = fsync(dir_fd);
-                }
-            }
+            rollback_created_reg_at(dir_fd, name, identity, fsync_on_unlink);
             Err(e)
         }
     }
+}
+
+/// Confirm via `fstatat(AT_SYMLINK_NOFOLLOW)` that `name` under `dir_fd` is still
+/// the same directory owned by the current user (`S_IFDIR`, matching UID and `(st_dev, st_ino)`).
+pub(crate) fn is_same_owned_dir_at(
+    dir_fd: RawFd,
+    name: &OsStr,
+    dev: libc::dev_t,
+    ino: libc::ino_t,
+) -> bool {
+    fstatat_nofollow(dir_fd, name)
+        .is_ok_and(|info| is_owned_dir(&info) && info.st_dev == dev && info.st_ino == ino)
 }
 
 fn unlink_if_same_entry_at(
@@ -909,12 +1099,13 @@ fn unlink_if_same_entry_at(
     ino: libc::ino_t,
     fsync_on_unlink: bool,
 ) {
-    let expected_type = if is_dir { libc::S_IFDIR } else { libc::S_IFREG };
     if let Ok(info) = fstatat_nofollow(dir_fd, name) {
-        if (info.st_mode & libc::S_IFMT) == expected_type
-            && info.st_dev == dev
-            && info.st_ino == ino
-        {
+        let owned = if is_dir {
+            is_owned_dir(&info)
+        } else {
+            is_owned_reg(&info)
+        };
+        if owned && info.st_dev == dev && info.st_ino == ino {
             let _ = unlinkat(dir_fd, name, is_dir);
             if fsync_on_unlink {
                 let _ = fsync(dir_fd);
@@ -924,7 +1115,7 @@ fn unlink_if_same_entry_at(
 }
 
 /// Remove `name` under `dir_fd` only if `fstatat(AT_SYMLINK_NOFOLLOW)` confirms it is still
-/// the same regular file (`S_IFREG`, matching `(st_dev, st_ino)`).
+/// the same regular file owned by the current user (`S_IFREG`, matching UID and `(st_dev, st_ino)`).
 pub(crate) fn unlink_if_same_reg_at(
     dir_fd: RawFd,
     name: &OsStr,
@@ -936,7 +1127,7 @@ pub(crate) fn unlink_if_same_reg_at(
 }
 
 /// Remove `name` under `dir_fd` only if `fstatat(AT_SYMLINK_NOFOLLOW)` confirms it is still
-/// the same directory (`S_IFDIR`, matching `(st_dev, st_ino)`).
+/// the same directory owned by the current user (`S_IFDIR`, matching UID and `(st_dev, st_ino)`).
 pub(crate) fn unlink_if_same_dir_at(
     dir_fd: RawFd,
     name: &OsStr,
@@ -949,16 +1140,26 @@ pub(crate) fn unlink_if_same_dir_at(
 
 /// Create a new regular file through `dir_fd`, set mode `0o600`, and sync it.
 /// Try to remove the file if writing, setting permissions, or syncing fails.
+/// Returns `(st_dev, st_ino)` so callers can guard subsequent rollback unlinks.
+pub(crate) fn write_private_with_identity_at(
+    dir_fd: RawFd,
+    name: &OsStr,
+    data: &[u8],
+    fsync_on_unlink: bool,
+) -> Result<(libc::dev_t, libc::ino_t), PrivateFileError> {
+    let fd = openat_file_excl(dir_fd, name, 0o600).map_err(PrivateFileError::from_io)?;
+    write_and_sync_file_at(dir_fd, name, fd, data, fsync_on_unlink).map_err(PrivateFileError::from_io)
+}
+
+/// Create a new regular file through `dir_fd`, set mode `0o600`, and sync it.
+/// Try to remove the file if writing, setting permissions, or syncing fails.
 pub fn write_private_at(
     dir_fd: RawFd,
     name: &OsStr,
     data: &[u8],
     fsync_on_unlink: bool,
 ) -> Result<(), PrivateFileError> {
-    let fd = openat_file_excl(dir_fd, name, 0o600).map_err(PrivateFileError::from_io)?;
-    write_and_sync_file_at(dir_fd, name, fd, data, fsync_on_unlink)
-        .map(|_| ())
-        .map_err(PrivateFileError::from_io)
+    write_private_with_identity_at(dir_fd, name, data, fsync_on_unlink).map(|_| ())
 }
 
 /// Write `data` to a randomly named temporary file with mode `0o600` and sync it.
@@ -1054,7 +1255,7 @@ pub fn hex_encode_0x(bytes: &[u8]) -> String {
     String::from_utf8(raw).expect("hex is ASCII")
 }
 
-pub fn b64_encoded_len(byte_len: usize) -> usize {
+pub const fn b64_encoded_len(byte_len: usize) -> usize {
     byte_len.div_ceil(3) * 4
 }
 
@@ -1165,49 +1366,59 @@ pub fn b64_decode(
     Ok(decoded)
 }
 
+const B64_STD_LUT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0u8;
+    while i < 26 {
+        t[(b'A' + i) as usize] = i;
+        t[(b'a' + i) as usize] = 26 + i;
+        i += 1;
+    }
+    let mut d = 0u8;
+    while d < 10 {
+        t[(b'0' + d) as usize] = 52 + d;
+        d += 1;
+    }
+    t[b'+' as usize] = 62;
+    t[b'/' as usize] = 63;
+    t
+};
+
+/// Validate canonical RFC 4648 standard base64 syntax (alphabet, required `=` padding,
+/// and zero trailing bits) without allocating, returning the exact decoded byte length.
+pub(crate) fn b64_decoded_len_canonical(bytes: &[u8]) -> Result<usize, PrivateFileError> {
+    let len = bytes.len();
+    if !len.is_multiple_of(4) {
+        return Err(PrivateFileError::InvalidPath("Invalid base64"));
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let pad = if bytes[len - 1] == b'=' {
+        if bytes[len - 2] == b'=' {
+            2
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    let data_end = len - pad;
+    if bytes[..data_end].iter().any(|&b| B64_STD_LUT[b as usize] >= 64) {
+        return Err(PrivateFileError::InvalidPath("Invalid base64"));
+    }
+    if (pad == 1 && (B64_STD_LUT[bytes[data_end - 1] as usize] & 0x03) != 0)
+        || (pad == 2 && (B64_STD_LUT[bytes[data_end - 1] as usize] & 0x0f) != 0)
+    {
+        return Err(PrivateFileError::InvalidPath("Invalid base64"));
+    }
+    Ok((len / 4) * 3 - pad)
+}
+
 pub(crate) fn b64_decode_slice(bytes: &[u8], out: &mut [u8]) -> Result<usize, PrivateFileError> {
     B64_STANDARD
         .decode_slice(bytes, out)
         .map_err(|_| PrivateFileError::InvalidPath("Invalid base64"))
-}
-
-/// Decode canonical RFC 4648 standard base64 into a zeroizing buffer.
-/// This also scrubs any plaintext decoded before an error.
-#[cfg(test)]
-pub(crate) fn b64_decode_zeroizing(
-    value: &str,
-    expected: Option<usize>,
-    max_len: Option<usize>,
-) -> Result<Zeroizing<Vec<u8>>, PrivateFileError> {
-    if let Some(max) = max_len {
-        if value.len() > max {
-            return Err(PrivateFileError::TooLarge);
-        }
-    }
-    let bytes = value.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
-        return Err(PrivateFileError::InvalidPath("Invalid base64"));
-    }
-    if let Some(exp) = expected {
-        if bytes.len() != b64_encoded_len(exp) {
-            return Err(PrivateFileError::InvalidPath("Invalid base64"));
-        }
-    }
-    let cap = (bytes.len() / 4) * 3;
-    let mut out = Zeroizing::new(vec![0u8; cap]);
-    let written = B64_STANDARD
-        .decode_slice(bytes, out.as_mut_slice())
-        .map_err(|_| PrivateFileError::InvalidPath("Invalid base64"))?;
-    if written < cap {
-        out[written..].zeroize();
-        out.truncate(written);
-    }
-    if let Some(exp) = expected {
-        if out.len() != exp {
-            return Err(PrivateFileError::InvalidPath("Invalid base64"));
-        }
-    }
-    Ok(out)
 }
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
@@ -1227,16 +1438,111 @@ pub fn sha256_hex_0x(data: &[u8]) -> String {
     hex_encode_0x(&sha256(data))
 }
 
-pub(crate) fn sha256_hex_0x_buf(data: &[u8]) -> [u8; 66] {
-    let mut out = [0u8; 66];
-    out[0] = b'0';
-    out[1] = b'x';
-    write_hex_bytes(&sha256(data), &mut out[2..]);
-    out
+/// Fixed-capacity stack byte buffer for bounded canonical encodings (AADs, digests).
+pub(crate) struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn from_slice(slice: &[u8]) -> Self {
+        let mut out = Self::new();
+        out.extend_from_slice(slice);
+        out
+    }
+
+    pub(crate) fn extend_from_slice(&mut self, slice: &[u8]) {
+        assert!(slice.len() <= N - self.len, "stack buffer capacity exceeded");
+        let end = self.len + slice.len();
+        self.buf[self.len..end].copy_from_slice(slice);
+        self.len = end;
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl<const N: usize> std::ops::Deref for StackBuf<N> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+/// Fixed-size stack buffer holding a canonical `0x`-prefixed lowercase 32-byte hex string.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Hex32Buf([u8; 66]);
+
+impl Hex32Buf {
+    pub(crate) fn from_bytes(bytes: &[u8; 32]) -> Self {
+        let mut out = [0u8; 66];
+        out[0] = b'0';
+        out[1] = b'x';
+        write_hex_bytes(bytes, &mut out[2..]);
+        Self(out)
+    }
+
+    pub(crate) fn try_from_0x(hex32: &str, allow_zero: bool) -> Option<Self> {
+        if !validate_hex32(hex32, allow_zero) {
+            return None;
+        }
+        let mut out = [0u8; 66];
+        out.copy_from_slice(hex32.as_bytes());
+        Some(Self(out))
+    }
+
+    pub(crate) fn try_from_hex64(hex64: &str) -> Option<Self> {
+        if !is_lower_hex_len(hex64, 64) {
+            return None;
+        }
+        let mut out = [0u8; 66];
+        out[0] = b'0';
+        out[1] = b'x';
+        out[2..].copy_from_slice(hex64.as_bytes());
+        Some(Self(out))
+    }
+
+    pub(crate) fn try_from_record_filename(name: &str) -> Option<Self> {
+        name.strip_suffix(".json").and_then(Self::try_from_hex64)
+    }
+
+    pub(crate) fn record_filename_buf(&self) -> [u8; 69] {
+        let mut buf = [0u8; 69];
+        buf[..64].copy_from_slice(&self.0[2..]);
+        buf[64..].copy_from_slice(b".json");
+        buf
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("Hex32Buf is ASCII hex")
+    }
+
+    pub(crate) fn hex_str(&self) -> &str {
+        &self.as_str()[2..]
+    }
+}
+
+pub(crate) fn sha256_hex_0x_buf(data: &[u8]) -> Hex32Buf {
+    Hex32Buf::from_bytes(&sha256(data))
 }
 
 #[inline]
 fn scrub_sha256(hasher: &mut Sha256) {
+    // Reset before finalizing so `pos == 0` and `finalize_into_reset` overwrites all 64 bytes
+    // of the internal block buffer before resetting the compression state.
     sha2::Digest::reset(hasher);
     let mut discard = Zeroizing::new([0u8; 32]);
     hasher.finalize_into_reset((&mut *discard).into());
@@ -1380,6 +1686,15 @@ pub(crate) mod test_hooks {
         set_readdir_hook(None);
     }
 
+    #[allow(dead_code)]
+    pub struct ClearHooksGuard;
+
+    impl Drop for ClearHooksGuard {
+        fn drop(&mut self) {
+            clear_all();
+        }
+    }
+
     pub(crate) fn check_fchmod(fd: RawFd, mode: u32) -> Option<io::Result<()>> {
         FCHMOD_HOOK.with(|cell| {
             if let Some(ref mut f) = *cell.borrow_mut() {
@@ -1467,29 +1782,29 @@ mod tests {
         b64_encode_into(&key, &mut encoded_into);
         assert_eq!(encoded_into, format!("prefix:{key_b64}").into_bytes());
 
-        // Zeroizing decoder matches `b64_decode` across padding, error, and limit boundaries
-        assert_eq!(&*b64_decode_zeroizing("", None, None).unwrap(), b"");
-        assert_eq!(&*b64_decode_zeroizing("YQ==", Some(1), None).unwrap(), b"a");
-        assert_eq!(
-            &*b64_decode_zeroizing("YWI=", Some(2), None).unwrap(),
-            b"ab"
-        );
-        assert_eq!(
-            &*b64_decode_zeroizing("YWJj", Some(3), None).unwrap(),
-            b"abc"
-        );
-        assert_eq!(
-            &*b64_decode_zeroizing(&key_b64, Some(32), Some(44)).unwrap(),
-            &key
-        );
-        assert_eq!(
-            b64_decode_zeroizing(&key_b64, None, Some(43)).unwrap_err(),
-            PrivateFileError::TooLarge
-        );
-        assert!(b64_decode_zeroizing("YR==", Some(1), None).is_err());
-        assert!(b64_decode_zeroizing("YQ", None, None).is_err());
-        assert!(b64_decode_zeroizing("YWJj@@@@", None, None).is_err());
-        assert!(b64_decode_zeroizing("YQ==", Some(2), None).is_err());
+        // Non-allocating canonical validator matches `b64_decode_bytes` across edge cases
+        assert_eq!(b64_decoded_len_canonical(b"").unwrap(), 0);
+        assert_eq!(b64_decoded_len_canonical(b"YQ==").unwrap(), 1);
+        assert_eq!(b64_decoded_len_canonical(b"YWI=").unwrap(), 2);
+        assert_eq!(b64_decoded_len_canonical(b"YWJj").unwrap(), 3);
+        assert_eq!(b64_decoded_len_canonical(key_b64.as_bytes()).unwrap(), 32);
+        for invalid in [
+            b"YR==".as_slice(),
+            b"YWJ=",
+            b"YQ",
+            b"YQ==\n",
+            b"====",
+            b"AA=A",
+            b"AA==AAAA",
+            b"YWJj@@@@",
+            b"YWJ\xff",
+        ] {
+            assert!(
+                b64_decoded_len_canonical(invalid).is_err(),
+                "expected reject for {invalid:?}"
+            );
+            assert!(b64_decode_bytes(invalid).is_err());
+        }
     }
 
     #[test]
@@ -1524,5 +1839,324 @@ mod tests {
         for input in [b"".as_slice(), &[0x42u8; 32], &[0xa5u8; 64], &[0x7fu8; 131]] {
             assert_eq!(sha256_hex_scrubbed(input), sha256_hex(input));
         }
+    }
+
+    #[test]
+    fn project_file_path_rejects_bare_dot() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "ava-pf-dot-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = ProjectRoot::new(&dir).unwrap();
+
+        assert!(matches!(
+            project_file_path(&root, "."),
+            Err(PrivateFileError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            open_parent_dir_fd(&root, "."),
+            Err(PrivateFileError::InvalidPath(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_anchored_abs_dir_fd_validates_before_traversing() {
+        for bad in [
+            Path::new("/definitely-nonexistent-ava-dir-probe/.."),
+            Path::new("/"),
+            Path::new("relative/path"),
+            Path::new(OsStr::from_bytes(b"/tmp/bad\0name")),
+        ] {
+            let io_err = open_anchored_abs_dir_fd_io(bad, false).unwrap_err();
+            assert_eq!(
+                io_err.kind(),
+                io::ErrorKind::InvalidInput,
+                "invalid path {bad:?} must fail with InvalidInput before traversing"
+            );
+            assert_eq!(
+                open_anchored_abs_dir_fd(bad, false).unwrap_err(),
+                PrivateFileError::InvalidPath("unsafe path"),
+                "invalid path {bad:?} must fail with PrivateFileError::InvalidPath"
+            );
+        }
+    }
+
+    #[test]
+    fn stack_buf_exact_capacity_fill() {
+        let mut buf = StackBuf::<8>::new();
+        buf.extend_from_slice(b"abc");
+        buf.extend_from_slice(b"d");
+        buf.extend_from_slice(b"efgh");
+        assert_eq!(buf.as_slice(), b"abcdefgh");
+        buf.extend_from_slice(b"");
+        assert_eq!(buf.as_slice(), b"abcdefgh");
+    }
+
+    #[test]
+    #[should_panic(expected = "stack buffer capacity exceeded")]
+    fn stack_buf_one_byte_overflow_panics() {
+        let mut buf = StackBuf::<8>::new();
+        buf.extend_from_slice(b"abcdefg");
+        buf.extend_from_slice(b"hi");
+    }
+
+    #[test]
+    fn hex32_buf_accessors_match_hex_encode() {
+        let raw = [0x0au8; 32];
+        let from_bytes = Hex32Buf::from_bytes(&raw);
+        let expected = hex_encode_0x(&raw);
+        assert_eq!(from_bytes.as_str(), expected);
+        assert_eq!(from_bytes.as_bytes(), expected.as_bytes());
+        assert_eq!(from_bytes.hex_str(), &expected[2..]);
+        let from_hex = Hex32Buf::try_from_hex64(from_bytes.hex_str()).unwrap();
+        assert_eq!(from_hex.as_bytes(), from_bytes.as_bytes());
+        assert_eq!(sha256_hex_0x_buf(b"abc").as_str(), sha256_hex_0x(b"abc"));
+
+        let uppercase = from_bytes.hex_str().to_ascii_uppercase();
+        let short = "a".repeat(63);
+        let long = "a".repeat(65);
+        let non_ascii_64_bytes = "é".repeat(32);
+        let non_ascii_mixed = format!("{}é", "a".repeat(62));
+        for bad in [
+            "",
+            uppercase.as_str(),
+            short.as_str(),
+            long.as_str(),
+            non_ascii_64_bytes.as_str(),
+            non_ascii_mixed.as_str(),
+        ] {
+            assert!(
+                Hex32Buf::try_from_hex64(bad).is_none(),
+                "expected None for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforce_helpers_reject_hardlink_and_non_dir_before_fchmod() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let _guard = test_hooks::ClearHooksGuard;
+
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "ava-pf-enforce-{}-{}",
+            std::process::id(),
+            CTR.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let file_path = dir.join("secret.bin");
+        let link_path = dir.join("secret-link.bin");
+        std::fs::write(&file_path, b"x").unwrap();
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::hard_link(&file_path, &link_path).unwrap();
+
+        let dir_fd = open_dir_path(&dir, true).unwrap();
+        let file_fd = openat_file_ro(dir_fd.as_raw_fd(), OsStr::new("secret.bin")).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        test_hooks::set_fchmod_hook(Some(Box::new(move |_fd, _mode| {
+            calls_c.fetch_add(1, Ordering::SeqCst);
+            None
+        })));
+
+        let reg_err = enforce_reg_0600_unique(file_fd.as_raw_fd()).unwrap_err();
+        assert_eq!(reg_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "hardlinked file must fail before fchmod is invoked"
+        );
+
+        let dir_err = enforce_dir_0700(file_fd.as_raw_fd()).unwrap_err();
+        assert_eq!(dir_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "non-directory fd must fail before fchmod is invoked"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_created_dir_rollback_skips_non_dir_and_symlink_but_removes_owned_dir() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let _guard = test_hooks::ClearHooksGuard;
+
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "ava-pf-dir-rb-{}-{}",
+            std::process::id(),
+            CTR.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let real_dir = dir.join("real-dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sym_path = dir.join("sym-entry");
+        symlink(&real_dir, &sym_path).unwrap();
+        let reg_path = dir.join("reg-entry");
+        std::fs::write(&reg_path, b"keep").unwrap();
+        let owned_dir = dir.join("owned-dir");
+        std::fs::create_dir(&owned_dir).unwrap();
+        std::fs::set_permissions(&owned_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let parent_fd = open_dir_path(&dir, true).unwrap();
+        let fsync_calls = Arc::new(AtomicUsize::new(0));
+        let fsync_c = fsync_calls.clone();
+        test_hooks::set_fsync_hook(Some(Box::new(move |_fd| {
+            fsync_c.fetch_add(1, Ordering::SeqCst);
+            None
+        })));
+
+        // Non-directory and symlink entries must not trigger blind unlink or parent fsync.
+        assert!(finish_created_dir_0700_at(parent_fd.as_raw_fd(), OsStr::new("sym-entry")).is_err());
+        assert!(finish_created_dir_0700_at(parent_fd.as_raw_fd(), OsStr::new("reg-entry")).is_err());
+        assert_eq!(
+            fsync_calls.load(Ordering::SeqCst),
+            0,
+            "rollback must not attempt blind unlink/fsync on symlink or regular file"
+        );
+        assert!(std::fs::symlink_metadata(&sym_path).unwrap().file_type().is_symlink());
+        assert!(real_dir.exists());
+        assert!(reg_path.exists());
+
+        // An owned directory whose openat_dir fails is still cleaned up and synced.
+        test_hooks::set_open_dir_at_hook(Some(Box::new(|name| {
+            if name == "owned-dir" {
+                Some(Err(io::Error::other("simulated openat_dir failure")))
+            } else {
+                None
+            }
+        })));
+        assert!(finish_created_dir_0700_at(parent_fd.as_raw_fd(), OsStr::new("owned-dir")).is_err());
+        assert!(!owned_dir.exists());
+        assert_eq!(fsync_calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_created_reg_at_skips_non_regular_and_symlink_but_removes_owned_file() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let _guard = test_hooks::ClearHooksGuard;
+
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "ava-pf-reg-rb-{}-{}",
+            std::process::id(),
+            CTR.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let target_file = dir.join("target.bin");
+        std::fs::write(&target_file, b"keep").unwrap();
+        let sym_file = dir.join("sym-file");
+        symlink(&target_file, &sym_file).unwrap();
+        let sub_dir = dir.join("sub-dir");
+        std::fs::create_dir(&sub_dir).unwrap();
+        let owned_file = dir.join("owned.tmp");
+        std::fs::write(&owned_file, b"tmp").unwrap();
+        std::fs::set_permissions(&owned_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let parent_fd = open_dir_path(&dir, true).unwrap();
+        let fsync_calls = Arc::new(AtomicUsize::new(0));
+        let fsync_c = fsync_calls.clone();
+        test_hooks::set_fsync_hook(Some(Box::new(move |_fd| {
+            fsync_c.fetch_add(1, Ordering::SeqCst);
+            None
+        })));
+
+        // Without captured identity, symlink and directory entries must be preserved untouched.
+        rollback_created_reg_at(
+            parent_fd.as_raw_fd(),
+            OsStr::new("sym-file"),
+            RollbackIdentity::Pending,
+            true,
+        );
+        rollback_created_reg_at(
+            parent_fd.as_raw_fd(),
+            OsStr::new("sub-dir"),
+            RollbackIdentity::Pending,
+            true,
+        );
+        assert_eq!(fsync_calls.load(Ordering::SeqCst), 0);
+        assert!(std::fs::symlink_metadata(&sym_file).unwrap().file_type().is_symlink());
+        assert!(target_file.exists());
+        assert!(sub_dir.exists());
+
+        // When `RollbackIdentity::DoNotUnlink` is set, even an owned regular file is left untouched.
+        rollback_created_reg_at(
+            parent_fd.as_raw_fd(),
+            OsStr::new("owned.tmp"),
+            RollbackIdentity::DoNotUnlink,
+            true,
+        );
+        assert_eq!(fsync_calls.load(Ordering::SeqCst), 0);
+        assert!(owned_file.exists());
+
+        // An owned regular file with `RollbackIdentity::Pending` is removed and synced.
+        rollback_created_reg_at(
+            parent_fd.as_raw_fd(),
+            OsStr::new("owned.tmp"),
+            RollbackIdentity::Pending,
+            true,
+        );
+        assert_eq!(fsync_calls.load(Ordering::SeqCst), 1);
+        assert!(!owned_file.exists());
+
+        // `is_same_owned_dir_at` matches only the same owned directory inode.
+        let sub_info = fstatat_nofollow(parent_fd.as_raw_fd(), OsStr::new("sub-dir")).unwrap();
+        assert!(is_same_owned_dir_at(
+            parent_fd.as_raw_fd(),
+            OsStr::new("sub-dir"),
+            sub_info.st_dev,
+            sub_info.st_ino,
+        ));
+        assert!(!is_same_owned_dir_at(
+            parent_fd.as_raw_fd(),
+            OsStr::new("sub-dir"),
+            sub_info.st_dev,
+            sub_info.st_ino.wrapping_add(1),
+        ));
+        let sym_dir = dir.join("sym-dir");
+        symlink(&sub_dir, &sym_dir).unwrap();
+        assert!(!is_same_owned_dir_at(
+            parent_fd.as_raw_fd(),
+            OsStr::new("sym-dir"),
+            sub_info.st_dev,
+            sub_info.st_ino,
+        ));
+        let reg_info = fstatat_nofollow(parent_fd.as_raw_fd(), OsStr::new("target.bin")).unwrap();
+        assert!(!is_same_owned_dir_at(
+            parent_fd.as_raw_fd(),
+            OsStr::new("target.bin"),
+            reg_info.st_dev,
+            reg_info.st_ino,
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -58,7 +58,6 @@ export function ollamaChoices({ model, chat }: {
       parsed,
       question,
       response.model !== undefined ? { servedModel: response.model } : {},
-      'Ollama provider failed',
     );
   });
 }

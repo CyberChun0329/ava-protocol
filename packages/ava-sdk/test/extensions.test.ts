@@ -481,6 +481,38 @@ test('decision history keeps exact support revisions and procedure dispositions 
   assert.deepEqual(await x.eligibleDecisionWitnesses(client, 3n, point), []);
 });
 
+test('decisionRequest deduplicates sdk.request when distinct decisions share executionRequestId', async () => {
+  const sharedExecId = 42n;
+  const reqRecord = { ...decisionRequest, lastDecisionId: 8n, allocationDecisionId: 7n };
+  const dec8 = { ...decisionRecord, id: 8n, executionRequestId: sharedExecId };
+  const dec7 = { ...decisionRecord, id: 7n, executionRequestId: sharedExecId };
+  const client = rpcBoundary({ [optional.decisions]: { abi: decisionsAbi, values: {
+    getRequest: reqRecord,
+    getDecision: (args: readonly unknown[]) => (args[0] === 8n ? dec8 : dec7),
+    getSupportRevision: () => support,
+    procedureDisposition: 0n,
+    procedureReviewIdByDecision: 0n,
+    constitutionalReviewIdByDecision: 0n,
+  } } });
+  const x = new AvaExtensions(sdk, { decisions: optional.decisions });
+  const origRequest = sdk.request.bind(sdk);
+  let requestCalls = 0;
+  sdk.request = (async (_c, id) => {
+    requestCalls += 1;
+    assert.equal(id, sharedExecId);
+    return { record: { id: sharedExecId } } as unknown as Awaited<ReturnType<typeof origRequest>>;
+  }) as typeof sdk.request;
+  try {
+    const res = await x.decisionRequest(client, 3n, point);
+    assert.equal(requestCalls, 1);
+    assert.equal(res.latestDecision?.execution?.record.id, sharedExecId);
+    assert.equal(res.allocationDecision?.execution?.record.id, sharedExecId);
+    assert.equal(res.latestDecision?.execution, res.allocationDecision?.execution);
+  } finally {
+    sdk.request = origRequest;
+  }
+});
+
 test('privacy history retains immutable bindings while current access and usability remain separate', async () => {
   const binding = { evidenceId: 9n, resourceId: zeroHash, appId: zeroHash, caseId: zeroHash,
     privacyPolicyId: 5n, materialClass: zeroHash, ciphertextHash: zeroHash,
@@ -1266,6 +1298,20 @@ test('procedureChallenge reads CORRECTIONS in the first of three batches and tol
     assert.equal(batches.flat().includes('CORRECTIONS'), false);
     assert.equal(cached.correction?.finding?.id, 11n);
   });
+
+  // Warm the pinned scope with CORRECTIONS() even when caseId === 0n.
+  linkedCaseId = 0n;
+  revertCorrections = false;
+  await mcSdk.withPinnedHelpers(point, async pinned => {
+    batches.length = 0;
+    sequentialWaves = 0;
+    const warmed = await x.procedureChallenge(client, 4n, pinned);
+    assert.equal(warmed.correction, null);
+    assert.deepEqual(batches[0], ['getChallenge', 'correctionReviewCaseIdByChallenge', 'DECISION_REGISTRY', 'CORRECTIONS']);
+    batches.length = 0;
+    assert.equal((await mcSdk.corrections(client, pinned)).address.toLowerCase(), correctionAddress.toLowerCase());
+    assert.equal(batches.length, 0);
+  });
 });
 
 test('verifyRuleProposalTerms pins bigint heights with canonical confirmation and rejects mid-read reorg', async () => {
@@ -1336,4 +1382,33 @@ test('verifyInstallation and AvaExtensions.verify reject zeroHash identities eve
   }, point);
   assert.equal(readiness.ready, false);
   assert.ok(readiness.findings.some(f => f.check === 'governanceController:identity' && f.status === 'missing'));
+});
+
+test('verifyInstallation rejects omitted or out-of-range identifiers before issuing RPCs', async () => {
+  let calls = 0;
+  const client = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async () => { calls += 1; throw new Error('unexpected RPC'); },
+    }, { retryCount: 0 }),
+  });
+  const ext = new AvaExtensions(sdk, {});
+  const appId = authority.authorityId;
+  const workflowKey = authority.roleKey;
+  for (const invalid of [
+    {},
+    { appId: zeroHash, workflowKey, activePackageId: 1n },
+    { appId: '0x1234', workflowKey, activePackageId: 1n },
+    { appId, workflowKey: undefined, activePackageId: 1n },
+    { appId, workflowKey, activePackageId: undefined },
+    { appId, workflowKey, activePackageId: 0n },
+    { appId, workflowKey, activePackageId: 1n << 256n },
+    { appId, workflowKey, activePackageId: '1' },
+  ]) {
+    await assert.rejects(
+      ext.verifyInstallation(client, invalid as unknown as InstallationExpectations, point),
+      /Explicit nonzero application, workflow and active package are required/,
+    );
+  }
+  assert.equal(calls, 0);
 });

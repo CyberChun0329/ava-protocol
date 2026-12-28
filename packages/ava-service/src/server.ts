@@ -1,6 +1,7 @@
 import Fastify, { type FastifyInstance, type FastifyRequest, type FastifyReply } from 'fastify';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { chmod, mkdir } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { dirname } from 'node:path';
 import { getAddress, isAddress, zeroAddress, type Abi, type Address, type Hex, type PublicClient } from 'viem';
 import {
@@ -10,9 +11,9 @@ import {
   readRejection, resolveReadPoint, withCanonicalSnapshot,
   type CanonicalBlockPoint, type CanonicalReadCall, type SignedOffchainReceipt,
 } from '@ava-protocol/sdk';
-import { createBatchReaders, type CorrectionCaseItem } from './batch-readers.ts';
+import { createBatchReaders, readRequestSupport, type CorrectionCaseItem } from './batch-readers.ts';
 import {
-  LOCAL_CHAIN_ID, NON_MAINNET_RELAY_CHAIN_IDS, resolveChainPolicy, sameBlockHash, type ServiceChainPolicy,
+  LOCAL_CHAIN_ID, NON_MAINNET_RELAY_CHAIN_IDS, isPlainObject, isReservedObjectKey, resolveChainPolicy, sameBlockHash, type ServiceChainPolicy,
 } from './chain-policy.ts';
 import { mapBounded, readPair } from './concurrency.ts';
 import { registerExplainRoute } from './explain-route.ts';
@@ -24,6 +25,7 @@ import {
 import { AvaQuery, QueryCursorError, QueryFilterError, type QueryEvent } from './query.ts';
 import type { ServiceRouteRuntime } from './route-runtime.ts';
 import { directReadCall, resolveSettledRead } from './settled-read.ts';
+import { assertValidDatabasePath, chmodDbFiles } from './sqlite.ts';
 import { AvaTransactions, TransactionConflictError, TransactionValidationError } from './transactions.ts';
 import { WorkQueue, WorkQueueFullError, WorkQueueCancelledError } from './work-queue.ts';
 
@@ -74,6 +76,30 @@ export interface ServiceOptions {
 }
 
 const LOCAL_HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
+const LOCAL_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
+const ALLOWED_SEC_FETCH_SITES = new Set(['same-origin', 'same-site', 'none']);
+
+const checkLocalBrowserRequest = (
+  headers: FastifyRequest['headers'],
+): 'local_host_required' | 'cross_origin_forbidden' | undefined => {
+  if (typeof headers.host !== 'string' || !LOCAL_HOST_RE.test(headers.host)) {
+    return 'local_host_required';
+  }
+  const origin = headers.origin;
+  if (origin !== undefined && (typeof origin !== 'string' || !LOCAL_ORIGIN_RE.test(origin))) {
+    return 'cross_origin_forbidden';
+  }
+  const secFetchSite = headers['sec-fetch-site'];
+  if (secFetchSite !== undefined) {
+    const raw = Array.isArray(secFetchSite)
+      ? (secFetchSite.length === 1 ? secFetchSite[0] : undefined)
+      : secFetchSite;
+    if (typeof raw !== 'string' || !ALLOWED_SEC_FETCH_SITES.has(raw.trim().toLowerCase())) {
+      return 'cross_origin_forbidden';
+    }
+  }
+  return undefined;
+};
 const TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const decimal = { type: 'string', pattern: '^(0|[1-9][0-9]{0,18})$' } as const;
 const positiveDecimal = { type: 'string', pattern: '^[1-9][0-9]{0,18}$' } as const;
@@ -168,11 +194,12 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
     options.recordQueryQueueLimit ?? options.queryQueueLimit ?? 64,
   );
   const projections = new WorkQueue(projectionConcurrency, recordQueryConcurrency * projectionConcurrency);
-  if (!TOKEN_RE.test(options.token)) throw new Error('A random local bearer token is required');
+  if (typeof options.token !== 'string' || !TOKEN_RE.test(options.token)) throw new Error('A random local bearer token is required');
   const readFreshness = options.readFreshness ?? 'sync';
   if (readFreshness !== 'sync' && readFreshness !== 'cached') {
     throw new Error('readFreshness must be sync or cached');
   }
+  assertValidDatabasePath(options.databasePath);
   const { chainId: expectedChainId, mode, expectedGenesisHash, chainAnchorBlock, finalityTag } =
     resolveChainPolicy(options.chainPolicy);
   const wrongChainMessage = expectedChainId === LOCAL_CHAIN_ID
@@ -207,25 +234,37 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
   if (startupPointResult.status === 'rejected') throw startupPointResult.reason;
   const startupPoint = startupPointResult.value as CanonicalBlockPoint;
   const { corrections, execution } = await options.sdk.withPinnedHelpers(startupPoint, async pinned => {
-    if (options.extensions) await options.extensions.verify(options.client, pinned);
-    else await options.sdk.verify(options.client, pinned);
-    if (options.enableOffchainReceipts === true && offchainAnchorAddress && !options.extensions?.addresses.offchainAnchor) {
-      const code = await options.client.getCode({ address: offchainAnchorAddress, ...pinned });
-      if (!hasDeployedContractCode(code)) throw new Error('No code at offchainAnchor');
-      const hostKernel = await options.client.readContract({
-        address: offchainAnchorAddress,
-        abi: offchainAnchorAbi,
-        functionName: 'GOVERNANCE_KERNEL',
-        ...pinned,
-      });
-      if (hostKernel.toLowerCase() !== options.sdk.deployment.addresses.kernel.toLowerCase()) {
-        throw new Error('AVA offchainAnchor GOVERNANCE_KERNEL mismatch');
-      }
-    }
-    const [corrections, execution] = await readPair(
+    const verifyPromise = options.extensions
+      ? options.extensions.verify(options.client, pinned)
+      : options.sdk.verify(options.client, pinned);
+    const anchorPromise = (options.enableOffchainReceipts === true && offchainAnchorAddress && !options.extensions?.addresses.offchainAnchor)
+      ? (async () => {
+          const code = await options.client.getCode({ address: offchainAnchorAddress, ...pinned });
+          if (!hasDeployedContractCode(code)) throw new Error('No code at offchainAnchor');
+          const hostKernel = await options.client.readContract({
+            address: offchainAnchorAddress,
+            abi: offchainAnchorAbi,
+            functionName: 'GOVERNANCE_KERNEL',
+            ...pinned,
+          });
+          if (hostKernel.toLowerCase() !== options.sdk.deployment.addresses.kernel.toLowerCase()) {
+            throw new Error('AVA offchainAnchor GOVERNANCE_KERNEL mismatch');
+          }
+        })()
+      : Promise.resolve();
+    const helpersPromise = readPair(
       options.sdk.corrections(options.client, pinned),
       options.sdk.execution(options.client, pinned),
     );
+    const [verifyRes, anchorRes, helpersRes] = await Promise.allSettled([
+      verifyPromise,
+      anchorPromise,
+      helpersPromise,
+    ]);
+    if (verifyRes.status === 'rejected') throw verifyRes.reason;
+    if (anchorRes.status === 'rejected') throw anchorRes.reason;
+    if (helpersRes.status === 'rejected') throw helpersRes.reason;
+    const [corrections, execution] = helpersRes.value;
     return { corrections, execution };
   });
   if (options.databasePath !== ':memory:') {
@@ -247,18 +286,38 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
   if (options.enableOffchainReceipts === true && offchainAnchorAddress && !sources.offchainAnchor) {
     sources.offchainAnchor = { address: offchainAnchorAddress, abi: offchainAnchorAbi };
   }
-  for (const name of Object.keys(options.additionalSources ?? {})) {
-    if (name in avaExtensionAbis) throw new Error('Additional source cannot replace a reserved optional AVA contract');
-    if (name in sources) throw new Error('Additional source cannot replace a Core contract');
+  if (options.additionalSources !== undefined) {
+    if (!isPlainObject(options.additionalSources)) {
+      throw new Error('additionalSources must be a plain object');
+    }
+    for (const [name, entry] of Object.entries(options.additionalSources)) {
+      if (isReservedObjectKey(name)) {
+        throw new Error('Additional source cannot use a reserved property name');
+      }
+      if (Object.hasOwn(avaExtensionAbis, name)) {
+        throw new Error('Additional source cannot replace a reserved optional AVA contract');
+      }
+      if (Object.hasOwn(sources, name)) {
+        throw new Error('Additional source cannot replace a Core contract');
+      }
+      if (!isPlainObject(entry)) {
+        throw new Error('additionalSources entries must be plain objects');
+      }
+      sources[name] = entry;
+    }
   }
-  Object.assign(sources, options.additionalSources);
 
   let transactions: AvaTransactions | undefined;
   let query: AvaQuery | undefined;
   let offchainStore: AvaOffchainStore | undefined;
   let onQueryCommitted: ((health: ReturnType<AvaQuery['health']>, meta?: { readonly backfilled?: boolean }) => void) | undefined;
   let applyPostSubmitOffchainEvents: ((events: readonly QueryEvent[]) => void) | undefined;
+  let markOffchainReconcileDirty: (() => void) | undefined;
+  let closing = false;
+  let storesClosed = false;
   const closeStores = () => {
+    if (storesClosed) return;
+    storesClosed = true;
     try { offchainStore?.close(); } finally {
       try { transactions?.close(); } finally {
         if (query) {
@@ -266,13 +325,6 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
           query.close();
         }
       }
-    }
-  };
-  const chmodDbFiles = async () => {
-    if (options.databasePath === ':memory:') return;
-    await chmod(options.databasePath, 0o600);
-    for (const suffix of ['-wal', '-shm']) {
-      try { await chmod(`${options.databasePath}${suffix}`, 0o600); } catch { /* sidecar may not exist yet */ }
     }
   };
 
@@ -311,18 +363,25 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
         batchOptions: options.sdk.batchOptions,
       });
     }
-    await chmodDbFiles();
+    await chmodDbFiles(options.databasePath);
     app = Fastify({
       logger: false,
       bodyLimit: 150_000,
       requestTimeout: 30_000,
       keepAliveTimeout: 5_000,
+      serverFactory: handler => createServer({
+        headersTimeout: 10_000,
+        requestTimeout: 30_000,
+        keepAliveTimeout: 5_000,
+        connectionsCheckingInterval: 5_000,
+      }, handler),
       routerOptions: { maxParamLength: 128 },
       frameworkErrors(error, request, reply) {
         const res = reply as unknown as FastifyReply;
         applySecurityHeaders(res);
-        if (!LOCAL_HOST_RE.test(request.headers.host ?? '')) {
-          res.code(403).send({ error: 'local_host_required' });
+        const browserGuardError = checkLocalBrowserRequest(request.headers);
+        if (browserGuardError) {
+          res.code(403).send({ error: browserGuardError });
           return;
         }
         if (error instanceof Fastify.errorCodes.FST_ERR_BAD_URL
@@ -333,7 +392,6 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
         res.code(500).send({ error: 'internal_error' });
       },
     });
-    app.server.headersTimeout = 10_000;
     app.addHook('onSend', (_request, reply, payload, done) => {
       applySecurityHeaders(reply);
       done(null, payload);
@@ -353,10 +411,19 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
       forceFullReset = false,
     ): void => {
       if (!offchainStore) return;
+      if (forceFullReset) {
+        needsFullReset = true;
+        needsEmptyReset = true;
+      }
       const currentBlock = health.indexedBlock !== undefined ? BigInt(health.indexedBlock) : undefined;
       if (currentBlock === undefined || !health.indexedBlockHash) {
         if (!needsEmptyReset) return;
-        offchainStore.reconcileEvents([], { fullReset: true, checkpoint: null });
+        try {
+          offchainStore.reconcileEvents([], { fullReset: true, checkpoint: null });
+        } catch (error) {
+          if (needsFullReset) markOffchainReconcileDirty?.();
+          throw error;
+        }
         lastOffchainAnchorBlock = undefined;
         lastOffchainAnchorHash = undefined;
         lastScannedBlock = undefined;
@@ -423,9 +490,14 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
           if (empty) return;
         }
       } else {
-        withSourceEvents(undefined, iter => {
-          store.reconcileEvents(iter, { fullReset: true, checkpoint: nextCheckpoint });
-        });
+        try {
+          withSourceEvents(undefined, iter => {
+            store.reconcileEvents(iter, { fullReset: true, checkpoint: nextCheckpoint });
+          });
+        } catch (error) {
+          if (needsFullReset) markOffchainReconcileDirty?.();
+          throw error;
+        }
       }
       lastOffchainAnchorBlock = currentBlock;
       lastOffchainAnchorHash = health.indexedBlockHash;
@@ -452,7 +524,15 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
         needsEmptyReset = true;
       }
     };
+    markOffchainReconcileDirty = () => {
+      needsFullReset = true;
+      needsEmptyReset = true;
+      try {
+        offchainStore?.setReconcileCheckpoint(undefined);
+      } catch { /* best-effort; in-memory needsFullReset still forces full reset */ }
+    };
     sync = () => {
+      if (closing) return Promise.reject(new WorkQueueCancelledError());
       // Share one sync across callers. The commit hook reconciles off-chain receipts after each index commit.
       if (!syncing) {
         syncing = liveQuery.sync().then(health => {
@@ -465,7 +545,7 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
     const initial = await sync();
     if (initial.chainId === undefined || !initial.genesisHash) throw new Error('Missing verified chain identity');
     transactions?.bindChain(initial.chainId, initial.genesisHash);
-    await chmodDbFiles();
+    await chmodDbFiles(options.databasePath);
   } catch (error) {
     closeStores();
     throw error;
@@ -577,8 +657,9 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
   }
 
   app.addHook('onRequest', (request, reply, done) => {
-    if (!LOCAL_HOST_RE.test(request.headers.host ?? '')) {
-      reply.code(403).send({ error: 'local_host_required' });
+    const browserGuardError = checkLocalBrowserRequest(request.headers);
+    if (browserGuardError) {
+      reply.code(403).send({ error: browserGuardError });
       return;
     }
     const routeUrl = request.routeOptions.url;
@@ -676,7 +757,6 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
     client: options.client,
     sdk: options.sdk,
     extensions: options.extensions,
-    coreContracts,
     correctionsAddress: corrections.address,
     executionAddress: execution.address,
   });
@@ -717,7 +797,7 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
             if (kind === 'recognitions') return options.sdk.recognition(options.client, BigInt(id), pinned);
             const [record, support] = await readPair(
               options.sdk.request(options.client, BigInt(id), pinned),
-              options.sdk.support(options.client, BigInt(id), pinned),
+              readRequestSupport(options.client, options.sdk.deployment.addresses.requests, BigInt(id), pinned),
             );
             return { ...record, support };
           },
@@ -798,33 +878,71 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
           allowCounterfactualErc6492: { type: 'boolean' },
         },
       } } },
-      async (request, reply) => admittedQuery(request, reply, recordQueryWork, async () => {
+      async (request, reply) => admittedQuery(request, reply, recordQueryWork, async signal => {
         let verifiedAt: { blockNumber: bigint; blockHash: Hex } | undefined;
         const stored = await store.submit(request.body.receipt, {
           allowCounterfactualErc6492: request.body.allowCounterfactualErc6492,
           onVerified: snapshot => { verifiedAt = snapshot; },
         });
         // A verified receipt already passed canonical on-chain revocation and materialization
-        // checks at verifiedAt. Only apply events strictly after verifiedAt.blockNumber when
-        // verifiedAt is canonical in liveQuery; if liveQuery already reached verifiedAt.blockNumber
-        // on a different fork, sync and reconcile all canonical events if verifiedAt was orphaned.
+        // checks at verifiedAt. Filter events strictly after verifiedAt.blockNumber only when
+        // verifiedAt is canonical in liveQuery. When verifiedAt is not canonical, check indexed
+        // events before returning (a lower-height revocation/materialization proves a fork even
+        // when indexedBlock < verifiedAt.blockNumber) and sync via waitForSync(signal) when
+        // liveQuery has reached verifiedAt.blockNumber or holds candidate events.
         if (verifiedAt === undefined) return stored;
+        const initialHealth = liveQuery.health();
+        if (initialHealth.indexedBlock === undefined) return stored;
         let verifiedIsCanonical = liveQuery.hasCanonicalBlock(verifiedAt.blockNumber, verifiedAt.blockHash);
-        if (!verifiedIsCanonical) {
-          const indexedBlock = liveQuery.health().indexedBlock;
-          if (indexedBlock === undefined || BigInt(indexedBlock) < verifiedAt.blockNumber) {
-            return stored;
+        let events = liveQuery.eventsByReceiptDigest('offchainAnchor', stored.digest);
+        let staleSnapshotUpdate: { blockNumber: bigint; blockHash: Hex } | null | undefined;
+        let synced = false;
+        if (!verifiedIsCanonical && (BigInt(initialHealth.indexedBlock) >= verifiedAt.blockNumber || events.length > 0)) {
+          try {
+            await waitForSync(signal);
+            synced = true;
+          } catch (error) {
+            // store.submit has already committed the receipt with an unverified/orphaned snapshot.
+            // Apply any already-indexed events now and force a full off-chain reconciliation on the
+            // next sync/restart so lower-height revocations or materializations cannot be skipped.
+            if (events.length > 0) {
+              try { applyPostSubmitOffchainEvents?.(events); } catch { /* fall through to dirty mark */ }
+            }
+            markOffchainReconcileDirty?.();
+            throw error;
           }
-          await sync();
           verifiedIsCanonical = liveQuery.hasCanonicalBlock(verifiedAt.blockNumber, verifiedAt.blockHash);
+          const postSyncHealth = liveQuery.health();
+          events = postSyncHealth.indexedBlock !== undefined
+            ? liveQuery.eventsByReceiptDigest('offchainAnchor', stored.digest)
+            : [];
+          if (!verifiedIsCanonical && (
+            postSyncHealth.indexedBlock === undefined
+            || BigInt(postSyncHealth.indexedBlock) >= verifiedAt.blockNumber
+            || events.length > 0
+          )) {
+            staleSnapshotUpdate = postSyncHealth.indexedBlock !== undefined && postSyncHealth.indexedBlockHash
+              ? { blockNumber: BigInt(postSyncHealth.indexedBlock), blockHash: postSyncHealth.indexedBlockHash }
+              : null;
+          }
         }
-        const events = liveQuery.eventsByReceiptDigest('offchainAnchor', stored.digest);
         const matching = verifiedIsCanonical
           ? events.filter(ev => BigInt(ev.blockNumber) > verifiedAt!.blockNumber)
           : events;
-        if (matching.length === 0) return stored;
-        applyPostSubmitOffchainEvents?.(matching);
-        return store.get(stored.digest) ?? stored;
+        if (matching.length > 0) {
+          try {
+            applyPostSubmitOffchainEvents?.(matching);
+          } catch (error) {
+            markOffchainReconcileDirty?.();
+            throw error;
+          }
+        }
+        if (staleSnapshotUpdate !== undefined) {
+          // Refresh stale orphaned verified_block_* only AFTER post-submit events are applied,
+          // so retries cannot skip reconciliation if event application fails.
+          store.setVerifiedSnapshot(stored.digest, staleSnapshotUpdate);
+        }
+        return (matching.length > 0 || synced) ? (store.get(stored.digest) ?? stored) : stored;
       }),
     );
     app.get<{ Querystring: { appId?: Hex; workflowKey?: Hex; status?: string; after?: string; limit?: number } }>(
@@ -871,22 +989,44 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
           maxReceipts: { type: 'integer', minimum: 1, maximum: 1000 },
         },
       } } },
-      async (request, reply) => admittedQuery(request, reply, recordQueryWork, async () =>
-        store.prepareBatch({
-          appId: request.body.appId,
-          workflowKey: request.body.workflowKey,
-          packageId: BigInt(request.body.packageId),
-          roleKey: request.body.roleKey,
-          authorityId: request.body.authorityId,
-          batchURI: request.body.batchURI,
-          maxReceipts: request.body.maxReceipts,
-        })),
+      async (request, reply) => admittedQuery(request, reply, recordQueryWork, signal =>
+        readSnapshot(async () => {
+          const prepared = store.prepareBatch({
+            appId: request.body.appId,
+            workflowKey: request.body.workflowKey,
+            packageId: BigInt(request.body.packageId),
+            roleKey: request.body.roleKey,
+            authorityId: request.body.authorityId,
+            batchURI: request.body.batchURI,
+            maxReceipts: request.body.maxReceipts,
+          });
+          // Reconcile immediately if this batch root was already indexed before prepareBatch
+          // (for example after releasing an unanchored batch or anchoring externally).
+          if (liveQuery.health().indexedBlock !== undefined) {
+            const matched = liveQuery.latestAnchoredBatchEvent('offchainAnchor', {
+              batchRoot: prepared.merkleRoot,
+              appId: prepared.appId,
+              workflowKey: prepared.workflowKey,
+              packageId: prepared.packageId,
+              leafCount: prepared.leafCount,
+            });
+            if (matched) {
+              try {
+                applyPostSubmitOffchainEvents?.([matched]);
+              } catch (error) {
+                markOffchainReconcileDirty?.();
+                throw error;
+              }
+            }
+          }
+          return prepared;
+        }, signal)),
     );
     app.post<{ Params: { batchId: string } }>(
       '/v1/offchain/batches/:batchId/release',
       { schema: batchIdParamsSchema },
-      async (request, reply) => admittedQuery(request, reply, recordQueryWork, async () =>
-        store.releasePreparedBatch(request.params.batchId)),
+      async (request, reply) => admittedQuery(request, reply, recordQueryWork, signal =>
+        readSnapshot(async () => store.releasePreparedBatch(request.params.batchId), signal)),
     );
     app.get<{ Querystring: { appId: Hex; workflowKey?: Hex; limit?: number } }>(
       '/v1/projections/unified',
@@ -1102,6 +1242,7 @@ export async function buildAvaService(options: ServiceOptions): Promise<AvaServi
   }
 
   app.addHook('onClose', async () => {
+    closing = true;
     await Promise.all([queryWork.idle(), recordQueryWork.idle(), ...(transactions ? [transactions.drain()] : [])]);
     await syncing?.catch(() => {});
     closeStores();

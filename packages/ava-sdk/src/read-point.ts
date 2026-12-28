@@ -2,10 +2,9 @@ import type { Hex, PublicClient } from 'viem';
 import type { ReadPoint } from './index.js';
 import { AvaReadError } from './read-errors.js';
 import { createPinnedHelperPoint, inheritPinnedHelperScope, type CanonicalBlockPoint } from './helper-scope.js';
-import { assertValidReadPoint, isBytes32Hex, readBlockParams } from './validation.js';
+import { assertValidReadPoint, isBytes32Hex } from './validation.js';
 
 export { assertValidReadPoint } from './validation.js';
-export const toReadBlockParams = (point?: ReadPoint) => readBlockParams(point);
 
 /** Use the supplied read point, or pin an omitted point to the latest block hash. */
 export async function resolveReadPoint(client: PublicClient, point?: ReadPoint): Promise<ReadPoint> {
@@ -46,7 +45,7 @@ export function isActiveCanonicalSnapshot(client: PublicClient, checkpoint: unkn
 }
 
 /** Confirm that the canonical block at the requested height still identifies the snapshot. */
-export async function confirmCanonicalSnapshot(
+async function confirmCanonicalSnapshot(
   client: PublicClient,
   { blockNumber, blockHash, timestamp }: Pick<CanonicalSnapshot, 'blockNumber' | 'blockHash'> & Partial<Pick<CanonicalSnapshot, 'timestamp'>>,
 ): Promise<void> {
@@ -123,7 +122,7 @@ export async function withCanonicalSnapshot<T>(
       blockNumber: block.number,
       blockHash: block.hash,
       timestamp: block.timestamp,
-      point: createPinnedHelperPoint({ blockHash: block.hash, requireCanonical: true as const }),
+      point: createPinnedHelperPoint({ blockHash: block.hash, requireCanonical: true as const }, block.number),
     });
   } catch (error) {
     if (error instanceof CanonicalSnapshotChanged) throw error;
@@ -177,11 +176,11 @@ export async function withResolvedReadPoint<T>(
     }
     const block = await readBlock(client, { blockNumber: point });
     if (block.number !== point) throw new AvaReadError();
-    const pinned = createPinnedHelperPoint({ blockHash: block.hash, requireCanonical: true as const });
+    const pinned = createPinnedHelperPoint({ blockHash: block.hash, requireCanonical: true as const }, point);
     return runCanonicalSnapshotRead(client, { blockNumber: point, blockHash: block.hash }, () => read(pinned));
   }
   const head = await readBlock(client, { blockTag: 'latest' });
-  const pinned = createPinnedHelperPoint({ blockHash: head.hash, requireCanonical: true as const });
+  const pinned = createPinnedHelperPoint({ blockHash: head.hash, requireCanonical: true as const }, head.number);
   return runSnapshotRead(client, { blockNumber: head.number, blockHash: head.hash }, () => read(pinned), false);
 }
 
@@ -203,15 +202,18 @@ export async function runPinnedRead<T>(
   if (point !== undefined) assertValidReadPoint(point);
   const isNum = typeof point === 'bigint';
   const explicitHash = !isNum && point !== undefined ? point.blockHash : undefined;
-  const pinTask = isNum || point === undefined
+  const directPoint = explicitHash !== undefined
+    ? inheritPinnedHelperScope(point as object, { blockHash: explicitHash, requireCanonical: true as const })
+    : undefined;
+  const pinTask = directPoint === undefined
     ? readBlock(client, isNum ? { blockNumber: point } : { blockTag: 'latest' }).then(b => {
       if (isNum && b.number !== point) throw new AvaReadError();
       return b;
     })
     : undefined;
-  const [chainRes, pinnedRes] = await Promise.allSettled([
+  const [chainRes, workRes] = await Promise.allSettled([
     chainId !== undefined ? Promise.resolve().then(() => client.getChainId()) : undefined,
-    pinTask,
+    directPoint !== undefined ? Promise.resolve().then(() => read(directPoint)) : pinTask,
   ]);
   if (chainId !== undefined) {
     if (chainRes.status === 'rejected') {
@@ -220,29 +222,10 @@ export async function runPinnedRead<T>(
     }
     if (chainRes.value !== chainId) onChainMismatch();
   }
-  if (pinnedRes.status === 'rejected') throw pinnedRes.reason;
-  const block = pinnedRes.value;
-  const blockHash = block ? block.hash : explicitHash!;
-  const resolved = { blockHash, requireCanonical: true as const };
-  if (!block) return read(resolved);
+  if (workRes.status === 'rejected') throw workRes.reason;
+  if (directPoint !== undefined) return workRes.value as T;
+  const block = workRes.value as Awaited<ReturnType<typeof readBlock>>;
+  const blockHash = block.hash;
+  const resolved = createPinnedHelperPoint({ blockHash, requireCanonical: true as const }, block.number);
   return runSnapshotRead(client, { blockNumber: block.number, blockHash }, () => read(resolved), isNum);
-}
-
-export async function withPinnedReadPoint<T>(
-  client: PublicClient,
-  chainId: number | undefined,
-  point: ReadPoint | undefined,
-  read: (resolvedPoint: { blockHash: Hex; requireCanonical: true }) => Promise<T>,
-  onChainMismatch?: () => never,
-  preserveChainError?: boolean,
-): Promise<T> {
-  const preserve = point !== undefined && typeof point !== 'bigint' ? point : undefined;
-  return runPinnedRead(
-    client,
-    chainId,
-    point,
-    resolved => read(preserve ? inheritPinnedHelperScope(preserve, resolved) : resolved),
-    onChainMismatch,
-    preserveChainError,
-  );
 }

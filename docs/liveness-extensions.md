@@ -35,9 +35,9 @@ An application administrator or authorised configurator can set one deadline per
 
 `Challengeable -> Frozen` is the generic freeze edge in [Core's transition rules](../src/core/AVACoreTransitionRules.sol). Unfreezing and other forward progression require `Before` where the deadline applies. The deadline check leaves downgrade, voiding, challenge correction, restoration and authorised repair to the rules governing those transitions.
 
-If the workflow accepts challenges, set the guard’s `CHALLENGE_EXTENSION` to the challenge contract. A revert on this direct lookup blocks the freeze.
+If the workflow accepts challenges, set the guard’s `CHALLENGE_EXTENSION` to the challenge contract. Configured inner guard and rule modules are probed at construction time (treating any return or revert with data for state ID `0` as implementing `openChallengeCountByRecognisedState`). Direct lookups on `CHALLENGE_EXTENSION` and those constructor-detected inner modules fail closed: any revert (including an empty revert or out-of-gas failure) or malformed response blocks the freeze.
 
-For package-bound requesters, guards and configured inner modules, the guard also supports dynamic probes. A nonzero count, a malformed successful response or a revert with data blocks timeout. An empty revert is treated as an unsupported selector. A failed probe that returns no data, including an out-of-gas failure, can therefore go undetected.
+For package-bound requesters and guards, as well as configured inner guard and rule modules that did not classify as challenge query providers at construction time (for example, because probing state ID `0` reverted without data), the guard falls back to a deduplicated dynamic probe with the real recognised state ID. A nonzero count, a malformed successful response or a revert with data blocks timeout. Only these dynamic probes treat an empty revert on the real state ID as an unsupported selector, so a failed dynamic probe that returns no data (including an out-of-gas failure) can go undetected.
 
 ## 3. What a keeper can trigger
 

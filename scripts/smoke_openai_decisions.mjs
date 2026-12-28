@@ -2,6 +2,7 @@
  * Sends a live OpenAI Decisions request with the built-in SDK `fetch` transport.
  * Set `OPENAI_API_KEY` in the environment before running this command manually.
  * The test suite and CI skip this script.
+ * Prerequisite: run `npm run build:runtime` before running this script.
  *
  *   node --import tsx scripts/smoke_openai_decisions.mjs
  */
@@ -96,20 +97,23 @@ assert.equal(
   true,
 );
 assert.deepEqual(parseAssessment(serializeAssessment(result)), result);
+assert.equal(
+  result.status,
+  'assessed',
+  `Expected status "assessed" from OpenAI Decisions smoke check, got "${result.status}": ${JSON.stringify(result.receipt.assessments)}`,
+);
 
-const l1Preview = result.status === 'assessed'
-  ? prepareDecisionOffchainReceipt(result, {
-      appId: keccak256(toHex('ava.smoke.app')),
-      workflowKey: keccak256(toHex('ava.smoke.workflow')),
-      packageId: 1n,
-      roleKey: keccak256(toHex('ava.smoke.role')),
-      actionKey: keccak256(toHex('ava.smoke.action')),
-      authorityId: keccak256(toHex('ava.smoke.authority')),
-      signer: '0x0000000000000000000000000000000000000001',
-      subjectId: keccak256(toHex('ava.smoke.subject')),
-      uri: 'ipfs://smoke-decision-receipt',
-    })
-  : undefined;
+const l1Preview = prepareDecisionOffchainReceipt(result, {
+  appId: keccak256(toHex('ava.smoke.app')),
+  workflowKey: keccak256(toHex('ava.smoke.workflow')),
+  packageId: 1n,
+  roleKey: keccak256(toHex('ava.smoke.role')),
+  actionKey: keccak256(toHex('ava.smoke.action')),
+  authorityId: keccak256(toHex('ava.smoke.authority')),
+  signer: '0x0000000000000000000000000000000000000001',
+  subjectId: keccak256(toHex('ava.smoke.subject')),
+  uri: 'ipfs://smoke-decision-receipt',
+});
 
 console.log(JSON.stringify({
   status: result.status,
@@ -120,5 +124,5 @@ console.log(JSON.stringify({
   questionsHash: result.receipt.questionsHash,
   usage: result.usage,
   assessments: result.receipt.assessments,
-  ...(l1Preview ? { offchainReceiptPreview: { commitment: l1Preview.commitment, scopeHash: l1Preview.scopeHash } } : {}),
+  offchainReceiptPreview: { commitment: l1Preview.commitment, scopeHash: l1Preview.scopeHash },
 }, null, 2));

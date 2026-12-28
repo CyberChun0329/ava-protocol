@@ -3,7 +3,7 @@ pragma solidity ^0.8.26;
 
 import {AVACoreTypes} from "../../core/AVACoreTypes.sol";
 import {IERC1271} from "../../vendor/openzeppelin-v4.9.6/interfaces/IERC1271.sol";
-import {SignatureChecker} from "../../vendor/openzeppelin-v4.9.6/utils/cryptography/SignatureChecker.sol";
+import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
 
 interface IAVADelegatedAccountRegistry {
     function DELEGATED_SIG_MAGIC() external view returns (bytes8);
@@ -109,7 +109,7 @@ abstract contract AVABaseDelegatedAccount is IERC1271 {
         if (signature.length > 65 && bytes8(signature[0:8]) == DELEGATED_SIG_MAGIC) {
             return _verifyDelegatedL1(hash, signature[8:]) ? ERC1271_MAGIC_VALUE : ERC1271_INVALID_VALUE;
         }
-        return SignatureChecker.isValidSignatureNow(OWNER, hash, signature)
+        return AVAExtensionHelpers.isValidSignatureNow(OWNER, hash, signature)
             ? ERC1271_MAGIC_VALUE
             : ERC1271_INVALID_VALUE;
     }

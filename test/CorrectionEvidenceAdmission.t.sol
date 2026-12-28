@@ -95,6 +95,29 @@ contract AlwaysVetoEvidenceUsePolicy is IAVAEvidencePolicyModule, RuleModuleIden
     }
 }
 
+contract ConfigurableEvidenceUsePolicy is IAVAEvidencePolicyModule, RuleModuleIdentity {
+    bool public drifted;
+    bool public vetoUse;
+
+    function setDrifted(bool nextDrifted) external {
+        drifted = nextDrifted;
+    }
+
+    function setVetoUse(bool nextVetoUse) external {
+        vetoUse = nextVetoUse;
+    }
+
+    function validateEvidence(IAVAApplicationModule.EvidenceContext calldata) external pure {}
+
+    function validateEvidenceUse(IAVAApplicationModule.EvidenceUseContext calldata context) external view {
+        if (vetoUse) revert EvidenceUsePolicyReached(context.evidenceId);
+    }
+
+    function _moduleConfigurationHash() internal view override returns (bytes32) {
+        return drifted ? keccak256("configurable-evidence-use.drifted") : keccak256("configurable-evidence-use.v1");
+    }
+}
+
 contract ActiveScopeReviewRegistryFixture {
     bytes32 private immutable appId;
     bytes32 private immutable workflowKey;
@@ -553,6 +576,201 @@ contract CorrectionEvidenceAdmissionTest is RequestAllocationFixture {
         AdmissionRevertVm(address(requestVm))
             .expectRevert(abi.encodeWithSelector(EvidenceUsePolicyReached.selector, ordinaryEvId));
         kernel.registerGovernedObject(obj);
+    }
+
+    function testReviewEvidenceRevertsInAvailabilityQueriesWithDriftFirstWhileCorrectionRemainsAvailable() public {
+        ConfigurableEvidenceUsePolicy cfgPolicy = new ConfigurableEvidenceUsePolicy();
+        uint256 targetPkg = _upgrade(AVACapabilityKeys.EVIDENCE_POLICY, address(cfgPolicy));
+        uint256 ordId = _ordinary(targetPkg);
+        uint256 admissionPkg = _upgrade(bytes32(0), address(0));
+        uint256 corrId = _admit(_input(targetPkg), admissionPkg);
+
+        authorityMatrix.setPermission(APP, ROLE_SOURCE, AVACoreTypes.ACTION_REVIEW_CORRECTION, true);
+        ActiveScopeReviewRegistryFixture reviewRegistry =
+            new ActiveScopeReviewRegistryFixture(APP, REQUEST_WORKFLOW, targetPkg);
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory revInput = _input(targetPkg);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 revId = evidenceRegistry.registerReviewEvidence(
+            revInput, IAVACorrectionReview(address(reviewRegistry)), 101
+        );
+
+        // Positive controls: ordinary and ordinary-correction receipts remain available in single, batch, and bitmask.
+        require(evidenceRegistry.isEvidenceAvailableForPackage(ordId, targetPkg), "ordinary unavailable");
+        require(evidenceRegistry.isEvidenceAvailableForPackage(corrId, targetPkg), "correction unavailable");
+        uint256[] memory okIds = new uint256[](2);
+        okIds[0] = ordId;
+        okIds[1] = corrId;
+        uint256[] memory okPkgs = new uint256[](2);
+        okPkgs[0] = targetPkg;
+        okPkgs[1] = targetPkg;
+        bool[] memory okBatch = evidenceRegistry.areEvidenceAvailableForPackages(okIds, okPkgs);
+        uint256[] memory okMask = evidenceRegistry.areEvidenceAvailableForPackagesBitmask(okIds, okPkgs);
+        require(okBatch.length == 2 && okBatch[0] && okBatch[1], "ordinary/correction batch unavailable");
+        require(okMask.length == 1 && (okMask[0] & 3) == 3, "ordinary/correction bitmask unavailable");
+
+        // Review evidence must revert InvalidState(revId) in single, batch, bitmask, and fast-path-warmed mixed batch.
+        bytes memory expectedRev = abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, revId);
+        AdmissionRevertVm(address(requestVm)).expectRevert(expectedRev);
+        evidenceRegistry.isEvidenceAvailableForPackage(revId, targetPkg);
+
+        uint256[] memory revOnlyIds = new uint256[](1);
+        revOnlyIds[0] = revId;
+        uint256[] memory revOnlyPkgs = new uint256[](1);
+        revOnlyPkgs[0] = targetPkg;
+        AdmissionRevertVm(address(requestVm)).expectRevert(expectedRev);
+        evidenceRegistry.areEvidenceAvailableForPackages(revOnlyIds, revOnlyPkgs);
+        AdmissionRevertVm(address(requestVm)).expectRevert(expectedRev);
+        evidenceRegistry.areEvidenceAvailableForPackagesBitmask(revOnlyIds, revOnlyPkgs);
+
+        uint256[] memory mixedIds = new uint256[](2);
+        mixedIds[0] = ordId;
+        mixedIds[1] = revId;
+        AdmissionRevertVm(address(requestVm)).expectRevert(expectedRev);
+        evidenceRegistry.areEvidenceAvailableForPackages(mixedIds, okPkgs);
+        AdmissionRevertVm(address(requestVm)).expectRevert(expectedRev);
+        evidenceRegistry.areEvidenceAvailableForPackagesBitmask(mixedIds, okPkgs);
+
+        // Revoked review evidence still reverts InvalidState(revId) rather than returning false.
+        _lifecycle(revId, AVACoreTypes.EvidenceLifecycleKind.Revoke, 0);
+        AdmissionRevertVm(address(requestVm)).expectRevert(expectedRev);
+        evidenceRegistry.isEvidenceAvailableForPackage(revId, targetPkg);
+        AdmissionRevertVm(address(requestVm)).expectRevert(expectedRev);
+        evidenceRegistry.areEvidenceAvailableForPackages(mixedIds, okPkgs);
+        AdmissionRevertVm(address(requestVm)).expectRevert(expectedRev);
+        evidenceRegistry.areEvidenceAvailableForPackagesBitmask(mixedIds, okPkgs);
+
+        // Drift-first precedence: drifted package reverts InvalidState(targetPkg) before review isolation.
+        cfgPolicy.setDrifted(true);
+        bytes memory expectedDrift = abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, targetPkg);
+        AdmissionRevertVm(address(requestVm)).expectRevert(expectedDrift);
+        evidenceRegistry.isEvidenceAvailableForPackage(revId, targetPkg);
+        AdmissionRevertVm(address(requestVm)).expectRevert(expectedDrift);
+        evidenceRegistry.areEvidenceAvailableForPackages(revOnlyIds, revOnlyPkgs);
+        AdmissionRevertVm(address(requestVm)).expectRevert(expectedDrift);
+        evidenceRegistry.areEvidenceAvailableForPackagesBitmask(revOnlyIds, revOnlyPkgs);
+    }
+
+    function testSingleAndBatchUsabilityAlignPrecedenceAcrossDriftPurposeSubjectAndPolicy() public {
+        ConfigurableEvidenceUsePolicy cfgPolicy = new ConfigurableEvidenceUsePolicy();
+        uint256 targetPkg = _upgrade(AVACapabilityKeys.EVIDENCE_POLICY, address(cfgPolicy));
+
+        address subjectActor = address(0x50B1);
+        bytes32 subjectRole = keccak256("usability.order.subject.role");
+        bytes32 subjectId = keccak256("usability.order.subject");
+        identityRegistry.assignSubject(subjectActor, APP, subjectRole, subjectId, "test:usability-subject");
+        authorityMatrix.setPermission(APP, subjectRole, AVACoreTypes.ACTION_REGISTER_EVIDENCE, true);
+        authorityMatrix.setPermission(APP, subjectRole, evidenceRegistry.ACTION_REGISTER_CORRECTION_EVIDENCE(), true);
+        authorityMatrix.setPermission(APP, subjectRole, AVACoreTypes.ACTION_REVIEW_CORRECTION, true);
+
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory subInput = _input(targetPkg);
+        subInput.roleKey = subjectRole;
+        subInput.subjectId = subjectId;
+        subInput.authorityId = subjectId;
+
+        requestVm.prank(subjectActor);
+        uint256 ordId = evidenceRegistry.registerEvidence(subInput);
+        subInput.commitment = keccak256("usability.order.revoked.ord");
+        requestVm.prank(subjectActor);
+        uint256 revokedOrdId = evidenceRegistry.registerEvidence(subInput);
+        authorityMatrix.setPermission(APP, subjectRole, AVACoreTypes.ACTION_RECORD_EVIDENCE_LIFECYCLE, true);
+        requestVm.prank(subjectActor);
+        evidenceRegistry.recordEvidenceLifecycle(
+            revokedOrdId, subjectRole, subjectId, AVACoreTypes.EvidenceLifecycleKind.Revoke, 0, REASON, "test:revoke"
+        );
+
+        uint256 admissionPkg = _upgrade(bytes32(0), address(0));
+        subInput.commitment = keccak256("usability.order.corr");
+        requestVm.prank(subjectActor);
+        uint256 corrId = evidenceRegistry.registerCorrectionEvidence(subInput, admissionPkg, REASON);
+
+        ActiveScopeReviewRegistryFixture reviewRegistry =
+            new ActiveScopeReviewRegistryFixture(APP, REQUEST_WORKFLOW, targetPkg);
+        subInput.commitment = keccak256("usability.order.rev");
+        requestVm.prank(subjectActor);
+        uint256 revId = evidenceRegistry.registerReviewEvidence(
+            subInput, IAVACorrectionReview(address(reviewRegistry)), 102
+        );
+
+        uint256[] memory oneId = new uint256[](1);
+        uint256[] memory onePkg = new uint256[](1);
+        onePkg[0] = targetPkg;
+
+        // 1. Vetoing external evidencePolicy: correction/review receipts revert InvalidState(id) before policy in both single and batch.
+        cfgPolicy.setVetoUse(true);
+        oneId[0] = corrId;
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, corrId));
+        evidenceRegistry.requireUsableEvidenceReferenceForPackage(corrId, targetPkg);
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, corrId));
+        evidenceRegistry.requireUsableEvidenceReferencesForPackages(oneId, onePkg);
+
+        oneId[0] = revId;
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, revId));
+        evidenceRegistry.requireUsableEvidenceReferenceForPackage(revId, targetPkg);
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, revId));
+        evidenceRegistry.requireUsableEvidenceReferencesForPackages(oneId, onePkg);
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, revId));
+        evidenceRegistry.requireUsableCorrectionEvidenceReferenceForPackage(revId, targetPkg);
+
+        // Positive control: ordinary receipt reaches policy in both single and batch.
+        oneId[0] = ordId;
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(EvidenceUsePolicyReached.selector, ordId));
+        evidenceRegistry.requireUsableEvidenceReferenceForPackage(ordId, targetPkg);
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(EvidenceUsePolicyReached.selector, ordId));
+        evidenceRegistry.requireUsableEvidenceReferencesForPackages(oneId, onePkg);
+        cfgPolicy.setVetoUse(false);
+
+        // 2. Inactive subject on healthy package: purpose check precedes subject check in both single and batch.
+        identityRegistry.deactivateSubject(subjectId);
+        oneId[0] = corrId;
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, corrId));
+        evidenceRegistry.requireUsableEvidenceReferenceForPackage(corrId, targetPkg);
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, corrId));
+        evidenceRegistry.requireUsableEvidenceReferencesForPackages(oneId, onePkg);
+
+        oneId[0] = revId;
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, revId));
+        evidenceRegistry.requireUsableEvidenceReferenceForPackage(revId, targetPkg);
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, revId));
+        evidenceRegistry.requireUsableEvidenceReferencesForPackages(oneId, onePkg);
+        AdmissionRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, revId));
+        evidenceRegistry.requireUsableCorrectionEvidenceReferenceForPackage(revId, targetPkg);
+
+        // Ordinary receipt (and correction reader on correction receipt) still reports UnknownReference(subjectId).
+        bytes memory expectedSub = abi.encodeWithSelector(AVACoreTypes.UnknownReference.selector, uint256(subjectId));
+        oneId[0] = ordId;
+        AdmissionRevertVm(address(requestVm)).expectRevert(expectedSub);
+        evidenceRegistry.requireUsableEvidenceReferenceForPackage(ordId, targetPkg);
+        AdmissionRevertVm(address(requestVm)).expectRevert(expectedSub);
+        evidenceRegistry.requireUsableEvidenceReferencesForPackages(oneId, onePkg);
+        AdmissionRevertVm(address(requestVm)).expectRevert(expectedSub);
+        evidenceRegistry.requireUsableCorrectionEvidenceReferenceForPackage(corrId, targetPkg);
+
+        // 3. Drifted package: package drift precedes status & purpose checks in both single and batch.
+        cfgPolicy.setDrifted(true);
+        bytes memory expectedDrift = abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, targetPkg);
+        uint256[3] memory idsToCheck = [corrId, revId, revokedOrdId];
+        for (uint256 i; i < idsToCheck.length; ++i) {
+            uint256 evId = idsToCheck[i];
+            oneId[0] = evId;
+            AdmissionRevertVm(address(requestVm)).expectRevert(expectedDrift);
+            evidenceRegistry.requireUsableEvidenceReferenceForPackage(evId, targetPkg);
+            AdmissionRevertVm(address(requestVm)).expectRevert(expectedDrift);
+            evidenceRegistry.requireUsableEvidenceReferencesForPackages(oneId, onePkg);
+            AdmissionRevertVm(address(requestVm)).expectRevert(expectedDrift);
+            evidenceRegistry.requireUsableCorrectionEvidenceReferenceForPackage(evId, targetPkg);
+        }
     }
 
     function _lifecycle(uint256 id, AVACoreTypes.EvidenceLifecycleKind kind, uint256 replacement) private {

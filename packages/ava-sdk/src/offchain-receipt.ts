@@ -13,6 +13,7 @@ import {
   isNonZeroAddress,
   isNonZeroBytes32,
   isRecord,
+  normalizeEip712Domain,
   parseBigIntField,
   parseFields,
   randomBytes32,
@@ -128,12 +129,6 @@ const pickFields = <T extends object>(src: object, fields: readonly FieldSpec[])
   return out as { readonly [K in keyof T]: T[K] };
 };
 
-function assertDomain(domain: OffchainReceiptDomain): void {
-  if (!domain || !Number.isSafeInteger(domain.chainId) || domain.chainId < 1 || !isNonZeroAddress(domain.verifyingContract)) {
-    throw new Error('Invalid EIP-712 domain');
-  }
-}
-
 export function assertValidOffchainReceipt(receipt: OffchainReceipt): void {
   if (!receipt || receipt.version !== 'ava.offchain-receipt.v1') throw new Error('Invalid offchain receipt version');
   if (receipt.kind !== OffchainReceiptKind.Evidence && receipt.kind !== OffchainReceiptKind.Recognition
@@ -192,15 +187,10 @@ export function prepareOffchainReceipt(input: PrepareOffchainReceiptInput): Offc
 
 /** Build the canonical EIP-712 typed-data payload matching AVAOffchainAnchorExtension.sol. */
 export function offchainReceiptTypedData(domain: OffchainReceiptDomain, receipt: OffchainReceipt) {
-  assertDomain(domain);
+  const normalizedDomain = normalizeEip712Domain(domain, 'AVA Offchain Receipt', '1', 'offchain receipt EIP-712');
   assertValidOffchainReceipt(receipt);
   return {
-    domain: {
-      name: 'AVA Offchain Receipt' as const,
-      version: '1' as const,
-      chainId: domain.chainId,
-      verifyingContract: domain.verifyingContract,
-    },
+    domain: normalizedDomain,
     types: OFFCHAIN_RECEIPT_EIP712_TYPES,
     primaryType: 'OffchainReceipt' as const,
     message: pickFields<Omit<OffchainReceipt, 'version'>>(receipt, RECEIPT_FIELDS),
@@ -212,7 +202,7 @@ export function offchainReceiptHash(domain: OffchainReceiptDomain, receipt: Offc
   return hashTypedData(offchainReceiptTypedData(domain, receipt));
 }
 
-/** Sign an L1 OffchainReceipt using any viem-compatible account or wallet client supporting signTypedData. */
+/** Sign an off-chain receipt using any viem-compatible account or wallet client supporting signTypedData. */
 export async function signOffchainReceipt(
   signer: { signTypedData: (typedData: ReturnType<typeof offchainReceiptTypedData>) => Promise<Hex> },
   domain: OffchainReceiptDomain,
@@ -232,7 +222,7 @@ export async function signOffchainReceipt(
   return { domain: pinnedDomain, receipt: pinnedReceipt, signature, digest };
 }
 
-/** Verify an L1 OffchainReceipt signature at a canonical historical checkpoint (EOA / ERC-1271 / optional ERC-6492). */
+/** Verify an off-chain receipt signature at a canonical historical checkpoint (EOA / ERC-1271 / optional ERC-6492). */
 export async function verifyOffchainReceiptSignature(
   client: PublicClient,
   signed: SignedOffchainReceipt,
@@ -250,25 +240,27 @@ export async function verifyOffchainReceiptSignature(
     : checkpoint && typeof checkpoint === 'object'
       ? { blockNumber: checkpoint.blockNumber, blockHash: checkpoint.blockHash, timestamp: checkpoint.timestamp }
       : checkpoint;
-  let chainId: number;
-  try {
-    chainId = await client.getChainId();
-  } catch {
+  const [chainIdRes, validRes] = await Promise.allSettled([
+    Promise.resolve().then(() => client.getChainId()),
+    Promise.resolve().then(() => verifyHistoricalDigestSignature(client, {
+      account: typedData.message.signer,
+      digest: expectedDigest,
+      signature,
+      checkpoint: pinnedCheckpoint,
+      allowCounterfactualErc6492,
+    })),
+  ]);
+  if (chainIdRes.status === 'rejected') {
     throw new AvaHistoricalVerificationError('read_unavailable');
   }
-  if (chainId !== typedData.domain.chainId) return false;
-  return verifyHistoricalDigestSignature(client, {
-    account: typedData.message.signer,
-    digest: expectedDigest,
-    signature,
-    checkpoint: pinnedCheckpoint,
-    allowCounterfactualErc6492,
-  });
+  if (chainIdRes.value !== typedData.domain.chainId) return false;
+  if (validRes.status === 'rejected') throw validRes.reason;
+  return validRes.value;
 }
 
 /** Build the canonical EIP-712 typed-data payload matching AVAEvidenceRegistry.signedEvidenceDigest(). */
 export function signedEvidenceTypedData(domain: OffchainReceiptDomain, registration: SignedEvidenceRegistration) {
-  assertDomain(domain);
+  const normalizedDomain = normalizeEip712Domain(domain, 'AVA Evidence Registry', '1', 'signed evidence EIP-712');
   if (![registration.appId, registration.workflowKey, registration.roleKey, registration.subjectId,
     registration.commitment, registration.evidenceTypeHash, registration.authorityId, registration.nonce].every(isNonZeroBytes32)) {
     throw new Error('Invalid bytes32 field in signed evidence registration');
@@ -281,12 +273,7 @@ export function signedEvidenceTypedData(domain: OffchainReceiptDomain, registrat
   assertUint64(registration.deadline, 'deadline');
   if (typeof registration.uri !== 'string') throw new Error('Invalid uri in signed evidence registration');
   return {
-    domain: {
-      name: 'AVA Evidence Registry' as const,
-      version: '1' as const,
-      chainId: domain.chainId,
-      verifyingContract: domain.verifyingContract,
-    },
+    domain: normalizedDomain,
     types: SIGNED_EVIDENCE_EIP712_TYPES,
     primaryType: 'SignedEvidenceRegistration' as const,
     message: pickFields<SignedEvidenceRegistration>(registration, EVIDENCE_FIELDS),

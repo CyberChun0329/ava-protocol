@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { LocalMaterialCustody, MaterialCustodyUnavailableError } from '@ava-protocol/local-service/custody';
+import { execNode } from './_node-exec.ts';
 const base = { appId: `0x${'01'.repeat(32)}` as const, vaultPath: '.local/synthetic-vault' };
 describe('custody profile rotation', { concurrency: true }, () => {
 test('custody requires exactly one credential mode; a profile cannot silently use a legacy key', () => {
@@ -11,10 +12,10 @@ test('custody requires exactly one credential mode; a profile cannot silently us
 
 test('public custody operator preserves old receipts, isolates new writes and survives removal of the old key path', async t => {
   const { randomBytes } = await import('node:crypto');
-  const { mkdtemp, writeFile, readFile, rename, copyFile, mkdir, rm } = await import('node:fs/promises');
+  const { mkdtemp, realpath, writeFile, readFile, rename, copyFile, mkdir, rm } = await import('node:fs/promises');
   const { resolve, join } = await import('node:path');
   const { runCustodyOperator } = await import('@ava-protocol/local-service/custody');
-  const rootDirectory = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'custody-profile-'));
+  const rootDirectory = await realpath(await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'custody-profile-')));
   t.after(() => rm(rootDirectory, { recursive: true, force: true }));
   const vaultPath = join(rootDirectory, 'vault'), masterKeyFile = join(rootDirectory, 'old.key'),
     newKey = join(rootDirectory, 'new.key');
@@ -54,10 +55,10 @@ test('public custody operator preserves old receipts, isolates new writes and su
 
 test('a retry resumes the prepared generation when activation stops before replacing the selector', async t => {
   const { createHash, randomBytes } = await import('node:crypto');
-  const { chmod, mkdtemp, writeFile, rm, readFile } = await import('node:fs/promises');
+  const { chmod, mkdtemp, realpath, writeFile, rm, readFile } = await import('node:fs/promises');
   const { resolve, join } = await import('node:path');
   const { runCustodyOperator } = await import('@ava-protocol/local-service/custody');
-  const rootDirectory = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'custody-killed-'));
+  const rootDirectory = await realpath(await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'custody-killed-')));
   const vaultPath = join(rootDirectory, 'vault'),
     masterKeyFile = join(rootDirectory, 'old.key'), newKey = join(rootDirectory, 'new.key');
   t.after(() => rm(rootDirectory, { recursive: true, force: true }));
@@ -98,10 +99,10 @@ test('a retry resumes the prepared generation when activation stops before repla
 
 test('a foreign profile is refused before taking over historical material, then legitimate rotation works', async t => {
   const { randomBytes } = await import('node:crypto');
-  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { mkdtemp, realpath, writeFile, rm } = await import('node:fs/promises');
   const { resolve, join } = await import('node:path');
   const { runCustodyOperator } = await import('@ava-protocol/local-service/custody');
-  const rootDirectory = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'custody-foreign-'));
+  const rootDirectory = await realpath(await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'custody-foreign-')));
   t.after(() => rm(rootDirectory, { recursive: true, force: true }));
   const aKey = join(rootDirectory, 'a.key'),
     bKey = join(rootDirectory, 'b.key'), bNext = join(rootDirectory, 'b-next.key'), aNext = join(rootDirectory, 'a-next.key');
@@ -129,11 +130,10 @@ test('a foreign profile is refused before taking over historical material, then 
 });
 
 test('export-profile rejects masterKeyFile in custodyOperatorMain before spawning the native binary', async t => {
-  const { access, mkdtemp, writeFile, rm } = await import('node:fs/promises');
-  const { spawnSync } = await import('node:child_process');
+  const { access, mkdtemp, realpath, writeFile, rm } = await import('node:fs/promises');
   const { resolve, join } = await import('node:path');
   const { fileURLToPath } = await import('node:url');
-  const rootDirectory = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'custody-export-master-key-'));
+  const rootDirectory = await realpath(await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'custody-export-master-key-')));
   t.after(() => rm(rootDirectory, { recursive: true, force: true }));
   const vaultPath = join(rootDirectory, 'missing-vault');
   const cfgPath = join(rootDirectory, 'export-profile.json');
@@ -143,8 +143,7 @@ test('export-profile rejects masterKeyFile in custodyOperatorMain before spawnin
     masterKeyFile: join(rootDirectory, 'old.key'),
   }));
   const custodyOperator = fileURLToPath(new URL('../src/custody-operator.ts', import.meta.url));
-  const probe = spawnSync(
-    process.execPath,
+  const probe = await execNode(
     [
       '--import', import.meta.resolve('tsx'),
       '--input-type=module',
@@ -156,7 +155,7 @@ test('export-profile rejects masterKeyFile in custodyOperatorMain before spawnin
          err => err instanceof Error && err.message === 'E_CUSTODY',
        );`,
     ],
-    { cwd: rootDirectory, encoding: 'utf8' },
+    { cwd: rootDirectory },
   );
   assert.equal(probe.status, 0, probe.stderr);
   await assert.rejects(access(vaultPath), { code: 'ENOENT' });

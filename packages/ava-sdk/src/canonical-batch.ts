@@ -2,7 +2,7 @@ import type { Abi, Address, PublicClient } from 'viem';
 import { multicall, readContract } from 'viem/actions';
 import type { ReadPoint } from './index.js';
 import { readBlockParams } from './validation.js';
-import { unwrapSettled } from './helper-scope.js';
+import { getPinnedBlockNumber, unwrapSettled } from './helper-scope.js';
 
 export interface CanonicalReadCall {
   readonly address: Address;
@@ -44,10 +44,21 @@ async function tryMulticall(
   client: PublicClient,
   calls: readonly CanonicalReadCall[],
   blockParams: ReturnType<typeof readBlockParams>,
+  blockNumber: bigint | undefined,
   options: CanonicalBatchOptions,
   allowFailure: boolean,
 ): Promise<unknown[] | undefined> {
-  const configuredAddress = options.multicallAddress ?? client.chain?.contracts?.multicall3?.address;
+  const chainMulticall = options.multicallAddress ? undefined : client.chain?.contracts?.multicall3;
+  const configuredAddress = options.multicallAddress ?? (
+    chainMulticall && (
+      typeof blockNumber !== 'bigint'
+      || typeof chainMulticall.blockCreated !== 'number'
+      || !Number.isSafeInteger(chainMulticall.blockCreated)
+      || blockNumber >= BigInt(chainMulticall.blockCreated)
+    )
+      ? chainMulticall.address
+      : undefined
+  );
   if (calls.length < 2 || (!configuredAddress && !options.deployless)) return undefined;
   const hasExplicitBatchSize = typeof (client.batch?.multicall as { batchSize?: unknown } | undefined)?.batchSize === 'number';
   try {
@@ -91,7 +102,8 @@ export async function readContractsCanonical(
 ): Promise<unknown[]> {
   if (!calls.length) return [];
   const blockParams = readBlockParams(point);
-  const batch = await tryMulticall(client, calls, blockParams, options, false);
+  const blockNumber = typeof point === 'bigint' ? point : getPinnedBlockNumber(point);
+  const batch = await tryMulticall(client, calls, blockParams, blockNumber, options, false);
   if (batch) return batch;
   const direct = await Promise.allSettled(calls.map(call => readSingle(client, call, blockParams)));
   return direct.map(unwrapSettled);
@@ -106,7 +118,8 @@ export async function readContractsCanonicalSettled(
 ): Promise<CanonicalSettledReadResult[]> {
   if (!calls.length) return [];
   const blockParams = readBlockParams(point);
-  const batch = await tryMulticall(client, calls, blockParams, options, true) as CanonicalSettledReadResult[] | undefined;
+  const blockNumber = typeof point === 'bigint' ? point : getPinnedBlockNumber(point);
+  const batch = await tryMulticall(client, calls, blockParams, blockNumber, options, true) as CanonicalSettledReadResult[] | undefined;
   if (!batch) {
     return (await Promise.allSettled(calls.map(call => readSingle(client, call, blockParams)))).map(toSettledResult);
   }

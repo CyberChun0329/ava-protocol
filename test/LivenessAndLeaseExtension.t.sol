@@ -293,6 +293,7 @@ interface LivenessVm {
     function addr(uint256 privateKey) external returns (address);
     function sign(uint256 privateKey, bytes32 digest) external returns (uint8 v, bytes32 r, bytes32 s);
     function expectRevert(bytes calldata revertData) external;
+    function expectCall(address callee, bytes calldata data, uint64 count) external;
 }
 
 contract LivenessAndLeaseExtensionTest is RequestAllocationFixture {
@@ -2123,39 +2124,70 @@ contract LivenessAndLeaseExtensionTest is RequestAllocationFixture {
         );
         dynGateway.triggerTimeoutTransition(stateDyn, dynCommit, keccak256("s2.inner.open"));
 
-        // A revert with data blocks timeout through a dynamic probe.
+        // Constructor-known inner challenge rule now uses a direct fail-closed call (propagating reverts and
+        // rejecting malformed return lengths, including empty reverts).
         mockChal.setMode(1, 0);
-        require(dynamicGuard.hasOpenChallenge(stateDyn), "reverting challenge probe must fail closed");
+        lvm.expectRevert(
+            abi.encodeWithSelector(MockFailClosedChallengeExtension.ChallengeQueryFailed.selector, stateDyn)
+        );
+        dynamicGuard.hasOpenChallenge(stateDyn);
         requestVm.prank(EXTERNAL_KEEPER);
         lvm.expectRevert(
-            abi.encodeWithSelector(
-                AVAKeeperGateway.TimeoutNotTriggerable.selector,
-                stateDyn,
-                AVAEventTime.Relation.After,
-                AVALivenessGuard.TimeoutOutcome.DefaultFreezeOnExpiry
-            )
+            abi.encodeWithSelector(MockFailClosedChallengeExtension.ChallengeQueryFailed.selector, stateDyn)
         );
         dynGateway.triggerTimeoutTransition(stateDyn, dynCommit, keccak256("s2.revert.failclosed"));
 
         requestVm.prank(VERIFIER_ACTOR);
-        lvm.expectRevert(abi.encodeWithSelector(AVALivenessGuard.TimeoutBlockedByOpenChallenge.selector, stateDyn));
+        lvm.expectRevert(
+            abi.encodeWithSelector(MockFailClosedChallengeExtension.ChallengeQueryFailed.selector, stateDyn)
+        );
         kernel.transitionRecognisedState(_transitionInput(stateDyn, AVACoreTypes.RecognisedStateStatus.Frozen));
 
-        // A successful call with the wrong return length also blocks timeout.
-        mockChal.setMode(3, 0);
-        require(dynamicGuard.hasOpenChallenge(stateDyn), "malformed return length must fail closed");
+        // An empty revert on a constructor-known inner challenge rule also propagates fail-closed.
+        mockChal.setMode(2, 0);
+        requestVm.expectRevert();
+        dynamicGuard.hasOpenChallenge(stateDyn);
         requestVm.prank(EXTERNAL_KEEPER);
-        lvm.expectRevert(
-            abi.encodeWithSelector(
-                AVAKeeperGateway.TimeoutNotTriggerable.selector,
-                stateDyn,
-                AVAEventTime.Relation.After,
-                AVALivenessGuard.TimeoutOutcome.DefaultFreezeOnExpiry
-            )
-        );
+        requestVm.expectRevert();
+        dynGateway.triggerTimeoutTransition(stateDyn, dynCommit, keccak256("s2.empty.failclosed"));
+
+        // A successful call with the wrong return length also fails closed.
+        mockChal.setMode(3, 0);
+        requestVm.expectRevert();
+        dynamicGuard.hasOpenChallenge(stateDyn);
+        requestVm.prank(EXTERNAL_KEEPER);
+        requestVm.expectRevert();
         dynGateway.triggerTimeoutTransition(stateDyn, dynCommit, keccak256("s2.malformed.failclosed"));
 
-        // Pin the challenge extension to see errors that dynamic probing can miss.
+        // Reset mode so dynamic probing via package-bound sourceBoundTransitionRequester can also be verified.
+        mockChal.setMode(0, 0);
+        AVALivenessGuard requesterProbeGuard =
+            new AVALivenessGuard(kernel, address(0), address(0), address(0), address(0));
+        AVACoreRulePackageRegistry.ModuleBinding[] memory rpBindings = _coreBindings(appMod);
+        rpBindings[3] = _coreBinding(AVACapabilityKeys.TRANSITION_RULE, address(requesterProbeGuard));
+        uint256 rpPkgId = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                APP,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                4,
+                keccak256("request.compatibility"),
+                "liveness:s2-reqprobe-v4"
+            ),
+            dynPkgId,
+            rpBindings
+        );
+        kernel.bindSourceBoundTransitionRequester(rpPkgId, address(mockChal));
+        kernel.bindTransitionGuard(rpPkgId, address(requesterProbeGuard));
+        (, uint256 stateRp) = _createChallengeableState(rpPkgId, keccak256("liveness.s2.reqprobe"));
+        mockChal.setMode(1, 0);
+        require(requesterProbeGuard.hasOpenChallenge(stateRp), "dynamic requester probe reverts with data -> fail closed");
+        mockChal.setMode(3, 0);
+        require(requesterProbeGuard.hasOpenChallenge(stateRp), "dynamic requester probe malformed return -> fail closed");
+        mockChal.setMode(0, 0);
+
+        // Pin the challenge extension to see errors directly without relying on inner module wiring.
         AVALivenessGuard pinnedGuard =
             new AVALivenessGuard(kernel, address(0), address(0), address(0), address(mockChal));
         AVAKeeperGateway pinnedGateway = new AVAKeeperGateway(kernel, pinnedGuard);
@@ -2174,11 +2206,11 @@ contract LivenessAndLeaseExtensionTest is RequestAllocationFixture {
                 REQUEST_WORKFLOW,
                 ROLE_PACKAGE,
                 _authority(ROLE_PACKAGE),
-                4,
+                5,
                 keccak256("request.compatibility"),
-                "liveness:s2-pin-v4"
+                "liveness:s2-pin-v5"
             ),
-            dynPkgId,
+            rpPkgId,
             pinBindings
         );
         kernel.bindTransitionGuard(pinPkgId, address(pinnedGuard));
@@ -2312,29 +2344,21 @@ contract LivenessAndLeaseExtensionTest is RequestAllocationFixture {
         bytes32 ifCommit = innerFailGateway.computeTransitionCommitment(ifStateId);
 
         mockChal.setMode(1, 0);
-        require(innerFailGuard.hasOpenChallenge(ifStateId), "reverting contract probe must still fail closed");
+        lvm.expectRevert(
+            abi.encodeWithSelector(MockFailClosedChallengeExtension.ChallengeQueryFailed.selector, ifStateId)
+        );
+        innerFailGuard.hasOpenChallenge(ifStateId);
         requestVm.prank(EXTERNAL_KEEPER);
         lvm.expectRevert(
-            abi.encodeWithSelector(
-                AVAKeeperGateway.TimeoutNotTriggerable.selector,
-                ifStateId,
-                AVAEventTime.Relation.After,
-                AVALivenessGuard.TimeoutOutcome.DefaultFreezeOnExpiry
-            )
+            abi.encodeWithSelector(MockFailClosedChallengeExtension.ChallengeQueryFailed.selector, ifStateId)
         );
         innerFailGateway.triggerTimeoutTransition(ifStateId, ifCommit, keccak256("eoa.inner.revert"));
 
         mockChal.setMode(3, 0);
-        require(innerFailGuard.hasOpenChallenge(ifStateId), "malformed contract probe must still fail closed");
+        requestVm.expectRevert();
+        innerFailGuard.hasOpenChallenge(ifStateId);
         requestVm.prank(EXTERNAL_KEEPER);
-        lvm.expectRevert(
-            abi.encodeWithSelector(
-                AVAKeeperGateway.TimeoutNotTriggerable.selector,
-                ifStateId,
-                AVAEventTime.Relation.After,
-                AVALivenessGuard.TimeoutOutcome.DefaultFreezeOnExpiry
-            )
-        );
+        requestVm.expectRevert();
         innerFailGateway.triggerTimeoutTransition(ifStateId, ifCommit, keccak256("eoa.inner.malformed"));
 
         // The pinned challenge lookup still applies when the package requester is an EOA.
@@ -3168,5 +3192,629 @@ contract LivenessAndLeaseExtensionTest is RequestAllocationFixture {
         // Canonical appId + workflowKey + packageId + governedObjectId succeeds for a valid timeout freeze.
         ctx.governedObjectId = kernel.getRecognisedStateReference(stateId).governedObjectId;
         livenessGuard.validateTransition(ctx);
+    }
+
+    function testWrappedInnerGuardWithEmptyZeroProbeStillBlocksTimeout() public {
+        EmptyZeroProbeChallengeGuard probeGuard = new EmptyZeroProbeChallengeGuard();
+        AVALivenessGuard wrappedGuard = new AVALivenessGuard(kernel, address(probeGuard), address(0), address(0), address(0));
+
+        bytes32 probeWorkflow = keccak256("ava.test.liveness.workflow.empty-zero-probe.v1");
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindings = _coreBindings(appMod);
+        uint256 probePkgId = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                probeWorkflow,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256("liveness.empty-zero-probe.compat"),
+                "liveness:empty-zero-probe"
+            ),
+            bindings
+        );
+        kernel.bindSourceBoundTransitionRequester(probePkgId, address(probeGuard));
+        kernel.bindTransitionGuard(probePkgId, address(wrappedGuard));
+
+        bytes32 tag = keccak256("liveness.empty-zero-probe.state");
+        requestVm.startPrank(SOURCE_ACTOR);
+        uint256 evId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: probeWorkflow,
+                packageId: probePkgId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: keccak256(abi.encode(tag, "ev")),
+                evidenceTypeHash: keccak256("liveness.evidence"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "liveness:ezp-ev"
+            })
+        );
+        uint256 objId = kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP,
+                workflowKey: probeWorkflow,
+                packageId: probePkgId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: OBJECT_TYPE,
+                objectCommitment: tag,
+                parentObjectId: 0,
+                subjectId: _authority(ROLE_SOURCE),
+                evidenceReceiptId: evId,
+                disclosurePolicyId: requestPolicyId,
+                metadataHash: tag,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "liveness:ezp-obj"
+            })
+        );
+        requestVm.stopPrank();
+
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 stateId = kernel.formChallengeableState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: objId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _authority(ROLE_VERIFIER),
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Provisional,
+                reasonHash: keccak256(abi.encode(tag, "form")),
+                reasonURI: "liveness:ezp-form"
+            }),
+            keccak256(abi.encode(tag, "chal")),
+            "liveness:ezp-chal"
+        );
+
+        uint64 deadline = uint64(block.timestamp + 1 hours);
+        wrappedGuard.setDeadline(
+            stateId, deadline, AVALivenessGuard.TimeoutOutcome.DefaultFreezeOnExpiry, bytes32(0), bytes32(0)
+        );
+        probeGuard.setOpenCount(stateId, 1);
+
+        requestVm.warp(deadline + 1);
+        require(wrappedGuard.hasOpenChallenge(stateId), "empty id=0 probe guard must still be queried");
+        (,, bool canTriggerTimeout,) = wrappedGuard.evaluateDeadline(stateId);
+        require(!canTriggerTimeout, "open challenge on wrapped guard must block timeout");
+
+        lvm.expectRevert(abi.encodeWithSelector(AVALivenessGuard.TimeoutBlockedByOpenChallenge.selector, stateId));
+        requestVm.prank(VERIFIER_ACTOR);
+        kernel.transitionRecognisedState(_transitionInput(stateId, AVACoreTypes.RecognisedStateStatus.Frozen));
+    }
+
+    function testDistinctUnclassifiedInnerGuardAndRuleWithEmptyZeroProbeBlockAndUnblockTimeout() public {
+        EmptyZeroProbeChallengeGuard probeGuard = new EmptyZeroProbeChallengeGuard();
+        EmptyZeroProbeChallengeRule probeRule = new EmptyZeroProbeChallengeRule();
+        AVALivenessGuard wrappedGuard =
+            new AVALivenessGuard(kernel, address(probeGuard), address(probeRule), address(0), address(challenges));
+
+        bytes32 probeWorkflow = keccak256("ava.test.liveness.workflow.distinct-unclassified-providers.v1");
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindings = _coreBindings(appMod);
+        uint256 probePkgId = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                probeWorkflow,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256("liveness.distinct-unclassified.compat"),
+                "liveness:distinct-unclassified"
+            ),
+            bindings
+        );
+        kernel.bindSourceBoundTransitionRequester(probePkgId, address(challenges));
+        kernel.bindTransitionGuard(probePkgId, address(wrappedGuard));
+
+        bytes32 tag = keccak256("liveness.distinct-unclassified.state");
+        requestVm.startPrank(SOURCE_ACTOR);
+        uint256 evId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: probeWorkflow,
+                packageId: probePkgId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: keccak256(abi.encode(tag, "ev")),
+                evidenceTypeHash: keccak256("liveness.evidence"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "liveness:distinct-ev"
+            })
+        );
+        uint256 objId = kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP,
+                workflowKey: probeWorkflow,
+                packageId: probePkgId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: OBJECT_TYPE,
+                objectCommitment: tag,
+                parentObjectId: 0,
+                subjectId: _authority(ROLE_SOURCE),
+                evidenceReceiptId: evId,
+                disclosurePolicyId: requestPolicyId,
+                metadataHash: tag,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "liveness:distinct-obj"
+            })
+        );
+        requestVm.stopPrank();
+
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 stateId = kernel.formChallengeableState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: objId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _authority(ROLE_VERIFIER),
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Provisional,
+                reasonHash: keccak256(abi.encode(tag, "form")),
+                reasonURI: "liveness:distinct-form"
+            }),
+            keccak256(abi.encode(tag, "chal")),
+            "liveness:distinct-chal"
+        );
+
+        uint64 deadline = uint64(block.timestamp + 1 hours);
+        wrappedGuard.setDeadline(
+            stateId, deadline, AVALivenessGuard.TimeoutOutcome.DefaultFreezeOnExpiry, bytes32(0), bytes32(0)
+        );
+        requestVm.warp(deadline + 1);
+
+        // 1. Open challenge solely on unclassified inner guard blocks timeout even when primary challengeExtension reports 0.
+        probeGuard.setOpenCount(stateId, 1);
+        require(wrappedGuard.hasOpenChallenge(stateId), "unclassified inner guard open challenge must block");
+        (,, bool canTriggerGuardOpen,) = wrappedGuard.evaluateDeadline(stateId);
+        require(!canTriggerGuardOpen, "timeout must stay blocked while inner guard reports open challenge");
+        lvm.expectRevert(abi.encodeWithSelector(AVALivenessGuard.TimeoutBlockedByOpenChallenge.selector, stateId));
+        requestVm.prank(VERIFIER_ACTOR);
+        kernel.transitionRecognisedState(_transitionInput(stateId, AVACoreTypes.RecognisedStateStatus.Frozen));
+
+        // 2. Closing inner guard while unclassified inner rule reports open challenge still blocks timeout.
+        probeGuard.setOpenCount(stateId, 0);
+        probeRule.setOpenCount(stateId, 1);
+        require(wrappedGuard.hasOpenChallenge(stateId), "unclassified inner rule open challenge must block");
+        (,, bool canTriggerRuleOpen,) = wrappedGuard.evaluateDeadline(stateId);
+        require(!canTriggerRuleOpen, "timeout must stay blocked while inner rule reports open challenge");
+        lvm.expectRevert(abi.encodeWithSelector(AVALivenessGuard.TimeoutBlockedByOpenChallenge.selector, stateId));
+        requestVm.prank(VERIFIER_ACTOR);
+        kernel.transitionRecognisedState(_transitionInput(stateId, AVACoreTypes.RecognisedStateStatus.Frozen));
+
+        // 3. Once every provider reports zero open challenges, each distinct provider is queried once and timeout freeze succeeds.
+        probeRule.setOpenCount(stateId, 0);
+        require(!wrappedGuard.hasOpenChallenge(stateId), "zero open challenges across all providers must unblock");
+        (,, bool canTriggerClear,) = wrappedGuard.evaluateDeadline(stateId);
+        require(canTriggerClear, "timeout must be permitted once all open challenges close");
+
+        bytes memory queryCall = abi.encodeWithSelector(
+            EmptyZeroProbeChallengeGuard.openChallengeCountByRecognisedState.selector, stateId
+        );
+        lvm.expectCall(address(challenges), queryCall, 1);
+        lvm.expectCall(address(probeGuard), queryCall, 1);
+        lvm.expectCall(address(probeRule), queryCall, 1);
+        requestVm.prank(VERIFIER_ACTOR);
+        kernel.transitionRecognisedState(_transitionInput(stateId, AVACoreTypes.RecognisedStateStatus.Frozen));
+        require(
+            kernel.getRecognisedStateReference(stateId).status == AVACoreTypes.RecognisedStateStatus.Frozen,
+            "timeout transition must freeze once all providers report zero open challenges"
+        );
+    }
+
+    function testDynamicProbeRevertsOnEip150OogWhileUnsupportedSelectorReturnsFalse() public {
+        DynamicOogProbeRequester oogProbe = new DynamicOogProbeRequester();
+        UnsupportedSelectorRequester unsupported = new UnsupportedSelectorRequester();
+
+        AVALivenessGuard dynGuard = new AVALivenessGuard(kernel, address(0), address(0), address(0), address(0));
+        AVAKeeperGateway dynGateway = new AVAKeeperGateway(kernel, dynGuard);
+        bytes32 gwRole = keccak256("ava.test.liveness.role.dynooggw.v1");
+        bytes32 gwSubj = keccak256("ava.test.liveness.subject.dynooggw.v1");
+        identityRegistry.assignSubject(address(dynGateway), APP, gwRole, gwSubj, "liveness:dyn-oog-gw");
+        authorityMatrix.setPermission(APP, gwRole, AVACoreTypes.ACTION_TRANSITION_RECOGNISED_STATE, true);
+        dynGateway.configureAppGateway(APP, gwRole, gwSubj, false);
+        dynGuard.setKeeperGateway(APP, address(dynGateway), true);
+
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindings = _coreBindings(appMod);
+        bindings[3] = _coreBinding(AVACapabilityKeys.TRANSITION_RULE, address(dynGuard));
+        uint256 oogPkgId = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                APP,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                3,
+                keccak256("request.compatibility"),
+                "liveness:dyn-oog-v3"
+            ),
+            requestPackageId,
+            bindings
+        );
+        kernel.bindSourceBoundTransitionRequester(oogPkgId, address(oogProbe));
+        kernel.bindTransitionGuard(oogPkgId, address(dynGuard));
+
+        uint64 deadline = uint64(block.timestamp + 1 hours);
+        (, uint256 oogStateId) = _createChallengeableState(oogPkgId, keccak256("liveness.dyn.oog"));
+        dynGuard.setDeadline(
+            oogStateId, deadline, AVALivenessGuard.TimeoutOutcome.DefaultFreezeOnExpiry, bytes32(0), bytes32(0)
+        );
+        requestVm.warp(deadline + 1);
+
+        // EIP-150 63/64 OOG (invalid() consumes all forwarded gas) inside a dynamic probe MUST fail closed.
+        (bool oogOk, bytes memory oogRet) = address(dynGuard).staticcall{gas: 200_000}(
+            abi.encodeCall(AVALivenessGuard.hasOpenChallenge, (oogStateId))
+        );
+        require(!oogOk && oogRet.length == 0, "dynamic probe MUST revert on EIP-150 OOG instead of returning false");
+
+        bytes32 oogCommit = dynGateway.computeTransitionCommitment(oogStateId);
+        requestVm.prank(EXTERNAL_KEEPER);
+        (bool gwOk, bytes memory gwRet) = address(dynGateway).call{gas: 300_000}(
+            abi.encodeCall(
+                AVAKeeperGateway.triggerTimeoutTransition, (oogStateId, oogCommit, keccak256("dyn.oog.timeout"))
+            )
+        );
+        require(!gwOk && gwRet.length == 0, "keeper gateway MUST revert on dynamic probe EIP-150 OOG");
+        require(
+            kernel.getRecognisedStateReference(oogStateId).status == AVACoreTypes.RecognisedStateStatus.Challengeable,
+            "state must remain Challengeable under dynamic probe OOG"
+        );
+
+        // A genuinely unsupported selector (cheap empty revert with normal remaining gas) MUST still return false.
+        uint256 unsupportedPkgId = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                APP,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                4,
+                keccak256("request.compatibility"),
+                "liveness:dyn-unsupported-v4"
+            ),
+            oogPkgId,
+            bindings
+        );
+        kernel.bindSourceBoundTransitionRequester(unsupportedPkgId, address(unsupported));
+        kernel.bindTransitionGuard(unsupportedPkgId, address(dynGuard));
+
+        (, uint256 unsupportedStateId) =
+            _createChallengeableState(unsupportedPkgId, keccak256("liveness.dyn.unsupported"));
+        require(!dynGuard.hasOpenChallenge(unsupportedStateId), "unsupported selector must still return false");
+    }
+
+    function testTimeoutFreezeSucceedsAfterOrdinaryEvidenceRevocationWhileUnfreezeAndVestRemainBlocked() public {
+        // 1. State with DefaultFreezeOnExpiry deadline: revoking ordinary evidence must not block keeper timeout freeze.
+        (, uint256 timeoutStateId) = _createChallengeableState(requestPackageId, keccak256("liveness.revoked.timeout"));
+        uint256 timeoutEvId = kernel.getRecognisedStateReference(timeoutStateId).evidenceReceiptId;
+        uint64 deadline = uint64(block.timestamp + 1 hours);
+        requestVm.prank(WORKFLOW_CONFIGURATOR);
+        livenessGuard.setDeadline(
+            timeoutStateId, deadline, AVALivenessGuard.TimeoutOutcome.DefaultFreezeOnExpiry, bytes32(0), bytes32(0)
+        );
+
+        requestVm.prank(SOURCE_ACTOR);
+        evidenceRegistry.recordEvidenceLifecycle(
+            timeoutEvId,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("liveness.ev.revoked.timeout"),
+            "liveness:ev-revoked-timeout"
+        );
+
+        // Vesting before deadline must still revert on revoked evidence.
+        requestVm.prank(VERIFIER_ACTOR);
+        lvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, timeoutEvId));
+        kernel.vestRecognisedState(_transitionInput(timeoutStateId, AVACoreTypes.RecognisedStateStatus.Vested));
+
+        // After deadline, keeper gateway freeze must succeed even though backing evidence is revoked.
+        requestVm.warp(deadline + 1);
+        bytes32 txCommit = keeperGateway.computeTransitionCommitment(timeoutStateId);
+        requestVm.prank(EXTERNAL_KEEPER);
+        keeperGateway.triggerTimeoutTransition(timeoutStateId, txCommit, keccak256("liveness.freeze.revoked"));
+        require(
+            kernel.getRecognisedStateReference(timeoutStateId).status == AVACoreTypes.RecognisedStateStatus.Frozen,
+            "keeper timeout freeze must succeed after evidence revocation"
+        );
+
+        // 2. State without deadline (guard neutral): verify kernel/router allows Challengeable -> Frozen on revoked
+        //    evidence while strictly blocking both Challengeable -> Vested and Frozen -> Challengeable.
+        (, uint256 directStateId) = _createChallengeableState(requestPackageId, keccak256("liveness.revoked.direct"));
+        uint256 directEvId = kernel.getRecognisedStateReference(directStateId).evidenceReceiptId;
+
+        requestVm.prank(SOURCE_ACTOR);
+        evidenceRegistry.recordEvidenceLifecycle(
+            directEvId,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("liveness.ev.revoked.direct"),
+            "liveness:ev-revoked-direct"
+        );
+
+        requestVm.prank(VERIFIER_ACTOR);
+        lvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, directEvId));
+        kernel.vestRecognisedState(_transitionInput(directStateId, AVACoreTypes.RecognisedStateStatus.Vested));
+
+        requestVm.prank(VERIFIER_ACTOR);
+        kernel.transitionRecognisedState(_transitionInput(directStateId, AVACoreTypes.RecognisedStateStatus.Frozen));
+        require(
+            kernel.getRecognisedStateReference(directStateId).status == AVACoreTypes.RecognisedStateStatus.Frozen,
+            "direct freeze must succeed after evidence revocation"
+        );
+
+        requestVm.prank(VERIFIER_ACTOR);
+        lvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, directEvId));
+        kernel.transitionRecognisedState(
+            _transitionInput(directStateId, AVACoreTypes.RecognisedStateStatus.Challengeable)
+        );
+    }
+
+    function _createOwnedOrDependentChallengeableState(
+        uint256 packageId,
+        address owner,
+        bytes32 ownerSubject,
+        AVACoreTypes.SourceOccurrence[] memory deps,
+        bytes32 commitment
+    ) private returns (uint256 objectId, uint256 stateId) {
+        uint256 s = ++salt;
+        requestVm.startPrank(owner);
+        uint256 evId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: packageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: ownerSubject,
+                commitment: keccak256(abi.encode(commitment, s, "ev")),
+                evidenceTypeHash: keccak256("liveness.evidence"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: ownerSubject,
+                uri: "liveness:dep-or-subj-ev"
+            })
+        );
+        AVAGovernanceKernel.GovernedObjectInput memory objInput = AVAGovernanceKernel.GovernedObjectInput({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: packageId,
+            roleKey: ROLE_SOURCE,
+            objectTypeKey: OBJECT_TYPE,
+            objectCommitment: commitment,
+            parentObjectId: 0,
+            subjectId: ownerSubject,
+            evidenceReceiptId: evId,
+            disclosurePolicyId: requestPolicyId,
+            metadataHash: commitment,
+            authorityId: ownerSubject,
+            uri: "liveness:dep-or-subj-obj"
+        });
+        objectId = deps.length == 0
+            ? kernel.registerGovernedObject(objInput)
+            : kernel.registerGovernedObjectWithDependencies(objInput, deps);
+        requestVm.stopPrank();
+
+        requestVm.prank(VERIFIER_ACTOR);
+        stateId = kernel.formChallengeableState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: objectId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _authority(ROLE_VERIFIER),
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Provisional,
+                reasonHash: keccak256(abi.encode("liveness.dep-or-subj.form", s)),
+                reasonURI: "liveness:dep-or-subj-form"
+            }),
+            keccak256(abi.encode("liveness.dep-or-subj.chal", s)),
+            "liveness:dep-or-subj-chal"
+        );
+    }
+
+    function testTimeoutAndDirectFreezeSucceedUnderDependencyLossAndInactiveObjectSubject() public {
+        // (a) Ancestor dependency loss (obj.hasDependencies == true + broken ancestor).
+        (, uint256 ancestorStateId) =
+            _createChallengeableState(requestPackageId, keccak256("liveness.dep.ancestor"));
+        uint256 ancestorEvId = kernel.getRecognisedStateReference(ancestorStateId).evidenceReceiptId;
+        requestVm.prank(VERIFIER_ACTOR);
+        kernel.vestRecognisedState(_transitionInput(ancestorStateId, AVACoreTypes.RecognisedStateStatus.Vested));
+
+        AVACoreTypes.SourceOccurrence[] memory deps = new AVACoreTypes.SourceOccurrence[](1);
+        deps[0] = AVACoreTypes.SourceOccurrence(
+            ancestorStateId, kernel.getRecognisedStateReference(ancestorStateId).lastTransitionId
+        );
+
+        (uint256 timeoutDepObjId, uint256 timeoutDepStateId) = _createOwnedOrDependentChallengeableState(
+            requestPackageId, SOURCE_ACTOR, _authority(ROLE_SOURCE), deps, keccak256("liveness.dep.timeout")
+        );
+        (uint256 directDepObjId, uint256 directDepStateId) = _createOwnedOrDependentChallengeableState(
+            requestPackageId, SOURCE_ACTOR, _authority(ROLE_SOURCE), deps, keccak256("liveness.dep.direct")
+        );
+
+        uint64 depDeadline = uint64(block.timestamp + 1 hours);
+        requestVm.prank(WORKFLOW_CONFIGURATOR);
+        livenessGuard.setDeadline(
+            timeoutDepStateId, depDeadline, AVALivenessGuard.TimeoutOutcome.DefaultFreezeOnExpiry, bytes32(0), bytes32(0)
+        );
+
+        require(kernel.DEPENDENCIES().dependenciesCurrent(timeoutDepObjId), "timeout dep initially current");
+        require(kernel.DEPENDENCIES().dependenciesCurrent(directDepObjId), "direct dep initially current");
+
+        // Break the ancestor by revoking its backing evidence.
+        requestVm.prank(SOURCE_ACTOR);
+        evidenceRegistry.recordEvidenceLifecycle(
+            ancestorEvId,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("liveness.dep.ancestor.revoked"),
+            "liveness:dep-ancestor-revoked"
+        );
+        require(!kernel.DEPENDENCIES().dependenciesCurrent(timeoutDepObjId), "timeout dep must be broken");
+        require(!kernel.DEPENDENCIES().dependenciesCurrent(directDepObjId), "direct dep must be broken");
+
+        // Vesting remains blocked on both states; direct freeze succeeds while unfreeze stays blocked.
+        requestVm.prank(VERIFIER_ACTOR);
+        lvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, timeoutDepObjId));
+        kernel.vestRecognisedState(_transitionInput(timeoutDepStateId, AVACoreTypes.RecognisedStateStatus.Vested));
+
+        requestVm.prank(VERIFIER_ACTOR);
+        lvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, directDepObjId));
+        kernel.vestRecognisedState(_transitionInput(directDepStateId, AVACoreTypes.RecognisedStateStatus.Vested));
+
+        requestVm.prank(VERIFIER_ACTOR);
+        kernel.transitionRecognisedState(_transitionInput(directDepStateId, AVACoreTypes.RecognisedStateStatus.Frozen));
+        require(
+            kernel.getRecognisedStateReference(directDepStateId).status == AVACoreTypes.RecognisedStateStatus.Frozen,
+            "direct freeze must succeed under dependency loss"
+        );
+
+        requestVm.prank(VERIFIER_ACTOR);
+        lvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, directDepObjId));
+        kernel.transitionRecognisedState(
+            _transitionInput(directDepStateId, AVACoreTypes.RecognisedStateStatus.Challengeable)
+        );
+
+        // After deadline, keeper timeout freeze also succeeds under dependency loss.
+        requestVm.warp(depDeadline + 1);
+        bytes32 depCommit = keeperGateway.computeTransitionCommitment(timeoutDepStateId);
+        requestVm.prank(EXTERNAL_KEEPER);
+        keeperGateway.triggerTimeoutTransition(timeoutDepStateId, depCommit, keccak256("liveness.dep.freeze"));
+        require(
+            kernel.getRecognisedStateReference(timeoutDepStateId).status == AVACoreTypes.RecognisedStateStatus.Frozen,
+            "keeper timeout freeze must succeed under dependency loss"
+        );
+
+        // (b) Deactivated object subject (distinct from verifier and keeper gateway subjects).
+        address deadObjOwner = address(0xD3AD01);
+        bytes32 deadObjSubject = keccak256("ava.test.liveness.subject.dead-obj.v1");
+        identityRegistry.assignSubject(deadObjOwner, APP, ROLE_SOURCE, deadObjSubject, "liveness:dead-obj-owner");
+
+        AVACoreTypes.SourceOccurrence[] memory noDeps = new AVACoreTypes.SourceOccurrence[](0);
+        (, uint256 timeoutSubjStateId) = _createOwnedOrDependentChallengeableState(
+            requestPackageId, deadObjOwner, deadObjSubject, noDeps, keccak256("liveness.subj.timeout")
+        );
+        (, uint256 directSubjStateId) = _createOwnedOrDependentChallengeableState(
+            requestPackageId, deadObjOwner, deadObjSubject, noDeps, keccak256("liveness.subj.direct")
+        );
+
+        uint64 subjDeadline = depDeadline + 1 hours + 1;
+        requestVm.prank(WORKFLOW_CONFIGURATOR);
+        livenessGuard.setDeadline(
+            timeoutSubjStateId,
+            subjDeadline,
+            AVALivenessGuard.TimeoutOutcome.DefaultFreezeOnExpiry,
+            bytes32(0),
+            bytes32(0)
+        );
+
+        identityRegistry.deactivateSubject(deadObjSubject);
+
+        bytes memory expectedDeadSubj =
+            abi.encodeWithSelector(AVACoreTypes.UnknownReference.selector, uint256(deadObjSubject));
+        requestVm.prank(VERIFIER_ACTOR);
+        lvm.expectRevert(expectedDeadSubj);
+        kernel.vestRecognisedState(_transitionInput(timeoutSubjStateId, AVACoreTypes.RecognisedStateStatus.Vested));
+
+        requestVm.prank(VERIFIER_ACTOR);
+        lvm.expectRevert(expectedDeadSubj);
+        kernel.vestRecognisedState(_transitionInput(directSubjStateId, AVACoreTypes.RecognisedStateStatus.Vested));
+
+        requestVm.prank(VERIFIER_ACTOR);
+        kernel.transitionRecognisedState(_transitionInput(directSubjStateId, AVACoreTypes.RecognisedStateStatus.Frozen));
+        require(
+            kernel.getRecognisedStateReference(directSubjStateId).status == AVACoreTypes.RecognisedStateStatus.Frozen,
+            "direct freeze must succeed under deactivated object subject"
+        );
+
+        requestVm.prank(VERIFIER_ACTOR);
+        lvm.expectRevert(expectedDeadSubj);
+        kernel.transitionRecognisedState(
+            _transitionInput(directSubjStateId, AVACoreTypes.RecognisedStateStatus.Challengeable)
+        );
+
+        requestVm.warp(subjDeadline + 1);
+        bytes32 subjCommit = keeperGateway.computeTransitionCommitment(timeoutSubjStateId);
+        requestVm.prank(EXTERNAL_KEEPER);
+        keeperGateway.triggerTimeoutTransition(timeoutSubjStateId, subjCommit, keccak256("liveness.subj.freeze"));
+        require(
+            kernel.getRecognisedStateReference(timeoutSubjStateId).status == AVACoreTypes.RecognisedStateStatus.Frozen,
+            "keeper timeout freeze must succeed under deactivated object subject"
+        );
+    }
+}
+
+/// @notice Dynamic requester that hits OOG (invalid()) when probed for open challenges.
+contract DynamicOogProbeRequester is RuleModuleIdentity {
+    function _moduleConfigurationHash() internal pure override returns (bytes32) {
+        return keccak256("mock.dynamic-oog-probe-requester.v1");
+    }
+
+    function openChallengeCountByRecognisedState(uint256) external pure returns (uint256) {
+        assembly {
+            invalid()
+        }
+    }
+}
+
+/// @notice Dynamic requester that does not implement openChallengeCountByRecognisedState.
+contract UnsupportedSelectorRequester is RuleModuleIdentity {
+    function _moduleConfigurationHash() internal pure override returns (bytes32) {
+        return keccak256("mock.unsupported-selector-requester.v1");
+    }
+}
+
+/// @notice Inner guard whose id == 0 probe reverts empty while returning real counts for nonzero state IDs.
+contract EmptyZeroProbeChallengeGuard is IAVATransitionGuard, RuleModuleIdentity {
+    mapping(uint256 => uint256) public openCounts;
+
+    function setOpenCount(uint256 recognisedStateId, uint256 count) external {
+        openCounts[recognisedStateId] = count;
+    }
+
+    function _moduleConfigurationHash() internal pure override returns (bytes32) {
+        return keccak256("mock.empty-zero-probe.challenge-guard.v1");
+    }
+
+    function validateTransition(
+        uint256,
+        uint256,
+        AVACoreTypes.RecognisedStateStatus,
+        AVACoreTypes.RecognisedStateStatus,
+        AVACoreTypes.TransitionKind
+    ) external pure override {}
+
+    function openChallengeCountByRecognisedState(uint256 recognisedStateId) external view returns (uint256) {
+        if (recognisedStateId == 0) {
+            assembly {
+                revert(0, 0)
+            }
+        }
+        return openCounts[recognisedStateId];
+    }
+}
+
+/// @notice Inner transition rule whose id == 0 probe reverts empty while returning real counts for nonzero state IDs.
+contract EmptyZeroProbeChallengeRule is IAVATransitionRuleModule, RuleModuleIdentity {
+    mapping(uint256 => uint256) public openCounts;
+
+    function setOpenCount(uint256 recognisedStateId, uint256 count) external {
+        openCounts[recognisedStateId] = count;
+    }
+
+    function _moduleConfigurationHash() internal pure override returns (bytes32) {
+        return keccak256("mock.empty-zero-probe.challenge-rule.v1");
+    }
+
+    function validateTransition(IAVAApplicationModule.RecognisedStateTransitionContext calldata)
+        external
+        pure
+        override
+    {}
+
+    function openChallengeCountByRecognisedState(uint256 recognisedStateId) external view returns (uint256) {
+        if (recognisedStateId == 0) {
+            assembly {
+                revert(0, 0)
+            }
+        }
+        return openCounts[recognisedStateId];
     }
 }

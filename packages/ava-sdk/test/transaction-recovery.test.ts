@@ -234,34 +234,29 @@ test('nonce replacement checks share the block lookup when the receipt block is 
   assert.equal(sameBlockReads, 1);
 });
 
-test('verifyNonceReplacement parallelizes older-block placement and head verification while preserving error precedence', async () => {
+test('verifyNonceReplacement awaits readReceiptPlacement strictly before re-reading head block to prevent single-reorg fork-mixing', async () => {
   const reorgedHeadHash = hash('9');
-  let wave2InFlight = 0;
-  let peakWave2InFlight = 0;
-  let releaseWave2!: () => void;
-  let wave2Gate = new Promise<void>(resolve => { releaseWave2 = resolve; });
+  const order: string[] = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
   let block42Hash: Hex = blockHash;
   let block43Hash: Hex = reorgedHeadHash;
-
-  const resetWave2 = () => {
-    wave2InFlight = 0;
-    peakWave2InFlight = 0;
-    wave2Gate = new Promise<void>(resolve => { releaseWave2 = resolve; });
-  };
 
   const client = createPublicClient({ cacheTime: 0, transport: custom({ request: async ({ method, params }) => {
     if (method === 'eth_chainId') return '0x7a69';
     if (method === 'eth_getBlockByNumber') {
       const [number] = params as [string, boolean];
       if (number === 'latest') {
+        order.push('latest');
         return { number: '0x2b', hash: headHash, timestamp: '0x1' };
       }
       if (number === '0x2a' || number === '0x2b') {
-        wave2InFlight += 1;
-        peakWave2InFlight = Math.max(peakWave2InFlight, wave2InFlight);
-        if (wave2InFlight === 2) releaseWave2();
-        await wave2Gate;
-        wave2InFlight -= 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        order.push(`${number}-start`);
+        await delay(5);
+        order.push(`${number}-end`);
+        inFlight -= 1;
         if (number === '0x2a') {
           return { number: '0x2a', hash: block42Hash, timestamp: '0x1', transactions: [originalHash, replacementHash] };
         }
@@ -286,22 +281,22 @@ test('verifyNonceReplacement parallelizes older-block placement and head verific
     throw new Error(`Unexpected method ${method}`);
   } }, { retryCount: 0 }) });
 
-  // Head reorg is caught while block 42 placement and block 43 head checks overlap concurrently (-1 RTT).
   await assert.rejects(
     verifyNonceReplacement(client, input),
     error => error instanceof AvaReceiptError && error.code === 'orphaned' && error.cause === undefined,
   );
-  assert.equal(peakWave2InFlight, 2, 'block 42 placement and block 43 head confirmation must run concurrently');
+  assert.equal(maxInFlight, 1, 'readReceiptPlacement must finish before getBlock(head.number) starts');
+  assert.ok(order.indexOf('0x2a-end') < order.indexOf('0x2b-start'), `expected 0x2a-end before 0x2b-start, got ${JSON.stringify(order)}`);
 
-  // Placement error takes precedence over head mismatch when both fail in parallel.
-  resetWave2();
+  // Placement error takes precedence without even querying head re-confirmation.
+  order.length = 0;
   block42Hash = null as unknown as Hex;
   block43Hash = reorgedHeadHash;
   await assert.rejects(
     verifyNonceReplacement(client, input),
     error => error instanceof AvaReceiptError && error.code === 'invalid_receipt',
   );
-  assert.equal(peakWave2InFlight, 2);
+  assert.equal(order.includes('0x2b-start'), false);
 });
 
 test('verifyNonceReplacement refreshes head when a block mines between parallel latest and receipt reads', async () => {

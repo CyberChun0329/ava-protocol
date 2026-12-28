@@ -95,26 +95,30 @@ function abiErrorSignature(item) {
 }
 
 const ABI_MUTABILITIES = ['view', 'nonpayable', 'pure', 'payable'];
+const compareLex = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
-function collectAbiParamTypes(node, counts) {
+function collectAbiParamTypes(node, counts, isParam = false) {
   if (Array.isArray(node)) {
-    for (const item of node) collectAbiParamTypes(item, counts);
+    for (const item of node) collectAbiParamTypes(item, counts, isParam);
     return;
   }
   if (!node || typeof node !== 'object') return;
-  if (typeof node.type === 'string' && !('stateMutability' in node) && !('anonymous' in node) && !('outputs' in node) && !('inputs' in node)) {
-    counts.set(node.type, (counts.get(node.type) ?? 0) + 1);
+  if (isParam) {
+    if (typeof node.type === 'string') {
+      counts.set(node.type, (counts.get(node.type) ?? 0) + 1);
+    }
+    if (Array.isArray(node.components)) collectAbiParamTypes(node.components, counts, true);
+    return;
   }
-  if (Array.isArray(node.inputs)) collectAbiParamTypes(node.inputs, counts);
-  if (Array.isArray(node.outputs)) collectAbiParamTypes(node.outputs, counts);
-  if (Array.isArray(node.components)) collectAbiParamTypes(node.components, counts);
+  if (Array.isArray(node.inputs)) collectAbiParamTypes(node.inputs, counts, true);
+  if (Array.isArray(node.outputs)) collectAbiParamTypes(node.outputs, counts, true);
 }
 
 function buildTypeTable(abis) {
   const typeCounts = new Map();
   for (const abi of abis) collectAbiParamTypes(abi, typeCounts);
   const typeTable = [...typeCounts.entries()]
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .sort((a, b) => b[1] - a[1] || compareLex(a[0], b[0]))
     .map(([type]) => type);
   return { typeTable, typeIndex: new Map(typeTable.map((type, idx) => [type, idx])) };
 }
@@ -225,7 +229,7 @@ function internTables(encodedAbis) {
   for (const rows of encodedAbis) walkAbiSpecs(rows, walkStructs);
   const repeatedStructs = [...structCounts.entries()]
     .filter(([key, count]) => count >= 2 && key.length > 6)
-    .sort((a, b) => (b[1] - 1) * b[0].length - (a[1] - 1) * a[0].length || a[0].localeCompare(b[0]));
+    .sort((a, b) => (b[1] - 1) * b[0].length - (a[1] - 1) * a[0].length || compareLex(a[0], b[0]));
   const structTable = repeatedStructs.map(([key]) => JSON.parse(key));
   const structIndex = new Map(repeatedStructs.map(([key], idx) => [key, idx]));
   const rewriteStructs = spec => {
@@ -277,7 +281,7 @@ function internTables(encodedAbis) {
   for (const rows of abis) walkAbiSpecs(rows, walkTokens);
   const repeatedTokens = [...tokenCounts.entries()]
     .filter(([tok, count]) => (count - 1) * (tok.length - 2) > 4)
-    .sort((a, b) => (b[1] - 1) * b[0].length - (a[1] - 1) * a[0].length || a[0].localeCompare(b[0]));
+    .sort((a, b) => (b[1] - 1) * b[0].length - (a[1] - 1) * a[0].length || compareLex(a[0], b[0]));
   const paramTable = repeatedTokens.map(([tok]) => tok);
   const paramIndex = new Map(repeatedTokens.map(([tok], idx) => [tok, idx]));
   if (paramTable.length > 0) {
@@ -340,15 +344,18 @@ const assertValidParamTable = (label, paramTable) => {
 
 const emitGroupTables = (suffix, types, tables) => {
   assertValidParamTable(`table ${suffix || 'default'}`, tables.paramTable);
+  const structTable = tables.structTable.length > 0 ? tables.structTable : undefined;
+  const joinedParams = tables.paramTable.length > 0 ? tables.paramTable.join(' ') : null;
+  const paramTable = joinedParams !== null ? joinedParams.split(' ') : undefined;
   let out = `const T${suffix} = ${JSON.stringify(types)};\n`;
-  if (tables.structTable.length > 0) out += `const S${suffix} = ${JSON.stringify(tables.structTable)};\n`;
-  if (tables.paramTable.length > 0) out += `const P${suffix} = /* @__PURE__ */ ${JSON.stringify(tables.paramTable.join(' '))}.split(' ');\n`;
-  const args = tables.paramTable.length > 0
-    ? `T${suffix}, ${tables.structTable.length > 0 ? `S${suffix}` : 'undefined'}, P${suffix}`
-    : tables.structTable.length > 0
+  if (structTable) out += `const S${suffix} = ${JSON.stringify(structTable)};\n`;
+  if (joinedParams !== null) out += `const P${suffix} = /* @__PURE__ */ ${JSON.stringify(joinedParams)}.split(' ');\n`;
+  const args = paramTable
+    ? `T${suffix}, ${structTable ? `S${suffix}` : 'undefined'}, P${suffix}`
+    : structTable
       ? `T${suffix}, S${suffix}`
       : `T${suffix}`;
-  return { out, args };
+  return { out, args, structTable, paramTable };
 };
 
 function decodeCompactParamForCheck(p, ev, types, structs, params) {
@@ -376,10 +383,8 @@ function decodeCompactParamsForCheck(spec, ev, types, structs, params) {
   return list.map(p => decodeCompactParamForCheck(p, ev, types, structs, params));
 }
 
-function assertCompactAbiRoundTrip(label, expected, rows, types, tables) {
-  assertValidParamTable(label, tables.paramTable);
-  const structTable = tables.structTable.length > 0 ? tables.structTable : undefined;
-  const paramTable = tables.paramTable.length > 0 ? tables.paramTable.join(' ').split(' ') : undefined;
+function assertCompactAbiRoundTrip(label, expected, rows, types, groupTables) {
+  const { structTable, paramTable } = groupTables;
   const decoded = rows.map(row => {
     if (!Array.isArray(row)) return row;
     const [k, a, b, c] = row;
@@ -402,15 +407,15 @@ const coreGroup = emitGroupTables('C', coreTypes, coreTables);
 const extGroup = emitGroupTables('E', extTypes, extTables);
 source += coreGroup.out + extGroup.out;
 coreGroupEntries.forEach(([name, abi], i) => {
-  assertCompactAbiRoundTrip(name, abi, coreTables.encodedAbis[i], coreTypes, coreTables);
+  assertCompactAbiRoundTrip(name, abi, coreTables.encodedAbis[i], coreTypes, coreGroup);
   source += `export const ${name}Abi = /* @__PURE__ */ decodeAbi<${toReadonlyAbiType(abi)}>(${JSON.stringify(coreTables.encodedAbis[i])}, ${coreGroup.args});\n`;
 });
 extGroupEntries.forEach(([name, abi], i) => {
-  assertCompactAbiRoundTrip(name, abi, extTables.encodedAbis[i], extTypes, extTables);
+  assertCompactAbiRoundTrip(name, abi, extTables.encodedAbis[i], extTypes, extGroup);
   source += `export const ${name}Abi = /* @__PURE__ */ decodeAbi<${toReadonlyAbiType(abi)}>(${JSON.stringify(extTables.encodedAbis[i])}, ${extGroup.args});\n`;
 });
-assertCompactAbiRoundTrip('extraCoreErrors', extraCoreErrors, coreTables.encodedAbis[coreGroupEntries.length], coreTypes, coreTables);
-assertCompactAbiRoundTrip('coreErrors', allCoreErrors, coreTables.encodedAbis[coreGroupEntries.length + 1], coreTypes, coreTables);
+assertCompactAbiRoundTrip('extraCoreErrors', extraCoreErrors, coreTables.encodedAbis[coreGroupEntries.length], coreTypes, coreGroup);
+assertCompactAbiRoundTrip('coreErrors', allCoreErrors, coreTables.encodedAbis[coreGroupEntries.length + 1], coreTypes, coreGroup);
 source += `export const extraCoreErrorsAbi = /* @__PURE__ */ decodeAbi<${toReadonlyAbiType(extraCoreErrors)}>(${JSON.stringify(coreTables.encodedAbis[coreGroupEntries.length])}, ${coreGroup.args});\n`;
 source += `export const coreErrorsAbi = /* @__PURE__ */ decodeAbi<${toReadonlyAbiType(allCoreErrors)}>(${JSON.stringify(coreTables.encodedAbis[coreGroupEntries.length + 1])}, ${coreGroup.args});\n`;
 source += `export const avaAbis = {${Object.keys(contracts).map(name => `${name}: ${name}Abi`).join(',')}} as const;\n`;
@@ -429,7 +434,7 @@ if (includeCommitmentExtensions) {
     'import { deepFreeze } from \'./validation.js\';\n' +
     portableGroup.out;
   strippedCommitments.forEach(([name, abi], i) => {
-    assertCompactAbiRoundTrip(name, abi, portableTables.encodedAbis[i], typeTable, portableTables);
+    assertCompactAbiRoundTrip(name, abi, portableTables.encodedAbis[i], typeTable, portableGroup);
     portableSource += `export const ${name}Abi = /* @__PURE__ */ decodeAbi<${toReadonlyAbiType(abi)}>(${JSON.stringify(portableTables.encodedAbis[i])}, ${portableGroup.args});\n`;
   });
   portableSource += `export const commitmentExtensionAbis = /* @__PURE__ */ deepFreeze({${Object.entries(commitmentExtensionMap).map(([key, ref]) => `${key}: ${ref}`).join(', ')}} as const);\n`;
@@ -492,6 +497,15 @@ if (existsSync(portableSpecJsonPath)) {
   const approvalNames = ['S', 'L', 'U'];
   const assessmentNames = ['at_selection', 'at_execution'];
   const configHashes = configs.map((cfg, i) => {
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+      throw new Error(`Rule config #${i} in portable-rule-v1.json must be an object`);
+    }
+    if (typeof cfg.keccak256Hash !== 'string' || !/^0x[0-9a-f]{64}$/.test(cfg.keccak256Hash)) {
+      throw new Error(`Rule config #${i} in portable-rule-v1.json has invalid keccak256Hash`);
+    }
+    if (typeof cfg.poseidonHash !== 'string' || !/^\d+$/.test(cfg.poseidonHash)) {
+      throw new Error(`Rule config #${i} in portable-rule-v1.json has invalid poseidonHash`);
+    }
     const approvalCode = i >> 2;
     const assessmentCode = (i >> 1) & 1;
     const requireActiveSubjectOnS = (i & 1) === 1;
@@ -513,6 +527,7 @@ if (existsSync(portableSpecJsonPath)) {
     }
     return [cfg.keccak256Hash, cfg.poseidonHash];
   });
+  const configsType = toReadonlyAbiType(configs);
 
   portableSpecSource =
     '// Generated from packages/ava-sdk/spec/portable-rule-v1.json. Run npm run abi after editing the spec.\n' +
@@ -522,7 +537,7 @@ if (existsSync(portableSpecJsonPath)) {
     'export const CONFORMANCE_TIERS = /* @__PURE__ */ deepFreeze(' +
     `${JSON.stringify(compactSpec.conformanceTiers, null, 2)} as const);\n` +
     '\n' +
-    `export const RULE_CONFIGS: ${toReadonlyAbiType(configs)} = /* @__PURE__ */ (() => deepFreeze((${JSON.stringify(configHashes)} as const).map(([keccak256Hash, poseidonHash], i) => {\n` +
+    `export const RULE_CONFIGS: ${configsType} = /* @__PURE__ */ (() => deepFreeze((${JSON.stringify(configHashes)} as const).map(([keccak256Hash, poseidonHash], i) => {\n` +
     '  const approvalCode = i >> 2;\n' +
     '  const assessmentCode = (i >> 1) & 1;\n' +
     '  const requireActiveSubjectOnS = (i & 1) === 1;\n' +
@@ -539,7 +554,7 @@ if (existsSync(portableSpecJsonPath)) {
     '    keccak256Hash,\n' +
     '    poseidonHash,\n' +
     '  };\n' +
-    `})))() as unknown as ${toReadonlyAbiType(configs)};\n` +
+    `})))() as unknown as ${configsType};\n` +
     '\n' +
     'export const DECISION_TABLE_ENTRIES = /* @__PURE__ */ deepFreeze(' +
     `${JSON.stringify(compactSpec.decisionTable.entries, null, 2)} as const);\n` +

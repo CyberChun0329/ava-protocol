@@ -9,6 +9,9 @@ import {
   isIntInRange,
   isNonZeroAddress,
   isRecord as isPlainRecord,
+  MAX_TIMER_MS,
+  nowMs,
+  raceWithAbort,
   sleepUntilAborted,
 } from './validation.js';
 
@@ -90,7 +93,6 @@ export interface WalletBatchSendResult {
 }
 
 const HEX_QUANTITY_RE = /^0x[0-9a-fA-F]{1,64}$/;
-const MAX_TIMER_MS = 2_147_483_647;
 const isHexQuantity = (value: unknown): value is Hex => typeof value === 'string' && HEX_QUANTITY_RE.test(value);
 
 function assertPositiveInt(value: unknown, message: string, max?: number): void {
@@ -108,14 +110,18 @@ function assertValidWalletCall(call: AvaCall, prefix: string): void {
 
 function validateBatchCalls(calls: readonly AvaCall[]): readonly { to: Address; data: Hex; value?: Hex }[] {
   if (!Array.isArray(calls) || calls.length === 0) throw new Error('At least one call is required');
-  return calls.map(call => {
+  const encoded = new Array<{ to: Address; data: Hex; value?: Hex }>(calls.length);
+  for (let i = 0; i < calls.length; i += 1) {
+    if (!Object.hasOwn(calls, i)) throw new Error('Invalid batch call target or calldata');
+    const call = calls[i]!;
     assertValidWalletCall(call, 'batch call');
-    return {
+    encoded[i] = {
       to: call.to,
       data: call.data,
       ...(call.value !== undefined ? { value: toHex(call.value) } : {}),
     };
-  });
+  }
+  return encoded;
 }
 
 function copySafeOwnProperties(target: Record<string, unknown>, source: Record<string, unknown>): void {
@@ -169,20 +175,23 @@ function normalizeBatchStatus(raw: unknown, id: string, expectedChainId?: number
 
   const badReceipt = 'Invalid receipt in wallet_getCallsStatus response';
   if (raw.receipts !== undefined && !Array.isArray(raw.receipts)) throw new Error(badReceipt);
-  const receipts = Array.isArray(raw.receipts)
-    ? raw.receipts.map(item => {
-        if (!isPlainRecord(item) || !isBytes32Hex(item.transactionHash) || !isBytes32Hex(item.blockHash)
-          || !isHexQuantity(item.blockNumber) || !isHexQuantity(item.status)) {
-          throw new Error(badReceipt);
-        }
-        return {
-          transactionHash: item.transactionHash,
-          blockHash: item.blockHash,
-          blockNumber: item.blockNumber,
-          status: item.status,
-        };
-      })
-    : [];
+  const receipts: WalletBatchReceipt[] = [];
+  if (Array.isArray(raw.receipts)) {
+    for (let i = 0; i < raw.receipts.length; i += 1) {
+      if (!Object.hasOwn(raw.receipts, i)) throw new Error(badReceipt);
+      const item = raw.receipts[i];
+      if (!isPlainRecord(item) || !isBytes32Hex(item.transactionHash) || !isBytes32Hex(item.blockHash)
+        || !isHexQuantity(item.blockNumber) || !isHexQuantity(item.status)) {
+        throw new Error(badReceipt);
+      }
+      receipts.push({
+        transactionHash: item.transactionHash,
+        blockHash: item.blockHash,
+        blockNumber: item.blockNumber,
+        status: item.status,
+      });
+    }
+  }
 
   if (status === 'confirmed') {
     if (receipts.length === 0) {
@@ -401,13 +410,22 @@ export async function waitForWalletBatchCalls(
   assertPositiveInt(timeoutMs, 'Invalid timeoutMs', MAX_TIMER_MS);
   if (expectedChainId !== undefined) assertPositiveInt(expectedChainId, 'Invalid expected chain ID');
 
-  const deadline = Date.now() + timeoutMs;
+  const deadline = nowMs() + timeoutMs;
+  const remainingBudget = () => Math.min(timeoutMs, MAX_TIMER_MS, Math.ceil(deadline - nowMs()));
   while (true) {
     if (signal?.aborted) throw new Error('Batch wait aborted');
-    const result = await getWalletBatchStatus(wallet, id, { expectedChainId });
+    const remainingMs = remainingBudget();
+    if (remainingMs <= 0) throw new Error('Timed out waiting for EIP-5792 batch confirmation');
+    const result = await raceWithAbort(getWalletBatchStatus(wallet, id, { expectedChainId }), {
+      signal,
+      timeoutMs: remainingMs,
+      onAbort: () => new Error('Batch wait aborted'),
+      onTimeout: () => new Error('Timed out waiting for EIP-5792 batch confirmation'),
+    });
     if (result.status !== 'pending') return result;
     if (signal?.aborted) throw new Error('Batch wait aborted');
-    if (Date.now() >= deadline) throw new Error('Timed out waiting for EIP-5792 batch confirmation');
-    await sleepUntilAborted(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())), signal);
+    const afterRemainingMs = remainingBudget();
+    if (afterRemainingMs <= 0) throw new Error('Timed out waiting for EIP-5792 batch confirmation');
+    await sleepUntilAborted(Math.min(pollIntervalMs, afterRemainingMs), signal);
   }
 }

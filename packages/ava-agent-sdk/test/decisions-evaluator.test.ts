@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { keccak256, toHex, zeroHash, type Address } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import {
   OffchainReceiptKind,
   buildReceiptMerkleBatch,
@@ -43,7 +43,7 @@ import {
 } from '../src/index.ts';
 import { mapZeroBasedScoreAnswer, round12 } from '../src/decisions-common.ts';
 
-const SIGNER = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+const SIGNER = privateKeyToAccount(generatePrivateKey());
 const APP_ID = keccak256(toHex('example.workflow.app'));
 const WORKFLOW = keccak256(toHex('example.workflow.review'));
 const ROLE = keccak256(toHex('role.reviewer.agent'));
@@ -430,7 +430,7 @@ test('predicate evaluation checks probability and confidence separately and abst
   assert.equal(missingProb.receipt.assessments.eligible?.abstentionReason, 'missing_probabilities');
 });
 
-test('the evaluator rejects malformed receipts and keeps a failed tier’s metadata out of the next result', async () => {
+test('the evaluator rejects malformed receipts and keeps a failed tier\'s metadata out of the next result', async () => {
   // The malformed fixtures omit the salt or mark an abstain answer as decided.
   const badReceipts = [
     { version: 'ava.decision-assessment.v1', provider: 'p', model: 'm', configurationId: 'c', status: 'assessed', assessments: {} },
@@ -3393,5 +3393,462 @@ test('unresolvedQuestions rejects tampered receipts whose answers mismatch suppl
   assert.throws(
     () => unresolvedQuestions(hiddenResult, questions),
     (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+  );
+});
+
+test('assessment verifiers reject extra unauthenticated top-level keys across all entry points', async () => {
+  const evaluator = new AvaDecisionEvaluator();
+  const request: DecisionBatchRequest = {
+    input: 'ok',
+    questions: [QUESTIONS[0]!],
+  };
+  const valid = await evaluator.evaluate({
+    id: 'mock-provider',
+    model: 'mock-1',
+    async evaluate() {
+      return {
+        provider: 'mock-provider',
+        model: 'mock-1',
+        answers: {
+          eligible: { kind: 'predicate', name: 'eligible', probability: 0.9, outcome: true, confidence: 0.9 },
+        },
+      };
+    },
+  }, { configurationId: 'cfg-extra-key', ...request });
+  const extra = { ...valid, extraKey: 'unexpected' } as DecisionAssessmentResult;
+
+  assert.equal(verifyAssessmentInputCommitment(extra, request), false);
+  assert.throws(
+    () => unresolvedQuestions(extra, request.questions),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+  );
+  assert.throws(
+    () => linkAssessment(extra, valid),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+  );
+  assert.throws(
+    () => linkAssessment(valid, extra),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+  );
+  assert.throws(
+    () => prepareDecisionOffchainReceipt(extra, {
+      appId: APP_ID, workflowKey: WORKFLOW, packageId: 1n, roleKey: ROLE, actionKey: ACTION,
+      authorityId: AUTH, signer: SIGNER.address, subjectId: SUBJECT,
+    }),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+  );
+  assert.throws(
+    () => parseAssessment(JSON.stringify(extra)),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice',
+  );
+});
+
+test('prepareDecisionOffchainReceipt wraps receipt validation errors as AvaAgentError invalid_configuration', async () => {
+  const evaluator = new AvaDecisionEvaluator();
+  const assessed = await evaluator.evaluate({
+    id: 'mock-provider',
+    model: 'mock-1',
+    async evaluate() {
+      return {
+        provider: 'mock-provider',
+        model: 'mock-1',
+        answers: {
+          eligible: { kind: 'predicate', name: 'eligible', probability: 0.95, outcome: true, confidence: 0.95 },
+        },
+      };
+    },
+  }, { configurationId: 'cfg-receipt-validation', input: 'ok', questions: [QUESTIONS[0]!] });
+
+  const base = {
+    appId: APP_ID,
+    workflowKey: WORKFLOW,
+    packageId: 1n,
+    roleKey: ROLE,
+    actionKey: ACTION,
+    authorityId: AUTH,
+    signer: SIGNER.address,
+    subjectId: SUBJECT,
+  };
+  for (const bad of [
+    { ...base, signer: 'not-an-address' as Address },
+    { ...base, issuedAt: 100n, expiresAt: 50n },
+    { ...base, packageId: 0n },
+    { ...base, appId: zeroHash },
+  ]) {
+    assert.throws(
+      () => prepareDecisionOffchainReceipt(assessed, bad),
+      (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+    );
+  }
+});
+
+test('AvaDecisionEvaluator aligns composite batch limit with tieredDecisionProvider effectiveBatchLimit', async () => {
+  // Unbounded tier 0 + finite 1200-cap tier 1 gives effectiveBatchLimit=1200; AvaDecisionEvaluator accepts 1050 questions.
+  const evaluator = new AvaDecisionEvaluator();
+  const manyQuestions: DecisionQuestion[] = Array.from({ length: 1050 }, (_, i) => ({
+    type: 'predicate',
+    name: `m_${i}`,
+    instructions: `Check ${i}`,
+  }));
+  const unboundedTier0: DecisionProvider = {
+    id: 'unbounded',
+    model: 'u0',
+    async evaluate(req) {
+      const answers: Record<string, DecisionAnswer> = {};
+      for (const q of req.questions) {
+        answers[q.name] = { kind: 'predicate', name: q.name, outcome: true, probability: 0.95, confidence: 0.95 };
+      }
+      return { provider: 'unbounded', model: 'u0', answers };
+    },
+  };
+  const cap1200Tier1: DecisionProvider = {
+    id: 'cap1200',
+    model: 'c1200',
+    capabilities: { maxQuestionsPerBatch: 1200 },
+    async evaluate() { throw new Error('should not escalate'); },
+  };
+  const wideTiered = tieredDecisionProvider({ tiers: [unboundedTier0, cap1200Tier1] });
+  const wideAssessed = await evaluator.evaluate(wideTiered, {
+    configurationId: 'cfg-wide-effective-limit',
+    input: 'ok',
+    questions: manyQuestions,
+  });
+  assert.equal(wideAssessed.status, 'assessed');
+  assert.equal(Object.keys(wideAssessed.receipt.assessments).length, 1050);
+});
+
+test('nested composite providers preserve >1000 effective batch limits and skip lower-limit composites safely', async () => {
+  const evaluator = new AvaDecisionEvaluator();
+  const makeQuestions = (count: number): DecisionQuestion[] => Array.from({ length: count }, (_, i) => ({
+    type: 'predicate',
+    name: `n_${i}`,
+    instructions: `Check ${i}`,
+  }));
+  const makePredicateProvider = (id: string, maxQuestionsPerBatch?: number): DecisionProvider => ({
+    id,
+    model: `${id}-m`,
+    ...(maxQuestionsPerBatch !== undefined ? { capabilities: { maxQuestionsPerBatch } } : {}),
+    async evaluate(req) {
+      const answers: Record<string, DecisionAnswer> = {};
+      for (const q of req.questions) {
+        answers[q.name] = { kind: 'predicate', name: q.name, outcome: true, probability: 0.95, confidence: 0.95 };
+      }
+      return { provider: id, model: `${id}-m`, answers };
+    },
+  });
+
+  // 1. Nested tiered provider preserves inner effectiveBatchLimit above 1000.
+  const q1050 = makeQuestions(1050);
+  const innerWideTiered = tieredDecisionProvider({
+    tiers: [makePredicateProvider('u-inner'), makePredicateProvider('cap1200', 1200)],
+  });
+  const outerTiered = tieredDecisionProvider({
+    tiers: [innerWideTiered, makePredicateProvider('cap50', 50)],
+  });
+  assert.equal(outerTiered.capabilities?.maxQuestionsPerBatch, undefined);
+  const nestedTierRes = await evaluator.evaluate(outerTiered, {
+    configurationId: 'cfg-nested-tiered-1200',
+    input: 'ok',
+    questions: q1050,
+  });
+  assert.equal(nestedTierRes.status, 'assessed');
+  assert.equal(Object.keys(nestedTierRes.receipt.assessments).length, 1050);
+
+  // 2. Committee with two unbounded members and one 1200-cap member preserves and registers effectiveBatchLimit=1200.
+  const wideCommittee = committeeDecisionProvider({
+    members: [makePredicateProvider('u1'), makePredicateProvider('u2'), makePredicateProvider('c1200', 1200)],
+    quorum: 2,
+  });
+  assert.equal(wideCommittee.capabilities?.maxQuestionsPerBatch, undefined);
+  const wideCommRes = await evaluator.evaluate(wideCommittee, {
+    configurationId: 'cfg-wide-committee-1200',
+    input: 'ok',
+    questions: q1050,
+  });
+  assert.equal(wideCommRes.status, 'assessed');
+  assert.equal(Object.keys(wideCommRes.receipt.assessments).length, 1050);
+
+  // An outer tiered composite wrapping the wide committee also retains the 1200 effective limit.
+  const tieredOverWideCommittee = tieredDecisionProvider({
+    tiers: [wideCommittee, makePredicateProvider('cap50-fallback', 50)],
+  });
+  const tieredOverCommRes = await evaluator.evaluate(tieredOverWideCommittee, {
+    configurationId: 'cfg-tiered-over-wide-committee-1200',
+    input: 'ok',
+    questions: q1050,
+  });
+  assert.equal(tieredOverCommRes.status, 'assessed');
+  assert.equal(Object.keys(tieredOverCommRes.receipt.assessments).length, 1050);
+
+  // 3. A nested tiered composite with effectiveBatchLimit=1000 is skipped on 1200-question batches instead of crashing quorum.
+  const q1200 = makeQuestions(1200);
+  let innerCappedCalled = false;
+  const innerCappedTiered = tieredDecisionProvider({
+    tiers: [
+      makePredicateProvider('cap50-inner', 50),
+      {
+        id: 'u-capped-inner',
+        model: 'u-capped-inner-m',
+        async evaluate(req) {
+          innerCappedCalled = true;
+          return makePredicateProvider('u-capped-inner').evaluate(req);
+        },
+      },
+    ],
+  });
+  const outerCommittee = committeeDecisionProvider({
+    members: [
+      innerCappedTiered,
+      makePredicateProvider('cap1500-a', 1500),
+      makePredicateProvider('cap1500-b', 1500),
+    ],
+    quorum: 2,
+  });
+  const outerCommRes = await evaluator.evaluate(outerCommittee, {
+    configurationId: 'cfg-skip-inner-tiered-committee',
+    input: 'ok',
+    questions: q1200,
+  });
+  assert.equal(innerCappedCalled, false);
+  assert.equal(outerCommRes.status, 'assessed');
+  assert.equal(outerCommRes.receipt.members?.[0]?.status, 'skipped');
+  assert.equal(outerCommRes.receipt.members?.[0]?.skippedReason, 'batch_limit_exceeded');
+  assert.equal(outerCommRes.receipt.members?.[1]?.status, 'voted');
+  assert.equal(outerCommRes.receipt.members?.[2]?.status, 'voted');
+
+  const outerTieredFallback = tieredDecisionProvider({
+    tiers: [innerCappedTiered, makePredicateProvider('cap1500-fallback', 1500)],
+  });
+  const outerTieredFallbackRes = await evaluator.evaluate(outerTieredFallback, {
+    configurationId: 'cfg-skip-inner-tiered-outer-tiered',
+    input: 'ok',
+    questions: q1200,
+  });
+  assert.equal(innerCappedCalled, false);
+  assert.equal(outerTieredFallbackRes.status, 'assessed');
+  assert.equal(outerTieredFallbackRes.receipt.tiers?.[0]?.skippedReason, 'batch_limit_exceeded');
+  assert.equal(outerTieredFallbackRes.receipt.tiers?.[1]?.provider, 'cap1500-fallback');
+
+  // A nested committee with effectiveBatchLimit=1000 is likewise skipped inside an outer committee on 1200 questions.
+  let innerCommCalled = false;
+  const innerCappedCommittee = committeeDecisionProvider({
+    members: [
+      makePredicateProvider('cap50-c', 50),
+      {
+        id: 'u-comm-a',
+        model: 'u-comm-a-m',
+        async evaluate(req) {
+          innerCommCalled = true;
+          return makePredicateProvider('u-comm-a').evaluate(req);
+        },
+      },
+      {
+        id: 'u-comm-b',
+        model: 'u-comm-b-m',
+        async evaluate(req) {
+          innerCommCalled = true;
+          return makePredicateProvider('u-comm-b').evaluate(req);
+        },
+      },
+    ],
+    quorum: 2,
+  });
+  const nestedComm = committeeDecisionProvider({
+    members: [
+      innerCappedCommittee,
+      makePredicateProvider('cap1500-c', 1500),
+      makePredicateProvider('cap1500-d', 1500),
+    ],
+    quorum: 2,
+  });
+  const nestedCommRes = await evaluator.evaluate(nestedComm, {
+    configurationId: 'cfg-skip-inner-committee',
+    input: 'ok',
+    questions: q1200,
+  });
+  assert.equal(innerCommCalled, false);
+  assert.equal(nestedCommRes.status, 'assessed');
+  assert.equal(nestedCommRes.receipt.members?.[0]?.status, 'skipped');
+  assert.equal(nestedCommRes.receipt.members?.[0]?.skippedReason, 'batch_limit_exceeded');
+});
+
+test('composite effective batch limits respect quorum and trusted limits over mutated capabilities', async () => {
+  const evaluator = new AvaDecisionEvaluator();
+  const makeQuestions = (count: number): DecisionQuestion[] => Array.from({ length: count }, (_, i) => ({
+    type: 'predicate',
+    name: `q_${i}`,
+    instructions: `Check ${i}`,
+  }));
+  const makePredicateProvider = (id: string, maxQuestionsPerBatch?: number, onEvaluate?: () => void): DecisionProvider => ({
+    id,
+    model: `${id}-m`,
+    ...(maxQuestionsPerBatch !== undefined ? { capabilities: { maxQuestionsPerBatch } } : {}),
+    async evaluate(req) {
+      onEvaluate?.();
+      const answers: Record<string, DecisionAnswer> = {};
+      for (const q of req.questions) {
+        answers[q.name] = { kind: 'predicate', name: q.name, outcome: true, probability: 0.95, confidence: 0.95 };
+      }
+      return { provider: id, model: `${id}-m`, answers };
+    },
+  });
+  const makeInnerCapped1000 = (id: string): DecisionProvider => tieredDecisionProvider({
+    id,
+    tiers: [makePredicateProvider(`${id}-cap50`, 50), makePredicateProvider(`${id}-u`)],
+  });
+
+  const q1000 = makeQuestions(1000);
+  const q1001 = makeQuestions(1001);
+  const q1200 = makeQuestions(1200);
+  const q1201 = makeQuestions(1201);
+
+  const isBatchLimitError = (expectedMax: number) => (err: unknown): boolean =>
+    err instanceof AvaAgentError
+    && err.code === 'invalid_configuration'
+    && new RegExp(`1\\.\\.${expectedMax} questions`).test(err.message);
+
+  // (a) Mutating composite.capabilities.maxQuestionsPerBatch cannot override the trusted effectiveBatchLimit (1000).
+  const mutatedInner = makeInnerCapped1000('inner-mutated');
+  (mutatedInner.capabilities as { maxQuestionsPerBatch?: number }).maxQuestionsPerBatch = 5000;
+  let mutatedFallbackCalled = false;
+  const tieredOverMutated = tieredDecisionProvider({
+    tiers: [mutatedInner, makePredicateProvider('cap50-fallback', 50, () => { mutatedFallbackCalled = true; })],
+  });
+  assert.equal(tieredOverMutated.capabilities?.maxQuestionsPerBatch, 1000);
+  const mutatedOk = await evaluator.evaluate(tieredOverMutated, {
+    configurationId: 'cfg-mutated-cap-1000',
+    input: 'ok',
+    questions: q1000,
+  });
+  assert.equal(mutatedOk.status, 'assessed');
+  await assert.rejects(
+    () => evaluator.evaluate(tieredOverMutated, {
+      configurationId: 'cfg-mutated-cap-1001',
+      input: 'ok',
+      questions: q1001,
+    }),
+    isBatchLimitError(1000),
+  );
+  assert.equal(mutatedFallbackCalled, false);
+
+  const committeeOverMutated = committeeDecisionProvider({
+    members: [mutatedInner, makePredicateProvider('cap1500-m', 1500), makePredicateProvider('cap50-m', 50)],
+    quorum: 2,
+  });
+  assert.equal(committeeOverMutated.capabilities?.maxQuestionsPerBatch, 1000);
+  await assert.rejects(
+    () => evaluator.evaluate(committeeOverMutated, {
+      configurationId: 'cfg-mutated-committee-1001',
+      input: 'ok',
+      questions: q1001,
+    }),
+    isBatchLimitError(1000),
+  );
+
+  // (b) Committee with [cap1500, innerCapped1000a, innerCapped1000b] and quorum 2 registers effectiveBatchLimit=1000.
+  let cap1500BCalled = 0;
+  const committeeB = committeeDecisionProvider({
+    members: [
+      makePredicateProvider('cap1500-b', 1500, () => { cap1500BCalled++; }),
+      makeInnerCapped1000('inner-b-1'),
+      makeInnerCapped1000('inner-b-2'),
+    ],
+    quorum: 2,
+  });
+  const commBOk = await evaluator.evaluate(committeeB, {
+    configurationId: 'cfg-committee-b-1000',
+    input: 'ok',
+    questions: q1000,
+  });
+  assert.equal(commBOk.status, 'assessed');
+  assert.equal(Object.keys(commBOk.receipt.assessments).length, 1000);
+  const callsBeforeB1001 = cap1500BCalled;
+  await assert.rejects(
+    () => evaluator.evaluate(committeeB, {
+      configurationId: 'cfg-committee-b-1001',
+      input: 'ok',
+      questions: q1001,
+    }),
+    isBatchLimitError(1000),
+  );
+  assert.equal(cap1500BCalled, callsBeforeB1001);
+
+  let fallbackBCalled = false;
+  const tieredOverB = tieredDecisionProvider({
+    tiers: [committeeB, makePredicateProvider('u-fallback-b', undefined, () => { fallbackBCalled = true; })],
+  });
+  await assert.rejects(
+    () => evaluator.evaluate(tieredOverB, {
+      configurationId: 'cfg-tiered-over-b-1001',
+      input: 'ok',
+      questions: q1001,
+    }),
+    isBatchLimitError(1000),
+  );
+  assert.equal(fallbackBCalled, false);
+
+  // (c) Committee with [cap1500, innerCapped1000, cap50] and quorum 2 registers effectiveBatchLimit=1000.
+  let cap1500CCalled = 0;
+  const committeeC = committeeDecisionProvider({
+    members: [
+      makePredicateProvider('cap1500-c', 1500, () => { cap1500CCalled++; }),
+      makeInnerCapped1000('inner-c'),
+      makePredicateProvider('cap50-c', 50),
+    ],
+    quorum: 2,
+  });
+  assert.equal(committeeC.capabilities?.maxQuestionsPerBatch, 1000);
+  const commCOk = await evaluator.evaluate(committeeC, {
+    configurationId: 'cfg-committee-c-1000',
+    input: 'ok',
+    questions: q1000,
+  });
+  assert.equal(commCOk.status, 'assessed');
+  assert.equal(Object.keys(commCOk.receipt.assessments).length, 1000);
+  const callsBeforeC1001 = cap1500CCalled;
+  await assert.rejects(
+    () => evaluator.evaluate(committeeC, {
+      configurationId: 'cfg-committee-c-1001',
+      input: 'ok',
+      questions: q1001,
+    }),
+    isBatchLimitError(1000),
+  );
+  assert.equal(cap1500CCalled, callsBeforeC1001);
+
+  let fallbackCCalled = false;
+  const tieredOverC = tieredDecisionProvider({
+    tiers: [committeeC, makePredicateProvider('u-fallback-c', undefined, () => { fallbackCCalled = true; })],
+  });
+  await assert.rejects(
+    () => evaluator.evaluate(tieredOverC, {
+      configurationId: 'cfg-tiered-over-c-1001',
+      input: 'ok',
+      questions: q1001,
+    }),
+    isBatchLimitError(1000),
+  );
+  assert.equal(fallbackCCalled, false);
+
+  // (d) Committee with two unbounded members and one 1200-cap member preserves exact 1200/1201 boundary.
+  const wideCommittee = committeeDecisionProvider({
+    members: [makePredicateProvider('u1'), makePredicateProvider('u2'), makePredicateProvider('c1200', 1200)],
+    quorum: 2,
+  });
+  assert.equal(wideCommittee.capabilities?.maxQuestionsPerBatch, undefined);
+  const wideOk = await evaluator.evaluate(wideCommittee, {
+    configurationId: 'cfg-wide-committee-exact-1200',
+    input: 'ok',
+    questions: q1200,
+  });
+  assert.equal(wideOk.status, 'assessed');
+  assert.equal(Object.keys(wideOk.receipt.assessments).length, 1200);
+  await assert.rejects(
+    () => evaluator.evaluate(wideCommittee, {
+      configurationId: 'cfg-wide-committee-exact-1201',
+      input: 'ok',
+      questions: q1201,
+    }),
+    isBatchLimitError(1200),
   );
 });

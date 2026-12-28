@@ -10,6 +10,8 @@ Use these optional Besu QBFT templates to start a persistent private chain, and 
 | [Single-validator Compose](local-org/besu-qbft-single.compose.yml) and [genesis](local-org/genesis-local-qbft.json) | Besu 26.11.3 with one validator and a separate observer service on chain `313371`. |
 | [Three-validator Compose](consortium/besu-qbft-3val.compose.yml) and [genesis](consortium/genesis-consortium-qbft.json) | Besu 26.11.3 staging network with three validators and a separate observer service on chain `313372`. |
 | [`smoke-trust-tiers.mjs`](smoke-trust-tiers.mjs) | Static checks of the profile and templates, followed by two temporary Anvil deployments. |
+| [`live-besu-verify.mjs`](live-besu-verify.mjs) | Automated Tier 1 and Tier 2 live Besu QBFT deployment and independent-observer verifier (also runnable with `--dry-run` without Docker, and via [`.github/workflows/live-besu-verify.yml`](../../.github/workflows/live-besu-verify.yml)). |
+| [`verify-public-testnet.mjs`](verify-public-testnet.mjs) | Automated Tier 3 public-testnet deterministic deployment, admin handover, independent-observer and cross-tier bytecode verifier (allowlisted testnets only; supports `--local-rehearsal`). |
 
 ## Tier 1 — Single-organisation QBFT
 
@@ -20,7 +22,7 @@ Use these optional Besu QBFT templates to start a persistent private chain, and 
    besu --node-private-key-file=/path/to/validator-1/key public-key export --to=/path/to/validator-1.pub
    ```
 
-2. Put the exported address in the validator list in `validators.json`. Encode QBFT extra data and replace the template's `extraData` before starting the chain. Replace the example allocation with the accounts required by your deployment plan. Both templates have a 2 s active block period, a 30 s empty-block period and a zero base fee.
+2. Put the exported address in the validator list in `validators.json`. Encode QBFT extra data, copy [the genesis template](local-org/genesis-local-qbft.json) outside the repository, and replace `extraData` (plus the example `alloc`) in your copy before starting the chain. Both templates have a 2 s active block period, a 30 s empty-block period and a zero base fee.
 
    ```bash
    besu rlp encode --from=validators.json --type=QBFT_EXTRA_DATA
@@ -34,13 +36,16 @@ Use these optional Besu QBFT templates to start a persistent private chain, and 
    ]
    ```
 
-4. **Set key access, then start the services.** The validator runs as UID and GID `1000:1000` and mounts its key read-only. With direct UID mapping, owner `1000:1000` and mode `0400` grant access to the container without giving other users access. If the runtime remaps UIDs, use the corresponding ownership or ACL.
+4. **Set key and data directory access, then start the services.** Both containers run strictly as non-root UID and GID `1000:1000` with `read_only: true`, `cap_drop: [ALL]` and a bounded exec-enabled `/tmp` tmpfs for Besu native libraries. Pre-create persistent host data directories outside the repository (owner `1000:1000`, mode `0700`) and grant key read access (owner `1000:1000`, mode `0400`) without giving other users access. If the runtime remaps UIDs, use the corresponding ownership or ACL.
 
-   Start the validator and observer. You can set `BESU_IMAGE` to a vetted tag or image digest. Both RPC endpoints expose `ETH,NET,WEB3`. Keep QBFT validator management on a separate authenticated administration endpoint.
+   Start the validator and observer. You can set `BESU_IMAGE` to a vetted tag or image digest, and `GENESIS_FILE` to your external genesis copy (defaults to `./genesis-local-qbft.json`). `STATIC_NODES_FILE` and `VALIDATOR_1_KEY_FILE` are required and fail fast if unset. Both RPC endpoints expose `ETH,NET,WEB3`. Keep QBFT validator management on a separate authenticated administration endpoint.
 
    ```bash
    BESU_IMAGE=hyperledger/besu:26.11.3 \
+   GENESIS_FILE=/path/to/local-org/genesis.json \
    VALIDATOR_1_KEY_FILE=/path/to/validator-1/key \
+   VALIDATOR_1_DATA_DIR=/path/to/data/validator-1 \
+   OBSERVER_DATA_DIR=/path/to/data/observer-verifier \
    STATIC_NODES_FILE=/path/to/local-org/static-nodes.json \
    docker compose -f deploy/trust-tiers/local-org/besu-qbft-single.compose.yml up -d
    ```
@@ -53,21 +58,26 @@ Use these optional Besu QBFT templates to start a persistent private chain, and 
    forge script script/DeployAVACore.s.sol:DeployAVACore \
      --sig "runOnChain(address,uint256)" "$AVA_ROOT_ADMIN" 313371 \
      --rpc-url http://127.0.0.1:8545 --account "$AVA_DEPLOYER_ACCOUNT" \
-     --sender "$AVA_DEPLOYER_ADDRESS" --legacy --gas-price 0 --broadcast
+     --sender "$AVA_DEPLOYER_ADDRESS" --legacy --with-gas-price 0 --gas-price 0 --slow --broadcast
    ```
 
 6. Read the deployment through the observer RPC at `http://127.0.0.1:8546`. For external reliance, operate the observer independently and publish periodic anchors to a higher trust tier. Run the [deployment checks](../../docs/trust-tiers.md#verify-an-installation).
 
 ## Tier 2 — Three-validator QBFT with a separate observer
 
-1. Provision independent validator keys and replace the sorted validator addresses in [the genesis template](consortium/genesis-consortium-qbft.json) using the same QBFT encoding command. The three-validator template can tolerate one honest offline validator. For one Byzantine fault, use at least four independent validators with a quorum of three. [Consortium sizing](../../docs/trust-tiers.md#tier-2--consortium-consortium)
-2. Make each validator key readable by that validator container under the same `1000:1000` and read-only mount requirements as [Tier 1](#tier-1--single-organisation-qbft). Create a `static-nodes.json` with the three actual validator enodes. Use the Compose service names `org-a-validator`, `org-b-validator` and `org-c-validator` at port `30303`.
+1. Provision independent validator keys, copy [the genesis template](consortium/genesis-consortium-qbft.json) outside the repository, and replace the sorted validator addresses in your copy using the same QBFT encoding command. The three-validator template can tolerate one honest offline validator. For one Byzantine fault, use at least four independent validators with a quorum of three. [Consortium sizing](../../docs/trust-tiers.md#tier-2--consortium-consortium)
+2. Make each validator key (`0400`, read-only) and persistent data directory (`0700`, read-write) accessible to its container under the same `1000:1000` requirements as [Tier 1](#tier-1--single-organisation-qbft). Create a `static-nodes.json` with the three actual validator enodes. Use the Compose service names `org-a-validator`, `org-b-validator` and `org-c-validator` at port `30303`. Set `GENESIS_FILE` to your external genesis copy (defaults to `./genesis-consortium-qbft.json`); `STATIC_NODES_FILE` and `ORG_*_KEY_FILE` are required and fail fast if unset.
 
    ```bash
    BESU_IMAGE=hyperledger/besu:26.11.3 \
+   GENESIS_FILE=/path/to/consortium/genesis.json \
    ORG_A_KEY_FILE=/path/to/org-a/key \
    ORG_B_KEY_FILE=/path/to/org-b/key \
    ORG_C_KEY_FILE=/path/to/org-c/key \
+   ORG_A_DATA_DIR=/path/to/data/org-a \
+   ORG_B_DATA_DIR=/path/to/data/org-b \
+   ORG_C_DATA_DIR=/path/to/data/org-c \
+   CONSORTIUM_OBSERVER_DATA_DIR=/path/to/data/consortium-observer \
    STATIC_NODES_FILE=/path/to/consortium/static-nodes.json \
    docker compose -f deploy/trust-tiers/consortium/besu-qbft-3val.compose.yml up -d
    ```
@@ -140,3 +150,25 @@ For the runtime checks, the script starts one Anvil node per chain ID, `313371` 
 - It reads the root and application administrators back. The executor must pass the allowed action check, fail the forbidden action check and be unable to act as application admin.
 
 The live portion exercises only those two Anvil chains. Independent observer operation, `verifyInstallation`, live Besu consensus and public finality are deployment checks in the [audit checklist](../../docs/trust-tiers.md#verify-an-installation).
+
+## Automated Besu QBFT and public-testnet verifiers
+
+Run the live Besu QBFT verifier on any Docker Compose host (or trigger [`.github/workflows/live-besu-verify.yml`](../../.github/workflows/live-besu-verify.yml)):
+
+```bash
+forge build src script test/helpers/PermissiveApplicationModule.sol
+npm run build:runtime
+node deploy/trust-tiers/live-besu-verify.mjs            # real Besu 26.11.3 Tier 1 + Tier 2
+node deploy/trust-tiers/live-besu-verify.mjs --dry-run  # validate generated manifests without Docker
+```
+
+Run the Tier 3 public-testnet verifier locally before spending testnet ETH, then point it at a funded Foundry keystore (`--account` or `--keystore` with `--password-file`, or `--touch-id` with Foundry v1.8+ Touch ID keystores, optional `--sender` and `--foundry-bin-dir`) or macOS Keychain entry (`--keychain-service`) on an allowlisted testnet (default Base Sepolia `84532`; mainnets are rejected):
+
+```bash
+node deploy/trust-tiers/verify-public-testnet.mjs --local-rehearsal
+node deploy/trust-tiers/verify-public-testnet.mjs \
+  --account "$AVA_BOOTSTRAP_ACCOUNT" --password-file "$AVA_KEYSTORE_PASSWORD_FILE" --confirmations 12
+node deploy/trust-tiers/verify-public-testnet.mjs \
+  --keystore "$AVA_TOUCH_ID_KEYSTORE" --touch-id --sender "$AVA_BOOTSTRAP_ADMIN" \
+  --foundry-bin-dir "$FOUNDRY_V18_BIN_DIR" --confirmations 12
+```

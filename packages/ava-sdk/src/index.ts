@@ -11,11 +11,11 @@ import { assertValidCreatedIdEvent, AvaReceiptError, readCreatedId, readCreatedI
 import { AvaSigningError, signingStep, type SigningStage } from './signing-errors.js';
 import { isSupportedTransactionType, matchesCall, verifyCanonicalSignedPayload } from './signed-intent.js';
 import { AvaReadError, readRejection } from './read-errors.js';
-import { resolveReadPoint, toReadBlockParams, withCanonicalSnapshot, withPinnedReadPoint, withResolvedReadPoint } from './read-point.js';
-import { createPinnedHelperPoint, hasMulticallSupport, peekScopedHelper, readPair, registerScopedHelper, resolveScopedHelper, unwrapSettled, type CanonicalBlockPoint } from './helper-scope.js';
+import { resolveReadPoint, runPinnedRead, withCanonicalSnapshot, withResolvedReadPoint } from './read-point.js';
+import { createPinnedHelperPoint, evictScopedHelper, hasMulticallSupport, peekScopedHelper, readPair, registerScopedHelper, resolveScopedHelper, unwrapSettled, type CanonicalBlockPoint } from './helper-scope.js';
 import { readActorContext, readPermissionState, type ActorContextQuery, type PermissionStateQuery } from './actor-context.js';
 import { readCoreCorrectionCase } from './correction-case.js';
-import { hasDeployedContractCode, hasUrlCredentials, isBytes32Hex, isLoopbackUrl, isNonZeroAddress } from './validation.js';
+import { hasDeployedContractCode, hasUrlCredentials, isBytes32Hex, isLoopbackUrl, isNonZeroAddress, MAX_UINT256, readBlockParams } from './validation.js';
 export { hasDeployedContractCode } from './validation.js';
 export { readPermissionState, type ActorContext, type ActorContextQuery, type PermissionState, type PermissionStateQuery } from './actor-context.js';
 export { AvaReadError, readRejection } from './read-errors.js';
@@ -198,13 +198,13 @@ export class AvaSdk {
   /** Returns the kernel's bound correction registry contract. */
   async corrections(client: PublicClient, point?: ReadPoint): Promise<GetContractReturnType<typeof correctionsAbi, PublicClient, Address>> {
     const address = await resolveScopedHelper(point, client, 'corrections', this.deployment.addresses.kernel,
-      () => this.contract(client, 'kernel').read.CORRECTIONS(toReadBlockParams(point)));
+      () => this.contract(client, 'kernel').read.CORRECTIONS(readBlockParams(point)));
     return getContract({ address, abi: correctionsAbi, client });
   }
 
   private executionAddress(client: PublicClient, point?: ReadPoint): Promise<Address> {
     return resolveScopedHelper(point, client, 'execution', this.deployment.addresses.requests,
-      () => this.contract(client, 'requests').read.EXECUTION(toReadBlockParams(point)));
+      () => this.contract(client, 'requests').read.EXECUTION(readBlockParams(point)));
   }
 
   /** Returns the request allocation contract's bound execution helper. */
@@ -218,7 +218,7 @@ export class AvaSdk {
       return withCanonicalSnapshot(client, snapshot => this.objectDependencies(client, objectId, snapshot.point), point);
     }
     const resolvedPoint = await resolveReadPoint(client, point);
-    const at = toReadBlockParams(resolvedPoint);
+    const at = readBlockParams(resolvedPoint);
     const kernelAddress = this.deployment.addresses.kernel;
     let prefetchedDeps: Awaited<ReturnType<typeof readContractsCanonicalSettled>>[number] | undefined;
     const address = await resolveScopedHelper(resolvedPoint, client, 'dependencies', kernelAddress,
@@ -239,56 +239,102 @@ export class AvaSdk {
     return dependencies.read.getDependencies([objectId], at);
   }
 
-  async verify(client: PublicClient, point?: ReadPoint) {
-    return withPinnedReadPoint(client, this.deployment.chainId, point, async resolvedPoint => {
-      const at = toReadBlockParams(resolvedPoint);
-      const entries = Object.entries(this.deployment.addresses);
-      const [code, [correctionsResult, executionResult]] = await Promise.all([
-        Promise.allSettled(entries.map(([, address]) => client.getCode({ address, ...at }))),
-        Promise.allSettled([
-          this.corrections(client, resolvedPoint),
-          this.execution(client, resolvedPoint),
-        ]),
-      ]);
-      // Read independent code concurrently, retaining configured-address error precedence.
-      for (const [i, [name]] of entries.entries()) {
-        const value = unwrapSettled(code[i]);
-        if (!hasDeployedContractCode(value)) throw new Error(`No code at ${name}`);
-      }
-      const a = this.deployment.addresses;
-      const corrections = unwrapSettled(correctionsResult), execution = unwrapSettled(executionResult);
-      const linkSpecs: [Address, Abi, string, Address][] = [
-        [a.identities, avaAbis.identities, 'APPLICATION_REGISTRY', a.applications],
-        [a.authority, avaAbis.authority, 'APPLICATION_REGISTRY', a.applications],
-        [a.authority, avaAbis.authority, 'IDENTITY_REGISTRY', a.identities],
-        [a.kernel, kernelAbi, 'AUTHORITY_MATRIX', a.authority],
-        [a.kernel, kernelAbi, 'IDENTITY_REGISTRY', a.identities],
-        [a.kernel, kernelAbi, 'RULE_PACKAGE_REGISTRY', a.packages],
-        [a.kernel, kernelAbi, 'EVIDENCE_REGISTRY', a.evidence],
-        [a.kernel, kernelAbi, 'DISCLOSURE_REGISTRY', a.disclosure],
-        [a.requests, requestsAbi, 'GOVERNANCE_KERNEL', a.kernel],
-        [a.challenges, challengesAbi, 'GOVERNANCE_KERNEL', a.kernel],
-        [corrections.address, correctionsAbi, 'GOVERNANCE_KERNEL', a.kernel],
-        [execution.address, executionAbi, 'REQUEST_ALLOCATION', a.requests],
-      ];
-      const [helperCodeResults, linkResults] = await Promise.all([
-        Promise.allSettled([corrections.address, execution.address].map(async address => client.getCode({ address, ...at }))),
-        readContractsCanonicalSettled(
-          client,
-          linkSpecs.map(([address, abi, functionName]) => ({ address, abi, functionName })),
+  async verify(client: PublicClient, point?: ReadPoint): Promise<void> {
+    const a = this.deployment.addresses;
+    let activePoint: CanonicalBlockPoint | undefined;
+    let ownedCorrections: Promise<Address> | undefined;
+    let ownedExecution: Promise<Address> | undefined;
+    try {
+      await runPinnedRead(client, this.deployment.chainId, point, async resolvedPoint => {
+        activePoint = resolvedPoint;
+        const at = readBlockParams(resolvedPoint);
+        const entries = Object.entries(a);
+        const cachedCorrections = peekScopedHelper(resolvedPoint, client, 'corrections', a.kernel);
+        const cachedExecution = peekScopedHelper(resolvedPoint, client, 'execution', a.requests);
+        const batchedHelpers = hasMulticallSupport(client, this.batchOptions)
+          && !cachedCorrections
+          && !cachedExecution
+          ? readContractsCanonicalSettled(
+              client,
+              [
+                { address: a.kernel, abi: kernelAbi, functionName: 'CORRECTIONS' },
+                { address: a.requests, abi: requestsAbi, functionName: 'EXECUTION' },
+              ],
+              resolvedPoint,
+              this.batchOptions,
+            )
+          : undefined;
+        const unwrapBatchedHelper = (index: 0 | 1): Promise<Address> =>
+          batchedHelpers!.then(results => {
+            const entry = results[index]!;
+            if (entry.status === 'failure') throw entry.error;
+            return entry.result as Address;
+          });
+        const correctionsPromise = cachedCorrections ?? resolveScopedHelper(
           resolvedPoint,
-          this.batchOptions,
-        ),
-      ]);
-      const correctionCode = unwrapSettled(helperCodeResults[0]);
-      if (!hasDeployedContractCode(correctionCode)) throw new Error('No code at corrections');
-      const executionCode = unwrapSettled(helperCodeResults[1]);
-      if (!hasDeployedContractCode(executionCode)) throw new Error('No code at execution');
-      const actualLinks = linkResults.map(entry => unwrapCanonicalResult<Address>(entry));
-      if (actualLinks.some((actual, i) => actual.toLowerCase() !== linkSpecs[i]![3].toLowerCase())) {
-        throw new Error('AVA deployment components do not share the configured Core');
+          client,
+          'corrections',
+          a.kernel,
+          () => (batchedHelpers ? unwrapBatchedHelper(0) : this.contract(client, 'kernel').read.CORRECTIONS(at)),
+        );
+        if (!cachedCorrections) ownedCorrections = correctionsPromise;
+        const executionPromise = cachedExecution ?? resolveScopedHelper(
+          resolvedPoint,
+          client,
+          'execution',
+          a.requests,
+          () => (batchedHelpers ? unwrapBatchedHelper(1) : this.contract(client, 'requests').read.EXECUTION(at)),
+        );
+        if (!cachedExecution) ownedExecution = executionPromise;
+        const [code, helperResults] = await Promise.all([
+          Promise.allSettled(entries.map(([, address]) => client.getCode({ address, ...at }))),
+          Promise.allSettled([correctionsPromise, executionPromise]),
+        ]);
+        // Read independent code concurrently, retaining configured-address error precedence.
+        for (const [i, [name]] of entries.entries()) {
+          const value = unwrapSettled(code[i]);
+          if (!hasDeployedContractCode(value)) throw new Error(`No code at ${name}`);
+        }
+        const correctionsAddr = unwrapSettled(helperResults[0]!), executionAddr = unwrapSettled(helperResults[1]!);
+        const linkSpecs: [Address, Abi, string, Address][] = [
+          [a.identities, avaAbis.identities, 'APPLICATION_REGISTRY', a.applications],
+          [a.authority, avaAbis.authority, 'APPLICATION_REGISTRY', a.applications],
+          [a.authority, avaAbis.authority, 'IDENTITY_REGISTRY', a.identities],
+          [a.kernel, kernelAbi, 'AUTHORITY_MATRIX', a.authority],
+          [a.kernel, kernelAbi, 'IDENTITY_REGISTRY', a.identities],
+          [a.kernel, kernelAbi, 'RULE_PACKAGE_REGISTRY', a.packages],
+          [a.kernel, kernelAbi, 'EVIDENCE_REGISTRY', a.evidence],
+          [a.kernel, kernelAbi, 'DISCLOSURE_REGISTRY', a.disclosure],
+          [a.requests, requestsAbi, 'GOVERNANCE_KERNEL', a.kernel],
+          [a.challenges, challengesAbi, 'GOVERNANCE_KERNEL', a.kernel],
+          [correctionsAddr, correctionsAbi, 'GOVERNANCE_KERNEL', a.kernel],
+          [executionAddr, executionAbi, 'REQUEST_ALLOCATION', a.requests],
+        ];
+        const [helperCodeResults, linkResults] = await Promise.all([
+          Promise.allSettled([correctionsAddr, executionAddr].map(async address => client.getCode({ address, ...at }))),
+          readContractsCanonicalSettled(
+            client,
+            linkSpecs.map(([address, abi, functionName]) => ({ address, abi, functionName })),
+            resolvedPoint,
+            this.batchOptions,
+          ),
+        ]);
+        const correctionCode = unwrapSettled(helperCodeResults[0]);
+        if (!hasDeployedContractCode(correctionCode)) throw new Error('No code at corrections');
+        const executionCode = unwrapSettled(helperCodeResults[1]);
+        if (!hasDeployedContractCode(executionCode)) throw new Error('No code at execution');
+        const actualLinks = linkResults.map(entry => unwrapCanonicalResult<Address>(entry));
+        if (actualLinks.some((actual, i) => actual.toLowerCase() !== linkSpecs[i]![3].toLowerCase())) {
+          throw new Error('AVA deployment components do not share the configured Core');
+        }
+      }, () => { throw new Error('AVA chain mismatch'); }, true);
+    } catch (error) {
+      if (activePoint) {
+        if (ownedCorrections) evictScopedHelper(activePoint, client, 'corrections', a.kernel, ownedCorrections);
+        if (ownedExecution) evictScopedHelper(activePoint, client, 'execution', a.requests, ownedExecution);
       }
-    }, () => { throw new Error('AVA chain mismatch'); }, true);
+      throw error;
+    }
   }
 
   async createdId(client: PublicClient, hash: Hex, event: CreatedIdEvent & { source: CreatedIdSource }, confirmations = 1): Promise<CreatedIdReceipt<bigint>> {
@@ -307,6 +353,8 @@ export class AvaSdk {
     let emitter: Address;
     let receiptRes: PromiseSettledResult<Awaited<ReturnType<PublicClient['getTransactionReceipt']>>>;
     let headBlock: Awaited<ReturnType<PublicClient['getBlock']>> | undefined;
+    let confirmedHeadBlock: Awaited<ReturnType<PublicClient['getBlock']>> | undefined;
+    let confirmedHeadNum: bigint | undefined;
     let prefetchedReceiptBlock: Promise<PromiseSettledResult<Awaited<ReturnType<PublicClient['getBlock']>>>> | undefined;
     let prefetchedBlockNum: bigint | undefined;
     try {
@@ -345,24 +393,53 @@ export class AvaSdk {
           Promise.resolve().then(() => client.getBlock({ blockNumber: prefetchedBlockNum! })),
         ]).then(([res]) => res!);
       }
-      emitter = await emitterPromise;
-      const [codeRes, hostRes] = await Promise.allSettled([
-        Promise.resolve().then(() => client.getCode({ address: emitter, ...at })),
-        Promise.resolve().then(() => (source === 'corrections'
-          ? client.readContract({ address: emitter, abi: correctionsAbi, functionName: 'GOVERNANCE_KERNEL', ...at })
-          : client.readContract({ address: emitter, abi: executionAbi, functionName: 'REQUEST_ALLOCATION', ...at }))),
-      ]);
-      const code = unwrapSettled(codeRes);
-      if (!hasDeployedContractCode(code)) throw new AvaReceiptError('helper_mismatch');
-      const host = unwrapSettled(hostRes);
-      if (host.toLowerCase() !== expectedHost.toLowerCase()) {
-        throw new AvaReceiptError('helper_mismatch');
+      const confirmHeadCanonical = async () => {
+        const confirmedAt = await client.getBlock({ blockNumber: head.number });
+        if (!isBytes32Hex(confirmedAt?.hash) || confirmedAt.number !== head.number) {
+          throw new AvaReceiptError('rpc_unavailable');
+        }
+        if (confirmedAt.hash.toLowerCase() !== head.hash.toLowerCase()) {
+          throw new AvaReceiptError('orphaned');
+        }
+        return confirmedAt;
+      };
+      try {
+        emitter = await emitterPromise;
+        const [codeRes, hostRes] = await Promise.allSettled([
+          Promise.resolve().then(() => client.getCode({ address: emitter, ...at })),
+          Promise.resolve().then(() => (source === 'corrections'
+            ? client.readContract({ address: emitter, abi: correctionsAbi, functionName: 'GOVERNANCE_KERNEL', ...at })
+            : client.readContract({ address: emitter, abi: executionAbi, functionName: 'REQUEST_ALLOCATION', ...at }))),
+        ]);
+        const code = unwrapSettled(codeRes);
+        if (!hasDeployedContractCode(code)) throw new AvaReceiptError('helper_mismatch');
+        if (hostRes.status === 'rejected') {
+          if (readRejection(hostRes.reason)) throw new AvaReceiptError('helper_mismatch');
+          throw hostRes.reason;
+        }
+        const host = hostRes.value;
+        if (host.toLowerCase() !== expectedHost.toLowerCase()) {
+          throw new AvaReceiptError('helper_mismatch');
+        }
+      } catch (helperError) {
+        let canonical = false;
+        try {
+          await confirmHeadCanonical();
+          canonical = true;
+        } catch (recheckError) {
+          if (recheckError instanceof AvaReceiptError && recheckError.code === 'orphaned') {
+            throw recheckError;
+          }
+        }
+        if (canonical && helperError instanceof AvaReceiptError) throw helperError;
+        throw new AvaReceiptError('rpc_unavailable');
       }
+      if (prefetchedReceiptBlock) await prefetchedReceiptBlock;
       // Explicitly re-verify that the helper-verification block (`at`) remained canonical after helper reads.
-      const confirmedAt = await client.getBlock({ blockNumber: head.number });
-      if (!isBytes32Hex(confirmedAt?.hash) || confirmedAt.number !== head.number) throw new AvaReceiptError('rpc_unavailable');
-      if (confirmedAt.hash.toLowerCase() !== head.hash.toLowerCase()) {
-        throw new AvaReceiptError('orphaned');
+      const confirmedAt = await confirmHeadCanonical();
+      if (headBlock && (canPrefetchReceiptBlock || head.number === prefetchedReceipt!.blockNumber)) {
+        confirmedHeadBlock = confirmedAt;
+        confirmedHeadNum = head.number;
       }
     } catch (error) {
       if (error instanceof AvaReceiptError) throw error;
@@ -370,12 +447,17 @@ export class AvaSdk {
     }
     const prefetchedClient = Object.assign(Object.create(client), {
       getTransactionReceipt: async () => unwrapSettled(receiptRes),
-      ...(headBlock || prefetchedReceiptBlock ? {
+      ...(headBlock || prefetchedReceiptBlock || confirmedHeadBlock ? {
         getBlock: async (params?: Parameters<PublicClient['getBlock']>[0]) => {
           if (headBlock && params && 'blockTag' in params && params.blockTag === 'latest') {
             const latest = headBlock;
             headBlock = undefined;
             return latest;
+          }
+          if (confirmedHeadBlock && params && 'blockNumber' in params && params.blockNumber === confirmedHeadNum) {
+            const confirmed = confirmedHeadBlock;
+            confirmedHeadBlock = undefined;
+            return confirmed;
           }
           if (prefetchedReceiptBlock && params && 'blockNumber' in params && params.blockNumber === prefetchedBlockNum) {
             const receiptBlock = prefetchedReceiptBlock;
@@ -506,7 +588,7 @@ export class AvaSdk {
   /** Reads a recognised state together with its governed object and latest transition. */
   async recognition(client: PublicClient, id: bigint, point?: ReadPoint) {
     return withResolvedReadPoint(client, point, async resolvedPoint => {
-      const kernel = this.contract(client, 'kernel'), at = toReadBlockParams(resolvedPoint);
+      const kernel = this.contract(client, 'kernel'), at = readBlockParams(resolvedPoint);
       const state = await kernel.read.getRecognisedState([id], at);
       const [object, transition] = (await readContractsCanonical(client, [
         { address: kernel.address, abi: kernelAbi, functionName: 'getGovernedObject', args: [state.governedObjectId] },
@@ -523,7 +605,7 @@ export class AvaSdk {
   requestCommitment(client: PublicClient, input: RequestCommitmentInput, point?: ReadPoint) {
     return this.contract(client, 'requests').read.commitmentFor([
       input.appId, input.executor, input.responseClass, input.parametersHash, input.burdenHash, input.validUntil,
-    ], toReadBlockParams(point));
+    ], readBlockParams(point));
   }
 
   async request(client: PublicClient, id: bigint, point?: ReadPoint) {
@@ -581,7 +663,7 @@ export class AvaSdk {
         if (!split) return { record, resolutionId, resolution, execution: null };
         declaration = unwrapCanonicalResult<DeclarationT>(declarationRes);
       } else {
-        const at = toReadBlockParams(resolvedPoint);
+        const at = readBlockParams(resolvedPoint);
         if (resolutionId === 0n) {
           split = await helper.read.isSplit([id], at);
         } else {
@@ -619,7 +701,7 @@ export class AvaSdk {
 
   /** A compensation record belongs to one challenge, independently of later request resolutions. */
   async compensation(client: PublicClient, challengeId: bigint, point?: ReadPoint) {
-    return this.contract(client, 'requests').read.getCompensation([challengeId], toReadBlockParams(point));
+    return this.contract(client, 'requests').read.getCompensation([challengeId], readBlockParams(point));
   }
 
   /** Reads a correction case with its associated finding, review, origin challenge, and compensation. */
@@ -633,7 +715,7 @@ export class AvaSdk {
    */
   async support(client: PublicClient, requestId: bigint, point?: ReadPoint) {
     try {
-      await this.contract(client, 'requests').read.validateCurrentSupport([requestId], toReadBlockParams(point));
+      await this.contract(client, 'requests').read.validateCurrentSupport([requestId], readBlockParams(point));
       return { usable: true as const };
     } catch (error) {
       const rejection = readRejection(error);
@@ -644,7 +726,7 @@ export class AvaSdk {
 
   private async runSimulation(client: PublicClient, account: Address, call: AvaCall, errors: Abi, point?: ReadPoint): Promise<void> {
     const intent = { to: call.to, data: call.data, value: call.value ?? 0n };
-    const blockParams = point === undefined ? undefined : toReadBlockParams(point);
+    const blockParams = point === undefined ? undefined : readBlockParams(point);
     await signingStep('simulation', errors, async () => {
       if (blockParams && 'blockHash' in blockParams) {
         await client.request({ method: 'eth_call', params: [{ from: account, to: intent.to, data: intent.data,
@@ -689,8 +771,8 @@ export class AvaSdk {
       if (nonce !== undefined && (!Number.isSafeInteger(nonce) || nonce < 0)) {
         throw new AvaSigningError('preparation', 'intent_mismatch');
       }
-      if ((maxFeePerGas !== undefined && (typeof maxFeePerGas !== 'bigint' || maxFeePerGas < 0n))
-          || (maxPriorityFeePerGas !== undefined && (typeof maxPriorityFeePerGas !== 'bigint' || maxPriorityFeePerGas < 0n))
+      if ((maxFeePerGas !== undefined && (typeof maxFeePerGas !== 'bigint' || maxFeePerGas < 0n || maxFeePerGas > MAX_UINT256))
+          || (maxPriorityFeePerGas !== undefined && (typeof maxPriorityFeePerGas !== 'bigint' || maxPriorityFeePerGas < 0n || maxPriorityFeePerGas > MAX_UINT256))
           || (maxFeePerGas !== undefined && maxPriorityFeePerGas !== undefined && maxPriorityFeePerGas > maxFeePerGas)) {
         throw new AvaSigningError('preparation', 'intent_mismatch');
       }

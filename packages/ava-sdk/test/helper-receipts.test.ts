@@ -31,8 +31,8 @@ function fixture(source: 'corrections' | 'execution' = 'corrections') {
     if (method === 'eth_getBlockByNumber') {
       const [tag] = params as [string, boolean];
       if (tag === 'latest') state.latestCalls += 1;
-      if (tag === 'latest' || tag === '0x2b') return { number: '0x2b', hash: blockHash, transactions: [] };
-      return { number: '0x2a', hash: state.canonical, transactions: [hash] };
+      if (tag === 'latest' || tag === '0x2b') return { number: '0x2b', hash: blockHash, timestamp: '0x1', transactions: [] };
+      return { number: '0x2a', hash: state.canonical, timestamp: '0x1', transactions: [hash] };
     }
     if (method === 'eth_blockNumber') return '0x2b';
     if (method === 'eth_getCode') { points.push((params as unknown[])[1]); return state.code; }
@@ -155,4 +155,101 @@ test('helper verification rejects confirmed head blocks with mismatched block nu
   }) as typeof f.client;
   await assert.rejects(f.sdk.createdId(wrappedClient, hash, f.event), error =>
     error instanceof AvaReceiptError && error.code === 'rpc_unavailable');
+});
+
+test('AvaSdk.createdId re-checks head canonicality on helper failure and classifies canonical host reverts as helper_mismatch', async () => {
+  const { RpcRequestError } = await import('viem');
+  const forkedHeadHash = `0x${'99'.repeat(32)}` as Hex;
+
+  // 1. Mid-read reorg during CORRECTIONS(), getCode, or GOVERNANCE_KERNEL() failure -> orphaned (not rpc_unavailable).
+  for (const failPoint of ['emitter', 'code', 'host_rpc', 'host_revert', 'code_empty'] as const) {
+    let reorged = false;
+    const f = fixture('corrections');
+    const reorgClient = createPublicClient({
+      cacheTime: 0,
+      transport: custom({
+        request: async ({ method, params }) => {
+          if (method === 'eth_chainId') return '0x7a69';
+          if (method === 'eth_getBlockByNumber') {
+            const [tag] = params as [string, boolean];
+            if (tag === 'latest') return { number: '0x2b', hash: blockHash, timestamp: '0x1', transactions: [] };
+            if (tag === '0x2b') return { number: '0x2b', hash: reorged ? forkedHeadHash : blockHash, timestamp: '0x1', transactions: [] };
+            return { number: '0x2a', hash: blockHash, timestamp: '0x1', transactions: [hash] };
+          }
+          if (method === 'eth_getCode') {
+            if (failPoint === 'code') { reorged = true; throw { code: -32603, message: 'pruned block' }; }
+            if (failPoint === 'code_empty') { reorged = true; return '0x'; }
+            return '0x6000';
+          }
+          if (method === 'eth_call') {
+            const [call] = params as [{ to: Address; data: Hex }];
+            if (call.to.toLowerCase() === addresses.kernel.toLowerCase()) {
+              if (failPoint === 'emitter') { reorged = true; throw { code: -32603, message: 'unknown block' }; }
+              return encodeFunctionResult({ abi: kernelAbi, functionName: 'CORRECTIONS', result: registry });
+            }
+            if (failPoint === 'host_rpc') { reorged = true; throw { code: -32603, message: 'unknown block' }; }
+            if (failPoint === 'host_revert') { reorged = true; throw { code: 3, message: 'execution reverted', data: '0x' }; }
+            return encodeFunctionResult({ abi: correctionsAbi, functionName: 'GOVERNANCE_KERNEL', result: addresses.kernel });
+          }
+          return f.client.request({ method, params } as never);
+        },
+      }, { retryCount: 0 }),
+    });
+    await assert.rejects(
+      f.sdk.createdId(reorgClient, hash, f.event),
+      error => error instanceof AvaReceiptError && error.code === 'orphaned',
+      `failPoint=${failPoint} must classify as orphaned`,
+    );
+  }
+
+  // 2. Canonical head + hostRes reverts on-chain (code 3) -> helper_mismatch (not rpc_unavailable).
+  for (const source of ['corrections', 'execution'] as const) {
+    const f = fixture(source);
+    const revertClient = createPublicClient({
+      cacheTime: 0,
+      transport: custom({
+        request: async ({ method, params }) => {
+          if (method === 'eth_call') {
+            const [call] = params as [{ to: Address; data: Hex }];
+            if (call.to.toLowerCase() === f.emitter.toLowerCase()) {
+              throw { code: 3, message: 'execution reverted', data: '0x' };
+            }
+          }
+          return f.client.request({ method, params } as never);
+        },
+      }, { retryCount: 0 }),
+    });
+    await assert.rejects(
+      f.sdk.createdId(revertClient, hash, f.event),
+      error => error instanceof AvaReceiptError && error.code === 'helper_mismatch',
+      `${source} canonical host revert must classify as helper_mismatch`,
+    );
+
+    // Non-2xx HTTP fault on hostRes with canonical head must remain rpc_unavailable.
+    const non2xxClient = createPublicClient({
+      cacheTime: 0,
+      transport: custom({
+        request: async ({ method, params }) => {
+          if (method === 'eth_call') {
+            const [call] = params as [{ to: Address; data: Hex }];
+            if (call.to.toLowerCase() === f.emitter.toLowerCase()) {
+              const rpcErr = new RpcRequestError({
+                body: {},
+                error: { code: 3, message: 'execution reverted', data: '0x' },
+                url: 'https://rpc.invalid',
+              });
+              Object.defineProperty(rpcErr, 'status', { value: 502, configurable: true });
+              throw rpcErr;
+            }
+          }
+          return f.client.request({ method, params } as never);
+        },
+      }, { retryCount: 0 }),
+    });
+    await assert.rejects(
+      f.sdk.createdId(non2xxClient, hash, f.event),
+      error => error instanceof AvaReceiptError && error.code === 'rpc_unavailable',
+      `${source} non-2xx host fault must remain rpc_unavailable`,
+    );
+  }
 });

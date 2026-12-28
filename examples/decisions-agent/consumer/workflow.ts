@@ -3,25 +3,23 @@ import {
   createPublicClient, custom, decodeFunctionData, encodeFunctionResult, keccak256, toHex, zeroHash,
   type Address, type Hex, type PublicClient,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import {
   AvaExtensions, AvaSdk, DecisionKind, OffchainReceiptKind, buildReceiptMerkleBatch, decisionsAbi,
   parseSignedOffchainReceipt, serializeSignedOffchainReceipt, signOffchainReceipt, verifyReceiptMerkleProof,
   type CoreAddresses, type OffchainReceipt, type OffchainReceiptDomain, type SignedOffchainReceipt,
 } from '@ava-protocol/sdk';
 import {
-  AvaDecisionAgent, AvaDecisionEvaluator, linkAssessment, ollamaDecisions, openAIDecisionsProvider, parseAdvice,
+  AvaDecisionAgent, AvaDecisionEvaluator, canonicalJsonStringify, linkAssessment, ollamaDecisions, openAIDecisionsProvider, parseAdvice,
   parseAssessment, prepareDecisionOffchainReceipt, serializeAdvice, serializeAssessment, tieredDecisionProvider,
   unresolvedQuestions, verifyAdviceInputCommitment, verifyAssessmentInputCommitment,
-  type DecisionAssessmentHandoff, type DecisionAssessmentResult, type DecisionProvider,
+  type DecisionAssessmentHandoff, type DecisionAssessmentResult, type DecisionBatchResult, type DecisionProvider,
 } from '@ava-protocol/agent-sdk';
 
 const hash = (label: string) => keccak256(toHex(label));
 
-// Standard Anvil #0 local development key — NEVER use with real funds.
-export const DEMO_SIGNER = privateKeyToAccount(
-  '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80',
-);
+// Ephemeral local demo signer — replace with a real wallet/signer outside local demos.
+export const DEMO_SIGNER = privateKeyToAccount(generatePrivateKey());
 
 export const DEMO_APP_ID = hash('ava.example.decisions-agent.app');
 export const DEMO_WORKFLOW_KEY = hash('ava.example.decisions-agent.workflow');
@@ -155,15 +153,38 @@ export interface L1WorkflowResult {
 }
 
 /**
- * End-to-end L0 -> L1 Decisions workflow:
+ * End-to-end off-chain Decisions assessment and receipt workflow:
  * 1. Evaluate a 3-question batch through a tiered provider (local Tier 0 -> frontier Tier 1).
  * 2. Demonstrate cross-step escalation provenance via `unresolvedQuestions` + `linkAssessment`.
- * 3. Bridge the verified assessment into a signed L1 `OffchainReceipt` and Merkle batch.
+ * 3. Bridge the verified assessment into a signed off-chain `OffchainReceipt` and Merkle batch.
  */
 export async function runL1DecisionsWorkflow(options: L1WorkflowOptions = {}): Promise<L1WorkflowResult> {
   const defaults = createDemoOfflineProviders();
   const tier0 = defaults.tier0;
-  const tier1 = options.tier1 ?? defaults.tier1;
+  const rawTier1 = options.tier1 ?? defaults.tier1;
+  // Memoize identical (systemInstructions, input, questions) batches so the
+  // follow-up handoff step reuses tier1's response instead of doubling live API calls.
+  const tier1Cache = new Map<string, Promise<DecisionBatchResult>>();
+  const tier1: DecisionProvider = {
+    id: rawTier1.id,
+    model: rawTier1.model,
+    ...(rawTier1.capabilities ? { capabilities: rawTier1.capabilities } : {}),
+    evaluate(request, signal) {
+      const cacheKey = canonicalJsonStringify({
+        systemInstructions: request.systemInstructions ?? null,
+        input: request.input,
+        questions: request.questions,
+      });
+      const cached = tier1Cache.get(cacheKey);
+      if (cached) return cached;
+      const pending = rawTier1.evaluate(request, signal);
+      tier1Cache.set(cacheKey, pending);
+      pending.catch(() => {
+        if (tier1Cache.get(cacheKey) === pending) tier1Cache.delete(cacheKey);
+      });
+      return pending;
+    },
+  };
   const signer = options.signer ?? DEMO_SIGNER;
   const domain: OffchainReceiptDomain = options.domain ?? { chainId: 31337, verifyingContract: DEMO_ANCHOR_ADDRESS };
 
@@ -205,7 +226,7 @@ export async function runL1DecisionsWorkflow(options: L1WorkflowOptions = {}): P
   });
   const handoff = linkAssessment(partial, followUp);
 
-  // Bridge the verified assessment into a signed L1 OffchainReceipt (0 gas per decision):
+  // Bridge the verified assessment into a signed off-chain OffchainReceipt (0 gas per decision):
   const unsignedReceipt = prepareDecisionOffchainReceipt(assessed, {
     kind: OffchainReceiptKind.Attestation, appId: DEMO_APP_ID, workflowKey: DEMO_WORKFLOW_KEY, packageId: 1n,
     roleKey: DEMO_ROLE_SIGNER, actionKey: DEMO_ACTION_ATTEST, authorityId: options.authorityId ?? DEMO_AUTHORITY_ID,
@@ -238,7 +259,7 @@ export interface L2WorkflowResult {
   readonly command: { readonly to: Address; readonly data: Hex };
 }
 
-/** Read-only mock `PublicClient` serving a pinned `AVADecisionRegistry` snapshot for offline L2 advice. */
+/** Read-only mock `PublicClient` serving a pinned `AVADecisionRegistry` snapshot for offline on-chain decision advice. */
 function createDecisionSnapshotClient(requestId: bigint, optApprove: Hex, optPause: Hex): {
   readonly addresses: CoreAddresses; readonly registry: Address; readonly client: PublicClient;
 } {
@@ -286,7 +307,7 @@ function createDecisionSnapshotClient(requestId: bigint, optApprove: Hex, optPau
 }
 
 /**
- * End-to-end L2 Decision Advice workflow (`AvaDecisionAgent` + `DecisionProvider`):
+ * End-to-end on-chain Decision Advice workflow (`AvaDecisionAgent` + `DecisionProvider`):
  * Pins an on-chain `AVADecisionRegistry` snapshot, evaluates structured JSON input via a `DecisionProvider`,
  * verifies advice serialization & commitments offline, and returns unsigned `choose(...)` calldata.
  */

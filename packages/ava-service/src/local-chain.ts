@@ -21,8 +21,8 @@ import {
 import { mnemonicToAccount } from 'viem/accounts';
 import { foundry } from 'viem/chains';
 import { AvaExtensions, AvaSdk, avaAbis, type CoreAddresses } from '@ava-protocol/sdk';
-import { inspectAnvilState } from './anvil-state.js';
-import { BYTES32_HEX, parseUint256Decimal } from './chain-policy.ts';
+import { inspectAnvilState } from './anvil-state.ts';
+import { isBytes32Hex, parseUint256Decimal, sameBlockHash } from './chain-policy.ts';
 
 const artifactSources: Record<string, string> = {
   DefaultAVACorePolicyBundle: 'DefaultAVACoreRuleModules.sol',
@@ -148,9 +148,9 @@ export async function localChain(accountCount = 6, options: { statePath?: string
         const headNumber = parseUint256Decimal(checkpoint.head?.number);
         if (checkpoint.version !== 1 || checkpoint.status !== 'saved'
           || headNumber === undefined
-          || !BYTES32_HEX.test(checkpoint.head.hash)) throw new Error();
+          || !isBytes32Hex(checkpoint.head.hash)) throw new Error();
         const state = await inspectAnvilState(createReadStream(options.statePath), headNumber);
-        if (state.genesisTimestamp === undefined || state.sha256 !== checkpoint.sha256) throw new Error();
+        if (state.genesisTimestamp === undefined || !state.containsHead || state.sha256 !== checkpoint.sha256) throw new Error();
         genesisTimestamp = state.genesisTimestamp;
         expectedHead = { number: headNumber, hash: checkpoint.head.hash };
       } catch { throw new Error('Invalid persisted Anvil state checkpoint'); }
@@ -203,7 +203,7 @@ export async function localChain(accountCount = 6, options: { statePath?: string
   try {
     if (expectedHead) {
       const restored = await client.getBlock({ blockNumber: expectedHead.number });
-      if (restored.hash !== expectedHead.hash) throw new Error('Persisted Anvil state head mismatch');
+      if (!sameBlockHash(restored.hash, expectedHead.hash)) throw new Error('Persisted Anvil state head mismatch');
       // Restore the saved clock offset separately from block history so new timestamps are at or beyond the saved head.
       const wall = BigInt(Math.floor(Date.now() / 1000));
       const next = restored.timestamp + 1n > wall ? restored.timestamp + 1n : wall;

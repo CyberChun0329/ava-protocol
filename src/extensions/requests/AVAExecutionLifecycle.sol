@@ -142,7 +142,7 @@ contract AVAExecutionLifecycle {
     mapping(uint256 => StoredAttempt) private attempts;
     mapping(uint256 => StoredAttemptReport) private reports;
     mapping(uint256 => StoredRecovery) private recoveries;
-    // Follow the previous-record links from each request’s latest entry to read its history.
+    // Follow the previous-record links from each request's latest entry to read its history.
     uint256 private nextAttemptId = 1;
     uint256 private nextReportId = 1;
     uint256 private nextRecoveryId = 1;
@@ -182,7 +182,12 @@ contract AVAExecutionLifecycle {
         onlyAllocation
     {
         StoredDeclaration storage declaration = declarations[requestId];
-        if (declaration.executor != address(0) || configurationHash == bytes32(0)) {
+        if (
+            declaration.executor != address(0) || configurationHash == bytes32(0)
+                || !AVACoreTypes.hasContractCode(executor)
+                || IAVAFencedSplitExecutor(executor).fencedSplitInterfaceVersion() != 1
+                || IAVAFencedSplitExecutor(executor).fencedExecutionConfigurationHash() != configurationHash
+        ) {
             revert AVACoreTypes.InvalidState(requestId);
         }
         bytes32 codeHash = executor.codehash;
@@ -190,7 +195,6 @@ contract AVAExecutionLifecycle {
         declaration.codeHash = codeHash;
         declaration.parametersHash = parametersHash;
         declaration.configurationHash = configurationHash;
-        _requireIdentity(declaration, requestId);
         emit SplitModeDeclared(requestId, executor, codeHash, configurationHash);
     }
 
@@ -214,13 +218,15 @@ contract AVAExecutionLifecycle {
     {
         StoredDeclaration storage declaration = _declaration(requestId);
         StoredAttempt storage attempt = _attempt(attemptId);
+        bool declarationCompleted = declaration.completed;
         if (
             actor != declaration.executor || attempt.requestId != requestId || kind == ReportKind.None
                 || receiptHash == bytes32(0)
+                || (!declarationCompleted && kind == ReportKind.FailedNoEffect && attempt.retired
+                    && attemptId < declaration.latestAttemptId)
         ) {
             revert AVACoreTypes.InvalidState(attemptId);
         }
-        bool declarationCompleted = declaration.completed;
         id = nextReportId++;
         uint256 prevReportId = declaration.latestReportId;
         if ((id | requestId | attemptId | prevReportId) > type(uint48).max) {
@@ -316,7 +322,7 @@ contract AVAExecutionLifecycle {
         return _start(requestId, declaration, recoveryId, triggeredBy);
     }
 
-    /// @notice A revert rolls back the adapter’s on-chain changes and the completion record.
+    /// @notice A revert rolls back the adapter's on-chain changes and the completion record.
     function complete(uint256 requestId, uint256 attemptId, bytes calldata parameters)
         external
         onlyAllocation
@@ -488,7 +494,7 @@ contract AVAExecutionLifecycle {
     function _requireIdentity(StoredDeclaration storage declaration, uint256 id) private view {
         address executor = declaration.executor;
         if (
-            !AVACoreTypes.hasContractCode(executor) || executor.codehash != declaration.codeHash
+            executor.codehash != declaration.codeHash
                 || IAVAFencedSplitExecutor(executor).fencedSplitInterfaceVersion() != 1
                 || IAVAFencedSplitExecutor(executor).fencedExecutionConfigurationHash() != declaration.configurationHash
         ) revert AVACoreTypes.InvalidState(id);

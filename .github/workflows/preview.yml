@@ -27,21 +27,29 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 24.12.0
+          cache: npm
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .build/rust-target
+          key: cargo-release-preview-${{ matrix.runner }}-${{ matrix.target }}-${{ hashFiles('rust/ava-custody/Cargo.toml', 'rust/ava-custody/Cargo.lock') }}
+          restore-keys: cargo-release-preview-${{ matrix.runner }}-${{ matrix.target }}-
       - name: Build the four archives
         shell: bash
         run: |
           test "$(node -p 'process.platform + "-" + process.arch')" = "$TARGET"
-          export RUSTFLAGS="--remap-path-prefix=$HOME=build-home --remap-path-prefix=$PWD=ava-protocol"
           npm ci --ignore-scripts --no-audit --no-fund
           npm run pack:sdk
-          version=$(node -p "require('./packages/ava-sdk/package.json').version")
+          service_version=$(node -p "require('./packages/ava-service/package.json').version")
           mkdir "$RUNNER_TEMP/packages"
           cp .local/sdk-artifacts/*.tgz "$RUNNER_TEMP/packages/"
           cd "$RUNNER_TEMP/packages"
-          mv "ava-protocol-local-service-$version.tgz" "ava-protocol-local-service-$version-$TARGET.tgz"
+          mv "ava-protocol-local-service-$service_version.tgz" "ava-protocol-local-service-$service_version-$TARGET.tgz"
       - name: Install and exercise the published filenames outside the checkout
         shell: bash
         run: |

@@ -5,7 +5,6 @@ import {
   isAddress,
   keccak256,
   parseAbi,
-  stringToHex,
   zeroHash,
   type Address,
   type ContractFunctionArgs,
@@ -29,6 +28,7 @@ import {
   assertNonZeroBytes32,
   assertPositiveBigInt,
   assertUint64,
+  hashStr,
   isBytes32Hex,
   isHexString,
   isNonEmptyHexBytes,
@@ -44,11 +44,10 @@ export const DelegatedL1PreimageKind = {
 export type DelegatedL1PreimageKindValue =
   typeof DelegatedL1PreimageKind[keyof typeof DelegatedL1PreimageKind];
 
-export const DELEGATED_L1_SIGNATURE_MAGIC = /*#__PURE__*/ keccak256(
-  /*#__PURE__*/ stringToHex('ava.delegated-l1-signature.v1'),
-).slice(0, 18) as Hex;
+/** Precomputed 8-byte prefix of keccak256('ava.delegated-l1-signature.v1'). */
+export const DELEGATED_L1_SIGNATURE_MAGIC = '0x0c159a3d1040159c' as Hex;
 
-const SCOPE_DECISION_REQUEST = /*#__PURE__*/ keccak256(/*#__PURE__*/ stringToHex('ava.delegation.scope.decision-request.v1'));
+const SCOPE_DECISION_REQUEST = /*#__PURE__*/ hashStr('ava.delegation.scope.decision-request.v1');
 
 /** Exact 4-byte selectors matching AVADelegationRegistry constants. */
 export const DELEGATION_SELECTORS = {
@@ -80,17 +79,17 @@ export const DELEGATED_EXECUTION_EIP712_TYPES = {
   ],
 } as const;
 
-const OFFCHAIN_RECEIPT_PREIMAGE_PARAMS = [{
+const OFFCHAIN_RECEIPT_PREIMAGE_PARAMS = /*#__PURE__*/ (() => [{
   type: 'tuple',
   components: OFFCHAIN_RECEIPT_EIP712_TYPES.OffchainReceipt,
-}] as const;
+}] as const)();
 
-const SIGNED_EVIDENCE_PREIMAGE_PARAMS = /*#__PURE__*/ [
-  { type: 'tuple', components: /*#__PURE__*/ SIGNED_EVIDENCE_EIP712_TYPES.SignedEvidenceRegistration.slice(0, 10) },
+const SIGNED_EVIDENCE_PREIMAGE_PARAMS = /*#__PURE__*/ (() => [
+  { type: 'tuple', components: SIGNED_EVIDENCE_EIP712_TYPES.SignedEvidenceRegistration.slice(0, 10) },
   { type: 'address' },
   { type: 'uint64' },
   { type: 'bytes32' },
-] as const;
+] as const)();
 
 export interface DelegationDomain {
   readonly chainId: number;
@@ -207,7 +206,7 @@ export function delegatedExecutionDigest(
   return hashTypedData(delegatedExecutionTypedData(domain, input));
 }
 
-/** Wrap a delegated agent L1 signature into the ERC-1271 envelope expected by AVADelegatedAccount.isValidSignature(). */
+/** Wrap a delegated agent off-chain receipt signature into the ERC-1271 envelope expected by AVADelegatedAccount.isValidSignature(). */
 export function encodeDelegatedL1Signature(input: {
   readonly mandateId: bigint;
   readonly verifyingContract: Address;
@@ -218,7 +217,7 @@ export function encodeDelegatedL1Signature(input: {
   return encodeL1Envelope(DELEGATED_L1_SIGNATURE_MAGIC, input, 'Invalid delegated L1 preimage kind');
 }
 
-/** Decode an AVADelegatedAccount ERC-1271 L1 signature envelope for auditing or indexing. Returns null if not a valid delegated envelope. */
+/** Decode an AVADelegatedAccount ERC-1271 off-chain receipt signature envelope for auditing or indexing. Returns null if not a valid delegated envelope. */
 export function decodeDelegatedL1Signature(signature: Hex): DecodedDelegatedL1Signature | null {
   return decodeL1Envelope(DELEGATED_L1_SIGNATURE_MAGIC, signature);
 }
@@ -281,7 +280,7 @@ async function signDelegatedL1Artifact<T extends { readonly signer: Address }>(
 }
 
 /**
- * Sign an L1 OffchainReceipt using a delegated AI agent key under an AVADelegatedAccount mandate.
+ * Sign an off-chain receipt using a delegated AI agent key under an AVADelegatedAccount mandate.
  * The returned SignedOffchainReceipt is directly accepted by verifyOffchainReceiptSignature,
  * off-chain receipt stores, and AVAOffchainAnchorExtension.materializeAnchoredReceipt.
  */
@@ -312,7 +311,7 @@ export async function signDelegatedOffchainReceipt(
 }
 
 /**
- * Sign an L1 SignedEvidenceRegistration using a delegated AI agent key under an AVADelegatedAccount mandate.
+ * Sign an off-chain SignedEvidenceRegistration using a delegated AI agent key under an AVADelegatedAccount mandate.
  * The returned signature is directly accepted by AVAEvidenceRegistry.registerSignedEvidence.
  */
 export async function signDelegatedSignedEvidence(
@@ -342,7 +341,7 @@ export async function signDelegatedSignedEvidence(
   return { digest, signature, registration: item };
 }
 
-/** Sign an L2 relayed delegated execution payload with an AI agent key. */
+/** Sign an on-chain relayed delegated execution payload with an AI agent key. */
 export async function signDelegatedExecution(
   delegateSigner: { signTypedData: (typedData: ReturnType<typeof delegatedExecutionTypedData>) => Promise<Hex> },
   domain: DelegationDomain,
@@ -420,12 +419,15 @@ function assertValidMandateInput(input: MandateInput): void {
   if (!Number.isSafeInteger(input.maxUses) || input.maxUses < 0 || input.maxUses > 0xffffffff) {
     throw new Error('Invalid maxUses');
   }
+  if (typeof input.allowOffchainReceipts !== 'boolean') {
+    throw new Error('Invalid allowOffchainReceipts');
+  }
   if (input.allowOffchainReceipts) {
     if (input.maxUses !== 0 || input.exactCallHash !== zeroHash) {
-      throw new Error('L1 off-chain mandates require maxUses=0 and zero exactCallHash');
+      throw new Error('Off-chain receipt mandates require maxUses=0 and zero exactCallHash');
     }
   } else if (input.maxUses === 0) {
-    throw new Error('L2 execution mandates require positive maxUses');
+    throw new Error('On-chain execution mandates require positive maxUses');
   }
 }
 

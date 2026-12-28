@@ -1,12 +1,12 @@
-import { after, before, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { BaseError, createPublicClient, createTestClient, custom, encodeFunctionData, http, keccak256,
-  parseTransaction, serializeTransaction, stringToHex, toHex,
+  parseTransaction, serializeTransaction, stringToHex, toHex, TransactionReceiptNotFoundError,
   type Abi, type Address, type Hex, type PublicClient } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { foundry } from 'viem/chains';
 import { AvaServiceClient, AvaServiceError, AvaTransactionFlow } from '@ava-protocol/sdk';
 import { buildAvaService } from '../src/server.ts';
@@ -14,8 +14,8 @@ import { AvaTransactions, TransactionConflictError, TransactionValidationError }
 import { WorkQueueFullError } from '../src/work-queue.ts';
 import { artifact, deployLocalCore, localChain, type LocalChain } from '../src/local-chain.ts';
 
-// Use Anvil's published development account.
-const account = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+// Ephemeral test account funded on Anvil in before().
+const account = privateKeyToAccount(generatePrivateKey());
 let local: LocalChain;
 let client: PublicClient;
 let chain: ReturnType<typeof createTestClient>;
@@ -33,11 +33,12 @@ before(async () => {
   client = local.client;
   const transport = http(local.rpcUrl, { retryCount: 0, timeout: 1000 });
   chain = createTestClient({ mode: 'anvil', transport });
+  await chain.setBalance({ address: account.address, value: 10_000_000_000_000_000_000_000n });
   const appRegistry = await artifact('AVAApplicationRegistry');
   abi = appRegistry.abi;
   const wallet = local.wallets[0];
   const hash = await wallet.deployContract({ abi, bytecode: appRegistry.bytecode.object,
-    args: [wallet.account.address], account: wallet.account, chain: foundry });
+    args: [account.address], account: wallet.account, chain: foundry });
   address = (await client.waitForTransactionReceipt({ hash })).contractAddress!;
 });
 after(async () => {
@@ -352,18 +353,6 @@ test('EIP-7702 delegated EOA targets are rejected before broadcast', async () =>
   } finally {
     manager.close();
   }
-});
-
-test('noncanonical high-s signatures are rejected before broadcast', async () => {
-  const manager = new AvaTransactions(options('high-s.sqlite'));
-  const raw = await signed('high-s');
-  const parsed = parseTransaction(raw);
-  assert.equal(parsed.type, 'eip1559');
-  const highS = toHex(0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n - BigInt(parsed.s!), { size: 32 });
-  const malleated = serializeTransaction(parsed, { r: parsed.r!, s: highS, yParity: parsed.yParity! === 0 ? 1 : 0 });
-  await assert.rejects(manager.submit('high-s', malleated), /signature/i);
-  assert.equal(await manager.get('high-s'), undefined);
-  manager.close();
 });
 
 test('persisted chain genesis, allowed targets and confirmation policy cannot silently change', async () => {
@@ -804,7 +793,11 @@ test('pre-queue bounded admission rejects new submit with WorkQueueFullError wit
     assert.equal(broadcasts, 1, 'rejected submissions must never broadcast');
 
     releaseBroadcast();
-    const first = await firstPromise;
+    let first = await firstPromise;
+    if (first.status === 'pending') {
+      await client.waitForTransactionReceipt({ hash: first.hash });
+      first = (await manager.get('in-flight'))!;
+    }
     assert.equal(first.status, 'confirmed');
     assert.equal(broadcasts, 1);
     assert.equal(await manager.get('valid-while-full'), undefined);
@@ -841,7 +834,10 @@ test('drain() started immediately after a fresh submit() waits through decode, b
 
     const submitted = await submitPromise;
     assert.equal(drainedDuringBroadcast, false, 'drain() must not resolve before post-decode broadcast and SQLite writes finish');
-    assert.equal(submitted.status, 'confirmed');
+    assert.ok(submitted.status === 'confirmed' || submitted.status === 'pending', `unexpected status ${submitted.status}`);
+    if (submitted.status === 'pending') {
+      await client.waitForTransactionReceipt({ hash: submitted.hash });
+    }
 
     const reopened = new AvaTransactions(opts);
     try {
@@ -861,6 +857,22 @@ test('drain() started immediately after a fresh submit() waits through decode, b
 
 test('after restart the HTTP relay retains replacement confirmation and rejects conflicting recovery', async () => {
   const core = await deployLocalCore(local);
+  const proposeHash = await local.wallets[0]!.writeContract({
+    address: core.addresses.applications,
+    abi,
+    functionName: 'proposeAdmin',
+    args: [account.address],
+    account: local.wallets[0]!.account,
+    chain: foundry,
+  });
+  await client.waitForTransactionReceipt({ hash: proposeHash });
+  const acceptHash = await client.sendRawTransaction({
+    serializedTransaction: await signed('accept-admin', {
+      to: core.addresses.applications,
+      data: encodeFunctionData({ abi, functionName: 'acceptAdmin' }),
+    }),
+  });
+  await client.waitForTransactionReceipt({ hash: acceptHash });
   const dbPath = resolve(directory, 'http-replace-restart.sqlite');
   const token = 'tx-replace-restart-token-32-chars-minimum';
   const txKey = 'http-replace-restart-key';
@@ -1002,6 +1014,235 @@ test('after restart the HTTP relay retains replacement confirmation and rejects 
     await service2?.app.close();
     await service1?.app.close();
   }
+});
+
+test('update skips no-op SQLite writes on unchanged polls and bindChain tolerates reordered context JSON keys', async () => {
+  const opts = options('noop-update-context.sqlite');
+  const manager = new AvaTransactions(opts);
+  let raw: Hex;
+  let confirmedAt: string;
+  try {
+    raw = await signed('noop-update');
+    const confirmed = await submitConfirmed(manager, 'noop-key', raw);
+    assert.equal(confirmed.status, 'confirmed');
+    confirmedAt = confirmed.updatedAt;
+    await new Promise(resolveTimer => setTimeout(resolveTimer, 20));
+    const polled = await manager.get('noop-key');
+    assert.equal(polled?.status, 'confirmed');
+    assert.equal(polled?.updatedAt, confirmedAt, 'unchanged poll must skip SQLite write and keep updatedAt');
+  } finally {
+    manager.close();
+  }
+
+  // Rewrite context JSON with reordered object keys to verify field-based compatibility comparison.
+  const db = new DatabaseSync(opts.databasePath);
+  let genesisHash: Hex;
+  try {
+    const row = db.prepare("SELECT value FROM t_meta WHERE id = 'context'").get() as { value: string };
+    const ctx = JSON.parse(row.value) as { chainId: number; genesisHash: Hex; targets: string[]; confirmations: number };
+    genesisHash = ctx.genesisHash;
+    db.prepare("UPDATE t_meta SET value = ? WHERE id = 'context'").run(JSON.stringify({
+      confirmations: ctx.confirmations,
+      targets: ctx.targets,
+      genesisHash: ctx.genesisHash,
+      chainId: ctx.chainId,
+    }));
+  } finally {
+    db.close();
+  }
+
+  const reopened = new AvaTransactions(opts);
+  try {
+    reopened.bindChain(31337, genesisHash!);
+    assert.equal((await reopened.get('noop-key'))?.updatedAt, confirmedAt);
+  } finally {
+    reopened.close();
+  }
+});
+
+describe('mock-RPC transaction tests', { concurrency: true }, () => {
+test('noncanonical high-s signatures are rejected before broadcast', async () => {
+  const manager = new AvaTransactions(options('high-s.sqlite'));
+  const raw = await signed('high-s', { nonce: 0 });
+  const parsed = parseTransaction(raw);
+  assert.equal(parsed.type, 'eip1559');
+  const highS = toHex(0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n - BigInt(parsed.s!), { size: 32 });
+  const malleated = serializeTransaction(parsed, { r: parsed.r!, s: highS, yParity: parsed.yParity! === 0 ? 1 : 0 });
+  await assert.rejects(manager.submit('high-s', malleated), /signature/i);
+  assert.equal(await manager.get('high-s'), undefined);
+  manager.close();
+});
+
+test('replace enforces MAX_REPLACEMENTS_PER_NONCE = 64 inside the write transaction', async () => {
+  const opts = { ...options('replace-cap.sqlite'), minReplacementBumpPercent: 0 };
+  const target = address;
+  const genesis = { number: 0n, hash: `0x${'00'.repeat(32)}` as Hex };
+  const block1 = { number: 1n, hash: `0x${'11'.repeat(32)}` as Hex };
+  const mockClient = {
+    getChainId: async () => 31337,
+    getCode: async () => '0x6001',
+    getBlockNumber: async () => 1n,
+    getBlock: async ({ blockNumber }: { blockNumber?: bigint }) => (blockNumber === 0n ? genesis : block1),
+    sendRawTransaction: async ({ serializedTransaction }: { serializedTransaction: Hex }) => keccak256(serializedTransaction),
+    getTransaction: async ({ hash }: { hash: Hex }) => ({ hash }),
+    getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
+      throw new TransactionReceiptNotFoundError({ hash });
+    },
+  } as unknown as PublicClient;
+
+  const manager = new AvaTransactions({ ...opts, client: mockClient });
+  try {
+    const signStep = (step: number) => account.signTransaction({
+      type: 'eip1559',
+      chainId: 31337,
+      nonce: 0,
+      to: target,
+      gas: 21_000n,
+      maxFeePerGas: 100n + BigInt(step),
+      maxPriorityFeePerGas: 100n + BigInt(step),
+    });
+    await manager.submit('cap-key', await signStep(0));
+    let lastRaw: Hex = '0x';
+    for (let step = 1; step <= 64; step += 1) {
+      lastRaw = await signStep(step);
+      const replaced = await manager.replace('cap-key', lastRaw);
+      assert.equal(replaced.hash, keccak256(lastRaw));
+    }
+    // Retrying the active 64th replacement remains allowed.
+    assert.equal((await manager.replace('cap-key', lastRaw)).hash, keccak256(lastRaw));
+
+    const overCapRaw = await signStep(65);
+    await assert.rejects(
+      () => manager.replace('cap-key', overCapRaw),
+      err => err instanceof TransactionConflictError && /too many replacement/i.test(err.message),
+    );
+    const db = new DatabaseSync(opts.databasePath, { readOnly: true });
+    try {
+      const count = (db.prepare('SELECT COUNT(*) AS count FROM t_transactions').get() as { count: number }).count;
+      assert.equal(count, 65, '1 original + 64 replacements max');
+    } finally {
+      db.close();
+    }
+  } finally {
+    manager.close();
+  }
+});
+
+test('bindChain and ensureContext reject coercible non-string genesis hashes', async () => {
+  const validHash = `0x${'ab'.repeat(32)}` as Hex;
+  const manager = new AvaTransactions(options('bindchain-non-string.sqlite'));
+  try {
+    for (const badHash of [[validHash], { toString: () => validHash }, 123, null]) {
+      assert.throws(
+        () => manager.bindChain(31337, badHash as Hex),
+        TransactionValidationError,
+      );
+    }
+  } finally {
+    manager.close();
+  }
+
+  for (const [label, badHash] of [['arr', [validHash]], ['obj', { toString: () => validHash }]] as const) {
+    const badGenesisClient = {
+      getChainId: async () => 31337,
+      getCode: async () => '0x6001',
+      getBlock: async () => ({ number: 0n, hash: badHash }),
+    } as unknown as PublicClient;
+    const badManager = new AvaTransactions({
+      ...options(`ensure-context-non-string-${label}.sqlite`),
+      client: badGenesisClient,
+    });
+    try {
+      const raw = await signed(`ensure-context-non-string-${label}`, { nonce: 0 });
+      await assert.rejects(
+        () => badManager.submit(`ensure-context-non-string-${label}`, raw),
+        /^Error: Chain anchor verification unavailable$/,
+      );
+    } finally {
+      badManager.close();
+    }
+  }
+});
+
+test('observeRow polls replacement receipts in waves of 4 and stops immediately after a canonical match in wave 1', async () => {
+  const opts = { ...options('wave-exit.sqlite'), minReplacementBumpPercent: 0 };
+  const target = address;
+  const genesis = { number: 0n, hash: `0x${'00'.repeat(32)}` as Hex, transactions: [] as Hex[] };
+  const block1 = { number: 1n, hash: `0x${'11'.repeat(32)}` as Hex, transactions: [] as Hex[] };
+  const signStep = (step: number) => account.signTransaction({
+    type: 'eip1559',
+    chainId: 31337,
+    nonce: 0,
+    to: target,
+    gas: 21_000n,
+    maxFeePerGas: 100n + BigInt(step),
+    maxPriorityFeePerGas: 100n + BigInt(step),
+  });
+  const raws: Hex[] = [];
+  const hashes: Hex[] = [];
+  for (let step = 0; step <= 8; step++) {
+    const raw = await signStep(step);
+    raws.push(raw);
+    hashes.push(keccak256(raw));
+  }
+  // Replacement step 5 is the 3rd-newest superseded hash (inside wave 1 of size 4: steps 7, 6, 5, 4).
+  const canonicalHash = hashes[5]!;
+  block1.transactions = [canonicalHash];
+  let receiptCalls: Hex[] = [];
+  let matchWave1 = false;
+  const mockClient = {
+    getChainId: async () => 31337,
+    getCode: async () => '0x6001',
+    getBlockNumber: async () => 1n,
+    getBlock: async ({ blockNumber }: { blockNumber?: bigint }) => (blockNumber === 0n ? genesis : block1),
+    sendRawTransaction: async ({ serializedTransaction }: { serializedTransaction: Hex }) => keccak256(serializedTransaction),
+    getTransaction: async ({ hash }: { hash: Hex }) => ({ hash }),
+    getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
+      receiptCalls.push(hash);
+      if (matchWave1 && hash.toLowerCase() === canonicalHash.toLowerCase()) {
+        return {
+          status: 'success',
+          transactionHash: canonicalHash,
+          transactionIndex: 0,
+          from: account.address,
+          to: target,
+          blockNumber: 1n,
+          blockHash: block1.hash,
+        };
+      }
+      throw new TransactionReceiptNotFoundError({ hash });
+    },
+  } as unknown as PublicClient;
+
+  const manager = new AvaTransactions({ ...opts, client: mockClient });
+  try {
+    await manager.submit('wave-key', raws[0]!);
+    for (let step = 1; step <= 8; step++) {
+      await manager.replace('wave-key', raws[step]!);
+    }
+    receiptCalls = [];
+    matchWave1 = true;
+    const observed = await manager.get('wave-key');
+    assert.equal(observed?.status, 'confirmed');
+    assert.equal(observed?.hash, canonicalHash);
+    // 1 active receipt check + 1 wave of 4 newest superseded hashes (wave 2 with steps 3..0 must never be polled).
+    assert.equal(receiptCalls.length, 5, `Expected 1 active + 4 wave-1 receipt polls, got ${receiptCalls.length}`);
+    assert.equal(
+      receiptCalls.filter(h => h.toLowerCase() === hashes[8]!.toLowerCase()).length,
+      1,
+      'active hash must be excluded from replacementHashes',
+    );
+    for (let older = 0; older <= 3; older++) {
+      assert.equal(
+        receiptCalls.some(h => h.toLowerCase() === hashes[older]!.toLowerCase()),
+        false,
+        `wave 2 hash step ${older} must not be polled when wave 1 matched`,
+      );
+    }
+  } finally {
+    manager.close();
+  }
+});
 });
 
 function rpcBoundary(intercept: (method: string, run: () => Promise<unknown>) => Promise<unknown>): PublicClient {

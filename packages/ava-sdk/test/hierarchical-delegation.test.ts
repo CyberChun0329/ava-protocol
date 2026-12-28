@@ -13,7 +13,7 @@ import {
   type Address,
   type Hex,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import {
   DELEGATED_L1_SIGNATURE_MAGIC,
   DelegatedL1PreimageKind,
@@ -35,7 +35,7 @@ import {
   signHierarchicalL1Signature,
 } from '../src/index.ts';
 
-const DELEGATE_ACCOUNT = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
+const DELEGATE_ACCOUNT = privateKeyToAccount(generatePrivateKey());
 const ROOT_PRINCIPAL_ACCOUNT = '0x0000000000000000000000000000000000007701' as Address;
 const HIERARCHICAL_CONTRACT = '0x000000000000000000000000000000000000d002' as Address;
 const TARGET_CONTRACT = '0x000000000000000000000000000000000000e001' as Address;

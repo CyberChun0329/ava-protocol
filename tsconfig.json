@@ -15,6 +15,7 @@
   },
   "include": [
     "packages/**/*.ts",
-    "examples/decisions-agent/**/*.ts"
+    "examples/decisions-agent/**/*.ts",
+    "scripts/**/*.ts"
   ]
 }

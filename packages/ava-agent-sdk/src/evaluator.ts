@@ -21,7 +21,9 @@ import {
   configError,
   countTraceDegradation,
   defineOwn,
+  effectiveBatchLimitForProvider,
   emitSafeTelemetry,
+  evaluatePolicyAbstention,
   getValidatedBatchFullQuestionNames,
   hasOnlyKeys,
   invalidAdvice,
@@ -257,26 +259,22 @@ function assessQuestion(
   let resolvedAnswer: DecisionAnswer = answer;
   let reason: AbstentionReason | undefined;
   let margin: number | undefined;
-  if (answer.kind === 'predicate') {
-    const band = policy.predicateThresholds;
-    if (band) {
-      if (answer.probability === undefined) reason = 'missing_probabilities';
-      else if (answer.probability >= band.acceptAtLeast) resolvedAnswer = { ...answer, outcome: true };
-      else if (answer.probability <= band.rejectAtMost) resolvedAnswer = { ...answer, outcome: false };
-      else reason = 'uncertain_predicate';
-    }
-  } else {
+  if (answer.kind !== 'predicate') {
     margin = answerMargin(answer, questionTotalCount(question));
   }
-  if (reason === undefined && policy.minimumConfidence !== undefined) {
-    const conf = resolvedAnswer.confidence;
-    if (conf === undefined) reason = 'missing_confidence';
-    else if (conf < policy.minimumConfidence) reason = 'low_confidence';
+  const policyCheck = evaluatePolicyAbstention({
+    kind: answer.kind,
+    confidence: resolvedAnswer.confidence,
+    margin,
+    probability: answer.kind === 'predicate' ? answer.probability : undefined,
+    minimumConfidence: policy.minimumConfidence,
+    minimumMargin: policy.minimumMargin,
+    predicateThresholds: policy.predicateThresholds,
+  });
+  if (answer.kind === 'predicate' && policyCheck.predicateOutcome !== undefined) {
+    resolvedAnswer = { ...answer, outcome: policyCheck.predicateOutcome };
   }
-  if (answer.kind !== 'predicate' && reason === undefined && policy.minimumMargin !== undefined) {
-    if (margin === undefined) reason = 'missing_probabilities';
-    else if (margin < policy.minimumMargin) reason = 'low_margin';
-  }
+  reason = policyCheck.abstentionReason;
   return {
     name: question.name,
     status: reason === undefined ? 'decided' : 'abstained',
@@ -439,32 +437,17 @@ function assertValidAssessmentReceiptStructure(
       }
     }
     const effectivePolicy = effectivePolicyForQuestion(policy, key);
-    let expectedReason: AbstentionReason | undefined;
-    if (ans.kind === 'predicate') {
-      const band = effectivePolicy.predicateThresholds;
-      if (band) {
-        if (ans.probability === undefined) {
-          expectedReason = 'missing_probabilities';
-        } else if (ans.probability >= band.acceptAtLeast) {
-          if (ans.outcome !== true) {
-            invalidAdvice('Predicate outcome contradicts predicateThresholds in assessment receipt');
-          }
-        } else if (ans.probability <= band.rejectAtMost) {
-          if (ans.outcome !== false) {
-            invalidAdvice('Predicate outcome contradicts predicateThresholds in assessment receipt');
-          }
-        } else {
-          expectedReason = 'uncertain_predicate';
-        }
-      }
-    }
-    if (expectedReason === undefined && effectivePolicy.minimumConfidence !== undefined) {
-      if (ans.confidence === undefined) expectedReason = 'missing_confidence';
-      else if (ans.confidence < effectivePolicy.minimumConfidence) expectedReason = 'low_confidence';
-    }
-    if (ans.kind !== 'predicate' && expectedReason === undefined && effectivePolicy.minimumMargin !== undefined) {
-      if (item.margin === undefined) expectedReason = 'missing_probabilities';
-      else if (item.margin < effectivePolicy.minimumMargin) expectedReason = 'low_margin';
+    const { abstentionReason: expectedReason, predicateOutcome } = evaluatePolicyAbstention({
+      kind: ans.kind,
+      confidence: ans.confidence,
+      margin: item.margin as number | undefined,
+      probability: ans.kind === 'predicate' ? ans.probability : undefined,
+      minimumConfidence: effectivePolicy.minimumConfidence,
+      minimumMargin: effectivePolicy.minimumMargin,
+      predicateThresholds: effectivePolicy.predicateThresholds,
+    });
+    if (ans.kind === 'predicate' && predicateOutcome !== undefined && ans.outcome !== predicateOutcome) {
+      invalidAdvice('Predicate outcome contradicts predicateThresholds in assessment receipt');
     }
     if (expectedReason !== undefined) {
       if (item.status !== 'abstained'
@@ -543,7 +526,9 @@ function assertVerifiedAssessmentResult(
   receipt: DecisionAssessmentReceipt;
   receiptHash: Hex;
 } {
-  if (!isPlainObject(assessment) || !isPlainObject(assessment.receipt)) invalidAdvice('Invalid decision assessment result');
+  if (!isPlainObject(assessment) || !hasOnlyKeys(assessment, RESULT_KEYS) || !isPlainObject(assessment.receipt)) {
+    invalidAdvice('Invalid decision assessment result');
+  }
   if (assessment.usage !== undefined) assertValidUsage(assessment.usage, 'invalid_advice');
   const receipt = assertValidAssessmentReceiptStructure(assessment.receipt, questionsByName);
   const computedHash = canonicalJsonDigest(receipt);
@@ -612,9 +597,6 @@ export function serializeAssessment(result: DecisionAssessmentResult): string {
 export function parseAssessment(serialized: string): DecisionAssessmentResult {
   let raw: unknown;
   try { raw = JSON.parse(serialized); } catch { invalidAdvice('Malformed serialized assessment JSON'); }
-  if (!isPlainObject(raw) || !hasOnlyKeys(raw, RESULT_KEYS)) {
-    invalidAdvice('Invalid serialized assessment object');
-  }
   assertVerifiedAssessmentResult(raw);
   return raw as unknown as DecisionAssessmentResult;
 }
@@ -659,7 +641,9 @@ export class AvaDecisionEvaluator {
       if (parentReceiptHash !== undefined && !isNonZeroBytes32(parentReceiptHash)) configError('Invalid parentReceiptHash');
 
       const caps = provider.capabilities;
-      const maxQuestions = positiveCap(caps?.maxQuestionsPerBatch) ?? 1000;
+      const maxQuestions = effectiveBatchLimitForProvider(provider)
+        ?? positiveCap(caps?.maxQuestionsPerBatch)
+        ?? 1000;
       const { parts, questions: validQuestions, systemInstructions } = validateDecisionBatchRequest(
         {
           input: (safeInput as unknown as DecisionEvaluationInput).input,
@@ -797,15 +781,58 @@ function mergeUsage(a: DecisionUsage | undefined, b: DecisionUsage | undefined):
   return count > 0 ? merged as DecisionUsage : undefined;
 }
 
+function nthBatchLimit(
+  providers: readonly DecisionProvider[],
+  minSupporters: number,
+  getCap: (provider: DecisionProvider) => number | undefined,
+): { nth: number; caps: number[] } {
+  if (!isSafeIntInRange(minSupporters, 1, providers.length)) {
+    configError('Invalid minSupporters');
+  }
+  const caps = providers
+    .map(p => getCap(p) ?? Infinity)
+    .sort((a, b) => b - a);
+  return { nth: caps[minSupporters - 1]!, caps };
+}
+
+const providerBatchLimit = (provider: DecisionProvider): number | undefined =>
+  effectiveBatchLimitForProvider(provider) ?? positiveCap(provider.capabilities?.maxQuestionsPerBatch);
+
+function computeEffectiveBatchLimit(
+  providers: readonly DecisionProvider[],
+  declaredLimit: number | undefined,
+  minSupporters: number,
+): number {
+  const { nth, caps } = nthBatchLimit(providers, minSupporters, providerBatchLimit);
+  if (declaredLimit !== undefined) {
+    return Number.isFinite(nth) ? Math.min(declaredLimit, nth) : declaredLimit;
+  }
+  if (Number.isFinite(nth)) return nth;
+  let limit = 1000;
+  for (const cap of caps) {
+    if (Number.isFinite(cap) && cap > limit) limit = cap;
+  }
+  return limit;
+}
+
 function aggregateProviderCapabilities(
   providers: readonly DecisionProvider[],
   minSupporters: number,
-): DecisionProviderCapabilities {
+): { capabilities: DecisionProviderCapabilities; effectiveBatchLimit: number } {
   const count = (pred: (p: DecisionProvider) => boolean): number => {
     let n = 0;
     for (const p of providers) if (pred(p)) n++;
     return n;
   };
+  const { nth: declaredNth } = nthBatchLimit(
+    providers,
+    minSupporters,
+    p => positiveCap(p.capabilities?.maxQuestionsPerBatch),
+  );
+  const declaredLimit = Number.isFinite(declaredNth) ? declaredNth : undefined;
+  const effectiveBatchLimit = computeEffectiveBatchLimit(providers, declaredLimit, minSupporters);
+  const maxQuestionsPerBatch = Number.isFinite(declaredNth) ? effectiveBatchLimit : undefined;
+
   const mediaCapable = providers.filter(p => p.capabilities?.media !== false);
   let media = false;
   let mediaMimeTypes: readonly string[] | undefined;
@@ -833,22 +860,20 @@ function aggregateProviderCapabilities(
       }
     }
   }
-  const sortedLimits = providers
-    .map(p => positiveCap(p.capabilities?.maxQuestionsPerBatch) ?? Infinity)
-    .sort((a, b) => b - a);
-  const nthLimit = sortedLimits[minSupporters - 1]!;
-  const maxQuestionsPerBatch = Number.isFinite(nthLimit) ? nthLimit : undefined;
 
   return {
-    json: count(p => p.capabilities?.json !== false) >= minSupporters,
-    image: count(p => p.capabilities?.image !== false) >= minSupporters,
-    remoteImageUrls: count(p => p.capabilities?.image !== false && p.capabilities?.remoteImageUrls !== false) >= minSupporters,
-    media,
-    ...(mediaMimeTypes !== undefined ? { mediaMimeTypes } : {}),
-    gsMediaUris: count(p => p.capabilities?.media !== false && p.capabilities?.gsMediaUris !== false) >= minSupporters,
-    systemInstructions: count(p => p.capabilities?.systemInstructions !== false) >= minSupporters,
-    calibratedProbabilities: count(p => p.capabilities?.calibratedProbabilities === true) >= minSupporters,
-    ...(maxQuestionsPerBatch !== undefined ? { maxQuestionsPerBatch } : {}),
+    capabilities: {
+      json: count(p => p.capabilities?.json !== false) >= minSupporters,
+      image: count(p => p.capabilities?.image !== false) >= minSupporters,
+      remoteImageUrls: count(p => p.capabilities?.image !== false && p.capabilities?.remoteImageUrls !== false) >= minSupporters,
+      media,
+      ...(mediaMimeTypes !== undefined ? { mediaMimeTypes } : {}),
+      gsMediaUris: count(p => p.capabilities?.media !== false && p.capabilities?.gsMediaUris !== false) >= minSupporters,
+      systemInstructions: count(p => p.capabilities?.systemInstructions !== false) >= minSupporters,
+      calibratedProbabilities: count(p => p.capabilities?.calibratedProbabilities === true) >= minSupporters,
+      ...(maxQuestionsPerBatch !== undefined ? { maxQuestionsPerBatch } : {}),
+    },
+    effectiveBatchLimit,
   };
 }
 
@@ -873,11 +898,7 @@ export function tieredDecisionProvider(options: TieredDecisionProviderOptions): 
   if (!isNonEmptyString(id)) configError('tieredDecisionProvider requires a non-empty id');
   const primary = tiers[0]!;
   const escalateOnError = options.escalateOnError === true;
-  const capabilities = aggregateProviderCapabilities(tiers, 1);
-  const tierCaps = tiers.map(t => positiveCap(t.capabilities?.maxQuestionsPerBatch) ?? Infinity);
-  const finiteLimits = tierCaps.filter(Number.isFinite);
-  const effectiveBatchLimit = capabilities.maxQuestionsPerBatch
-    ?? (finiteLimits.length > 0 ? Math.max(1000, ...finiteLimits) : 1000);
+  const { capabilities, effectiveBatchLimit } = aggregateProviderCapabilities(tiers, 1);
 
   const tieredSkipHook = (
     parts: readonly import('./types.js').DecisionInputPart[],
@@ -887,7 +908,11 @@ export function tieredDecisionProvider(options: TieredDecisionProviderOptions): 
     let sawBatchLimit = false;
     for (const tier of tiers) {
       const reason = skipReasonForProvider(tier, parts, systemInstructions, questionCount);
-      if (reason === undefined) return undefined;
+      if (reason === undefined) {
+        return questionCount !== undefined && questionCount > effectiveBatchLimit
+          ? 'batch_limit_exceeded'
+          : undefined;
+      }
       if (reason === 'batch_limit_exceeded') sawBatchLimit = true;
     }
     return sawBatchLimit ? 'batch_limit_exceeded' : 'unsupported_modality';
@@ -1039,7 +1064,7 @@ export function tieredDecisionProvider(options: TieredDecisionProviderOptions): 
         tiers: traces,
       }, maxChildTraceHeight + 1);
     },
-  }, tieredSkipHook);
+  }, tieredSkipHook, effectiveBatchLimit);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1243,8 +1268,7 @@ export function committeeDecisionProvider(options: CommitteeDecisionProviderOpti
   const id = options.id ?? `committee(${quorum}/${members.length}:${members.map(m => m.id).join('+')})`;
   if (!isNonEmptyString(id)) configError('committeeDecisionProvider requires a non-empty id');
 
-  const capabilities = aggregateProviderCapabilities(members, quorum);
-  const maxQuestionsPerBatch = capabilities.maxQuestionsPerBatch;
+  const { capabilities, effectiveBatchLimit } = aggregateProviderCapabilities(members, quorum);
 
   const committeeSkipHook = (
     parts: readonly import('./types.js').DecisionInputPart[],
@@ -1262,7 +1286,11 @@ export function committeeDecisionProvider(options: CommitteeDecisionProviderOpti
         modalityOk++;
       }
     }
-    if (capable >= quorum) return undefined;
+    if (capable >= quorum) {
+      return questionCount !== undefined && questionCount > effectiveBatchLimit
+        ? 'batch_limit_exceeded'
+        : undefined;
+    }
     return modalityOk >= quorum ? 'batch_limit_exceeded' : 'unsupported_modality';
   };
 
@@ -1272,7 +1300,7 @@ export function committeeDecisionProvider(options: CommitteeDecisionProviderOpti
     capabilities,
     async evaluate(request: DecisionBatchRequest, signal?: AbortSignal): Promise<DecisionBatchResult> {
       if (signal?.aborted) throw providerFailure(undefined, signal, 'Committee evaluation aborted');
-      const { parts, questions, systemInstructions } = validateDecisionBatchRequest(request, maxQuestionsPerBatch ?? 1000);
+      const { parts, questions, systemInstructions } = validateDecisionBatchRequest(request, effectiveBatchLimit);
       const inheritedFullQuestionNames = getValidatedBatchFullQuestionNames(request);
       const questionNames = questions.map(q => q.name);
 
@@ -1426,7 +1454,7 @@ export function committeeDecisionProvider(options: CommitteeDecisionProviderOpti
         members: traces,
       }, maxChildTraceHeight + 1);
     },
-  }, committeeSkipHook);
+  }, committeeSkipHook, effectiveBatchLimit);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1446,22 +1474,27 @@ export function prepareDecisionOffchainReceipt(
   const allowedStatus = assessment.status === 'assessed'
     || (options.allowPartial === true && assessment.status === 'partial');
   if (!allowedStatus) invalidAdvice('Cannot create OffchainReceipt from an abstained or incomplete assessment');
-  return prepareOffchainReceipt({
-    kind: options.kind ?? OffchainReceiptKind.Attestation,
-    appId: options.appId,
-    workflowKey: options.workflowKey,
-    packageId: options.packageId,
-    roleKey: options.roleKey,
-    actionKey: options.actionKey,
-    authorityId: options.authorityId,
-    signer: options.signer,
-    subjectId: options.subjectId,
-    commitment: computedHash,
-    scopeHash: options.scopeHash ?? receipt.questionsHash,
-    parentReceiptHash: options.parentReceiptHash,
-    issuedAt: options.issuedAt,
-    expiresAt: options.expiresAt,
-    nonce: options.nonce,
-    uri: options.uri,
-  });
+  try {
+    return prepareOffchainReceipt({
+      kind: options.kind ?? OffchainReceiptKind.Attestation,
+      appId: options.appId,
+      workflowKey: options.workflowKey,
+      packageId: options.packageId,
+      roleKey: options.roleKey,
+      actionKey: options.actionKey,
+      authorityId: options.authorityId,
+      signer: options.signer,
+      subjectId: options.subjectId,
+      commitment: computedHash,
+      scopeHash: options.scopeHash ?? receipt.questionsHash,
+      parentReceiptHash: options.parentReceiptHash,
+      issuedAt: options.issuedAt,
+      expiresAt: options.expiresAt,
+      nonce: options.nonce,
+      uri: options.uri,
+    });
+  } catch (error) {
+    if (error instanceof AvaAgentError) throw error;
+    configError(error instanceof Error && error.message ? error.message : 'Invalid offchain receipt options');
+  }
 }

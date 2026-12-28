@@ -356,6 +356,33 @@ inductive KernelTrace : KernelState → KernelState → Prop where
 
 /-! ### Core Lemmas on `checkWorklist` -/
 
+private theorem checkWorklist_cons_true
+    {st : KernelState} {rootAppId fuel c₀ : Nat} {occ₀ : SourceOccurrence}
+    {tl : List (Nat × SourceOccurrence)}
+    (hwl : checkWorklist st rootAppId (fuel + 1) ((c₀, occ₀) :: tl) = true) :
+    ∃ (rs₀ : RecognisedState) (ancObj₀ : GovernedObject),
+      st.states occ₀.recognisedStateId = some rs₀ ∧
+      edgeLocallyCurrent st rootAppId c₀ occ₀ = true ∧
+      st.objects rs₀.governedObjectId = some ancObj₀ ∧
+      ancObj₀.dependencies.length ≤ MAX_DEPENDENCIES ∧
+      checkWorklist st rootAppId fuel
+        (ancObj₀.dependencies.map (fun d => (rs₀.governedObjectId, d)) ++ tl) = true := by
+  simp only [checkWorklist] at hwl
+  cases hst₀ : st.states occ₀.recognisedStateId with
+  | none => simp [hst₀] at hwl
+  | some rs₀ =>
+      cases hedge₀ : edgeLocallyCurrent st rootAppId c₀ occ₀ with
+      | false => simp [hst₀, hedge₀] at hwl
+      | true =>
+          cases hobj₀ : st.objects rs₀.governedObjectId with
+          | none => simp [hst₀, hedge₀, hobj₀] at hwl
+          | some ancObj₀ =>
+              cases hlen₀ : decide (ancObj₀.dependencies.length ≤ MAX_DEPENDENCIES) with
+              | false => simp [hst₀, hedge₀, hobj₀, hlen₀] at hwl
+              | true =>
+                  simp only [hst₀, hedge₀, hobj₀, hlen₀, ↓reduceIte] at hwl
+                  exact ⟨rs₀, ancObj₀, rfl, rfl, hobj₀, of_decide_eq_true hlen₀, hwl⟩
+
 /-- Every entry in a passing worklist is locally current and its ancestor's dependencies
     also appear in a passing worklist with strictly smaller remaining fuel. -/
 theorem checkWorklist_mem_valid
@@ -382,29 +409,15 @@ theorem checkWorklist_mem_valid
   | succ fuel ih =>
       rintro (_ | ⟨⟨c₀, occ₀⟩, tl⟩) hwl childObjId occ hmem
       · cases hmem
-      · simp only [checkWorklist] at hwl
-        cases hst₀ : st.states occ₀.recognisedStateId with
-        | none => simp [hst₀] at hwl
-        | some rs₀ =>
-            cases hedge₀ : edgeLocallyCurrent st rootAppId c₀ occ₀ with
-            | false => simp [hst₀, hedge₀] at hwl
-            | true =>
-                cases hobj₀ : st.objects rs₀.governedObjectId with
-                | none => simp [hst₀, hedge₀, hobj₀] at hwl
-                | some ancObj₀ =>
-                    cases hlen₀ : decide (ancObj₀.dependencies.length ≤ MAX_DEPENDENCIES) with
-                    | false => simp [hst₀, hedge₀, hobj₀, hlen₀] at hwl
-                    | true =>
-                        simp only [hst₀, hedge₀, hobj₀, hlen₀, ↓reduceIte] at hwl
-                        rcases List.mem_cons.mp hmem with heq | htl
-                        · cases heq
-                          exact ⟨rs₀, ancObj₀, fuel, _, Nat.lt_succ_self fuel, hst₀, hedge₀, hobj₀,
-                            of_decide_eq_true hlen₀, hwl,
-                            fun d hd => List.mem_append_left _ (List.mem_map.mpr ⟨d, hd, rfl⟩)⟩
-                        · rcases ih _ hwl childObjId occ (List.mem_append_right _ htl) with
-                            ⟨rs, ancObj, fuel', wl', hlt, hrs, hedge, hanc, hlen, hwl', hdeps⟩
-                          exact ⟨rs, ancObj, fuel', wl', Nat.lt_trans hlt (Nat.lt_succ_self fuel),
-                            hrs, hedge, hanc, hlen, hwl', hdeps⟩
+      · rcases checkWorklist_cons_true hwl with ⟨rs₀, ancObj₀, hst₀, hedge₀, hobj₀, hlen₀, hrest⟩
+        rcases List.mem_cons.mp hmem with heq | htl
+        · cases heq
+          exact ⟨rs₀, ancObj₀, fuel, _, Nat.lt_succ_self fuel, hst₀, hedge₀, hobj₀,
+            hlen₀, hrest, fun d hd => List.mem_append_left _ (List.mem_map.mpr ⟨d, hd, rfl⟩)⟩
+        · rcases ih _ hrest childObjId occ (List.mem_append_right _ htl) with
+            ⟨rs, ancObj, fuel', wl', hlt, hrs, hedge, hanc, hlen, hwl', hdeps⟩
+          exact ⟨rs, ancObj, fuel', wl', Nat.lt_trans hlt (Nat.lt_succ_self fuel),
+            hrs, hedge, hanc, hlen, hwl', hdeps⟩
 
 /-- Any transitive dependency of a current object sits in a passing worklist with fuel `≤ MAX_TRAVERSAL`. -/
 theorem dependsOn_in_passing_worklist
@@ -587,25 +600,12 @@ theorem checkWorklist_frame
   | succ fuel ih =>
       rintro (_ | ⟨⟨c₀, occ₀⟩, tl⟩) hwl
       · rfl
-      · simp only [checkWorklist] at hwl ⊢
-        cases hst₀ : st.states occ₀.recognisedStateId with
-        | none => simp [hst₀] at hwl
-        | some rs₀ =>
-            have hst₀' := hsts _ _ hst₀
-            rw [hst₀']; simp only [hst₀] at hwl
-            cases hedge₀ : edgeLocallyCurrent st rootAppId c₀ occ₀ with
-            | false => simp [hedge₀] at hwl
-            | true =>
-                have hedge₀' : edgeLocallyCurrent st' rootAppId c₀ occ₀ = true := by
-                  simpa only [edgeLocallyCurrent, hst₀, hst₀', hev rs₀.evidenceId rs₀.packageId] using hedge₀
-                rw [hedge₀']; simp only [hedge₀, ↓reduceIte] at hwl ⊢
-                cases hobj₀ : st.objects rs₀.governedObjectId with
-                | none => simp [hobj₀] at hwl
-                | some ancObj₀ =>
-                    rw [hobjs _ _ hobj₀]; simp only [hobj₀] at hwl
-                    cases hlen₀ : decide (ancObj₀.dependencies.length ≤ MAX_DEPENDENCIES) with
-                    | false => simp [hlen₀] at hwl
-                    | true => simp only [hlen₀, ↓reduceIte] at hwl ⊢; exact ih _ hwl
+      · rcases checkWorklist_cons_true hwl with ⟨rs₀, ancObj₀, hst₀, hedge₀, hobj₀, hlen₀, hrest⟩
+        have hst₀' := hsts _ _ hst₀
+        have hedge₀' : edgeLocallyCurrent st' rootAppId c₀ occ₀ = true := by
+          simpa only [edgeLocallyCurrent, hst₀, hst₀', hev rs₀.evidenceId rs₀.packageId] using hedge₀
+        simp only [checkWorklist, hst₀', hedge₀', hobjs _ _ hobj₀, decide_eq_true hlen₀, ↓reduceIte]
+        exact ih _ hrest
 
 private theorem fnUpdate_preserves_some
     {α : Type} {f : Nat → Option α} {k : Nat} {w : Option α}
@@ -681,15 +681,15 @@ theorem fresh_reverification_restores_live_reliance
     have hobj₁ : st₁.objects st.nextObjectId = some newObj := by simp [st₁, fnUpdate]
     have hedge : edgeLocallyCurrent st₁ keepRs.appId st.nextObjectId occ = true := by
       simp [edgeLocallyCurrent, st₁, occ, hkeepRs, hkeepLt, hkeepStage, hkeepStatus, hkeepEv]
-    have hlen16 : keepObj.dependencies.length ≤ 16 := hkeepLen
     unfold dependenciesCurrent
     rw [hobj₁]
     simp only [newObj, List.length_cons, List.length_nil, Nat.zero_add, MAX_DEPENDENCIES,
       List.map, MAX_TRAVERSAL, checkWorklist]
     rw [show st₁.states keepStateId = some keepRs from hkeepRs, hedge]
-    simp only [↓reduceIte]
+    simp only [Nat.reduceLeDiff, decide_true, ↓reduceIte]
     rw [show st₁.objects keepRs.governedObjectId = some keepObj from hobjs₁ _ _ hkeepObj]
-    simp only [hlen16, List.append_nil, decide_true, ↓reduceIte, Nat.reduceLeDiff]
+    have hlen16 : keepObj.dependencies.length ≤ 16 := hkeepLen
+    simp only [hlen16, decide_true, ↓reduceIte, List.append_nil]
     exact checkWorklist_frame (st' := st₁) hobjs₁ (fun _ _ h => h) (fun _ _ => rfl) _ _ hkeepDepsCurrent
   have hstep₁ : KernelStep st (.registerObject keepRs.appId keepRs.packageId keepRs.evidenceId [occ]) st₁ :=
     KernelStep.registerObject hfreshObj (by simp [MAX_DEPENDENCIES]) hcur₁

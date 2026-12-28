@@ -229,6 +229,34 @@ test('invalid app configuration and cancellation cannot expose material to a pro
   } }, { ...input, signal: late.signal }), /Agent operation aborted/);
 });
 
+test('advise rejects invalid requestId before making RPC or provider calls', async () => {
+  let rpcCalls = 0;
+  const client = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async () => {
+        rpcCalls++;
+        assert.fail('Invalid requestId must not trigger RPC');
+      },
+    }, { retryCount: 0 }),
+  });
+  const events: Array<{ errorCode?: string }> = [];
+  const agent = new AvaDecisionAgent(extensions, actor, { onEvent: e => events.push(e) });
+  const provider: ChoiceProvider = {
+    id: 'synthetic',
+    model: 'fixture.v1',
+    choose: async () => { assert.fail('Invalid requestId must not invoke provider'); },
+  };
+  for (const badRequestId of [-1n, 1n << 256n, '7' as unknown as bigint]) {
+    await assert.rejects(
+      agent.advise(client, badRequestId, provider, input),
+      (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration' && e.message === 'Invalid requestId',
+    );
+  }
+  assert.equal(rpcCalls, 0);
+  assert.deepEqual(events.map(e => e.errorCode), ['invalid_configuration', 'invalid_configuration', 'invalid_configuration']);
+});
+
 test('revocation, changed support, a later decision and a changed option reject old advice', async () => {
   for (const change of ['revoked', 'support', 'decision', 'terms'] as const) {
     const { client, state } = rpc();
@@ -266,6 +294,14 @@ test('altered receipts and procedural execution bindings cannot produce commands
   assert.equal(advice.status, 'recommended');
   if (advice.status !== 'recommended') throw new Error('Missing recommendation');
   await assert.rejects(agent.buildCommand(client, advice, 11n), /decision kind/);
+  await assert.rejects(
+    agent.buildCommand(client, advice, -1n),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+  );
+  await assert.rejects(
+    agent.buildCommand(client, advice, 1n << 256n),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+  );
   assert.equal(decodeFunctionData({ abi: decisionsAbi, data: (await agent.buildCommand(client, advice, 0n)).data }).args?.[1], pause);
   const modified = structuredClone(advice);
   modified.receipt.configurationId = 'altered-config';
@@ -950,4 +986,137 @@ test('in-flight mutation of advice during buildCommand snapshot RPC cannot tampe
       state.entered = () => {};
     }
   }
+});
+
+test('verifyAdviceInputCommitment rejects mismatched choice keys or order even when inputCommitment matches', async () => {
+  const { client } = rpc();
+  const agent = new AvaDecisionAgent(extensions, actor);
+  const advice = await agent.advise(
+    client,
+    7n,
+    { id: 'synthetic', model: 'fixture.v1', choose: async () => ({ kind: 'choice', choice: positive, confidence: 0.95 }) },
+    input,
+  );
+  assert.equal(advice.status, 'recommended');
+  if (advice.status !== 'recommended') throw new Error('Missing recommendation');
+
+  const { keccak256: k256 } = await import('viem');
+  const utf8 = new TextEncoder();
+  const digest = (val: unknown) => k256(utf8.encode(JSON.stringify(val, (_, item) => typeof item === 'bigint' ? item.toString() : item)));
+  for (const badChoices of [
+    [{ value: pause, description: 'Pause.' }, { value: positive, description: 'Execute the accepted allocation.' }],
+    [{ value: positive, description: 'Execute the accepted allocation.' }],
+    [{ value: key('foreign'), description: 'Foreign.' }, { value: pause, description: 'Pause.' }],
+  ]) {
+    const forgedQuestion = { input: input.input, instructions: input.instructions, choices: badChoices };
+    const forged: typeof advice = structuredClone(advice);
+    forged.receipt.inputCommitment = digest([forged.receipt.salt, forgedQuestion]);
+    forged.reasonHash = adviceReceiptHash(forged.receipt);
+    assert.equal(verifyAdviceInputCommitment(forged, forgedQuestion), false);
+  }
+});
+
+test('buildCommand fails fast at 0 RPCs when snapshot chainId, registry, or actor mismatches agent', async () => {
+  const { client } = rpc();
+  const agent = new AvaDecisionAgent(extensions, actor);
+  const advice = await agent.advise(
+    client,
+    7n,
+    { id: 'synthetic', model: 'fixture.v1', choose: async () => ({ kind: 'choice', choice: positive, confidence: 0.95 }) },
+    input,
+  );
+  assert.equal(advice.status, 'recommended');
+  if (advice.status !== 'recommended') throw new Error('Missing recommendation');
+
+  let rpcCalls = 0;
+  const countingClient = {
+    getChainId: async () => { rpcCalls++; return 31337; },
+    getBlock: async () => { rpcCalls++; throw new Error('unexpected getBlock'); },
+    request: async () => { rpcCalls++; throw new Error('unexpected request'); },
+  } as unknown as Parameters<AvaDecisionAgent['buildCommand']>[0];
+
+  for (const [label, change] of [
+    ['chainId', { chainId: 1 }],
+    ['registry', { registry: address(99) }],
+    ['actor.account', { actor: { ...actor, account: address(99) } }],
+    ['actor.roleKey', { actor: { ...actor, roleKey: key('other-role') } }],
+    ['actor.authorityId', { actor: { ...actor, authorityId: key('other-auth') } }],
+  ] as const) {
+    const forged = structuredClone(advice);
+    Object.assign(forged.snapshot, change);
+    forged.receipt.snapshotHash = adviceSnapshotHash(forged.snapshot, forged.receipt.version);
+    forged.reasonHash = adviceReceiptHash(forged.receipt);
+    await assert.rejects(
+      () => agent.buildCommand(countingClient, forged, 11n),
+      (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice' && e.message === 'Stale or modified agent advice',
+      label,
+    );
+    assert.equal(rpcCalls, 0, `${label} mismatch must fail before any RPC`);
+  }
+});
+
+test('parseAdvice rejects duplicate option keys in snapshot', async () => {
+  const { client } = rpc();
+  const agent = new AvaDecisionAgent(extensions, actor);
+  const advice = await agent.advise(
+    client,
+    7n,
+    { id: 'synthetic', model: 'fixture.v1', choose: async () => ({ kind: 'choice', choice: positive, confidence: 0.95 }) },
+    input,
+  );
+  const dup = structuredClone(advice);
+  if (dup.status !== 'recommended') throw new Error('Missing recommendation');
+  dup.snapshot.options = [...dup.snapshot.options, { ...dup.snapshot.options[0]! }];
+  dup.receipt.snapshotHash = adviceSnapshotHash(dup.snapshot, dup.receipt.version);
+  dup.reasonHash = adviceReceiptHash(dup.receipt);
+  assert.throws(
+    () => parseAdvice(serializeAdvice(dup)),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice' && e.message === 'Duplicate decision option key',
+  );
+  const dupCase = structuredClone(advice);
+  if (dupCase.status !== 'recommended') throw new Error('Missing recommendation');
+  dupCase.snapshot.options = [
+    ...dupCase.snapshot.options,
+    {
+      ...dupCase.snapshot.options[0]!,
+      key: `0x${dupCase.snapshot.options[0]!.key.slice(2).toUpperCase()}` as Hex,
+    },
+  ];
+  dupCase.receipt.snapshotHash = adviceSnapshotHash(dupCase.snapshot, dupCase.receipt.version);
+  dupCase.reasonHash = adviceReceiptHash(dupCase.receipt);
+  assert.throws(
+    () => parseAdvice(serializeAdvice(dupCase)),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_advice' && e.message === 'Duplicate decision option key',
+  );
+});
+
+test('advise uses monotonic clock when Date.now jumps backwards', async t => {
+  let monoNow = 100;
+  let wallNow = 1_700_000_000_000;
+  t.mock.method(performance, 'now', () => monoNow);
+  t.mock.method(Date, 'now', () => wallNow);
+  const { client } = rpc();
+  const agent = new AvaDecisionAgent(extensions, actor);
+  let providerCalls = 0;
+  const origSnapshot = (agent as unknown as { snapshot: (...args: unknown[]) => Promise<unknown> }).snapshot;
+  (agent as unknown as { snapshot: (...args: unknown[]) => Promise<unknown> }).snapshot = async (...args: unknown[]) => {
+    const snap = await origSnapshot.apply(agent, args);
+    monoNow += 80;
+    wallNow -= 60_000;
+    return snap;
+  };
+  await assert.rejects(
+    () => agent.advise(
+      client,
+      7n,
+      {
+        id: 'synthetic',
+        model: 'fixture.v1',
+        choose: async () => { providerCalls += 1; return { kind: 'choice', choice: positive, confidence: 1 }; },
+      },
+      { ...input, timeoutMs: 50 },
+    ),
+    (e: unknown) => e instanceof AvaAgentError && e.code === 'timeout',
+  );
+  assert.equal(providerCalls, 0);
 });

@@ -61,6 +61,7 @@ abstract contract AVADownstreamRecordBase {
     }
 
     AVAGovernanceKernel internal immutable _GOVERNANCE_KERNEL;
+    AVARecognitionDependencies private immutable DEPENDENCIES;
     AVAAuthorityMatrix public immutable AUTHORITY_MATRIX;
     AVAIdentityRegistry public immutable IDENTITY_REGISTRY;
     AVACoreRulePackageRegistry public immutable RULE_PACKAGE_REGISTRY;
@@ -89,6 +90,7 @@ abstract contract AVADownstreamRecordBase {
             revert AVACoreTypes.InvalidState(0);
         }
         _GOVERNANCE_KERNEL = governanceKernel_;
+        DEPENDENCIES = governanceKernel_.DEPENDENCIES();
         AUTHORITY_MATRIX = authorityMatrix_;
         IDENTITY_REGISTRY = identityRegistry_;
         RULE_PACKAGE_REGISTRY = rulePackageRegistry_;
@@ -116,16 +118,12 @@ abstract contract AVADownstreamRecordBase {
         }
         state = _GOVERNANCE_KERNEL.getRecognisedStateReference(input.recognisedStateId);
         if (state.stage != AVACoreTypes.Stage.Verification) revert AVACoreTypes.InvalidState(state.id);
-        _requireDependencies(state.governedObjectId, state.appId);
         if (state.subjectId != input.subjectId) {
             revert AVACoreTypes.SubjectMismatch(state.subjectId, input.subjectId);
         }
         AUTHORITY_MATRIX.requireAuthorisedSubject(
             msg.sender, state.appId, input.roleKey, input.actionKey, input.authorityId
         );
-        if (input.subjectId != input.authorityId) {
-            IDENTITY_REGISTRY.requireActiveSubjectReference(input.subjectId, state.appId);
-        }
         RecordModules memory modules = _verifiedRecordModules(state.packageId);
         if (modules.rulePackage.appId != state.appId || modules.rulePackage.workflowKey != state.workflowKey) {
             revert AVACoreTypes.InvalidState(state.packageId);
@@ -135,13 +133,13 @@ abstract contract AVADownstreamRecordBase {
         _requireAllowedStatus(state.status);
         bool downgradedOrVoided = state.status == AVACoreTypes.RecognisedStateStatus.Downgraded
             || state.status == AVACoreTypes.RecognisedStateStatus.Voided;
-        if (input.evidenceId == state.evidenceReceiptId) {
-            _requireEvidence(state.evidenceReceiptId, state);
+        if (!downgradedOrVoided) {
+            DEPENDENCIES.requireCurrentForVerifiedObject(state.governedObjectId, state.appId);
+        }
+        if (input.evidenceId == state.evidenceReceiptId || downgradedOrVoided) {
+            _requireEvidence(input.evidenceId, state, downgradedOrVoided);
         } else {
-            if (!downgradedOrVoided) {
-                _requireEvidence(state.evidenceReceiptId, state);
-            }
-            _requireEvidence(input.evidenceId, state);
+            _requireEvidencePair(state.evidenceReceiptId, input.evidenceId, state);
         }
         IAVAApplicationModule.DownstreamRecordContext memory context = IAVAApplicationModule.DownstreamRecordContext({
             appId: state.appId,
@@ -241,8 +239,6 @@ abstract contract AVADownstreamRecordBase {
         });
     }
 
-    function _requireDependencies(uint256, bytes32) internal view virtual {}
-
     function _recordCapabilityKey() internal pure virtual returns (bytes32);
 
     function _validateRecordPolicy(
@@ -277,17 +273,50 @@ abstract contract AVADownstreamRecordBase {
         });
     }
 
-    function _requireEvidence(uint256 evidenceId, AVAGovernanceKernel.RecognisedStateReference memory state)
-        private
-        view
-    {
-        (bytes32 evAppId, bytes32 evWorkflowKey,, bytes32 evSubjectId, uint256 evDisclosureId) =
-            EVIDENCE_REGISTRY.requireUsableEvidenceReferenceForPackage(evidenceId, state.packageId);
+    function _requireEvidence(
+        uint256 evidenceId,
+        AVAGovernanceKernel.RecognisedStateReference memory state,
+        bool downgradedOrVoided
+    ) private view {
+        (bytes32 evAppId, bytes32 evWorkflowKey,, bytes32 evSubjectId, uint256 evDisclosureId) = downgradedOrVoided
+            ? EVIDENCE_REGISTRY.requireUsableCorrectionEvidenceReferenceForPackage(evidenceId, state.packageId)
+            : EVIDENCE_REGISTRY.requireUsableEvidenceReferenceForPackage(evidenceId, state.packageId);
         if (
             evAppId != state.appId || evWorkflowKey != state.workflowKey || evSubjectId != state.subjectId
                 || evDisclosureId != state.disclosurePolicyId
         ) {
             revert AVACoreTypes.InvalidState(evidenceId);
+        }
+    }
+
+    function _requireEvidencePair(
+        uint256 firstEvidenceId,
+        uint256 secondEvidenceId,
+        AVAGovernanceKernel.RecognisedStateReference memory state
+    ) private view {
+        uint256[] memory evidenceIds = new uint256[](2);
+        uint256[] memory packageIds = new uint256[](2);
+        evidenceIds[0] = firstEvidenceId;
+        evidenceIds[1] = secondEvidenceId;
+        packageIds[0] = state.packageId;
+        packageIds[1] = state.packageId;
+        (
+            bytes32[] memory evAppIds,
+            bytes32[] memory evWorkflowKeys,
+            ,
+            bytes32[] memory evSubjectIds,
+            uint256[] memory evDisclosureIds
+        ) = EVIDENCE_REGISTRY.requireUsableEvidenceReferencesForPackages(evidenceIds, packageIds);
+        for (uint256 i; i < 2;) {
+            if (
+                evAppIds[i] != state.appId || evWorkflowKeys[i] != state.workflowKey
+                    || evSubjectIds[i] != state.subjectId || evDisclosureIds[i] != state.disclosurePolicyId
+            ) {
+                revert AVACoreTypes.InvalidState(evidenceIds[i]);
+            }
+            unchecked {
+                ++i;
+            }
         }
     }
 }
@@ -460,7 +489,6 @@ contract AVAStandingRecordExtension is AVADownstreamRecordBase {
 contract AVAAllocationRecordExtension is AVADownstreamRecordBase, IAVADownstreamRecordSource {
     uint256 public constant MAX_ALLOCATION_UNITS = 1_000_000;
     bytes32 public constant SOURCE_TYPE_KEY = keccak256("ava.extension.allocation-record-source.v1");
-    AVARecognitionDependencies private immutable DEPENDENCIES;
 
     struct AllocationInput {
         uint256 recognisedStateId;
@@ -515,9 +543,7 @@ contract AVAAllocationRecordExtension is AVADownstreamRecordBase, IAVADownstream
         AVADownstreamRecordBase(
             governanceKernel_, authorityMatrix_, identityRegistry_, rulePackageRegistry_, evidenceRegistry_
         )
-    {
-        DEPENDENCIES = governanceKernel_.DEPENDENCIES();
-    }
+    {}
 
     function recordAllocation(AllocationInput calldata input) external returns (uint256 id) {
         if (input.units == 0 || input.units > MAX_ALLOCATION_UNITS || input.reasonHash == bytes32(0)) {
@@ -595,10 +621,6 @@ contract AVAAllocationRecordExtension is AVADownstreamRecordBase, IAVADownstream
     {
         StoredDownstreamRecord storage record = allocations[id];
         context = _buildDownstreamSource(record, id, SOURCE_TYPE_KEY, uint32(record.value));
-    }
-
-    function _requireDependencies(uint256 governedObjectId, bytes32 appId) internal view override {
-        DEPENDENCIES.requireCurrentForVerifiedObject(governedObjectId, appId);
     }
 
     function _recordCapabilityKey() internal pure override returns (bytes32) {

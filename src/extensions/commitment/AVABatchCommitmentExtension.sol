@@ -10,7 +10,6 @@ import {AVAGovernanceKernel} from "../../core/AVAGovernanceKernel.sol";
 import {AVARecognitionDependencies} from "../../core/AVARecognitionDependencies.sol";
 import {AVACoreRulePackageRegistry} from "../../core/AVACoreRulePackageRegistry.sol";
 import {AVADisclosurePolicyRegistry} from "../../core/AVADisclosurePolicyRegistry.sol";
-import {SignatureChecker} from "../../vendor/openzeppelin-v4.9.6/utils/cryptography/SignatureChecker.sol";
 import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
 import {AVACommitmentRuleLib} from "./AVACommitmentRuleLib.sol";
 import {AVADispatchTrackGuard} from "./AVADispatchTrackGuard.sol";
@@ -20,10 +19,7 @@ import {AVANoticeObligationExtension} from "./AVANoticeObligationExtension.sol";
 /// @notice Optional batch commitment settlement extension composing Core, `AVADispatchTrackGuard`
 ///         single-dispatch exclusion, and optional `AVANoticeObligationExtension` tracking.
 contract AVABatchCommitmentExtension {
-    bytes32 private constant EIP712_DOMAIN_TYPEHASH =
-        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 private constant EIP712_NAME_HASH = keccak256("AVA Batch Commitment Extension");
-    bytes32 private constant EIP712_VERSION_HASH = keccak256("1");
 
     bytes32 public constant MODE_TAG = keccak256("ava.batch-commitment.solidity-keccak.v1");
     bytes32 public constant BATCH_FORMATION_DOMAIN = keccak256("ava.batch-commitment.batch-formation.v1");
@@ -60,14 +56,15 @@ contract AVABatchCommitmentExtension {
     uint256 private constant DA_HEADER_BYTES = 8;
     uint256 private constant DA_RECORD_BYTES = 312;
 
-    /// @notice Maximum distinct downgraded origins whose notices are materialized inline during `settleBatch`.
+    /// @notice Maximum distinct downgraded origins attempted inline during `settleBatch`.
     ///         Any additional origins emit `BatchNoticeMaterializationDeferred` for asynchronous materialization.
     uint256 public constant MAX_AUTO_NOTICE_ORIGINS = 16;
 
-    // AVADispatchTrackGuard track and stage constants.
+    // AVADispatchTrackGuard track/stage and AVANoticeObligationExtension flag constants.
     uint8 public constant TRACK_BATCH_COMMITMENT = 2;
     uint8 public constant STAGE_DISPATCHED = 2;
     uint8 public constant STAGE_PRODUCED = 3;
+    uint8 private constant NOTICE_FLAG_EXISTS = 0x01;
 
     struct BatchAuth {
         address authoriser;
@@ -77,6 +74,7 @@ contract AVABatchCommitmentExtension {
     }
 
     struct BatchRecord {
+        // Packed writes in settleBatch depend on this slot/bit layout.
         uint8 approvalRule;
         uint8 assessmentRule;
         bool requireActiveSubjectOnS;
@@ -290,8 +288,10 @@ contract AVABatchCommitmentExtension {
         }
         AVACoreRulePackageRegistry rulePackages_ = kernel_.RULE_PACKAGE_REGISTRY();
         if (
-            !_supportsZeroUnknownRefProbe(address(kernel_), AVAGovernanceKernel.fetchSourceStateTuple.selector)
-                || !_supportsZeroUnknownRefProbe(
+            !AVAExtensionHelpers.supportsZeroUnknownRefProbe(
+                address(kernel_), AVAGovernanceKernel.fetchSourceStateTuple.selector
+            )
+                || !AVAExtensionHelpers.supportsZeroUnknownRefProbe(
                     address(rulePackages_), AVACoreRulePackageRegistry.hasVerifiedPackageDrift.selector
                 )
         ) revert InvalidCoreBinding();
@@ -429,11 +429,15 @@ contract AVABatchCommitmentExtension {
     /// @notice Returns true iff `originStateId` belongs to `APP_ID`, remains `Vested` at `originTransitionId`,
     ///         its evidence receipt remains available for its package, and its upstream Core dependencies remain current.
     function isAssessmentCurrent(uint256 originStateId, uint256 originTransitionId) public view returns (bool) {
-        return _checkOriginAssessment(originStateId, originTransitionId, false);
+        (uint256 govObjId, uint256 pkgId, uint256 evId, bool isVested) =
+            _readVerifiedOriginAssessment(originStateId, originTransitionId);
+        if (!isVested) return false;
+        if (!EVIDENCE.isEvidenceAvailableForPackage(evId, pkgId)) return false;
+        return DEPENDENCIES.dependenciesCurrentForVerifiedObject(govObjId, APP_ID);
     }
 
     function domainSeparator() public view returns (bytes32) {
-        return AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
+        return AVAExtensionHelpers.buildDomainSeparator(EIP712_NAME_HASH);
     }
 
     function leafKeyFor(uint256 batchId, uint256 leafIndex) public pure returns (bytes32) {
@@ -526,6 +530,7 @@ contract AVABatchCommitmentExtension {
 
         uint256 activePkg = RULE_PACKAGES.getActivePackageId(APP_ID, WORKFLOW_KEY);
         if (activePkg != pkgId) revert InactiveRulePackage(pkgId, activePkg);
+        if (RULE_PACKAGES.hasVerifiedPackageDrift(pkgId)) revert InvalidCoreBinding();
 
         if (
             !AUTHORITY.isAuthorisedSubject(
@@ -541,10 +546,27 @@ contract AVABatchCommitmentExtension {
             revert HandoffEpochLengthMismatch(itemCount, expectedHandoffEpochs.length);
         }
 
+        bytes32 handoffEpochsHash;
+        assembly ("memory-safe") {
+            let len := expectedHandoffEpochs.length
+            let ptr := mload(0x40)
+            mstore(ptr, 0x20)
+            mstore(add(ptr, 0x20), len)
+            let dataBytes := shl(5, len)
+            calldatacopy(add(ptr, 0x40), expectedHandoffEpochs.offset, dataBytes)
+            let dirty := 0
+            let cur := add(ptr, 0x40)
+            let end := add(cur, dataBytes)
+            for {} lt(cur, end) { cur := add(cur, 0x20) } {
+                dirty := or(dirty, mload(cur))
+            }
+            if shr(64, dirty) { revert(0, 0) }
+            handoffEpochsHash := keccak256(ptr, add(0x40, dataBytes))
+        }
         bytes32 digest = _batchFormationAuthDigest(
-            pkgId, batchId, batchFormationRoot, itemCount, daHash, keccak256(abi.encode(expectedHandoffEpochs)), auth
+            pkgId, batchId, batchFormationRoot, itemCount, daHash, handoffEpochsHash, auth
         );
-        if (!SignatureChecker.isValidSignatureNow(auth.authoriser, digest, signature)) {
+        if (!AVAExtensionHelpers.isValidSignatureNow(auth.authoriser, digest, signature)) {
             revert InvalidAuthoriserSignature(auth.authoriser);
         }
 
@@ -555,23 +577,22 @@ contract AVABatchCommitmentExtension {
             _evaluateCommitAndFold(batchId, cfg, itemCount, daPayload, expectedHandoffEpochs);
 
         uint64 win = activeChallengeWindow;
-        batches[batchId] = BatchRecord({
-            approvalRule: cfg.approvalRule,
-            assessmentRule: cfg.assessmentRule,
-            requireActiveSubjectOnS: cfg.requireActiveSubjectOnS,
-            challengeWindow: win,
-            authoriser: auth.authoriser,
-            ruleConfigHash: cfgHash,
-            batchFormationRoot: batchFormationRoot,
-            batchEffectRoot: batchEffectRoot,
-            daHash: daHash,
-            noticeMask: noticeMask,
-            minDueTick: minDueTick,
-            settledAt: uint64(block.timestamp),
-            activeCount: activeCount,
-            itemCount: itemCount,
-            merkleDepth: depth
-        });
+        BatchRecord storage batch = batches[batchId];
+        batch.ruleConfigHash = cfgHash;
+        batch.batchFormationRoot = batchFormationRoot;
+        batch.batchEffectRoot = batchEffectRoot;
+        batch.daHash = daHash;
+        if (noticeMask != 0) batch.noticeMask = noticeMask;
+        uint256 slot0 = uint256(cfg.approvalRule) | (uint256(cfg.assessmentRule) << 8)
+            | (cfg.requireActiveSubjectOnS ? (uint256(1) << 16) : 0) | (uint256(win) << 24)
+            | (uint256(uint160(auth.authoriser)) << 88);
+        uint256 slot6 = uint256(minDueTick) | (uint256(uint64(block.timestamp)) << 40)
+            | (uint256(activeCount) << 104) | (uint256(itemCount) << 120) | (uint256(depth) << 136);
+        assembly ("memory-safe") {
+            let s := batch.slot
+            sstore(s, slot0)
+            sstore(add(s, 6), slot6)
+        }
 
         emit BatchSettled(
             batchId,
@@ -599,7 +620,10 @@ contract AVABatchCommitmentExtension {
         SettledCommitmentLeaf calldata leaf,
         bytes32[] calldata siblings
     ) external view returns (bool) {
-        return _verifyLeaf(batches[batchId], leafIndex, leaf, siblings);
+        BatchRecord storage batch = batches[batchId];
+        if (batch.settledAt == 0) return false;
+        (bool ok,) = _verifyLeaf(batch, leafIndex, leaf, siblings);
+        return ok;
     }
 
     /// @notice Materializes one Merkle-proven settled leaf into Core as a Challengeable recognised state
@@ -627,7 +651,8 @@ contract AVABatchCommitmentExtension {
         uint256 existing = materializedStateId[leafKey];
         if (existing != 0) revert AlreadyMaterialized(leafKey, existing);
 
-        if (!_verifyLeaf(batch, leafIndex, leaf, siblings)) revert InvalidMerkleProof();
+        (bool leafOk, bytes32 leafCommitment) = _verifyLeaf(batch, leafIndex, leaf, siblings);
+        if (!leafOk) revert InvalidMerkleProof();
 
         (uint8 activeTrack, uint8 stage, uint64 currentHandoffEpoch) = _readDispatchState(leaf.obligationId);
         if (
@@ -652,7 +677,28 @@ contract AVABatchCommitmentExtension {
         // Reserve leafKey before external Core/module calls to prevent re-entrant materialization.
         materializedStateId[leafKey] = type(uint256).max;
 
-        bytes32 leafCommitment = _hashLeafCalldata(leaf);
+        bytes32 evidenceCommitment;
+        {
+            bytes32 formationRoot = batch.batchFormationRoot;
+            bytes32 effectRoot = batch.batchEffectRoot;
+            bytes32 domain0 = bytes32("ava.batch-commitment.settled-lea");
+            bytes32 domain1 = bytes32("f.v1");
+            // Matches keccak256(abi.encode("ava.batch-commitment.settled-leaf.v1", batchId, leafIndex, formationRoot, effectRoot, leafCommitment)).
+            assembly ("memory-safe") {
+                let ptr := mload(0x40)
+                mstore(ptr, 0xc0)
+                mstore(add(ptr, 0x20), batchId)
+                mstore(add(ptr, 0x40), leafIndex)
+                mstore(add(ptr, 0x60), formationRoot)
+                mstore(add(ptr, 0x80), effectRoot)
+                mstore(add(ptr, 0xa0), leafCommitment)
+                mstore(add(ptr, 0xc0), 0x24)
+                mstore(add(ptr, 0xe0), domain0)
+                mstore(add(ptr, 0x100), domain1)
+                evidenceCommitment := keccak256(ptr, 0x120)
+            }
+        }
+
         uint256 evidenceId = EVIDENCE.registerEvidence(
             AVAEvidenceRegistry.EvidenceRegistrationInput({
                 appId: APP_ID,
@@ -660,16 +706,7 @@ contract AVABatchCommitmentExtension {
                 packageId: pkgId,
                 roleKey: BRIDGE_ROLE_KEY,
                 subjectId: bridgeSubj,
-                commitment: keccak256(
-                    abi.encode(
-                        "ava.batch-commitment.settled-leaf.v1",
-                        batchId,
-                        leafIndex,
-                        batch.batchFormationRoot,
-                        batch.batchEffectRoot,
-                        leafCommitment
-                    )
-                ),
+                commitment: evidenceCommitment,
                 evidenceTypeHash: LEAF_EVIDENCE_TYPE,
                 disclosurePolicyId: discId,
                 authorityId: bridgeSubj,
@@ -693,25 +730,8 @@ contract AVABatchCommitmentExtension {
             uri: ""
         });
 
-        bool dependencyPinned = _checkOriginAssessment(leaf.originStateId, leaf.originTransitionId, true);
-        uint256 objectId;
-        if (dependencyPinned) {
-            AVACoreTypes.SourceOccurrence[] memory deps = new AVACoreTypes.SourceOccurrence[](1);
-            deps[0] = AVACoreTypes.SourceOccurrence({
-                recognisedStateId: leaf.originStateId, transitionId: leaf.originTransitionId
-            });
-            try KERNEL.registerGovernedObjectWithDependencies(objInput, deps) returns (uint256 id) {
-                objectId = id;
-            } catch (bytes memory reason) {
-                if (!_canDegradeDependencyPin(leaf.originStateId, leaf.originTransitionId, reason)) {
-                    _rethrow(reason);
-                }
-                dependencyPinned = false;
-                objectId = KERNEL.registerGovernedObject(objInput);
-            }
-        } else {
-            objectId = KERNEL.registerGovernedObject(objInput);
-        }
+        (uint256 objectId, bool dependencyPinned) =
+            _registerLeafObject(objInput, leaf.originStateId, leaf.originTransitionId);
 
         recognisedStateId = KERNEL.formChallengeableState(
             AVAGovernanceKernel.RecognisedStateFormationInput({
@@ -771,19 +791,48 @@ contract AVABatchCommitmentExtension {
         }
     }
 
-    function _stateTupleWord(uint256 stateId) private view returns (uint256 word) {
+    function _readSourceStateTuple(uint256 stateId)
+        private
+        view
+        returns (uint8 readStatus, uint256 stateWord, bytes32 gotAppId, bytes32 gotWorkflowKey)
+    {
         address kernelAddr = address(KERNEL);
         bytes4 sel = AVAGovernanceKernel.fetchSourceStateTuple.selector;
-        bool ok;
+        bytes4 unknownRefSel = AVACoreTypes.UnknownReference.selector;
         assembly ("memory-safe") {
             mstore(0x00, sel)
             mstore(0x04, stateId)
             let ptr := mload(0x40)
-            let callOk := staticcall(gas(), kernelAddr, 0x00, 0x24, ptr, 0x60)
-            ok := and(callOk, eq(returndatasize(), 0x60))
-            if ok { word := mload(ptr) }
+            let ok := staticcall(gas(), kernelAddr, 0x00, 0x24, 0x00, 0x00)
+            switch ok
+            case 1 {
+                switch eq(returndatasize(), 0x60)
+                case 1 {
+                    returndatacopy(ptr, 0x00, 0x60)
+                    stateWord := mload(ptr)
+                    gotAppId := mload(add(ptr, 0x20))
+                    gotWorkflowKey := mload(add(ptr, 0x40))
+                }
+                default {
+                    readStatus := 2
+                }
+            }
+            default {
+                readStatus := 2
+                if eq(returndatasize(), 0x24) {
+                    returndatacopy(0x00, 0x00, 0x24)
+                    if and(eq(and(mload(0x00), shl(224, 0xffffffff)), unknownRefSel), eq(mload(0x04), stateId)) {
+                        readStatus := 1 // Confirmed UnknownReference(stateId)
+                    }
+                }
+            }
         }
-        if (!ok) revert OriginReadFailed(stateId);
+    }
+
+    function _stateTupleWord(uint256 stateId) private view returns (uint256 word) {
+        uint8 readStatus;
+        (readStatus, word,,) = _readSourceStateTuple(stateId);
+        if (readStatus != 0) revert OriginReadFailed(stateId);
     }
 
     function _transitionDecisionPackageId(uint256 transitionId) private view returns (uint256 decPkgId) {
@@ -800,21 +849,20 @@ contract AVABatchCommitmentExtension {
         }
     }
 
-    function _canDegradeDependencyPin(uint256 originStateId, uint256 originTransitionId, bytes memory reason)
-        private
-        view
-        returns (bool)
-    {
+    function _canDegradeDependencyPin(
+        uint256 originObjId,
+        uint256 originPkgId,
+        uint256 originTransitionId,
+        bytes memory reason
+    ) private view returns (bool) {
         (bool isInvalidState, uint256 errId) = _extractInvalidStateId(reason);
         if (!isInvalidState) return false;
-        uint256 originWord = _stateTupleWord(originStateId);
-        uint256 originObjId = originWord & 0xffffffffff;
-        uint256 originPkgId = (originWord >> 120) & 0xffffffffff;
+        bool checkBudget = false;
         if (errId == KERNEL.nextGovernedObjectId()) {
             address depsAddr = address(DEPENDENCIES);
             bytes4 curSel = AVARecognitionDependencies.dependenciesCurrentForVerifiedObject.selector;
             bytes32 appId = APP_ID;
-            bool confirmedNonCurrent;
+            bool confirmedNonCurrent = false;
             assembly ("memory-safe") {
                 let ptr := mload(0x40)
                 mstore(ptr, curSel)
@@ -825,11 +873,17 @@ contract AVABatchCommitmentExtension {
                     confirmedNonCurrent := iszero(mload(0x00))
                 }
             }
-            if (confirmedNonCurrent || _walkOriginClosure(originObjId, 0, true)) return true;
+            if (confirmedNonCurrent) return true;
+            checkBudget = true;
         }
-        if (!_isVerifiedPackageDrift(errId)) return false;
-        if (errId == originPkgId || _transitionDecisionPackageId(originTransitionId) == errId) return true;
-        return _walkOriginClosure(originObjId, errId, false);
+        uint256 targetPkgId = 0;
+        if (_isVerifiedPackageDrift(errId)) {
+            if (errId == originPkgId || _transitionDecisionPackageId(originTransitionId) == errId) return true;
+            targetPkgId = errId;
+        } else if (!checkBudget) {
+            return false;
+        }
+        return _walkOriginClosure(originObjId, targetPkgId, checkBudget);
     }
 
     function _walkOriginClosure(uint256 originObjId, uint256 targetPkgId, bool checkBudgetOverflow)
@@ -844,15 +898,15 @@ contract AVABatchCommitmentExtension {
         uint256[] memory expanded = new uint256[](maxTraversal + 1);
         pending[0] = originObjId;
         uint256 pendingCount = 1;
-        uint256 expandedCount;
+        uint256 expandedCount = 0;
         uint256 traversed = 1;
         while (pendingCount != 0) {
             uint256 parent;
             unchecked {
                 parent = pending[--pendingCount];
             }
-            bool seen;
-            for (uint256 k; k < expandedCount;) {
+            bool seen = false;
+            for (uint256 k = 0; k < expandedCount;) {
                 if (expanded[k] == parent) {
                     seen = true;
                     break;
@@ -867,9 +921,9 @@ contract AVABatchCommitmentExtension {
             unchecked {
                 ++expandedCount;
             }
-            uint256 edgeCount;
-            uint256 depData;
-            uint256 retPtr;
+            uint256 edgeCount = 0;
+            uint256 depData = 0;
+            uint256 retPtr = 0;
             assembly ("memory-safe") {
                 mstore(0x00, getDepsSel)
                 mstore(0x04, parent)
@@ -892,26 +946,25 @@ contract AVABatchCommitmentExtension {
                 // Advance free memory pointer (32-byte aligned) past the returned buffer while edges are scanned.
                 mstore(0x40, add(retPtr, and(add(rsize, 0x1f), not(0x1f))))
             }
-            for (uint256 i; i < edgeCount;) {
+            for (uint256 i = 0; i < edgeCount;) {
                 unchecked {
                     ++traversed;
                 }
                 if (traversed > maxTraversal) return checkBudgetOverflow;
-                uint256 stId;
-                uint256 txId;
+                uint256 stId = 0;
+                uint256 txId = 0;
                 assembly ("memory-safe") {
                     let elem := add(depData, shl(6, i))
                     stId := mload(elem)
                     txId := mload(add(elem, 0x20))
                 }
                 uint256 stWord = _stateTupleWord(stId);
-                if (!checkBudgetOverflow) {
+                if (targetPkgId != 0) {
                     if (((stWord >> 120) & 0xffffffffff) == targetPkgId || _transitionDecisionPackageId(txId) == targetPkgId)
                     {
                         return true;
                     }
                 }
-                if (pendingCount > maxTraversal) return checkBudgetOverflow;
                 pending[pendingCount] = stWord & 0xffffffffff;
                 unchecked {
                     ++pendingCount;
@@ -926,118 +979,100 @@ contract AVABatchCommitmentExtension {
         return false;
     }
 
-    function _supportsZeroUnknownRefProbe(address target, bytes4 selector) private view returns (bool supported) {
-        bytes4 unknownRefSel = AVACoreTypes.UnknownReference.selector;
-        assembly ("memory-safe") {
-            mstore(0x00, selector)
-            mstore(0x04, 0)
-            let success := staticcall(gas(), target, 0x00, 0x24, 0x00, 0x00)
-            if and(iszero(success), eq(returndatasize(), 0x24)) {
-                returndatacopy(0x00, 0x00, 0x24)
-                supported := and(eq(and(mload(0x00), shl(224, 0xffffffff)), unknownRefSel), iszero(mload(0x04)))
-            }
-        }
-    }
-
-    function _checkOriginAssessment(
-        uint256 originStateId,
-        uint256 originTransitionId,
-        bool forDependencyPin
-    ) private view returns (bool) {
-        if (originStateId == 0 || originTransitionId == 0) return false;
-        address kernelAddr = address(KERNEL);
+    function _readVerifiedOriginAssessment(uint256 originStateId, uint256 originTransitionId)
+        private
+        view
+        returns (uint256 govObjId, uint256 pkgId, uint256 evId, bool isVested)
+    {
+        if (originStateId == 0 || originTransitionId == 0) return (0, 0, 0, false);
+        (uint8 readStatus, uint256 stateWord, bytes32 gotAppId, bytes32 gotWorkflowKey) =
+            _readSourceStateTuple(originStateId);
+        if (readStatus == 2) revert OriginReadFailed(originStateId);
+        if (readStatus == 1) return (0, 0, 0, false);
         bytes32 expectedAppId = APP_ID;
         uint256 verificationStage = uint256(AVACoreTypes.Stage.Verification);
         uint256 maxStage = uint256(type(AVACoreTypes.Stage).max);
         uint256 vestedStatus = uint256(AVACoreTypes.RecognisedStateStatus.Vested);
         uint256 restoredStatus = uint256(AVACoreTypes.RecognisedStateStatus.Restored);
         uint256 maxStatus = uint256(type(AVACoreTypes.RecognisedStateStatus).max);
-        bytes4 sel = AVAGovernanceKernel.fetchSourceStateTuple.selector;
-        bytes4 unknownRefSel = AVACoreTypes.UnknownReference.selector;
-        bool readFailed;
-        bool stateOk;
-        uint256 govObjId;
-        uint256 pkgId;
-        uint256 evId;
+        bool readFailed = false;
         assembly ("memory-safe") {
-            mstore(0x00, sel)
-            mstore(0x04, originStateId)
-            let ptr := mload(0x40)
-            let ok := staticcall(gas(), kernelAddr, 0x00, 0x24, 0x00, 0x00)
-            switch ok
+            let gId := and(stateWord, 0xffffffffff)
+            let firstTx := and(shr(40, stateWord), 0xffffffffff)
+            let lastTx := and(shr(80, stateWord), 0xffffffffff)
+            let pId := and(shr(120, stateWord), 0xffffffffff)
+            let eId := and(shr(160, stateWord), 0xffffffffff)
+            let discId := and(shr(200, stateWord), 0xffffffffff)
+            let stStage := and(shr(240, stateWord), 0xff)
+            let stStatus := and(shr(248, stateWord), 0xff)
+            let malformed := or(
+                or(or(iszero(gId), iszero(firstTx)), or(lt(lastTx, firstTx), iszero(pId))),
+                or(
+                    or(or(iszero(eId), iszero(discId)), or(iszero(gotAppId), iszero(gotWorkflowKey))),
+                    or(or(iszero(stStage), gt(stStage, maxStage)), or(iszero(stStatus), gt(stStatus, maxStatus)))
+                )
+            )
+            switch malformed
             case 1 {
-                switch eq(returndatasize(), 0x60)
-                case 1 {
-                    returndatacopy(ptr, 0x00, 0x60)
-                    let stateWord := mload(ptr)
-                    let gotAppId := mload(add(ptr, 0x20))
-                    let gotWorkflowKey := mload(add(ptr, 0x40))
-                    let gId := and(stateWord, 0xffffffffff)
-                    let firstTx := and(shr(40, stateWord), 0xffffffffff)
-                    let lastTx := and(shr(80, stateWord), 0xffffffffff)
-                    let pId := and(shr(120, stateWord), 0xffffffffff)
-                    let eId := and(shr(160, stateWord), 0xffffffffff)
-                    let discId := and(shr(200, stateWord), 0xffffffffff)
-                    let stStage := and(shr(240, stateWord), 0xff)
-                    let stStatus := and(shr(248, stateWord), 0xff)
-                    let malformed := or(
-                        or(or(iszero(gId), iszero(firstTx)), or(lt(lastTx, firstTx), iszero(pId))),
-                        or(
-                            or(or(iszero(eId), iszero(discId)), or(iszero(gotAppId), iszero(gotWorkflowKey))),
-                            or(or(iszero(stStage), gt(stStage, maxStage)), or(iszero(stStatus), gt(stStatus, maxStatus)))
-                        )
-                    )
-                    switch malformed
-                    case 1 {
-                        readFailed := 1
-                    }
-                    default {
-                        if and(eq(gotAppId, expectedAppId), eq(lastTx, originTransitionId)) {
-                            let statusMatch := eq(stStatus, vestedStatus)
-                            if forDependencyPin {
-                                statusMatch := and(
-                                    eq(stStage, verificationStage),
-                                    or(statusMatch, eq(stStatus, restoredStatus))
-                                )
-                            }
-                            if statusMatch {
-                                govObjId := gId
-                                pkgId := pId
-                                evId := eId
-                                stateOk := 1
-                            }
-                        }
-                    }
-                }
-                default {
-                    readFailed := 1
-                }
+                readFailed := 1
             }
             default {
-                readFailed := 1
-                if eq(returndatasize(), 0x24) {
-                    returndatacopy(0x00, 0x00, 0x24)
-                    if and(eq(and(mload(0x00), shl(224, 0xffffffff)), unknownRefSel), eq(mload(0x04), originStateId)) {
-                        readFailed := 0 // Confirmed UnknownReference(originStateId)
+                if and(eq(gotAppId, expectedAppId), eq(lastTx, originTransitionId)) {
+                    let vested := eq(stStatus, vestedStatus)
+                    if and(eq(stStage, verificationStage), or(vested, eq(stStatus, restoredStatus))) {
+                        govObjId := gId
+                        pkgId := pId
+                        evId := eId
+                        isVested := vested
                     }
                 }
             }
         }
         if (readFailed) revert OriginReadFailed(originStateId);
-        if (!stateOk) return false;
-        if (forDependencyPin) {
-            try EVIDENCE.isEvidenceAvailableForPackage(evId, pkgId) returns (bool available) {
-                return available;
-            } catch (bytes memory err) {
-                (bool isInvalidState, uint256 errId) = _extractInvalidStateId(err);
-                if (isInvalidState && errId == pkgId && _isVerifiedPackageDrift(pkgId)) {
-                    return false;
+    }
+
+    function _registerLeafObject(
+        AVAGovernanceKernel.GovernedObjectInput memory objInput,
+        uint256 originStateId,
+        uint256 originTransitionId
+    ) private returns (uint256 objectId, bool dependencyPinned) {
+        uint256 originObjId;
+        uint256 originPkgId;
+        (dependencyPinned, originObjId, originPkgId) = _canPinOriginDependency(originStateId, originTransitionId);
+        if (dependencyPinned) {
+            AVACoreTypes.SourceOccurrence[] memory deps = new AVACoreTypes.SourceOccurrence[](1);
+            deps[0] = AVACoreTypes.SourceOccurrence({
+                recognisedStateId: originStateId, transitionId: originTransitionId
+            });
+            try KERNEL.registerGovernedObjectWithDependencies(objInput, deps) returns (uint256 id) {
+                return (id, true);
+            } catch (bytes memory reason) {
+                if (!_canDegradeDependencyPin(originObjId, originPkgId, originTransitionId, reason)) {
+                    _rethrow(reason);
                 }
-                _rethrow(err);
+                dependencyPinned = false;
             }
         }
-        if (!EVIDENCE.isEvidenceAvailableForPackage(evId, pkgId)) return false;
-        return DEPENDENCIES.dependenciesCurrentForVerifiedObject(govObjId, APP_ID);
+        objectId = KERNEL.registerGovernedObject(objInput);
+    }
+
+    function _canPinOriginDependency(uint256 originStateId, uint256 originTransitionId)
+        private
+        view
+        returns (bool canPin, uint256 originObjId, uint256 originPkgId)
+    {
+        (uint256 govObjId, uint256 pkgId, uint256 evId,) =
+            _readVerifiedOriginAssessment(originStateId, originTransitionId);
+        if (govObjId == 0) return (false, 0, 0);
+        try EVIDENCE.isEvidenceAvailableForPackage(evId, pkgId) returns (bool available) {
+            return (available, govObjId, pkgId);
+        } catch (bytes memory err) {
+            (bool isInvalidState, uint256 errId) = _extractInvalidStateId(err);
+            if (isInvalidState && errId == pkgId && _isVerifiedPackageDrift(pkgId)) {
+                return (false, 0, 0);
+            }
+            _rethrow(err);
+        }
     }
 
     function _setActiveRule(uint8 approvalRule, uint8 assessmentRule, bool requireActiveSubjectOnS) private {
@@ -1108,20 +1143,34 @@ contract AVABatchCommitmentExtension {
             revert InvalidDaPayload();
         }
 
-        bytes32 batchScope = keccak256(abi.encode(block.chainid, address(this), APP_ID, batchId, MODE_TAG));
-        batchFormationRoot = keccak256(abi.encode(BATCH_FORMATION_DOMAIN, batchScope, itemCount));
+        bytes32 appId = APP_ID;
+        bytes32 modeTag = MODE_TAG;
+        bytes32 formationDomain = BATCH_FORMATION_DOMAIN;
         assembly ("memory-safe") {
             let ptr := mload(0x40)
-            let dst := add(ptr, 32)
-            let src := add(daPayload.offset, DA_HEADER_BYTES)
-            let end := add(src, mul(itemCount, DA_RECORD_BYTES))
-            for {} lt(src, end) { src := add(src, DA_RECORD_BYTES) } {
-                mstore(ptr, batchFormationRoot)
-                calldatacopy(dst, src, DA_RECORD_BYTES)
-                batchFormationRoot := keccak256(ptr, 344)
+            mstore(ptr, chainid())
+            mstore(add(ptr, 0x20), address())
+            mstore(add(ptr, 0x40), appId)
+            mstore(add(ptr, 0x60), batchId)
+            mstore(add(ptr, 0x80), modeTag)
+            let batchScope := keccak256(ptr, 0xa0)
+            mstore(ptr, formationDomain)
+            mstore(add(ptr, 0x20), batchScope)
+            mstore(add(ptr, 0x40), and(itemCount, 0xffff))
+            batchFormationRoot := keccak256(ptr, 0x60)
+
+            let payloadPtr := add(ptr, 32)
+            calldatacopy(payloadPtr, daPayload.offset, daPayload.length)
+            daHash := keccak256(payloadPtr, daPayload.length)
+
+            let rec := add(payloadPtr, DA_HEADER_BYTES)
+            let end := add(rec, mul(itemCount, DA_RECORD_BYTES))
+            for {} lt(rec, end) { rec := add(rec, DA_RECORD_BYTES) } {
+                let hashPtr := sub(rec, 32)
+                mstore(hashPtr, batchFormationRoot)
+                batchFormationRoot := keccak256(hashPtr, 344)
             }
         }
-        daHash = keccak256(daPayload);
     }
 
     function _batchFormationAuthDigest(
@@ -1133,22 +1182,29 @@ contract AVABatchCommitmentExtension {
         bytes32 handoffEpochsHash,
         BatchAuth calldata auth
     ) private view returns (bytes32) {
-        bytes32 structHash = keccak256(
-            abi.encode(
-                BATCH_FORMATION_AUTH_TYPEHASH,
-                APP_ID,
-                WORKFLOW_KEY,
-                pkgId,
-                batchId,
-                batchFormationRoot,
-                itemCount,
-                daHash,
-                handoffEpochsHash,
-                auth.authDeadline,
-                auth.authoriserRoleKey,
-                auth.authoriserAuthorityId
-            )
-        );
+        bytes32 typeHash = BATCH_FORMATION_AUTH_TYPEHASH;
+        bytes32 appId = APP_ID;
+        bytes32 workflowKey = WORKFLOW_KEY;
+        uint64 authDeadline = auth.authDeadline;
+        bytes32 authRoleKey = auth.authoriserRoleKey;
+        bytes32 authAuthorityId = auth.authoriserAuthorityId;
+        bytes32 structHash;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, typeHash)
+            mstore(add(ptr, 0x20), appId)
+            mstore(add(ptr, 0x40), workflowKey)
+            mstore(add(ptr, 0x60), pkgId)
+            mstore(add(ptr, 0x80), batchId)
+            mstore(add(ptr, 0xa0), batchFormationRoot)
+            mstore(add(ptr, 0xc0), and(itemCount, 0xffff))
+            mstore(add(ptr, 0xe0), daHash)
+            mstore(add(ptr, 0x100), handoffEpochsHash)
+            mstore(add(ptr, 0x120), and(authDeadline, 0xffffffffffffffff))
+            mstore(add(ptr, 0x140), authRoleKey)
+            mstore(add(ptr, 0x160), authAuthorityId)
+            structHash := keccak256(ptr, 0x180)
+        }
         return AVAExtensionHelpers.toTypedDataHash(domainSeparator(), structHash);
     }
 
@@ -1208,7 +1264,7 @@ contract AVABatchCommitmentExtension {
         if (cache.pendingNoticeCount != 0) {
             _flushPendingNotices(batchId, cache);
         }
-        depth = _ceilLog2(itemCount);
+        depth = uint8(AVAExtensionHelpers.ceilLog2(itemCount));
         batchEffectRoot = _foldKeccakMerkleTree(nodes, itemCount, depth);
         minDueTick = minDue;
     }
@@ -1271,7 +1327,8 @@ contract AVABatchCommitmentExtension {
             }
 
             bool caseClean = caseScope == bytes32(0) || caseScope == cache.cleanCaseScope;
-            bool enclosingClean = enclosingScope == bytes32(0) || enclosingScope == cache.cleanEnclosingScope;
+            bool enclosingClean = enclosingScope == bytes32(0) || enclosingScope == cache.cleanEnclosingScope
+                || enclosingScope == caseScope;
             if (
                 obligationCancelled[obligationId] || (!caseClean && scopeCancelled[caseScope])
                     || (!enclosingClean && scopeCancelled[enclosingScope])
@@ -1341,7 +1398,8 @@ contract AVABatchCommitmentExtension {
 
             if (
                 (formFlags & 0x0c) != 0x0c || (mode != 1 && mode != 2) || effectHash == bytes32(0)
-                    || obligationId == bytes32(0) || originStateId == 0 || originTransitionId == 0
+                    || obligationId == bytes32(0) || actor == address(0) || expectedSubjectId == bytes32(0)
+                    || originStateId == 0 || originTransitionId == 0
                     || !AVACommitmentRuleLib.isValidTemporalBounds(selectedAt, dueTick)
             ) {
                 _revertRule(slot, AVACommitmentRuleLib.RefusalCode.INVALID_FORMATION);
@@ -1427,13 +1485,16 @@ contract AVABatchCommitmentExtension {
         bytes32[] memory pending = cache.pending;
         address noticeAddr = address(NOTICE_EXTENSION);
         bytes4 sel = AVANoticeObligationExtension.tryMaterializeNoticesForOrigin.selector;
+        bytes4 noticeSel = NOTICE_EXTENSION.notices.selector;
         uint256 materializedOrigins;
 
         for (uint256 o = 0; o < uniqueCount;) {
             uint256 entry = uint256(originMeta[o]);
             uint256 groupSize = entry >> 129;
             if (groupSize != 0) {
-                if (materializedOrigins < MAX_AUTO_NOTICE_ORIGINS) {
+                bool defer = materializedOrigins >= MAX_AUTO_NOTICE_ORIGINS;
+                if (!defer) {
+                    uint256 materialized;
                     assembly ("memory-safe") {
                         let ptr := mload(0x40)
                         let groupBytes := shl(5, groupSize)
@@ -1461,16 +1522,52 @@ contract AVABatchCommitmentExtension {
                         }
 
                         let callLen := add(0xc4, shl(6, groupSize))
-                        let ok := call(gas(), noticeAddr, 0, ptr, callLen, 0x00, 0x00)
+                        let ok := call(gas(), noticeAddr, 0, ptr, callLen, 0x00, 0x20)
                         if iszero(ok) {
                             returndatacopy(ptr, 0, returndatasize())
                             revert(ptr, returndatasize())
+                        }
+                        if eq(returndatasize(), 0x20) {
+                            materialized := mload(0x00)
+                        }
+                    }
+                    if (materialized == 0) {
+                        uint256 checked;
+                        for (uint256 p = 0; p < pendingEnd;) {
+                            if (uint256(pending[p]) == o) {
+                                bytes32 obId = pending[p + 1];
+                                uint256 flags;
+                                assembly ("memory-safe") {
+                                    let ptr := mload(0x40)
+                                    mstore(ptr, noticeSel)
+                                    mstore(add(ptr, 0x04), obId)
+                                    let ok := staticcall(gas(), noticeAddr, ptr, 0x24, ptr, 0xa0)
+                                    if iszero(ok) {
+                                        returndatacopy(ptr, 0, returndatasize())
+                                        revert(ptr, returndatasize())
+                                    }
+                                    if lt(returndatasize(), 0xa0) { revert(0, 0) }
+                                    flags := mload(add(ptr, 0x80))
+                                    if gt(flags, 0xff) { revert(0, 0) }
+                                }
+                                if ((flags & NOTICE_FLAG_EXISTS) == 0) {
+                                    defer = true;
+                                    break;
+                                }
+                                unchecked {
+                                    if (++checked == groupSize) break;
+                                }
+                            }
+                            unchecked {
+                                p += 3;
+                            }
                         }
                     }
                     unchecked {
                         ++materializedOrigins;
                     }
-                } else {
+                }
+                if (defer) {
                     emit BatchNoticeMaterializationDeferred(
                         batchId, uint64(entry), uint64(entry >> 64), groupSize
                     );
@@ -1487,26 +1584,39 @@ contract AVABatchCommitmentExtension {
         uint256 leafIndex,
         SettledCommitmentLeaf calldata leaf,
         bytes32[] calldata siblings
-    ) private view returns (bool) {
-        uint64 settledAt = batch.settledAt;
+    ) private view returns (bool ok, bytes32 leafCommitment) {
         uint16 itemCount = batch.itemCount;
         uint8 merkleDepth = batch.merkleDepth;
-        if (settledAt == 0) return false;
-        if (leaf.effectHash == bytes32(0) || (leaf.mode != 1 && leaf.mode != 2)) return false;
-        if (leafIndex >= itemCount || siblings.length != merkleDepth) return false;
-        if ((((batch.noticeMask >> leafIndex) & 1) == 1) != leaf.noticeDue) return false;
+        if (leaf.effectHash == bytes32(0) || (leaf.mode != 1 && leaf.mode != 2)) return (false, bytes32(0));
+        if (leafIndex >= itemCount || siblings.length != merkleDepth) return (false, bytes32(0));
+        if ((((batch.noticeMask >> leafIndex) & 1) == 1) != leaf.noticeDue) return (false, bytes32(0));
 
-        bytes32 cur = _hashLeafCalldata(leaf);
+        leafCommitment = _hashLeafCalldata(leaf);
+        bytes32 cur = leafCommitment;
         uint256 idx = leafIndex;
-        for (uint256 lvl = 0; lvl < merkleDepth;) {
-            bytes32 sib = siblings[lvl];
-            cur = (idx & 1) == 0 ? _hashNode(cur, sib) : _hashNode(sib, cur);
-            idx >>= 1;
-            unchecked {
-                ++lvl;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore8(ptr, 0x01)
+            let p1 := add(ptr, 1)
+            let p33 := add(ptr, 33)
+            let sibOff := siblings.offset
+            let sibEnd := add(sibOff, shl(5, merkleDepth))
+            for {} lt(sibOff, sibEnd) { sibOff := add(sibOff, 0x20) } {
+                let sib := calldataload(sibOff)
+                switch and(idx, 1)
+                case 0 {
+                    mstore(p1, cur)
+                    mstore(p33, sib)
+                }
+                default {
+                    mstore(p1, sib)
+                    mstore(p33, cur)
+                }
+                cur := keccak256(ptr, 65)
+                idx := shr(1, idx)
             }
         }
-        return cur == batch.batchEffectRoot;
+        return (cur == batch.batchEffectRoot, leafCommitment);
     }
 
     function _formationMetaHash(
@@ -1618,17 +1728,6 @@ contract AVABatchCommitmentExtension {
         }
     }
 
-    function _ceilLog2(uint256 n) private pure returns (uint8 d) {
-        if (n <= 1) return 0;
-        uint256 p = 1;
-        while (p < n) {
-            p <<= 1;
-            unchecked {
-                ++d;
-            }
-        }
-    }
-
     function _foldKeccakMerkleTree(bytes32[] memory nodes, uint256 count, uint8 depth)
         private
         pure
@@ -1647,12 +1746,23 @@ contract AVABatchCommitmentExtension {
                     }
                 }
             }
-            for (uint256 k = 0; k < pairs;) {
-                uint256 leftIdx = k << 1;
-                bytes32 right = (leftIdx + 1 < active) ? nodes[leftIdx + 1] : zeroHash;
-                nodes[k] = _hashNode(nodes[leftIdx], right);
-                unchecked {
-                    ++k;
+            // Matches _hashNode domain layout: 0x01 || left (32B) || right (32B).
+            assembly ("memory-safe") {
+                let ptr := mload(0x40)
+                mstore8(ptr, 0x01)
+                let p1 := add(ptr, 1)
+                let p33 := add(ptr, 33)
+                let data := add(nodes, 0x20)
+                for { let k := 0 } lt(k, pairs) { k := add(k, 1) } {
+                    let leftIdx := shl(1, k)
+                    mstore(p1, mload(add(data, shl(5, leftIdx))))
+                    let rightIdx := add(leftIdx, 1)
+                    let right := zeroHash
+                    if lt(rightIdx, active) {
+                        right := mload(add(data, shl(5, rightIdx)))
+                    }
+                    mstore(p33, right)
+                    mstore(add(data, shl(5, k)), keccak256(ptr, 65))
                 }
             }
             active = pairs;

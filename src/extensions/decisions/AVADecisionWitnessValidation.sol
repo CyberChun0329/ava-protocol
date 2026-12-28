@@ -40,8 +40,8 @@ library AVADecisionWitnessValidation {
     }
 
     function admitAndStorePool(
-        RegistryRefs memory refs,
-        IAVADecisionPolicy.Request memory request,
+        RegistryRefs calldata refs,
+        IAVADecisionPolicy.Request calldata request,
         PackedPool storage packed,
         IAVARequestPolicy.WitnessInput[] calldata input
     ) external {
@@ -54,7 +54,6 @@ library AVADecisionWitnessValidation {
         bytes32 defaultUse = request.responseClass;
         bytes32 defaultBurden = request.burdenHash;
         PackedPoolEntry[] storage entries = packed.entries;
-        uint256 baseLen = entries.length;
         uint256 entriesDataSlot;
         assembly ("memory-safe") {
             mstore(0x00, entries.slot)
@@ -91,19 +90,18 @@ library AVADecisionWitnessValidation {
             bool isCustom = item.scope.claimHash != defaultClaim || item.scope.useHash != defaultUse
                 || item.scope.burdenHash != defaultBurden;
             uint256 entryWord = stateId | (transitionId << 64) | (isCustom ? (uint256(1) << 128) : 0);
-            uint256 entryIndex = baseLen + i;
             assembly ("memory-safe") {
-                sstore(add(entriesDataSlot, entryIndex), entryWord)
+                sstore(add(entriesDataSlot, i), entryWord)
             }
             if (isCustom) {
-                packed.customScopes[entryIndex] = item.scope;
+                packed.customScopes[i] = item.scope;
             }
             unchecked {
                 ++i;
             }
         }
         assembly ("memory-safe") {
-            sstore(entries.slot, add(baseLen, len))
+            sstore(entries.slot, len)
         }
         if (len > 1) {
             bool[] memory depsCurrent = refs.dependencies.dependenciesCurrentBatchForVerifiedApp(objectIds, request.appId);
@@ -142,7 +140,7 @@ library AVADecisionWitnessValidation {
         address requestEvPolicy;
     }
 
-    /// @dev Require the package’s allocation policy to supply the context from AVARequestSupport.
+    /// @dev Require the package's allocation policy to supply the context from AVARequestSupport.
     function requireResolvedCallback(
         AVACoreRulePackageRegistry rulePackages,
         address requestAllocation,
@@ -194,9 +192,23 @@ library AVADecisionWitnessValidation {
         returns (uint256 decisionRequestId, address creator, address allocator)
     {
         decisionRequestId = execution.decisionRequestIdByExecution(executionId);
-        AVARequestAllocation.RequestRecord memory execReq = execution.getRequest(executionId);
-        creator = execReq.creator;
-        allocator = execReq.allocator;
+        bytes4 getReqSel = AVARequestAllocation.getRequest.selector;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, getReqSel)
+            mstore(add(ptr, 0x04), executionId)
+            let ok := staticcall(gas(), execution, ptr, 0x24, 0, 0)
+            let rsize := returndatasize()
+            if iszero(ok) {
+                returndatacopy(ptr, 0, rsize)
+                revert(ptr, rsize)
+            }
+            if iszero(eq(rsize, 0x3a0)) { revert(0, 0) }
+            returndatacopy(0x00, 0x1c0, 0x20)
+            creator := and(mload(0x00), 0xffffffffffffffffffffffffffffffffffffffff)
+            returndatacopy(0x00, 0x220, 0x20)
+            allocator := and(mload(0x00), 0xffffffffffffffffffffffffffffffffffffffff)
+        }
     }
 
     function resolveExecutionWitness(address requestSupport, IAVARequestPolicy.RequestContext calldata context)
@@ -228,9 +240,9 @@ library AVADecisionWitnessValidation {
     function selectProcedureReplacement(
         AVAAuthorityMatrix authorityMatrix,
         IAVADecisionPolicy policy,
-        IAVADecisionPolicy.Request memory request,
-        IAVADecisionPolicy.Process memory process,
-        IAVADecisionPolicy.Actor memory actor,
+        IAVADecisionPolicy.Request calldata request,
+        IAVADecisionPolicy.Process calldata process,
+        IAVADecisionPolicy.Actor calldata actor,
         uint256 maxOptions,
         bytes32 replacementKey,
         uint256 decisionId
@@ -304,7 +316,7 @@ library AVADecisionWitnessValidation {
         address requestAllocation,
         address requestSupport,
         uint256 requestId,
-        IAVADecisionPolicy.Request memory request,
+        IAVADecisionPolicy.Request calldata request,
         address creator,
         bytes32 parametersHash,
         uint256 executionId,
@@ -314,19 +326,54 @@ library AVADecisionWitnessValidation {
         if (selected.length == 0 || execution.decisionRequestIdByExecution(executionId) != requestId) {
             revert AVACoreTypes.InvalidState(executionId);
         }
-        AVARequestAllocation.RequestRecord memory actual = execution.getRequest(executionId);
-        if (
-            actual.creator != creator || actual.allocator != address(0) || actual.cancelled || actual.consumed
-                || !execution.scopedSupportByRequest(executionId) || actual.appId != request.appId
-                || actual.workflowKey != request.workflowKey || actual.packageId != request.packageId
-                || actual.input.executor != request.executor || actual.input.responseClass != request.responseClass
-                || actual.input.parametersHash != parametersHash || actual.input.burdenHash != request.burdenHash
-                || actual.input.validUntil != request.validUntil
-        ) revert AVACoreTypes.InvalidState(executionId);
+        bytes4 getReqSel = AVARequestAllocation.getRequest.selector;
+        bytes32 appId = request.appId;
+        bytes32 workflowKey = request.workflowKey;
+        uint256 packageId = request.packageId;
+        address executor = request.executor;
+        bytes32 responseClass = request.responseClass;
+        bytes32 burdenHash = request.burdenHash;
+        uint256 validUntil = request.validUntil;
+        uint256 primaryStateId;
+        uint256 bad;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, getReqSel)
+            mstore(add(ptr, 0x04), executionId)
+            let ok := staticcall(gas(), execution, ptr, 0x24, 0, 0)
+            let rsize := returndatasize()
+            if iszero(ok) {
+                returndatacopy(ptr, 0, rsize)
+                revert(ptr, rsize)
+            }
+            if iszero(eq(rsize, 0x3a0)) { revert(0, 0) }
+            returndatacopy(ptr, 0, 0x3a0)
+            let addrMask := 0xffffffffffffffffffffffffffffffffffffffff
+            primaryStateId := mload(add(ptr, 0x20))
+            bad := or(
+                or(
+                    or(xor(and(mload(add(ptr, 0x1c0)), addrMask), creator), mload(add(ptr, 0x220))),
+                    or(mload(add(ptr, 0x2a0)), mload(add(ptr, 0x2c0)))
+                ),
+                or(
+                    or(xor(mload(add(ptr, 0x120)), appId), xor(mload(add(ptr, 0x140)), workflowKey)),
+                    or(xor(mload(add(ptr, 0x160)), packageId), xor(and(mload(add(ptr, 0x40)), addrMask), executor))
+                )
+            )
+            bad := or(
+                bad,
+                or(
+                    or(xor(mload(add(ptr, 0x60)), responseClass), xor(mload(add(ptr, 0x80)), parametersHash)),
+                    or(xor(mload(add(ptr, 0xa0)), burdenHash), xor(mload(add(ptr, 0xc0)), validUntil))
+                )
+            )
+        }
+        if (bad != 0 || !execution.scopedSupportByRequest(executionId)) {
+            revert AVACoreTypes.InvalidState(executionId);
+        }
         IAVARequestPolicy.WitnessInput[] memory actualWitness = AVARequestSupport(requestSupport).getWitness(executionId);
         uint256 len = selected.length;
         if (actualWitness.length != len) revert AVACoreTypes.InvalidState(executionId);
-        uint256 primaryStateId = actual.input.recognisedStateId;
         bool primaryFound;
         for (uint256 i; i < len;) {
             IAVARequestPolicy.WitnessInput memory a = actualWitness[i];
@@ -358,7 +405,7 @@ library AVADecisionWitnessValidation {
         bool paused;
     }
 
-    function evaluate(EvaluateParams memory params, PackedPool storage pool)
+    function evaluate(EvaluateParams calldata params, PackedPool storage pool)
         external
         view
         returns (
@@ -383,8 +430,7 @@ library AVADecisionWitnessValidation {
         if (substantiveBaseOpen && params.process.allocationDecisionId != 0) {
             AVARequestAllocation execution = AVARequestAllocation(params.requestAllocation);
             uint256 execId = params.process.executionRequestId;
-            substantiveBaseOpen =
-                execution.withdrawalResolutionIdByRequest(execId) != 0 && !execution.getRequest(execId).consumed;
+            substantiveBaseOpen = execution.withdrawalResolutionIdByRequest(execId) != 0;
         }
         bytes32 targetKey = params.selectedKey;
         admissible = new IAVADecisionPolicy.Option[](targetKey != bytes32(0) ? 1 : len);
@@ -479,16 +525,12 @@ library AVADecisionWitnessValidation {
         uint16 mask
     ) external view returns (IAVARequestPolicy.Witness[] memory witness) {
         uint256 len = pool.entries.length;
-        uint256 maskWord = uint256(mask);
+        uint256 maskWord = uint256(mask) & ((uint256(1) << len) - 1);
         uint256 count;
-        for (uint256 i; i < len;) {
-            if ((maskWord & (uint256(1) << i)) != 0) {
-                unchecked {
-                    ++count;
-                }
-            }
+        for (uint256 m = maskWord; m != 0;) {
             unchecked {
-                ++i;
+                m &= m - 1;
+                ++count;
             }
         }
         witness = new IAVARequestPolicy.Witness[](count);
@@ -521,10 +563,10 @@ library AVADecisionWitnessValidation {
     }
 
     function validateExecutionSupport(
-        RegistryRefs memory refs,
+        RegistryRefs calldata refs,
         uint256 requestId,
         IAVADecisionPolicy policy,
-        IAVADecisionPolicy.Request memory request,
+        IAVADecisionPolicy.Request calldata request,
         PackedPool storage pool,
         uint256 maxOptions,
         bytes32 parametersHash,
@@ -556,7 +598,7 @@ library AVADecisionWitnessValidation {
     }
 
     function validateSelectedDecision(
-        ValidateSelectedParams memory params,
+        ValidateSelectedParams calldata params,
         IAVARequestPolicy.RequestContext calldata executionContext,
         PackedPool storage pool,
         IAVARequestPolicy.Witness[] calldata preverifiedWitnesses
@@ -619,11 +661,13 @@ library AVADecisionWitnessValidation {
             IAVADecisionPolicy.Option memory c = catalogue[i];
             bool same;
             assembly ("memory-safe") {
-                same := 1
-                for { let off := 0 } lt(off, 0xc0) { off := add(off, 0x20) } {
-                    if xor(mload(add(c, off)), mload(add(selectedOption, off))) {
-                        same := 0
-                        break
+                if eq(mload(c), mload(selectedOption)) {
+                    same := 1
+                    for { let off := 0x20 } lt(off, 0xc0) { off := add(off, 0x20) } {
+                        if xor(mload(add(c, off)), mload(add(selectedOption, off))) {
+                            same := 0
+                            break
+                        }
                     }
                 }
             }
@@ -673,7 +717,6 @@ library AVADecisionWitnessValidation {
         IAVADecisionPolicy.Option[] memory catalogue = args.catalogue;
         uint256 len = catalogue.length;
         uint8 mode = args.mode;
-        if (mode != 2 && len > 256) revert AVACoreTypes.InvalidState(args.request.packageId);
         uint256 first = _firstSubstantive(catalogue);
         if (first == len) return (0, 0, capturedIndices, false);
         bytes memory callData = _encodeWitnessForCall(args.request, catalogue[first], args.eligible);
@@ -803,8 +846,8 @@ library AVADecisionWitnessValidation {
 
     /// @notice Cache source package checks and validate dependencies in batches.
     function resolveEligible(
-        RegistryRefs memory refs,
-        IAVADecisionPolicy.Request memory request,
+        RegistryRefs calldata refs,
+        IAVADecisionPolicy.Request calldata request,
         PackedPool storage input
     ) external view returns (IAVARequestPolicy.Witness[] memory result) {
         (result,) = _resolveEligible(refs, request, input, _emptyWitnesses());
@@ -812,8 +855,7 @@ library AVADecisionWitnessValidation {
 
     function _emptyWitnesses() private pure returns (IAVARequestPolicy.Witness[] calldata empty) {
         assembly ("memory-safe") {
-            // Dispatched library calls always have >= 4 bytes of calldata, so length is always 0
-            // while remaining runtime-opaque to avoid Yul duplicating _resolveEligible.
+            // External library calls always carry a 4-byte selector, so calldatasize() > 0 and length is always 0.
             empty.offset := calldatasize()
             empty.length := iszero(calldatasize())
         }

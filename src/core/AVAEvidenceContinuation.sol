@@ -47,42 +47,44 @@ library AVAEvidenceContinuation {
     {
         result.original = registry.getEvidenceReference(originalId);
         AVAEvidenceRegistry.EvidenceReference memory candidate = result.original;
+        if (
+            !_matchesScope(candidate, expected)
+                || (candidate.status != AVACoreTypes.EvidenceStatus.Active
+                    && (candidate.status != AVACoreTypes.EvidenceStatus.Superseded
+                        || candidate.replacementEvidenceId == 0 || candidate.replacementEvidenceId == candidate.id))
+                || registry.isCorrectionEvidence(originalId)
+        ) return result;
+
         address originalRegistrar;
         uint256 hops;
-        while (true) {
+        while (candidate.status != AVACoreTypes.EvidenceStatus.Active) {
+            ++hops;
+            candidate = registry.getEvidenceReference(candidate.replacementEvidenceId);
             if (
                 !_matchesScope(candidate, expected)
                     || (options.requireSameAuthority && candidate.authorityId != result.original.authorityId)
-                    || registry.isCorrectionEvidence(candidate.id)
             ) return result;
 
-            bool isActive = candidate.status == AVACoreTypes.EvidenceStatus.Active;
             if (
-                !isActive
+                candidate.status != AVACoreTypes.EvidenceStatus.Active
                     && (candidate.status != AVACoreTypes.EvidenceStatus.Superseded
                         || candidate.replacementEvidenceId == 0 || candidate.replacementEvidenceId == candidate.id
                         || hops >= MAX_CONTINUATION_HOPS)
-            ) {
-                return result;
-            }
+            ) return result;
 
-            if (options.requireSameRegistrar && candidate.id != originalId) {
+            if (options.requireSameRegistrar) {
                 if (originalRegistrar == address(0)) originalRegistrar = registry.getEvidence(originalId).registeredBy;
                 if (registry.getEvidence(candidate.id).registeredBy != originalRegistrar) return result;
             }
-
-            if (isActive) {
-                if (options.terminalPolicy == TerminalPolicy.RequireUsable) {
-                    registry.requireUsableEvidenceReferenceForPackage(candidate.id, expected.packageId);
-                } else if (!registry.isEvidenceAvailableForPackage(candidate.id, expected.packageId)) {
-                    return result;
-                }
-                result.current = candidate;
-                return result;
-            }
-            ++hops;
-            candidate = registry.getEvidenceReference(candidate.replacementEvidenceId);
         }
+
+        if (options.terminalPolicy == TerminalPolicy.RequireUsable) {
+            registry.requireUsableEvidenceReferenceForPackage(candidate.id, expected.packageId);
+        } else if (!registry.isEvidenceAvailableForPackage(candidate.id, expected.packageId)) {
+            return result;
+        }
+        result.current = candidate;
+        return result;
     }
 
     function _matchesScope(AVAEvidenceRegistry.EvidenceReference memory candidate, Scope memory expected)

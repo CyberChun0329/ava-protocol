@@ -7,7 +7,7 @@ has_crate=0
 for arg in "$@"; do
   case "$arg" in
     -vV|--version|--print|--print=*) is_probe=1 ;;
-    --crate-name) has_crate=1 ;;
+    --crate-name|--crate-name=*) has_crate=1 ;;
   esac
 done
 

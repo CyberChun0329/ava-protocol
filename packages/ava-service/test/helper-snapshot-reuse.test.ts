@@ -5,12 +5,13 @@ import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import {
   createPublicClient, custom, decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionResult,
-  keccak256, toHex, zeroAddress, zeroHash, type Abi, type AbiParameter, type Address, type Hex,
+  keccak256, toHex, zeroHash, type Abi, type Address, type Hex,
 } from 'viem';
 import {
   AvaSdk, AvaExtensions, avaAbis, avaExtensionAbis, correctionsAbi, executionAbi, type CoreAddresses,
 } from '@ava-protocol/sdk';
 import { buildAvaService } from '../src/server.ts';
+import { emptyForParam as empty } from './_abi-defaults.ts';
 
 const address = (n: number) => `0x${n.toString(16).padStart(40, '0')}` as Address;
 const addresses = Object.fromEntries(Object.keys(avaAbis).map((name, i) => [name, address(i + 1)])) as CoreAddresses;
@@ -19,17 +20,6 @@ const correctionAddress = address(90), executionAddress = address(91);
 const genesis = `0x${'11'.repeat(32)}` as Hex, block1 = `0x${'22'.repeat(32)}` as Hex;
 const appId = keccak256(toHex('helper.service.app.v1'));
 const token = 'helper-snapshot-reuse-token-at-least-32-chars';
-
-function empty(p: AbiParameter): unknown {
-  if (p.type.endsWith('[]')) return [];
-  if ('components' in p) return Object.fromEntries(p.components.map(c => [c.name, empty(c)]));
-  if (p.type === 'address') return zeroAddress;
-  if (p.type === 'bool') return false;
-  if (p.type === 'string') return '';
-  if (p.type === 'bytes') return '0x';
-  if (p.type.startsWith('bytes')) return `0x${'00'.repeat(Number(p.type.slice(5)))}`;
-  return 0n;
-}
 
 const abis: Record<string, Abi> = {
   ...Object.fromEntries(Object.keys(avaAbis).map(k => [addresses[k as keyof CoreAddresses].toLowerCase(), avaAbis[k as keyof CoreAddresses]])),

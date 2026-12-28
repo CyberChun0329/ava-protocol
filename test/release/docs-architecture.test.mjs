@@ -4,8 +4,9 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { dirname, relative, resolve } from 'node:path';
+import { dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isPathWithin } from '../../scripts/script-helpers.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -35,7 +36,186 @@ function parseLineAnchor(fragment) {
   return null;
 }
 
-async function assertValidLineAnchor(sourceRel, target, resolvedPath, fragment, lineCache) {
+async function collectMarkdownFiles(dir, out = []) {
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = resolve(dir, entry.name);
+    if (entry.isDirectory()) {
+      await collectMarkdownFiles(full, out);
+    } else if (entry.isFile() && entry.name.endsWith('.md')) {
+      out.push(relative(root, full).split(sep).join('/'));
+    }
+  }
+  return out.sort();
+}
+
+function slugifyGitHubHeading(rawHeading) {
+  const withoutLinks = rawHeading
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<\/?[A-Za-z][^>]*>/g, '');
+  const plain = withoutLinks
+    .split(/(`+[^`]*`+)/g)
+    .map(part => {
+      if (/^`+[^`]*`+$/.test(part)) {
+        return part.replace(/^`+|`+$/g, '');
+      }
+      return part
+        .replace(/(\*\*|~~)(.+?)\1/g, '$2')
+        .replace(/\*([^*]+)\*/g, '$1')
+        .replace(/(^|[^\p{L}\p{N}])(__)(.+?)\2(?=$|[^\p{L}\p{N}])/gu, '$1$3')
+        .replace(/(^|[^\p{L}\p{N}])_([^_]+)_(?=$|[^\p{L}\p{N}])/gu, '$1$2');
+    })
+    .join('')
+    .trim();
+  return plain
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\s_-]/gu, '')
+    .replace(/\s/g, '-');
+}
+
+function extractGitHubHeadingSlugs(markdownText) {
+  const slugs = new Set();
+  const counts = new Map();
+  let fence = null;
+  for (const line of markdownText.split(/\r?\n/)) {
+    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!fence) {
+        fence = { ch: marker[0], len: marker.length };
+      } else if (marker[0] === fence.ch && marker.length >= fence.len && /^\s*$/.test(line.slice(fenceMatch[0].length))) {
+        fence = null;
+      }
+      continue;
+    }
+    if (fence) continue;
+    const match = line.match(/^\s{0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/);
+    if (!match) continue;
+    const base = slugifyGitHubHeading(match[1]);
+    if (!base) continue;
+    let candidate = base;
+    let next = counts.get(base) ?? 0;
+    if (next > 0 || slugs.has(candidate)) {
+      if (next === 0) next = 1;
+      while (slugs.has(`${base}-${next}`)) next += 1;
+      candidate = `${base}-${next}`;
+      counts.set(base, next + 1);
+    } else {
+      counts.set(base, 1);
+    }
+    slugs.add(candidate);
+  }
+  return slugs;
+}
+
+function extractMarkdownLinks(markdownText) {
+  const links = [];
+  let fence = null;
+  for (const line of markdownText.split(/\r?\n/)) {
+    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!fence) {
+        fence = { ch: marker[0], len: marker.length };
+      } else if (marker[0] === fence.ch && marker.length >= fence.len && /^\s*$/.test(line.slice(fenceMatch[0].length))) {
+        fence = null;
+      }
+      continue;
+    }
+    if (fence) continue;
+    let i = 0;
+    while (i < line.length) {
+      if (line[i] === '`') {
+        let ticks = 0;
+        while (line[i + ticks] === '`') ticks += 1;
+        const closeIdx = line.indexOf('`'.repeat(ticks), i + ticks);
+        i = closeIdx === -1 ? line.length : closeIdx + ticks;
+        continue;
+      }
+      if (line[i] === '[') {
+        let j = i + 1;
+        let depth = 1;
+        while (j < line.length && depth > 0) {
+          if (line[j] === '`') {
+            let ticks = 0;
+            while (line[j + ticks] === '`') ticks += 1;
+            const closeIdx = line.indexOf('`'.repeat(ticks), j + ticks);
+            j = closeIdx === -1 ? line.length : closeIdx + ticks;
+            continue;
+          }
+          if (line[j] === '\\' && j + 1 < line.length) {
+            j += 2;
+            continue;
+          }
+          if (line[j] === '[') depth += 1;
+          else if (line[j] === ']') depth -= 1;
+          j += 1;
+        }
+        if (depth === 0 && line[j] === '(') {
+          let k = j + 1;
+          while (k < line.length && line[k] !== ')' && !/\s/.test(line[k])) k += 1;
+          if (k > j + 1 && line[k] === ')') {
+            links.push(line.slice(j + 1, k));
+            i = k + 1;
+            continue;
+          }
+          if (k > j + 1 && /\s/.test(line[k])) {
+            const rest = line.slice(k).trimStart();
+            if (/^(?:"[^"]*"|'[^']*')\s*\)/.test(rest)) {
+              links.push(line.slice(j + 1, k));
+              i = line.indexOf(')', k) + 1;
+              continue;
+            }
+          }
+        }
+      }
+      i += 1;
+    }
+  }
+  return links;
+}
+
+async function readTextCached(absPath, textCache) {
+  if (!textCache) return readFile(absPath, 'utf8');
+  let content = textCache.get(absPath);
+  if (content === undefined) {
+    content = await readFile(absPath, 'utf8');
+    textCache.set(absPath, content);
+  }
+  return content;
+}
+
+async function assertValidHeadingAnchor(sourceRel, sourceAbs, rawUrl, slugCache, textCache = null) {
+  if (/^(?:https?:|mailto:)/i.test(rawUrl)) return;
+  const hashIdx = rawUrl.indexOf('#');
+  if (hashIdx === -1) return;
+  const target = rawUrl.slice(0, hashIdx);
+  const fragment = rawUrl.slice(hashIdx + 1);
+  if (!fragment || parseLineAnchor(fragment)) return;
+  const resolved = target ? resolve(dirname(sourceAbs), target) : sourceAbs;
+  if (!resolved.endsWith('.md')) return;
+  assert.equal(existsSync(resolved), true, `Broken markdown link in ${sourceRel}: ${rawUrl}`);
+  let slugs = slugCache.get(resolved);
+  if (!slugs) {
+    const content = await readTextCached(resolved, textCache);
+    slugs = extractGitHubHeadingSlugs(content);
+    slugCache.set(resolved, slugs);
+  }
+  let decoded = fragment;
+  try {
+    decoded = decodeURIComponent(fragment);
+  } catch {
+    // Keep raw fragment if not valid percent-encoding.
+  }
+  assert.ok(
+    slugs.has(decoded),
+    `Broken heading anchor in ${sourceRel}: ${rawUrl} (target ${relative(root, resolved)} has no heading #${decoded})`,
+  );
+}
+
+async function assertValidLineAnchor(sourceRel, target, resolvedPath, fragment, lineCache, textCache = null) {
   const parsed = parseLineAnchor(fragment);
   if (!parsed) return null;
   assert.equal(
@@ -45,7 +225,7 @@ async function assertValidLineAnchor(sourceRel, target, resolvedPath, fragment, 
   );
   let lines = lineCache.get(resolvedPath);
   if (!lines) {
-    const content = await readFile(resolvedPath, 'utf8');
+    const content = await readTextCached(resolvedPath, textCache);
     lines = splitFileLines(content);
     lineCache.set(resolvedPath, lines);
   }
@@ -123,7 +303,6 @@ function stripLeanComments(source) {
 function parsePublicLeanTheorems(source) {
   const cleaned = stripLeanComments(source);
   const nsStack = [];
-  const shortNames = new Set();
   const qualifiedNames = [];
 
   for (const line of cleaned.split('\n')) {
@@ -148,20 +327,16 @@ function parsePublicLeanTheorems(source) {
     if (thmMatch) {
       if (thmMatch[1] === 'private') continue;
       const shortName = thmMatch[2];
-      shortNames.add(shortName);
       qualifiedNames.push(nsStack.length > 0 ? `${nsStack.join('.')}.${shortName}` : shortName);
     }
   }
 
-  return { shortNames, qualifiedNames };
+  return { qualifiedNames };
 }
 
 test('Public documentation and cross-links resolve cleanly without local filesystem paths', async () => {
-  const docFiles = [
+  const requiredDocs = [
     'README.md',
-    'SECURITY.md',
-    'CONTRIBUTING.md',
-    'src/vendor/openzeppelin-v4.9.6/README.md',
     'docs/architecture.md',
     'docs/spec/protocol-spec.md',
     'docs/spec/traceability-matrix.md',
@@ -195,28 +370,67 @@ test('Public documentation and cross-links resolve cleanly without local filesys
     'examples/decisions-agent/README.md',
     'examples/independent-app/README.md',
   ];
-  const linkRe = /\[[^\]]+\]\(([^)#\s]+)(?:#([^)\s]*))?\)/g;
-  const lineCache = new Map();
+  const exampleReadmes = (await readdir(resolve(root, 'examples'), { withFileTypes: true }))
+    .filter(entry => entry.isDirectory() && existsSync(resolve(root, 'examples', entry.name, 'README.md')))
+    .map(entry => `examples/${entry.name}/README.md`)
+    .sort();
+  const packageReadmes = (await readdir(resolve(root, 'packages'), { withFileTypes: true }))
+    .filter(entry => entry.isDirectory() && existsSync(resolve(root, 'packages', entry.name, 'README.md')))
+    .map(entry => `packages/${entry.name}/README.md`)
+    .sort();
+  const allDocs = [...new Set([
+    'README.md',
+    'formal/lean/README.md',
+    'deploy/trust-tiers/README.md',
+    'SECURITY.md',
+    'CONTRIBUTING.md',
+    'src/vendor/openzeppelin-v4.9.6/README.md',
+    ...(await collectMarkdownFiles(resolve(root, 'docs'))),
+    ...exampleReadmes,
+    ...packageReadmes,
+  ])].sort();
+  const allDocsSet = new Set(allDocs);
+  for (const rel of requiredDocs) {
+    assert.ok(allDocsSet.has(rel), `Expected required doc file ${rel} to exist`);
+  }
 
-  for (const rel of docFiles) {
+  const textCache = new Map();
+  const lineCache = new Map();
+  const slugCache = new Map();
+
+  for (const rel of allDocs) {
     const abs = resolve(root, rel);
-    assert.equal(existsSync(abs), true, `Expected doc file ${rel} to exist`);
-    const text = await readFile(abs, 'utf8');
+    const text = await readTextCached(abs, textCache);
     assert.equal(
       LOCAL_DOC_PATH_RE.test(text),
       false,
       `Public doc ${rel} must not contain a local filesystem path`,
     );
-    for (const match of text.matchAll(linkRe)) {
-      const [, target, fragment] = match;
-      if (/^(?:https?:|mailto:|#)/.test(target)) continue;
-      const resolved = resolve(dirname(abs), target);
-      assert.equal(existsSync(resolved), true, `Broken markdown link in ${rel}: ${target}`);
-      await assertValidLineAnchor(rel, target, resolved, fragment, lineCache);
+    // Shipped package READMEs must stay self-contained after installation outside the workspace (no escaping relative links).
+    const pkgMatch = rel.match(/^(packages\/[^/]+)\/README\.md$/);
+    const pkgRoot = pkgMatch ? resolve(root, pkgMatch[1]) : null;
+    for (const rawUrl of extractMarkdownLinks(text)) {
+      if (/^(?:https?:|mailto:)/i.test(rawUrl)) continue;
+      const hashIdx = rawUrl.indexOf('#');
+      const target = hashIdx === -1 ? rawUrl : rawUrl.slice(0, hashIdx);
+      const fragment = hashIdx === -1 ? '' : rawUrl.slice(hashIdx + 1);
+      const resolved = target ? resolve(dirname(abs), target) : abs;
+      if (pkgRoot && target) {
+        const relToPkg = relative(pkgRoot, resolved);
+        assert.ok(
+          relToPkg !== '' && isPathWithin(pkgRoot, resolved),
+          `Package README ${rel} links outside its package root: ${rawUrl}`,
+        );
+      }
+      assert.equal(existsSync(resolved), true, `Broken markdown link in ${rel}: ${rawUrl}`);
+      if (fragment) {
+        await assertValidLineAnchor(rel, target || rel, resolved, fragment, lineCache, textCache);
+        await assertValidHeadingAnchor(rel, abs, rawUrl, slugCache, textCache);
+      }
     }
   }
 
-  const rootReadme = await readFile(resolve(root, 'README.md'), 'utf8');
+  const rootReadme = await readTextCached(resolve(root, 'README.md'), textCache);
   assert.match(rootReadme, /\]\(SECURITY\.md\)/);
   assert.match(rootReadme, /\]\(CONTRIBUTING\.md\)/);
   assert.match(rootReadme, /docs\/architecture\.md/);
@@ -240,10 +454,10 @@ test('Public documentation and cross-links resolve cleanly without local filesys
   assert.match(rootReadme, /docs\/audit-readiness\.md/);
   assert.match(rootReadme, /docs\/performance-benchmarks\.md/);
 
-  const governanceDoc = await readFile(resolve(root, 'docs/governance.md'), 'utf8');
+  const governanceDoc = await readTextCached(resolve(root, 'docs/governance.md'), textCache);
   assert.match(governanceDoc, /architecture\.md/);
 
-  const architectureDoc = await readFile(resolve(root, 'docs/architecture.md'), 'utf8');
+  const architectureDoc = await readTextCached(resolve(root, 'docs/architecture.md'), textCache);
   for (const marker of [
     'Attribution -> Verification -> Allocation',
     'Identity–Authority Decoupling',
@@ -255,7 +469,7 @@ test('Public documentation and cross-links resolve cleanly without local filesys
     'IAVATransitionGuard.sol',
     'BND-1', 'BND-2', 'BND-3', 'BND-4',
     'Liveness, Timers & SLA Escalation',
-    'Multi-Triad Workflow Algebra & Agent Space Runtime',
+    'Workflow Control & Coordination',
     'RecognisedStateRecord',
     'FailedNoEffect',
     'AVADelegationRegistry',
@@ -268,7 +482,7 @@ test('Public documentation and cross-links resolve cleanly without local filesys
     assert.ok(architectureDoc.includes(marker), `Expected docs/architecture.md to document ${marker}`);
   }
 
-  const delegationDoc = await readFile(resolve(root, 'docs/agent-delegation.md'), 'utf8');
+  const delegationDoc = await readTextCached(resolve(root, 'docs/agent-delegation.md'), textCache);
   for (const marker of [
     'AVADelegationRegistry',
     'AVADelegatedAccount',
@@ -282,7 +496,7 @@ test('Public documentation and cross-links resolve cleanly without local filesys
     assert.ok(delegationDoc.includes(marker), `Expected docs/agent-delegation.md to document ${marker}`);
   }
 
-  const workflowDoc = await readFile(resolve(root, 'docs/workflow-runtime.md'), 'utf8');
+  const workflowDoc = await readTextCached(resolve(root, 'docs/workflow-runtime.md'), textCache);
   const sdk = await import('@ava-protocol/sdk');
   for (const symbol of [
     'validateWorkflowGraph',
@@ -298,51 +512,7 @@ test('Public documentation and cross-links resolve cleanly without local filesys
     assert.equal(typeof sdk[symbol], 'function', `Expected @ava-protocol/sdk to export function ${symbol}`);
   }
 
-  // Shipped package READMEs must stay self-contained after installation outside the workspace (no escaping relative links).
-  const headingSlug = text => text
-    .trim()
-    .toLowerCase()
-    .replace(/[`*_~]/g, '')
-    .replace(/[^\p{L}\p{N}\s-]/gu, '')
-    .replace(/\s+/g, '-');
-  const anyLinkRe = /\[[^\]]+\]\(([^)\s]+)\)/g;
-  for (const pkgDir of ['packages/ava-sdk', 'packages/ava-agent-sdk', 'packages/ava-contracts', 'packages/ava-service']) {
-    const pkgRoot = resolve(root, pkgDir);
-    const readmePath = resolve(pkgRoot, 'README.md');
-    const readmeText = await readFile(readmePath, 'utf8');
-    const headings = new Set();
-    let inFence = false;
-    for (const line of readmeText.split('\n')) {
-      if (/^\s*(?:```|~~~)/.test(line)) {
-        inFence = !inFence;
-        continue;
-      }
-      if (inFence) continue;
-      const heading = line.match(/^#{1,6}\s+(.+)$/)?.[1];
-      if (heading) headings.add(headingSlug(heading));
-    }
-    for (const match of readmeText.matchAll(anyLinkRe)) {
-      const rawUrl = match[1];
-      if (/^(?:https?:|mailto:)/.test(rawUrl)) continue;
-      if (rawUrl.startsWith('#')) {
-        assert.ok(headings.has(rawUrl.slice(1)), `Broken local heading anchor in ${pkgDir}/README.md: ${rawUrl}`);
-        continue;
-      }
-      const [target, fragment] = rawUrl.split('#');
-      const resolved = resolve(pkgRoot, target);
-      const relToPkg = relative(pkgRoot, resolved);
-      assert.ok(
-        relToPkg !== '' && !relToPkg.startsWith('..') && !relToPkg.startsWith('/'),
-        `Package README ${pkgDir}/README.md links outside its package root: ${rawUrl}`,
-      );
-      assert.equal(existsSync(resolved), true, `Broken package-local link in ${pkgDir}/README.md: ${rawUrl}`);
-      if (fragment) {
-        await assertValidLineAnchor(`${pkgDir}/README.md`, target, resolved, fragment, lineCache);
-      }
-    }
-  }
-
-  const sdkReadmeText = await readFile(resolve(root, 'packages/ava-sdk/README.md'), 'utf8');
+  const sdkReadmeText = await readTextCached(resolve(root, 'packages/ava-sdk/README.md'), textCache);
   const specDigest = createHash('sha256')
     .update(await readFile(resolve(root, 'packages/ava-sdk/spec/portable-rule-v1.json')))
     .digest('hex');
@@ -539,7 +709,7 @@ test('Lean traceability manifest and AxiomAudit #guard_msgs stay synchronized wi
 
   const sectionChunks = leanTraceText.split(/(?=^## \d+\.)/m).filter(chunk => /^## \d+\./.test(chunk));
   const checkedSections = new Set();
-  let totalCitedTheorems = 0;
+  const citedQualifiedTheorems = new Set();
 
   for (const chunk of sectionChunks) {
     const secHeader = chunk.match(/^## (\d+)\./);
@@ -553,7 +723,15 @@ test('Lean traceability manifest and AxiomAudit #guard_msgs stay synchronized wi
     const moduleAbs = resolve(dirname(leanTracePath), moduleRel);
     assert.equal(existsSync(moduleAbs), true, `Missing Lean module linked from §${secNum}: ${moduleRel}`);
     const moduleSource = await readFile(moduleAbs, 'utf8');
-    const { shortNames } = parsePublicLeanTheorems(moduleSource);
+    const { qualifiedNames } = parsePublicLeanTheorems(moduleSource);
+    const moduleQualifiedSet = new Set(qualifiedNames);
+    const qualifiedByShort = new Map();
+    for (const fqn of qualifiedNames) {
+      const shortName = fqn.split('.').pop();
+      const existing = qualifiedByShort.get(shortName) ?? [];
+      existing.push(fqn);
+      qualifiedByShort.set(shortName, existing);
+    }
 
     const lines = chunk.split('\n');
     let inTheoremSub = false;
@@ -580,11 +758,28 @@ test('Lean traceability manifest and AxiomAudit #guard_msgs stay synchronized wi
           assert.ok(cited.length > 0, `Expected at least one theorem name in §${secNum} table row: ${row}`);
           sectionTheoremRows += 1;
           for (const thmName of cited) {
-            totalCitedTheorems += 1;
-            assert.ok(
-              shortNames.has(thmName),
-              `Lean theorem "${thmName}" cited in lean-traceability.md §${secNum} not declared as a non-private theorem in ${moduleRel}`,
+            let fqn;
+            if (moduleQualifiedSet.has(thmName)) {
+              fqn = thmName;
+            } else {
+              const matches = qualifiedByShort.get(thmName) ?? [];
+              assert.ok(
+                matches.length > 0,
+                `Lean theorem "${thmName}" cited in lean-traceability.md §${secNum} not declared as a non-private theorem in ${moduleRel}`,
+              );
+              assert.equal(
+                matches.length,
+                1,
+                `Ambiguous Lean theorem "${thmName}" cited in lean-traceability.md §${secNum}; use qualified name (${matches.join(', ')})`,
+              );
+              fqn = matches[0];
+            }
+            assert.equal(
+              citedQualifiedTheorems.has(fqn),
+              false,
+              `Duplicate Lean theorem citation in lean-traceability.md: ${fqn}`,
             );
+            citedQualifiedTheorems.add(fqn);
           }
           i += 1;
         }
@@ -596,13 +791,13 @@ test('Lean traceability manifest and AxiomAudit #guard_msgs stay synchronized wi
     assert.ok(sectionTheoremRows > 0, `Expected at least one theorem table row in §${secNum}.2`);
   }
 
-  for (const requiredSec of ['1', '2', '3', '4']) {
+  for (const requiredSec of ['1', '2', '3', '4', '5']) {
     assert.ok(
       checkedSections.has(requiredSec),
       `Expected docs/spec/lean-traceability.md to cover Lean module section §${requiredSec} with a Lean Module link`,
     );
   }
-  assert.ok(totalCitedTheorems > 0, 'Expected non-zero Lean theorems cited in docs/spec/lean-traceability.md');
+  assert.ok(citedQualifiedTheorems.size > 0, 'Expected non-zero Lean theorems cited in docs/spec/lean-traceability.md');
 
   // 4. Automatic `#guard_msgs` completeness: exact 1-to-1 bijection between ALL non-private `theorem` declarations
   //    across `formal/lean/AVAFormal/*.lean` (excluding `AxiomAudit.lean`), every `#guard_msgs in #print axioms`
@@ -611,7 +806,7 @@ test('Lean traceability manifest and AxiomAudit #guard_msgs stay synchronized wi
   const leanEntries = (await readdir(leanDir))
     .filter(name => /\.lean$/.test(name) && name !== 'AxiomAudit.lean')
     .sort();
-  assert.ok(leanEntries.length >= 4, `Expected at least 4 Lean modules in ${leanDir}`);
+  assert.ok(leanEntries.length >= 5, `Expected at least 5 Lean modules in ${leanDir}`);
 
   const declaredTheorems = [];
   const declaredSet = new Set();
@@ -652,6 +847,11 @@ test('Lean traceability manifest and AxiomAudit #guard_msgs stay synchronized wi
   }
 
   const sortedDeclared = [...declaredTheorems].sort();
+  assert.deepEqual(
+    [...citedQualifiedTheorems].sort(),
+    sortedDeclared,
+    'docs/spec/lean-traceability.md theorem tables must match all public AVAFormal/*.lean theorems 1-to-1',
+  );
   assert.deepEqual(
     [...guardTheorems].sort(),
     sortedDeclared,
@@ -694,6 +894,58 @@ test('Markdown #L line anchor validator catches out-of-range, inverted, and malf
         `Expected #${malformed} to fail syntax check`,
       );
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Markdown #heading anchor validator matches GitHub slugs and catches broken cross-doc anchors', async () => {
+  const dir = await mkdtemp(resolve(tmpdir(), 'ava-doc-heading-anchor-'));
+  const sourceDoc = resolve(dir, 'source.md');
+  const targetDoc = resolve(dir, 'target.md');
+  const slugCache = new Map();
+  try {
+    await writeFile(
+      targetDoc,
+      [
+        '# 6. Abstraction & Audit Assumptions Boundary',
+        '## 1. Axiom 4 — Recognised-State & Causal Dependency DAG',
+        '### `foo_bar` and _italic_ **bold**',
+        '## Duplicate',
+        '## Duplicate',
+        '## Duplicate-1',
+        '```md',
+        '## Hidden In Fence',
+        '```',
+      ].join('\n'),
+    );
+    await writeFile(sourceDoc, '## Local Heading\n');
+
+    await assertValidHeadingAnchor('source.md', sourceDoc, '#local-heading', slugCache);
+    await assertValidHeadingAnchor('source.md', sourceDoc, 'target.md#6-abstraction--audit-assumptions-boundary', slugCache);
+    await assertValidHeadingAnchor('source.md', sourceDoc, 'target.md#1-axiom-4--recognised-state--causal-dependency-dag', slugCache);
+    await assertValidHeadingAnchor('source.md', sourceDoc, 'target.md#foo_bar-and-italic-bold', slugCache);
+    await assertValidHeadingAnchor('source.md', sourceDoc, 'target.md#duplicate', slugCache);
+    await assertValidHeadingAnchor('source.md', sourceDoc, 'target.md#duplicate-1', slugCache);
+    await assertValidHeadingAnchor('source.md', sourceDoc, 'target.md#duplicate-1-1', slugCache);
+
+    // Line anchors and external URLs must be skipped by heading validation.
+    await assertValidHeadingAnchor('source.md', sourceDoc, 'target.md#L1-L2', slugCache);
+    await assertValidHeadingAnchor('source.md', sourceDoc, 'https://example.com/page#missing', slugCache);
+    await assertValidHeadingAnchor('source.md', sourceDoc, 'mailto:test@example.com#ignored', slugCache);
+
+    await assert.rejects(
+      assertValidHeadingAnchor('source.md', sourceDoc, 'target.md#hidden-in-fence', slugCache),
+      /Broken heading anchor/,
+    );
+    await assert.rejects(
+      assertValidHeadingAnchor('source.md', sourceDoc, 'target.md#missing-section', slugCache),
+      /Broken heading anchor/,
+    );
+    await assert.rejects(
+      assertValidHeadingAnchor('source.md', sourceDoc, '#missing-local', slugCache),
+      /Broken heading anchor/,
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -9,6 +9,56 @@ export async function readPair<A, B>(first: Promise<A>, second: Promise<B>): Pro
 }
 
 /**
+ * Run two abort-linked async legs concurrently, aborting the sibling on first failure.
+ * Waits for both legs to settle, removes the abort listener, and prefers the originating
+ * failure when the sibling rejects with WorkQueueCancelledError due to linked abort.
+ */
+export async function runLinkedPair<A, B>(
+  first: (legSignal: AbortSignal) => Promise<A>,
+  second: (legSignal: AbortSignal) => Promise<B>,
+  signal?: AbortSignal,
+): Promise<[A, B]> {
+  if (signal?.aborted) throw new WorkQueueCancelledError();
+  const legController = new AbortController();
+  const abortLeg = () => legController.abort();
+  signal?.addEventListener('abort', abortLeg, { once: true });
+  const legSignal = legController.signal;
+  let firstFailure: 'first' | 'second' | undefined;
+  const runLeg = <T>(leg: 'first' | 'second', fn: () => Promise<T>): Promise<T> => {
+    if (legSignal.aborted) return Promise.reject(new WorkQueueCancelledError());
+    try {
+      return Promise.resolve(fn()).catch(error => {
+        firstFailure ??= leg;
+        abortLeg();
+        throw error;
+      });
+    } catch (error) {
+      firstFailure ??= leg;
+      abortLeg();
+      return Promise.reject(error);
+    }
+  };
+  try {
+    const [a, b] = await Promise.allSettled([
+      runLeg('first', () => first(legSignal)),
+      runLeg('second', () => second(legSignal)),
+    ]);
+    if (a.status === 'rejected' && b.status === 'rejected') {
+      if (signal?.aborted) throw new WorkQueueCancelledError();
+      if (firstFailure === 'second' && a.reason instanceof WorkQueueCancelledError) {
+        throw b.reason;
+      }
+      throw a.reason;
+    }
+    if (a.status === 'rejected') throw a.reason;
+    if (b.status === 'rejected') throw b.reason;
+    return [a.value, b.value];
+  } finally {
+    signal?.removeEventListener('abort', abortLeg);
+  }
+}
+
+/**
  * Run indexed async work with bounded concurrency.
  * Stops assigning new items after a failure or abort, drains started work,
  * and reports the lowest-index error (or WorkQueueCancelledError if aborted).

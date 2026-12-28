@@ -392,7 +392,7 @@ test('a principal epoch change invalidates delegated L1 signatures and blocks L2
     await send(relayer, buildRelayedDelegatedExecutionCall(signedExec));
     assert.equal((await extensions.mandate(client, l2MandateId)).usedCount, 2);
 
-    // Check the service’s delegation routes against the events indexed on Anvil.
+    // Check the service's delegation routes against the events indexed on Anvil.
     const serviceDir = await mkdtemp(join(tmpdir(), 'ava-delegation-svc-'));
     const service = await buildAvaService({
       client,
@@ -447,7 +447,7 @@ test('a principal epoch change invalidates delegated L1 signatures and blocks L2
       assert.ok(directItem, 'unified projection must contain owner-direct L1 receipt');
       assert.equal(directItem.delegation, undefined, 'non-delegated L1 receipt must omit delegation metadata');
 
-      // Read the mandate’s active status along with its grant and execution events.
+      // Read the mandate's active status along with its grant and execution events.
       const mandateProj = await svc.delegationMandate(l2MandateId);
       assert.equal(mandateProj.active, true);
       assert.equal(mandateProj.currentPrincipalEpoch, '0');
@@ -606,7 +606,7 @@ test('a principal epoch change invalidates delegated L1 signatures and blocks L2
       );
       const healthyBlock = healthySync.snapshot.blockNumber;
 
-      // Correct state 1 to Downgraded. The correction advances its transition and invalidates object 2’s dependency.
+      // Correct state 1 to Downgraded. The correction advances its transition and invalidates object 2's dependency.
       await send(admin, sdk.registerEvidence({
         appId: APP_ID,
         workflowKey: WORKFLOW_KEY,

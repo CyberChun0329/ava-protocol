@@ -7,6 +7,7 @@ import {
     AVARequestAllocation,
     AVARequestCorrectionActions
 } from "../../src/extensions/requests/AVARequestAllocation.sol";
+import {AVAExtensionHelpers} from "../../src/extensions/shared/AVAExtensionHelpers.sol";
 import {RequestAllocationFixture} from "../helpers/RequestAllocationFixture.sol";
 import {RequestCorrectionApplication, CorrectionExecutor} from "../RequestCorrections.t.sol";
 
@@ -59,6 +60,7 @@ contract RequestLifecycleHandler is RequestAllocationFixture {
     uint256 public subjectReplacements;
     uint256 public expiryAdvances;
     uint256 public rejectedConsumptions;
+    uint256 private replayAttempts;
 
     constructor() {
         application = new RequestCorrectionApplication(APP, RESPONSE);
@@ -77,22 +79,55 @@ contract RequestLifecycleHandler is RequestAllocationFixture {
     }
 
     function create() public returns (uint256 id) {
-        return _createOccurrence(keccak256(abi.encode(PARAMETERS, successfulCreations)));
+        return _createOccurrence(
+            keccak256(abi.encode(PARAMETERS, successfulCreations)),
+            keccak256(abi.encode(BURDEN, successfulCreations)),
+            false
+        );
     }
 
     /// @notice A different source state must not replay an already consumed execution meaning.
     function createReplay(uint256 seed) public returns (uint256 id) {
-        return _createOccurrence(requestAt(seed).input.parametersHash);
+        return _createOccurrence(
+            requestAt(seed).input.parametersHash,
+            keccak256(abi.encode(BURDEN, successfulCreations, "replay", ++replayAttempts)),
+            true
+        );
     }
 
-    function _createOccurrence(bytes32 parameters) private returns (uint256 id) {
+    function _createOccurrence(bytes32 parameters, bytes32 burden, bool isReplay) private returns (uint256 id) {
         if (requestIds.length == MAX_REQUESTS) return 0;
         uint64 expiry = uint64(block.timestamp + 7 days);
-        bytes32 burden = keccak256(abi.encode(BURDEN, successfulCreations));
         uint256 state = _createRequestState(address(executor), RESPONSE, parameters, burden, expiry);
-        id = _createRequest(
-            AVARequestAllocation.RequestInput(state, address(executor), RESPONSE, parameters, burden, expiry)
-        );
+        AVARequestAllocation.RequestInput memory input =
+            AVARequestAllocation.RequestInput(state, address(executor), RESPONSE, parameters, burden, expiry);
+        if (!isReplay) {
+            id = _createRequest(input);
+            _rememberRequest(id);
+            return id;
+        }
+        return _tryCreateReplay(input);
+    }
+
+    function _tryCreateReplay(AVARequestAllocation.RequestInput memory input) private returns (uint256 id) {
+        bool alreadyConsumed = requestAllocation.consumedRequestIdByMeaning(
+            AVAExtensionHelpers.meaningKey(
+                address(requestAllocation), APP, input.executor, input.responseClass, input.parametersHash
+            )
+        ) != 0;
+        requestVm.prank(SOURCE_ACTOR);
+        (bool ok, bytes memory ret) = address(requestAllocation)
+            .call(abi.encodeCall(AVARequestAllocation.createRequest, (input, ROLE_SOURCE, _authority(ROLE_SOURCE))));
+        if (!ok) {
+            if (!alreadyConsumed) {
+                assembly ("memory-safe") {
+                    revert(add(ret, 0x20), mload(ret))
+                }
+            }
+            return 0;
+        }
+        id = abi.decode(ret, (uint256));
+        if (alreadyConsumed) invalidSuccess = true;
         _rememberRequest(id);
     }
 

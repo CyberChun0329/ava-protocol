@@ -22,10 +22,10 @@ import {
   FALLBACK_CONCURRENCY,
   MULTICALL_CHUNK,
   MULTICALL_CHUNK_CONCURRENCY,
+  requestsSupportAbi,
   resolveSettledSupports,
 } from './batch-readers.ts';
-import { parseUint256Decimal } from './chain-policy.ts';
-import { mapChunksBounded, readPair } from './concurrency.ts';
+import { mapChunksBounded, readPair, runLinkedPair } from './concurrency.ts';
 import type { BoundedItems } from './query.ts';
 import type { ServiceRouteRuntime } from './route-runtime.ts';
 import { directReadCall, resolveSettledRead } from './settled-read.ts';
@@ -64,16 +64,13 @@ export function registerImpactRoute(ctx: ImpactRouteContext): void {
   app.get<{ Params: { id: string } }>('/v1/recognitions/:id/impact', {
     schema: positiveIdParamsSchema,
   }, async (request, reply) => admittedQuery(request, reply, recordQueryWork, async signal => {
-    const rootStateId = parseUint256Decimal(request.params.id);
-    if (rootStateId === undefined || rootStateId === 0n) {
-      return reply.code(400).send({ error: 'invalid_request' });
-    }
+    const rootStateId = BigInt(request.params.id);
     const asOf = await readSnapshot(async () => query.health(), signal);
     if (signal.aborted) throw new WorkQueueCancelledError();
     if (asOf.status !== 'synced' || asOf.indexedBlock === undefined || !asOf.indexedBlockHash) {
       return reply.code(503).send({
         error: 'index_not_synced',
-        message: 'AvaQuery index is not synced; downstream impact analysis requires indexed chain blocks.',
+        message: 'Local index is not synced; downstream impact analysis requires indexed chain blocks.',
       });
     }
     const indexedBlock = asOf.indexedBlock;
@@ -131,7 +128,7 @@ export function registerImpactRoute(ctx: ImpactRouteContext): void {
         }
 
         limitations.push(
-          `Downstream discovery scans indexed AvaQuery events up to canonical block ${maxBlock}; historical descendants and completed effects are never mutated.`,
+          `Downstream discovery scans indexed chain events up to canonical block ${maxBlock}; historical descendants and completed effects are never mutated.`,
         );
         limitations.push(
           'Events whose Solidity ABI omits workflowKey are not globally filtered by workflowKey; impact discovery scopes by appId and canonical on-chain dependency links.',
@@ -171,7 +168,8 @@ export function registerImpactRoute(ctx: ImpactRouteContext): void {
         }
 
         // Walk the dependency graph before loading records for affected requests.
-        const discoverDownstreamGraph = async () => {
+        const discoverDownstreamGraph = async (legSignal: AbortSignal) => {
+          if (legSignal.aborted) throw new WorkQueueCancelledError();
           const downstreamLimitations: string[] = [];
           let downstreamTruncated = false;
           if (objWindow.truncated) {
@@ -187,9 +185,9 @@ export function registerImpactRoute(ctx: ImpactRouteContext): void {
               readContractsCanonical(client, chunk.map(objectId => ({
                 address: dependenciesAddress, abi: explainDependenciesAbi, functionName: 'getDependencies', args: [objectId],
               })), point, sdk.batchOptions) as Promise<(readonly { readonly recognisedStateId: bigint; readonly transitionId: bigint }[])[]>,
-            signal,
+            legSignal,
           );
-          if (signal.aborted) throw new WorkQueueCancelledError();
+          if (legSignal.aborted) throw new WorkQueueCancelledError();
           for (let i = 0; i < candidateObjectIds.length; i++) {
             const objId = candidateObjectIds[i]!;
             for (const dep of depLists[i] ?? []) {
@@ -304,8 +302,11 @@ export function registerImpactRoute(ctx: ImpactRouteContext): void {
         };
 
         // Batch the state, object and dependency checks for the discovered graph.
-        const hydrateDownstreamStates = async (discoveredDownstream: readonly DiscoveredDownstreamEntry[]) => {
-          if (signal.aborted) throw new WorkQueueCancelledError();
+        const hydrateDownstreamStates = async (
+          discoveredDownstream: readonly DiscoveredDownstreamEntry[],
+          legSignal: AbortSignal,
+        ) => {
+          if (legSignal.aborted) throw new WorkQueueCancelledError();
           const downStateIds = new Set<bigint>();
           const statelessObjIds = new Set<bigint>();
           const downObjIds = new Set<bigint>();
@@ -342,7 +343,7 @@ export function registerImpactRoute(ctx: ImpactRouteContext): void {
             impactChunkSize,
             impactChunkConcurrency,
             chunk => readContractsCanonical(client, chunk, point, sdk.batchOptions),
-            signal,
+            legSignal,
           );
 
           const stateMap = new Map<bigint, StateT>();
@@ -401,8 +402,8 @@ export function registerImpactRoute(ctx: ImpactRouteContext): void {
         };
 
         // Exact requests only reference their primary state. Scoped requests can name additional witnesses.
-        const fetchRequestWitnesses = async () => {
-          if (signal.aborted) throw new WorkQueueCancelledError();
+        const fetchRequestWitnesses = async (legSignal: AbortSignal) => {
+          if (legSignal.aborted) throw new WorkQueueCancelledError();
           const calls: CanonicalReadCall[] = [];
           const lookups: { requestId: bigint; mode: number; witness: number }[] = [];
           for (const { requestId, exactCommitment } of candidateRequests) {
@@ -419,7 +420,7 @@ export function registerImpactRoute(ctx: ImpactRouteContext): void {
             impactChunkSize,
             impactChunkConcurrency,
             slice => readContractsCanonical(client, slice, point, sdk.batchOptions),
-            signal,
+            legSignal,
           );
           const witnessesByRequest = new Map<bigint, readonly WitnessT[]>();
           for (const { requestId, mode, witness } of lookups) {
@@ -433,8 +434,11 @@ export function registerImpactRoute(ctx: ImpactRouteContext): void {
           readonly matchedVia: 'primary' | 'witness' | 'both';
           readonly matchedStateIds: readonly string[];
         };
-        const hydrateMatchedRequests = async (matchedRequests: readonly MatchedRequest[]) => {
-          if (signal.aborted) throw new WorkQueueCancelledError();
+        const hydrateMatchedRequests = async (
+          matchedRequests: readonly MatchedRequest[],
+          legSignal: AbortSignal,
+        ) => {
+          if (legSignal.aborted) throw new WorkQueueCancelledError();
           const downstreamRequests: DownstreamAffectedRequestWire[] = [];
           let completedEffectCount = 0;
           let openRequestCount = 0;
@@ -450,7 +454,7 @@ export function registerImpactRoute(ctx: ImpactRouteContext): void {
               readContractsCanonical(client, slice.map(m => ({
                 address: a.requests, abi: requestsAbi, functionName: 'getRequest', args: [m.requestId],
               })), point, sdk.batchOptions) as Promise<RequestT[]>,
-            signal,
+            legSignal,
           );
 
           const isOpen = (rec: RequestT) => !rec.cancelled && !rec.consumed && !rec.completed;
@@ -461,11 +465,11 @@ export function registerImpactRoute(ctx: ImpactRouteContext): void {
             impactChunkConcurrency,
             chunk =>
               readContractsCanonicalSettled(client, chunk.map(requestId => ({
-                address: a.requests, abi: requestsAbi, functionName: 'validateCurrentSupport', args: [requestId],
+                address: a.requests, abi: requestsSupportAbi, functionName: 'validateCurrentSupport', args: [requestId],
               })), point, sdk.batchOptions),
-            signal,
+            legSignal,
           );
-          const openSupports = await resolveSettledSupports(client, sdk, openRequestIds, openSupportSettled, point, signal);
+          const openSupports = await resolveSettledSupports(client, sdk, openRequestIds, openSupportSettled, point, legSignal);
 
           for (let i = 0; i < matchedRequests.length; i++) {
             const match = matchedRequests[i]!;
@@ -493,54 +497,63 @@ export function registerImpactRoute(ctx: ImpactRouteContext): void {
           return { downstreamRequests, completedEffectCount, openRequestCount };
         };
 
-        // Wait for root and downstream reads to settle. Report any root error first.
-        const root = readPair(
-          rootState.evidenceReceiptId > 0n
-            ? readContractsCanonical(client, [
-                { address: a.evidence, abi: evidenceAbi, functionName: 'getEvidenceReference', args: [rootState.evidenceReceiptId] },
-                { address: a.evidence, abi: evidenceAbi, functionName: 'isEvidenceAvailableForPackage', args: [rootState.evidenceReceiptId, rootState.packageId] },
-              ], point, sdk.batchOptions)
-            : Promise.resolve([null, false]),
-          readChallengesAndCorrectionsAtPoint(
-            client, sdk, correctionsAddress, { coreChallengeIds: rootCoreChallengeIds }, point,
-          ),
-        );
-        let rootFailure: { error: unknown } | undefined;
-        root.catch(error => { rootFailure = { error }; });
-
-        const readDownstream = async () => {
-          const [graph, witnesses] = await readPair(discoverDownstreamGraph(), fetchRequestWitnesses());
-          if (rootFailure) throw rootFailure.error;
-          if (signal.aborted) throw new WorkQueueCancelledError();
-          if (graph.truncated) truncated = true;
-          limitations.push(...graph.limitations);
-          if (reqWindow.truncated) {
-            truncated = true;
-            limitations.push(`RequestCreated scan reached cap (${IMPACT_SCAN_LIMIT} events); additional downstream requests may exist.`);
-          }
-
-          const matches: MatchedRequest[] = [];
-          for (const { requestId, recognisedStateId } of candidateRequests) {
-            const primary = graph.affectedStateIds.has(recognisedStateId);
-            let matched: Set<bigint> | undefined;
-            for (const witness of witnesses.get(requestId) ?? []) {
-              if (graph.affectedStateIds.has(witness.recognisedStateId)) {
-                (matched ??= new Set()).add(witness.recognisedStateId);
-              }
+        // Link root and downstream legs so any failure cancels remaining sibling chunks while preserving root error precedence.
+        const [[rootEvidenceBatch, rootCorrections], [states, requests]] = await runLinkedPair(
+          async rootSignal => {
+            if (rootSignal.aborted) throw new WorkQueueCancelledError();
+            return readPair(
+              rootState.evidenceReceiptId > 0n
+                ? readContractsCanonical(client, [
+                    { address: a.evidence, abi: evidenceAbi, functionName: 'getEvidenceReference', args: [rootState.evidenceReceiptId] },
+                    { address: a.evidence, abi: evidenceAbi, functionName: 'isEvidenceAvailableForPackage', args: [rootState.evidenceReceiptId, rootState.packageId] },
+                  ], point, sdk.batchOptions)
+                : Promise.resolve([null, false]),
+              readChallengesAndCorrectionsAtPoint(
+                client, sdk, correctionsAddress, { coreChallengeIds: rootCoreChallengeIds }, point,
+              ),
+            );
+          },
+          async downstreamSignal => {
+            const [graph, witnesses] = await runLinkedPair(
+              legSignal => discoverDownstreamGraph(legSignal),
+              legSignal => fetchRequestWitnesses(legSignal),
+              downstreamSignal,
+            );
+            if (downstreamSignal.aborted) throw new WorkQueueCancelledError();
+            if (graph.truncated) truncated = true;
+            limitations.push(...graph.limitations);
+            if (reqWindow.truncated) {
+              truncated = true;
+              limitations.push(`RequestCreated scan reached cap (${IMPACT_SCAN_LIMIT} events); additional downstream requests may exist.`);
             }
-            if (!primary && !matched) continue;
-            if (primary) matched?.add(recognisedStateId);
-            matches.push({
-              requestId,
-              matchedVia: matched ? (primary ? 'both' : 'witness') : 'primary',
-              matchedStateIds: matched
-                ? [...matched].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0)).map(String)
-                : [recognisedStateId.toString()],
-            });
-          }
-          return readPair(hydrateDownstreamStates(graph.discoveredDownstream), hydrateMatchedRequests(matches));
-        };
-        const [[rootEvidenceBatch, rootCorrections], [states, requests]] = await readPair(root, readDownstream());
+
+            const matches: MatchedRequest[] = [];
+            for (const { requestId, recognisedStateId } of candidateRequests) {
+              const primary = graph.affectedStateIds.has(recognisedStateId);
+              let matched: Set<bigint> | undefined;
+              for (const witness of witnesses.get(requestId) ?? []) {
+                if (graph.affectedStateIds.has(witness.recognisedStateId)) {
+                  (matched ??= new Set()).add(witness.recognisedStateId);
+                }
+              }
+              if (!primary && !matched) continue;
+              if (primary) matched?.add(recognisedStateId);
+              matches.push({
+                requestId,
+                matchedVia: matched ? (primary ? 'both' : 'witness') : 'primary',
+                matchedStateIds: matched
+                  ? [...matched].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0)).map(String)
+                  : [recognisedStateId.toString()],
+              });
+            }
+            return runLinkedPair(
+              legSignal => hydrateDownstreamStates(graph.discoveredDownstream, legSignal),
+              legSignal => hydrateMatchedRequests(matches, legSignal),
+              downstreamSignal,
+            );
+          },
+          signal,
+        );
         if (signal.aborted) throw new WorkQueueCancelledError();
         const rootEvidenceRef = rootEvidenceBatch[0] as EvidenceRefT | null;
         const rootEvidenceAvailable = Boolean(rootEvidenceBatch[1]);

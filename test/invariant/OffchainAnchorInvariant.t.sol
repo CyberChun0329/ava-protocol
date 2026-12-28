@@ -53,6 +53,7 @@ contract OffchainAnchorHandler is RequestAllocationFixture {
     TrackedSignedEvidence[] private signedEvidenceItems;
     uint256 private batchCount;
     uint256 private nonce;
+    bool private signerPermitted = true;
     bool public invalidSuccess;
 
     constructor() {
@@ -97,7 +98,7 @@ contract OffchainAnchorHandler is RequestAllocationFixture {
             scopeHash: keccak256(abi.encode("inv.scope", nonce)),
             parentReceiptHash: bytes32(0),
             issuedAt: uint64(block.timestamp),
-            expiresAt: 0,
+            expiresAt: uint64(block.timestamp + 100 + (nonce % 500)),
             nonce: itemNonce,
             uri: "ava://inv"
         });
@@ -164,7 +165,7 @@ contract OffchainAnchorHandler is RequestAllocationFixture {
     function prepareSignedEvidence() public {
         if (signedEvidenceItems.length >= 12) return;
         bytes32 evNonce = keccak256(abi.encode("inv.ev.nonce", ++nonce));
-        uint64 deadline = uint64(block.timestamp + 30 days);
+        uint64 deadline = uint64(block.timestamp + 150 + (nonce % 450));
         AVAEvidenceRegistry.EvidenceRegistrationInput memory input = AVAEvidenceRegistry.EvidenceRegistrationInput({
             appId: APP, workflowKey: REQUEST_WORKFLOW, packageId: requestPackageId,
             roleKey: ROLE_SIGNER, subjectId: _authority(ROLE_SIGNER),
@@ -184,6 +185,7 @@ contract OffchainAnchorHandler is RequestAllocationFixture {
         TrackedItem storage item = items[seed % items.length];
         bool wasRevoked = item.revoked;
         bool wasMaterialized = item.materializedId != 0;
+        bool wasExpired = item.receipt.expiresAt != 0 && block.timestamp > item.receipt.expiresAt;
         requestVm.prank(RELAYER);
         (bool ok, bytes memory ret) = address(anchor)
             .call(
@@ -193,7 +195,7 @@ contract OffchainAnchorHandler is RequestAllocationFixture {
                 )
             );
         if (ok) {
-            if (wasRevoked || wasMaterialized) invalidSuccess = true;
+            if (wasRevoked || wasMaterialized || !signerPermitted || wasExpired) invalidSuccess = true;
             item.materializedId = abi.decode(ret, (uint256));
         }
     }
@@ -232,6 +234,7 @@ contract OffchainAnchorHandler is RequestAllocationFixture {
         if (signedEvidenceItems.length == 0) return;
         TrackedSignedEvidence storage ev = signedEvidenceItems[seed % signedEvidenceItems.length];
         bool wasUsed = ev.usedOrCancelled;
+        bool wasExpired = block.timestamp > ev.deadline;
         requestVm.prank(RELAYER);
         (bool ok, bytes memory ret) = address(evidenceRegistry)
             .call(
@@ -241,7 +244,7 @@ contract OffchainAnchorHandler is RequestAllocationFixture {
                 )
             );
         if (ok) {
-            if (wasUsed) invalidSuccess = true;
+            if (wasUsed || !signerPermitted || wasExpired) invalidSuccess = true;
             ev.usedOrCancelled = true;
             ev.evidenceId = abi.decode(ret, (uint256));
         }
@@ -263,6 +266,11 @@ contract OffchainAnchorHandler is RequestAllocationFixture {
     function togglePermission(bool allowed) public {
         authorityMatrix.setPermission(APP, ROLE_SIGNER, ACTION_ATTEST, allowed);
         authorityMatrix.setPermission(APP, ROLE_SIGNER, AVACoreTypes.ACTION_REGISTER_EVIDENCE, allowed);
+        signerPermitted = allowed;
+    }
+
+    function warpTime(uint16 delta) public {
+        requestVm.warp(block.timestamp + (uint256(delta) % 300) + 1);
     }
 
     function assertInvariants() external view {
@@ -311,7 +319,7 @@ contract OffchainAnchorInvariantTest {
     }
 
     function targetSelectors() public view returns (FuzzSelector[] memory targets) {
-        bytes4[] memory selectors = new bytes4[](7);
+        bytes4[] memory selectors = new bytes4[](8);
         selectors[0] = OffchainAnchorHandler.anchorMultiLeaf.selector;
         selectors[1] = OffchainAnchorHandler.materialize.selector;
         selectors[2] = OffchainAnchorHandler.revoke.selector;
@@ -319,6 +327,7 @@ contract OffchainAnchorInvariantTest {
         selectors[4] = OffchainAnchorHandler.relaySignedEvidence.selector;
         selectors[5] = OffchainAnchorHandler.cancelSignedEvidence.selector;
         selectors[6] = OffchainAnchorHandler.togglePermission.selector;
+        selectors[7] = OffchainAnchorHandler.warpTime.selector;
         targets = new FuzzSelector[](1);
         targets[0] = FuzzSelector(address(handler), selectors);
     }

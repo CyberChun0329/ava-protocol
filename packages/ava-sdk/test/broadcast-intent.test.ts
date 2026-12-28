@@ -286,4 +286,21 @@ test('observeBroadcastIntent rejects malformed head fields and avoids fetching b
     await observeBroadcastIntent(wrongRecheckClient, hash, expected),
     { status: 'unavailable', code: 'rpc_unavailable', hash },
   );
+
+  // Same-block placement check also rejects a block with mismatched number as rpc_unavailable.
+  const wrongSameBlockClient = {
+    getChainId: async () => 31337,
+    getTransaction: async () => ({ hash, from: actor, to: target, value: 7n, input: '0x1122', chainId: 31337,
+      blockNumber: 42n, blockHash, transactionIndex: 0 }),
+    getTransactionReceipt: async () => ({ transactionHash: hash, from: actor, to: target, blockNumber: 42n,
+      blockHash, transactionIndex: 0, status: 'success', logs: [] }),
+    getBlock: async ({ blockTag }: { blockTag?: string; blockNumber?: bigint }) => {
+      if (blockTag === 'latest') return { number: 42n, hash: blockHash, timestamp: 100n, transactions: [hash] };
+      return { number: 41n, hash: blockHash, timestamp: 100n, transactions: [hash] };
+    },
+  } as unknown as PublicClient;
+  assert.deepEqual(
+    await observeBroadcastIntent(wrongSameBlockClient, hash, expected),
+    { status: 'unavailable', code: 'rpc_unavailable', hash },
+  );
 });

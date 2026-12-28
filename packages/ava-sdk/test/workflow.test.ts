@@ -783,7 +783,11 @@ test('syncWorkflowSpace validates recognised state reference id and marks cross-
     transitionId: 3n,
   });
   const blockHash = keccak256(toHex('block.ref.scope'));
+  const depsAddr = '0x00000000000000000000000000000000000000d2' as Address;
   const refAbi = parseAbi([
+    'function DEPENDENCIES() view returns (address)',
+    'function GOVERNANCE_KERNEL() view returns (address)',
+    'function dependenciesCurrentBatch(uint256[] objectIds) view returns (bool[])',
     'function getRecognisedStateReference(uint256 id) view returns ((uint256 id, uint256 governedObjectId, bytes32 appId, bytes32 workflowKey, uint256 packageId, uint8 stage, uint8 status, bytes32 subjectId, uint256 evidenceReceiptId, uint256 disclosurePolicyId, uint256 lastTransitionId) stateRef)',
   ]);
 
@@ -794,6 +798,16 @@ test('syncWorkflowSpace validates recognised state reference id and marks cross-
       assert.equal(method, 'eth_call');
       const [{ data }] = params as [{ data: Hex }];
       const decoded = decodeFunctionData({ abi: refAbi, data });
+      if (decoded.functionName === 'DEPENDENCIES') {
+        return encodeFunctionResult({ abi: refAbi, functionName: 'DEPENDENCIES', result: depsAddr });
+      }
+      if (decoded.functionName === 'GOVERNANCE_KERNEL') {
+        return encodeFunctionResult({ abi: refAbi, functionName: 'GOVERNANCE_KERNEL', result: coreAddresses.kernel });
+      }
+      if (decoded.functionName === 'dependenciesCurrentBatch') {
+        const ids = decoded.args[0] as readonly bigint[];
+        return encodeFunctionResult({ abi: refAbi, functionName: 'dependenciesCurrentBatch', result: ids.map(() => true) });
+      }
       assert.equal(decoded.functionName, 'getRecognisedStateReference');
       return encodeFunctionResult({
         abi: refAbi,
@@ -1077,4 +1091,426 @@ test('syncWorkflowSpace rejects out-of-range uint8 status words in getRecognised
       `dirty uint8 status word ${dirtyStatusWord} must throw AvaReadError`,
     );
   }
+});
+
+test('syncWorkflowSpace validates ref.governedObjectId, checks omitted object dependencies, and validates pending mandate scope and type', async () => {
+  const { decodeFunctionData, encodeFunctionResult, parseAbi } = await import('viem');
+  const coreAddresses = Object.fromEntries(
+    Object.keys(avaAbis).map((k, i) => [k, `0x${(i + 1).toString(16).padStart(40, '0')}`]),
+  ) as CoreAddresses;
+  const delegation = '0x00000000000000000000000000000000000000f5' as Address;
+  const depsAddr = '0x00000000000000000000000000000000000000d5' as Address;
+  const sdk = new AvaSdk({ chainId: 31337, addresses: coreAddresses });
+  const extensions = new AvaExtensions(sdk, { delegation });
+  const blockHash = keccak256(toHex('block.workflow.mandate-scope'));
+  const syncAbi = parseAbi([
+    'function DEPENDENCIES() view returns (address)',
+    'function GOVERNANCE_KERNEL() view returns (address)',
+    'function dependenciesCurrentBatch(uint256[] objectIds) view returns (bool[])',
+    'function getRecognisedStateReference(uint256 id) view returns ((uint256 id, uint256 governedObjectId, bytes32 appId, bytes32 workflowKey, uint256 packageId, uint8 stage, uint8 status, bytes32 subjectId, uint256 evidenceReceiptId, uint256 disclosurePolicyId, uint256 lastTransitionId) stateRef)',
+    'function isMandateActive(uint256 mandateId) view returns (bool)',
+    'function getMandate(uint256 mandateId) view returns ((uint256 id, bytes32 appId, bytes32 workflowKey, bytes32 roleKey, bytes32 actionKey, bytes32 principalSubjectId, bytes32 scopeHash, bytes32 exactCallHash, bytes32 policyModuleIdentityHash, address principalAccount, uint64 principalEpoch, uint32 maxUses, address delegate, uint64 validAfter, uint32 usedCount, address target, bytes4 selector, uint64 validUntil, address policyModule, uint64 grantedAt, bool allowOffchainReceipts, bool revoked, bool frozen) mandate)',
+  ]);
+
+  const graph: WorkflowGraph = {
+    version: 'ava.workflow-graph.v1',
+    appId: APP_ID,
+    workflowKey: WORKFLOW_KEY,
+    nodes: [
+      { id: 'verify_milestone', stage: 'verification', actionKey: ACTION_VERIFY },
+      {
+        id: 'allocate_action',
+        stage: 'allocation',
+        actionKey: ACTION_ALLOCATE,
+        dependsOn: ['verify_milestone'],
+        delegation: { allowed: true, mandateRequired: true },
+      },
+    ],
+  };
+
+  const makeClient = (opts: {
+    refObjectId?: bigint;
+    depCurrent?: Record<string, boolean>;
+    mandate?: {
+      appId?: Hex;
+      workflowKey?: Hex;
+      actionKey?: Hex;
+      allowOffchainReceipts?: boolean;
+      active?: boolean;
+      revert?: boolean;
+    };
+  }) => {
+    const queriedObjectIds: bigint[] = [];
+    const client = {
+      getChainId: async () => 31337,
+      getBlock: async () => ({ number: 40n, hash: blockHash, timestamp: 1_700_000_000n }),
+      request: async ({ method, params }: { method: string; params?: unknown[] }) => {
+        assert.equal(method, 'eth_call');
+        const [{ data }] = params as [{ to: Address; data: Hex }];
+        const decoded = decodeFunctionData({ abi: syncAbi, data });
+        if (decoded.functionName === 'DEPENDENCIES') {
+          return encodeFunctionResult({ abi: syncAbi, functionName: 'DEPENDENCIES', result: depsAddr });
+        }
+        if (decoded.functionName === 'GOVERNANCE_KERNEL') {
+          return encodeFunctionResult({ abi: syncAbi, functionName: 'GOVERNANCE_KERNEL', result: coreAddresses.kernel });
+        }
+        if (decoded.functionName === 'dependenciesCurrentBatch') {
+          const ids = decoded.args[0] as readonly bigint[];
+          queriedObjectIds.push(...ids);
+          return encodeFunctionResult({
+            abi: syncAbi,
+            functionName: 'dependenciesCurrentBatch',
+            result: ids.map(id => opts.depCurrent?.[id.toString()] ?? true),
+          });
+        }
+        if (decoded.functionName === 'getRecognisedStateReference') {
+          return encodeFunctionResult({
+            abi: syncAbi,
+            functionName: 'getRecognisedStateReference',
+            result: {
+              id: 20n,
+              governedObjectId: opts.refObjectId ?? 10n,
+              appId: APP_ID,
+              workflowKey: WORKFLOW_KEY,
+              packageId: 1n,
+              stage: 2,
+              status: RecognitionStatus.Vested,
+              subjectId: zeroHash,
+              evidenceReceiptId: 1n,
+              disclosurePolicyId: 1n,
+              lastTransitionId: 3n,
+            },
+          });
+        }
+        if (decoded.functionName === 'isMandateActive') {
+          return encodeFunctionResult({ abi: syncAbi, functionName: 'isMandateActive', result: opts.mandate?.active ?? true });
+        }
+        if (decoded.functionName === 'getMandate') {
+          if (opts.mandate?.revert) {
+            throw Object.assign(new Error('execution reverted'), { code: 3, data: '0x08c379a0' });
+          }
+          return encodeFunctionResult({
+            abi: syncAbi,
+            functionName: 'getMandate',
+            result: {
+              id: decoded.args[0] as bigint,
+              appId: opts.mandate?.appId ?? APP_ID,
+              workflowKey: opts.mandate?.workflowKey ?? WORKFLOW_KEY,
+              roleKey: zeroHash,
+              actionKey: opts.mandate?.actionKey ?? ACTION_ALLOCATE,
+              principalSubjectId: zeroHash,
+              scopeHash: zeroHash,
+              exactCallHash: zeroHash,
+              policyModuleIdentityHash: zeroHash,
+              principalAccount: PRINCIPAL_ADDR,
+              principalEpoch: 1n,
+              maxUses: opts.mandate?.allowOffchainReceipts ? 0 : 1,
+              delegate: PRINCIPAL_ADDR,
+              validAfter: 1n,
+              usedCount: 0,
+              target: coreAddresses.requests,
+              selector: '0x00000001',
+              validUntil: 999999n,
+              policyModule: '0x0000000000000000000000000000000000000000',
+              grantedAt: 1n,
+              allowOffchainReceipts: opts.mandate?.allowOffchainReceipts ?? false,
+              revoked: false,
+              frozen: false,
+            },
+          });
+        }
+        throw new Error(`Unexpected call: ${(decoded as { functionName: string }).functionName}`);
+      },
+    } as unknown as PublicClient;
+    return { client, queriedObjectIds };
+  };
+
+  const makeSpace = (governedObjectId?: bigint) => {
+    let space = recordWorkflowNodeCompletion(graph, createWorkflowSpace(graph, 'space:workflow-mandate-scope'), 'verify_milestone', {
+      outcome: 'vested',
+      recognisedStateId: 20n,
+      transitionId: 3n,
+      ...(governedObjectId !== undefined ? { governedObjectId } : {}),
+    });
+    return { ...space, nodes: { ...space.nodes, allocate_action: { status: 'pending' as const, mandateId: 7n } } };
+  };
+
+  // 1. Healthy matching object and on-chain mandate marks allocate_action ready.
+  {
+    const { client, queriedObjectIds } = makeClient({ refObjectId: 10n, depCurrent: { '10': true }, mandate: {} });
+    const synced = await syncWorkflowSpace(client, sdk, graph, makeSpace(10n), POLICY, { extensions });
+    assert.deepEqual(synced.evaluation.ready.map(r => r.nodeId), ['allocate_action']);
+    assert.deepEqual(queriedObjectIds, [10n]);
+  }
+
+  // 2. Mismatched node-pinned governedObjectId marks recognisedStateById['20'].status = 0 and pauses allocate_action.
+  {
+    const { client, queriedObjectIds } = makeClient({ refObjectId: 10n, depCurrent: { '10': true, '99': true }, mandate: {} });
+    const synced = await syncWorkflowSpace(client, sdk, graph, makeSpace(99n), POLICY, { extensions });
+    assert.equal(synced.liveChecks.recognisedStateById?.['20']?.status, 0);
+    assert.ok(queriedObjectIds.includes(10n), 'ref.governedObjectId must be checked in dependenciesCurrentBatch');
+    assert.deepEqual(synced.evaluation.ready, []);
+  }
+
+  // 3. Omitted governedObjectId with stale ref.governedObjectId dependency is NOT marked ready.
+  {
+    const { client, queriedObjectIds } = makeClient({ refObjectId: 10n, depCurrent: { '10': false }, mandate: {} });
+    const synced = await syncWorkflowSpace(client, sdk, graph, makeSpace(undefined), POLICY, { extensions });
+    assert.ok(queriedObjectIds.includes(10n));
+    assert.equal(synced.liveChecks.dependencyCurrentByObjectId?.['10'], false);
+    assert.deepEqual(synced.evaluation.ready, []);
+    assert.ok(synced.evaluation.invalidatedReliances.some(i => i.nodeId === 'verify_milestone' && i.reason === 'dependency_invalidated'));
+  }
+
+  // 4. Wrong appId / workflowKey / actionKey or allowOffchainReceipts=true marks mandate inactive and pauses allocate_action.
+  const otherBytes32 = keccak256(toHex('ava.workflow.wrong.scope'));
+  for (const [label, mandateOverride] of [
+    ['wrong appId', { appId: otherBytes32 }],
+    ['wrong workflowKey', { workflowKey: otherBytes32 }],
+    ['wrong actionKey', { actionKey: otherBytes32 }],
+    ['offchain mandate', { allowOffchainReceipts: true }],
+  ] as const) {
+    const { client } = makeClient({ refObjectId: 10n, depCurrent: { '10': true }, mandate: mandateOverride });
+    const synced = await syncWorkflowSpace(client, sdk, graph, makeSpace(10n), POLICY, { extensions });
+    assert.equal(synced.liveChecks.activeMandateById?.['7'], false, label);
+    assert.deepEqual(synced.evaluation.ready, [], label);
+    assert.ok(synced.evaluation.paused.some(p => p.nodeId === 'allocate_action' && p.reason === 'mandate_inactive'), label);
+  }
+
+  // 5. Inactive mandate whose getMandate reverts marks activeMandateById['7'] = false instead of throwing AvaReadError.
+  {
+    const { client } = makeClient({ refObjectId: 10n, depCurrent: { '10': true }, mandate: { active: false, revert: true } });
+    const synced = await syncWorkflowSpace(client, sdk, graph, makeSpace(10n), POLICY, { extensions });
+    assert.equal(synced.liveChecks.activeMandateById?.['7'], false);
+    assert.deepEqual(synced.evaluation.ready, []);
+  }
+
+  // 6. Symmetric 4-tier mandate rule:
+  //    - 'anchored-receipt' and 'signed-receipt' require allowOffchainReceipts=true (false rejected);
+  //    - 'offchain-db' and conflicting tiers sharing one mandateId fail closed.
+  const anchoredGraph: WorkflowGraph = {
+    version: 'ava.workflow-graph.v1',
+    appId: APP_ID,
+    workflowKey: WORKFLOW_KEY,
+    nodes: [
+      { id: 'agent_review', stage: 'attribution', actionKey: ACTION_REVIEW, delegation: { allowed: true, mandateRequired: true } },
+    ],
+  };
+  const anchoredSpace = {
+    ...createWorkflowSpace(anchoredGraph, 'space:workflow-anchored-mandate'),
+    nodes: { agent_review: { status: 'pending' as const, mandateId: 7n } },
+  };
+  {
+    const { client } = makeClient({ mandate: { actionKey: ACTION_REVIEW, allowOffchainReceipts: true } });
+    const synced = await syncWorkflowSpace(client, sdk, anchoredGraph, anchoredSpace, POLICY, { extensions });
+    assert.equal(synced.liveChecks.activeMandateById?.['7'], true);
+    assert.deepEqual(synced.evaluation.ready.map(r => [r.nodeId, r.substrate.tier]), [['agent_review', 'anchored-receipt']]);
+  }
+  for (const [label, mandate] of [
+    ['wrong actionKey', { actionKey: otherBytes32, allowOffchainReceipts: true }],
+    ['onchain mandate on anchored-receipt node', { actionKey: ACTION_REVIEW, allowOffchainReceipts: false }],
+  ] as const) {
+    const { client } = makeClient({ mandate });
+    const synced = await syncWorkflowSpace(client, sdk, anchoredGraph, anchoredSpace, POLICY, { extensions });
+    assert.equal(synced.liveChecks.activeMandateById?.['7'], false, label);
+    assert.deepEqual(synced.evaluation.ready, [], label);
+  }
+
+  const ACTION_SIGNED = keccak256(toHex('ava.workflow.action.signed'));
+  const signedPolicy: WorkflowSubstratePolicy = {
+    ...POLICY,
+    rules: [...POLICY.rules, { actionKey: ACTION_SIGNED, defaultTier: 'signed-receipt' }],
+  };
+  const signedGraph: WorkflowGraph = {
+    version: 'ava.workflow-graph.v1',
+    appId: APP_ID,
+    workflowKey: WORKFLOW_KEY,
+    nodes: [
+      { id: 'signed_review', stage: 'attribution', actionKey: ACTION_SIGNED, delegation: { allowed: true, mandateRequired: true } },
+    ],
+  };
+  const signedSpace = {
+    ...createWorkflowSpace(signedGraph, 'space:workflow-signed-mandate'),
+    nodes: { signed_review: { status: 'pending' as const, mandateId: 7n } },
+  };
+  {
+    const { client } = makeClient({ mandate: { actionKey: ACTION_SIGNED, allowOffchainReceipts: true } });
+    const synced = await syncWorkflowSpace(client, sdk, signedGraph, signedSpace, signedPolicy, { extensions });
+    assert.equal(synced.liveChecks.activeMandateById?.['7'], true);
+    assert.deepEqual(synced.evaluation.ready.map(r => [r.nodeId, r.substrate.tier]), [['signed_review', 'signed-receipt']]);
+  }
+  {
+    const { client } = makeClient({ mandate: { actionKey: ACTION_SIGNED, allowOffchainReceipts: false } });
+    const synced = await syncWorkflowSpace(client, sdk, signedGraph, signedSpace, signedPolicy, { extensions });
+    assert.equal(synced.liveChecks.activeMandateById?.['7'], false);
+    assert.deepEqual(synced.evaluation.ready, []);
+  }
+
+  const offchainDbGraph: WorkflowGraph = {
+    version: 'ava.workflow-graph.v1',
+    appId: APP_ID,
+    workflowKey: WORKFLOW_KEY,
+    nodes: [
+      { id: 'db_step', stage: 'handoff', actionKey: ACTION_ESCALATE, delegation: { allowed: true, mandateRequired: true } },
+    ],
+  };
+  const offchainDbSpace = {
+    ...createWorkflowSpace(offchainDbGraph, 'space:workflow-offchain-db-mandate'),
+    nodes: { db_step: { status: 'pending' as const, mandateId: 7n } },
+  };
+  for (const allowOffchainReceipts of [true, false]) {
+    const { client } = makeClient({ mandate: { actionKey: ACTION_ESCALATE, allowOffchainReceipts } });
+    const synced = await syncWorkflowSpace(client, sdk, offchainDbGraph, offchainDbSpace, POLICY, { extensions });
+    assert.equal(synced.liveChecks.activeMandateById?.['7'], false);
+    assert.deepEqual(synced.evaluation.ready, []);
+  }
+
+  const conflictGraph: WorkflowGraph = {
+    version: 'ava.workflow-graph.v1',
+    appId: APP_ID,
+    workflowKey: WORKFLOW_KEY,
+    nodes: [
+      { id: 'receipt_step', stage: 'attribution', actionKey: ACTION_REVIEW, delegation: { allowed: true, mandateRequired: true } },
+      { id: 'onchain_step', stage: 'allocation', actionKey: ACTION_REVIEW, delegation: { allowed: true, mandateRequired: true } },
+    ],
+  };
+  const conflictSpace = {
+    ...createWorkflowSpace(conflictGraph, 'space:workflow-conflict-mandate'),
+    nodes: {
+      receipt_step: { status: 'pending' as const, mandateId: 7n },
+      onchain_step: { status: 'pending' as const, mandateId: 7n },
+    },
+  };
+  for (const allowOffchainReceipts of [true, false]) {
+    const { client } = makeClient({ mandate: { actionKey: ACTION_REVIEW, allowOffchainReceipts } });
+    const synced = await syncWorkflowSpace(client, sdk, conflictGraph, conflictSpace, POLICY, { extensions });
+    assert.equal(synced.liveChecks.activeMandateById?.['7'], false);
+    assert.deepEqual(synced.evaluation.ready, []);
+  }
+});
+
+test('syncWorkflowSpace throws AvaReadError when a non-None recognised state reference has zero governedObjectId', async () => {
+  const { decodeFunctionData, encodeFunctionResult, parseAbi } = await import('viem');
+  const coreAddresses = Object.fromEntries(
+    Object.keys(avaAbis).map((k, i) => [k, `0x${(i + 1).toString(16).padStart(40, '0')}`]),
+  ) as CoreAddresses;
+  const sdk = new AvaSdk({ chainId: 31337, addresses: coreAddresses });
+  const graph: WorkflowGraph = {
+    version: 'ava.workflow-graph.v1',
+    appId: APP_ID,
+    workflowKey: WORKFLOW_KEY,
+    nodes: [
+      { id: 'verify_milestone', stage: 'verification', actionKey: ACTION_VERIFY },
+      { id: 'allocate_action', stage: 'allocation', actionKey: ACTION_ALLOCATE, dependsOn: ['verify_milestone'] },
+    ],
+  };
+  const space = recordWorkflowNodeCompletion(graph, createWorkflowSpace(graph, 'space:zero-object-id'), 'verify_milestone', {
+    outcome: 'vested',
+    recognisedStateId: 20n,
+    transitionId: 3n,
+  });
+  const blockHash = keccak256(toHex('block.workflow.zero-object-id'));
+  const syncAbi = parseAbi([
+    'function DEPENDENCIES() view returns (address)',
+    'function getRecognisedStateReference(uint256 id) view returns ((uint256 id, uint256 governedObjectId, bytes32 appId, bytes32 workflowKey, uint256 packageId, uint8 stage, uint8 status, bytes32 subjectId, uint256 evidenceReceiptId, uint256 disclosurePolicyId, uint256 lastTransitionId) stateRef)',
+  ]);
+  const makeRefClient = (status: number, governedObjectId: bigint) => ({
+    getChainId: async () => 31337,
+    getBlock: async () => ({ number: 50n, hash: blockHash, timestamp: 1_700_000_000n }),
+    request: async ({ method, params }: { method: string; params?: unknown[] }) => {
+      assert.equal(method, 'eth_call');
+      const [{ data }] = params as [{ to: Address; data: Hex }];
+      const decoded = decodeFunctionData({ abi: syncAbi, data });
+      if (decoded.functionName === 'DEPENDENCIES') {
+        return encodeFunctionResult({ abi: syncAbi, functionName: 'DEPENDENCIES', result: '0x00000000000000000000000000000000000000d9' });
+      }
+      return encodeFunctionResult({
+        abi: syncAbi,
+        functionName: 'getRecognisedStateReference',
+        result: {
+          id: 20n,
+          governedObjectId,
+          appId: APP_ID,
+          workflowKey: WORKFLOW_KEY,
+          packageId: 1n,
+          stage: 2,
+          status,
+          subjectId: zeroHash,
+          evidenceReceiptId: 1n,
+          disclosurePolicyId: 1n,
+          lastTransitionId: 3n,
+        },
+      });
+    },
+  }) as unknown as PublicClient;
+
+  for (const status of [RecognitionStatus.Vested, RecognitionStatus.Restored]) {
+    await assert.rejects(
+      () => syncWorkflowSpace(makeRefClient(status, 0n), sdk, graph, space, POLICY),
+      AvaReadError,
+      `non-None status ${status} with governedObjectId=0n must throw AvaReadError`,
+    );
+  }
+
+  // status === None (0) with governedObjectId === 0n remains valid and invalidates the reliance.
+  const noneSynced = await syncWorkflowSpace(makeRefClient(RecognitionStatus.None, 0n), sdk, graph, space, POLICY);
+  assert.equal(noneSynced.liveChecks.recognisedStateById?.['20']?.status, RecognitionStatus.None);
+  assert.deepEqual(noneSynced.evaluation.ready, []);
+  assert.ok(noneSynced.evaluation.invalidatedReliances.some(i => i.nodeId === 'verify_milestone' && i.reason === 'upstream_state_changed'));
+});
+
+test('pending workflow nodes reject completion-only fields and parseWorkflowSpace canonicalizes graphHash', () => {
+  const graph = enterprisePipelineGraph();
+  const baseSpace = createWorkflowSpace(graph, 'space:workflow-pending-integrity');
+  const validated = validateWorkflowGraph(graph);
+  const digest = keccak256(toHex('l1.pending.forbidden'));
+
+  const upperGraphHash = `0x${validated.graphHash.slice(2).toUpperCase()}` as Hex;
+  const parsedUpper = parseWorkflowSpace(
+    graph,
+    JSON.stringify({ ...baseSpace, graphHash: upperGraphHash }),
+  );
+  assert.equal(parsedUpper.graphHash, validated.graphHash);
+
+  const pendingWithMandate = parseWorkflowSpace(
+    graph,
+    JSON.stringify({
+      ...baseSpace,
+      nodes: { ...baseSpace.nodes, ai_screen: { status: 'pending', mandateId: '1' } },
+    }),
+  );
+  assert.equal(pendingWithMandate.nodes.ai_screen?.mandateId, 1n);
+
+  const forbiddenCases: ReadonlyArray<Record<string, unknown>> = [
+    { status: 'pending', outcome: 'forged_outcome' },
+    { status: 'pending', governedObjectId: '1' },
+    { status: 'pending', recognisedStateId: '1', transitionId: '1' },
+    { status: 'pending', recognisedStateId: '1' },
+    { status: 'pending', transitionId: '1' },
+    { status: 'pending', l1ReceiptDigest: digest, l1Signer: PRINCIPAL_ADDR },
+    { status: 'pending', l1ReceiptDigest: digest },
+    { status: 'pending', l1Signer: PRINCIPAL_ADDR },
+    { status: 'pending', l1ParentReceiptHash: digest },
+  ];
+  for (const node of forbiddenCases) {
+    assert.throws(
+      () => parseWorkflowSpace(
+        graph,
+        JSON.stringify({ ...baseSpace, nodes: { ...baseSpace.nodes, ai_screen: node } }),
+      ),
+      /Pending workflow node ai_screen must not carry completion field/,
+    );
+  }
+});
+
+test('recordWorkflowNodeCompletion canonicalizes graphHash and strips extra top-level properties', () => {
+  const graph = enterprisePipelineGraph();
+  const baseSpace = createWorkflowSpace(graph, 'space:workflow-canonical-record');
+  const validated = validateWorkflowGraph(graph);
+  const upperGraphHash = `0x${validated.graphHash.slice(2).toUpperCase()}` as Hex;
+  const decorated = { ...baseSpace, graphHash: upperGraphHash, extraField: 'should-be-stripped' } as typeof baseSpace;
+  const updated = recordWorkflowNodeCompletion(graph, decorated, 'ai_screen', { outcome: 'accepted' });
+  assert.equal(updated.graphHash, validated.graphHash);
+  assert.deepEqual(Object.keys(updated).sort(), ['graphHash', 'nodes', 'spaceId', 'version']);
+  assert.equal('extraField' in updated, false);
 });

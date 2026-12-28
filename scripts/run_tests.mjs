@@ -1,11 +1,10 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, realpathSync } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import { relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { installSignalAbort, signalProcessGroup, stopProcessGroupWithEscalation } from './script-helpers.mjs';
+import { installSignalAbort, isMainModule, signalProcessGroup, stopProcessGroupWithEscalation } from './script-helpers.mjs';
 import { beginTestArtifacts } from './test-artifacts.mjs';
 
 const FLAGS_WITH_VALUE = new Set([
@@ -47,13 +46,25 @@ export function hasExplicitTestTargets(args) {
   return false;
 }
 
-if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   const root = fileURLToPath(new URL('..', import.meta.url));
   const artifactsRun = await beginTestArtifacts(root);
+  const runnerAbort = new AbortController();
+  let child = null;
+  let cancelEscalation = null;
+  const signals = installSignalAbort(runnerAbort, (sig, isFirst) => {
+    if (!child) return;
+    if (isFirst) {
+      cancelEscalation = stopProcessGroupWithEscalation(child, sig, 3_000);
+    } else {
+      cancelEscalation?.();
+      signalProcessGroup(child, 'SIGKILL');
+    }
+  });
   const output = artifactsRun.directory;
-  console.log(`Disposable test deployments: ${output}`);
   let passed = false;
   try {
+    console.log(`Disposable test deployments: ${output}`);
     const args = process.argv.slice(2);
     const selected = hasExplicitTestTargets(args);
     let orderedFiles = [];
@@ -69,54 +80,55 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[
             return { full, rel: relative(dirPath, full) };
           })
           .filter(({ rel }) => rel.split(sep).every(part => !part.startsWith('.')))
-          .map(({ full }) => full)
-          .sort();
+          .map(({ full }) => full);
       }))).flat();
-      // Start the longest suites first so one late build does not hold up the rest of the run.
-      const heavyFirst = new Set([
+      // Start the longest suites first in descending priority order so one late build does not hold up the rest of the run.
+      const heavyOrder = [
+        resolve(root, 'test/release/contracts-source-compat.test.mjs'),
         resolve(root, 'test/release/runtime-build.test.mjs'),
+        resolve(root, 'test/release/runtime-build-remap-config.test.mjs'),
+        resolve(root, 'test/release/runtime-build-cargo-include.test.mjs'),
+        resolve(root, 'test/release/runtime-build-cargo-parity.test.mjs'),
+        resolve(root, 'test/release/verify-public-testnet.test.mjs'),
+        resolve(root, 'packages/ava-service/test/finality-and-service-hardening.test.ts'),
         resolve(root, 'test/release/decisions-agent-example.test.mjs'),
         resolve(root, 'packages/ava-service/test/custody.test.ts'),
-        resolve(root, 'packages/ava-service/test/offchain-service.test.ts'),
-        resolve(root, 'packages/ava-service/test/delegation-anvil.test.ts'),
-        resolve(root, 'packages/ava-service/test/query.test.ts'),
-        resolve(root, 'packages/ava-service/test/custody-profile.test.ts'),
-      ]);
+        resolve(root, 'packages/ava-service/test/cli.test.ts'),
+        resolve(root, 'packages/ava-service/test/hardening-regressions.test.ts'),
+        resolve(root, 'test/release/test-artifacts.test.mjs'),
+        resolve(root, 'packages/ava-sdk/test/explain.test.ts'),
+        resolve(root, 'packages/ava-service/test/transactions.test.ts'),
+        resolve(root, 'test/release/scripts-edge-cases.test.mjs'),
+        resolve(root, 'packages/ava-service/test/explain-impact.test.ts'),
+        resolve(root, 'test/release/test-runner.test.mjs'),
+      ];
+      const heavyPriority = new Map(heavyOrder.map((file, idx) => [file, heavyOrder.length - idx]));
       const sized = await Promise.all(files.map(async file => ({
         file,
-        priority: heavyFirst.has(file) ? 1 : 0,
+        priority: heavyPriority.get(file) ?? 0,
         size: await stat(file).then(info => info.size, () => 0),
       })));
       sized.sort((a, b) => (b.priority - a.priority) || (b.size - a.size) || a.file.localeCompare(b.file));
       orderedFiles = sized.map(item => item.file);
     }
-    const defaultConcurrency = String(Math.max(1, Math.min(6, availableParallelism())));
-    const child = spawn(
-      process.execPath,
-      ['--import', 'tsx', '--test', `--test-concurrency=${process.env.AVA_TEST_CONCURRENCY || defaultConcurrency}`, ...args, ...orderedFiles],
-      { cwd: root, env: { ...process.env, AVA_TEST_OUTPUT_ROOT: output }, stdio: 'inherit', detached: true },
-    );
-    const runnerAbort = new AbortController();
-    let cancelEscalation = null;
-    const signals = installSignalAbort(runnerAbort, (sig, isFirst) => {
-      if (isFirst) {
-        cancelEscalation = stopProcessGroupWithEscalation(child, sig, 3_000);
-      } else {
-        cancelEscalation?.();
-        signalProcessGroup(child, 'SIGKILL');
-      }
-    });
-    try {
+    if (runnerAbort.signal.aborted) {
+      process.exitCode = signals.signal === 'SIGINT' ? 130 : 143;
+    } else {
+      const defaultConcurrency = String(Math.max(1, Math.min(8, availableParallelism())));
+      child = spawn(
+        process.execPath,
+        ['--import', 'tsx', '--test', `--test-concurrency=${process.env.AVA_TEST_CONCURRENCY || defaultConcurrency}`, ...args, ...orderedFiles],
+        { cwd: root, env: { ...process.env, AVA_TEST_OUTPUT_ROOT: output }, stdio: 'inherit', detached: true },
+      );
       const [code] = await once(child, 'close');
       passed = code === 0 && !signals.signal;
       process.exitCode = signals.signal
         ? (signals.signal === 'SIGINT' ? 130 : 143)
         : (code ?? 1);
-    } finally {
-      cancelEscalation?.();
-      signals.dispose();
     }
   } finally {
+    cancelEscalation?.();
+    signals.dispose();
     await artifactsRun.finish(passed);
     if (passed) {
       console.log(artifactsRun.owned

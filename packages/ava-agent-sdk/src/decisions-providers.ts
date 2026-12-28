@@ -27,10 +27,10 @@ import {
   mapZeroBasedScoreAnswer,
   markTrustedBatchResult,
   markTrustedInternalProvider,
+  normZero,
   parseValidatedDataImageUrl,
   scoreLevelValue,
   validateChoiceAndProbabilities,
-  validateDecisionAnswer,
   validateDecisionBatchRequest,
   validateTimeoutMs,
   type ProviderSkipHook,
@@ -79,7 +79,7 @@ const OPENAI_COMPAT_CAPS: DecisionProviderCapabilities & { maxQuestionsPerBatch:
   json: true, image: true, remoteImageUrls: true, media: false, systemInstructions: true, calibratedProbabilities: false, maxQuestionsPerBatch: 64,
 });
 const ANTHROPIC_CAPS: DecisionProviderCapabilities & { maxQuestionsPerBatch: number } = /*#__PURE__*/ Object.freeze({
-  json: true, image: true, remoteImageUrls: true, media: true, mediaMimeTypes: Object.freeze(['application/pdf']),
+  json: true, image: true, remoteImageUrls: true, media: true, mediaMimeTypes: /*#__PURE__*/ Object.freeze(['application/pdf']),
   gsMediaUris: false, systemInstructions: true, calibratedProbabilities: false, maxQuestionsPerBatch: 8,
 });
 
@@ -116,10 +116,11 @@ function resolveProviderInvoke<TRequest>(config: {
   clientInvoke?: (req: TRequest, signal?: AbortSignal) => PromiseLike<unknown>;
   defaultBaseUrl?: string;
   path: string;
-  allowDefaultBaseUrlWithoutKey?: boolean;
   authHeaders?: (apiKey: string | undefined) => Readonly<Record<string, string>> | undefined;
-  missingMessage: string;
-}): { invoke: (request: TRequest, signal?: AbortSignal) => PromiseLike<unknown>; isCallback: boolean } {
+} & (
+  | { allowDefaultBaseUrlWithoutKey: true; missingMessage?: string }
+  | { allowDefaultBaseUrlWithoutKey?: false; missingMessage: string }
+)): { invoke: (request: TRequest, signal?: AbortSignal) => PromiseLike<unknown>; isCallback: boolean } {
   if (config.callback !== undefined) {
     if (typeof config.callback !== 'function') configError(`${config.provider} ${config.callbackName} must be a function`);
     return {
@@ -153,22 +154,24 @@ function resolveProviderInvoke<TRequest>(config: {
       isCallback: false,
     };
   }
-  configError(config.missingMessage);
+  configError(config.missingMessage ?? `${config.provider} provider is missing required configuration`);
 }
 
-function resolveClientInvoke<TClient extends object, TRequest>(
+function resolveClientInvoke<TRequest>(
   provider: string,
   callback: unknown,
-  client: TClient | undefined,
+  client: object | undefined,
   namespace: string,
-  call: (client: TClient, req: TRequest, signal?: AbortSignal) => PromiseLike<unknown>,
 ): ((req: TRequest, signal?: AbortSignal) => PromiseLike<unknown>) | undefined {
   if (callback !== undefined || client === undefined) return undefined;
-  const ns = (client as Record<string, unknown> | null)?.[namespace] as { create?: unknown } | undefined;
-  if (typeof ns?.create !== 'function') {
+  const ns = (client as Record<string, unknown> | null)?.[namespace] as
+    | { create?: (req: TRequest, options?: { signal?: AbortSignal }) => PromiseLike<unknown> }
+    | undefined;
+  if (!ns || typeof ns.create !== 'function') {
     configError(`${provider} client must expose ${namespace}.create()`);
   }
-  return (req, signal) => call(client, req, signal);
+  const target = ns as { create: (req: TRequest, options?: { signal?: AbortSignal }) => PromiseLike<unknown> };
+  return (req, signal) => target.create(req, signal ? { signal } : undefined);
 }
 
 function finishBatchResult(
@@ -208,19 +211,17 @@ function createInternalDecisionProvider<TRequest>(config: {
   ) => DecisionBatchResult;
 }): DecisionProvider {
   const { capabilities, skipHook } = config;
-  const fullSkipHook: ProviderSkipHook | undefined = skipHook
-    ? (parts, systemInstructions, questionCount) => {
-        if (findCapabilityViolation(config.id, parts, capabilities, systemInstructions) !== undefined) {
-          return 'unsupported_modality';
-        }
-        const extra = skipHook(parts, systemInstructions, questionCount);
-        if (extra !== undefined) return extra;
-        if (questionCount !== undefined && questionCount > capabilities.maxQuestionsPerBatch) {
-          return 'batch_limit_exceeded';
-        }
-        return undefined;
-      }
-    : undefined;
+  const fullSkipHook: ProviderSkipHook = (parts, systemInstructions, questionCount) => {
+    if (findCapabilityViolation(config.id, parts, capabilities, systemInstructions) !== undefined) {
+      return 'unsupported_modality';
+    }
+    const extra = skipHook?.(parts, systemInstructions, questionCount);
+    if (extra !== undefined) return extra;
+    if (questionCount !== undefined && questionCount > capabilities.maxQuestionsPerBatch) {
+      return 'batch_limit_exceeded';
+    }
+    return undefined;
+  };
   return markTrustedInternalProvider({
     id: config.id,
     model: config.model,
@@ -241,7 +242,7 @@ function createInternalDecisionProvider<TRequest>(config: {
       );
       return config.parseResponse(response, questions);
     },
-  }, fullSkipHook);
+  }, fullSkipHook, capabilities.maxQuestionsPerBatch);
 }
 
 function buildRefusalBatch(
@@ -431,12 +432,13 @@ function parseOpenAIAnswer(
   }
   if (question.type === 'predicate') {
     if (raw.type !== 'predicate' || !isValidConfidence(raw.probability)) fail('returned invalid predicate answer');
+    const probability = normZero(raw.probability);
     return {
       kind: 'predicate',
       name: question.name,
-      probability: raw.probability,
-      outcome: raw.probability >= 0.5,
-      confidence: buildPredicateDefaultConfidence(raw.probability),
+      probability,
+      outcome: probability >= 0.5,
+      confidence: buildPredicateDefaultConfidence(probability),
       ...meta,
     };
   }
@@ -455,7 +457,7 @@ function parseOpenAIAnswer(
       kind: 'choice',
       name: question.name,
       choice,
-      confidence: raw.confidence,
+      confidence: normZero(raw.confidence),
       ...(probabilities !== undefined ? { probabilities } : {}),
       ...meta,
     };
@@ -476,10 +478,10 @@ function parseOpenAIAnswer(
       }
       const index = labelToIndex.get(entry.label);
       if (index === undefined || entry.value !== index) fail('returned mismatched score level');
-      return { index, probability: entry.probability };
+      return { index, probability: normZero(entry.probability) };
     });
   }
-  return mapZeroBasedScoreAnswer('OpenAI Decisions', sq, raw.score, raw.confidence, indexedProbs, meta);
+  return mapZeroBasedScoreAnswer('OpenAI Decisions', sq, normZero(raw.score), normZero(raw.confidence), indexedProbs, meta);
 }
 
 /** OpenAI Decisions adapter for up to 400 predicates, choices and scores. Supports text, JSON, images and developer instructions. */
@@ -495,12 +497,11 @@ export function openAIDecisionsProvider(options: OpenAIDecisionsProviderOptions)
   }
   const promptCacheOptions = validateOpenAIPromptCacheOptions(options.promptCacheOptions);
 
-  const clientInvoke = resolveClientInvoke<NonNullable<OpenAIDecisionsProviderOptions['client']>, OpenAIDecisionCreateRequest>(
+  const clientInvoke = resolveClientInvoke<OpenAIDecisionCreateRequest>(
     'OpenAI Decisions',
     options.create,
     options.client,
     'decisions',
-    (client, req, signal) => client.decisions.create(req, signal ? { signal } : undefined),
   );
   const { invoke, isCallback } = resolveProviderInvoke<OpenAIDecisionCreateRequest>({
     provider: 'OpenAI Decisions',
@@ -601,6 +602,29 @@ function toKeyedEngineQuestions(questions: readonly DecisionQuestion[]): Record<
   return out;
 }
 
+function readConsistentNumberAlias(
+  raw: Record<string, unknown>,
+  primaryKey: string,
+  secondaryKey: string,
+  fail: (detail: string) => never,
+  label: string,
+): number | undefined {
+  const hasPrimary = raw[primaryKey] !== undefined;
+  const hasSecondary = raw[secondaryKey] !== undefined;
+  if (!hasPrimary && !hasSecondary) return undefined;
+  const primary = hasPrimary ? raw[primaryKey] : undefined;
+  const secondary = hasSecondary ? raw[secondaryKey] : undefined;
+  if ((hasPrimary && !isFiniteNumber(primary)) || (hasSecondary && !isFiniteNumber(secondary))) {
+    fail(`returned invalid ${label}`);
+  }
+  const p = hasPrimary ? normZero(primary as number) : undefined;
+  const s = hasSecondary ? normZero(secondary as number) : undefined;
+  if (p !== undefined && s !== undefined && p !== s) {
+    fail(`returned conflicting ${primaryKey} and ${secondaryKey}`);
+  }
+  return p ?? s;
+}
+
 function parseScoreProbabilitiesFromKeyed(
   provider: string,
   question: ScoreQuestion,
@@ -612,7 +636,7 @@ function parseScoreProbabilitiesFromKeyed(
     if (rawProbs.length !== question.levels.length) fail('returned mismatched score probabilities length');
     return rawProbs.map((p, index) => {
       if (!isValidConfidence(p)) fail('returned invalid score probability');
-      return { index, probability: p };
+      return { index, probability: normZero(p) };
     });
   }
   if (isPlainObject(rawProbs)) {
@@ -646,7 +670,7 @@ function parseScoreProbabilitiesFromKeyed(
     const indices = allKnownLabels ? labelIndices : numericIndices;
     return entries.map(([, value], i) => {
       if (!isValidConfidence(value)) fail('returned invalid score probability');
-      return { index: indices[i]!, probability: value };
+      return { index: indices[i]!, probability: normZero(value) };
     });
   }
   fail('returned invalid score probabilities');
@@ -684,37 +708,44 @@ function parseKeyedEngineResponse(
       continue;
     }
     if (q.type === 'predicate') {
-      const prob = typeof raw.noul === 'number' ? raw.noul
-        : typeof raw.probability === 'number' ? raw.probability : undefined;
+      const prob = readConsistentNumberAlias(raw, 'noul', 'probability', fail, 'predicate answer');
       if ((raw.type !== undefined && raw.type !== 'noul' && raw.type !== 'predicate')
         || prob === undefined || !isValidConfidence(prob)) fail('returned invalid predicate answer');
       const conf = raw.confidence !== undefined && raw.confidence !== null
         ? raw.confidence
         : buildPredicateDefaultConfidence(prob);
       if (!isValidConfidence(conf)) fail('returned invalid predicate confidence');
-      answers[q.name] = { kind: 'predicate', name: q.name, probability: prob, outcome: prob >= 0.5, confidence: conf, ...meta };
+      answers[q.name] = {
+        kind: 'predicate', name: q.name, probability: prob, outcome: prob >= 0.5, confidence: normZero(conf), ...meta,
+      };
       continue;
     }
     if (q.type === 'choice') {
-      if ((raw.type !== undefined && raw.type !== 'choice') || typeof raw.choice !== 'string'
-        || !isValidConfidence(raw.confidence)) fail('returned invalid choice answer');
-      answers[q.name] = validateDecisionAnswer(providerName, q, {
+      if ((raw.type !== undefined && raw.type !== 'choice') || !isValidConfidence(raw.confidence)) {
+        fail('returned invalid choice answer');
+      }
+      const allowed = new Set((q as MultiChoiceQuestion).choices.map(c => c.value));
+      const { choice, probabilities } = validateChoiceAndProbabilities(raw.choice, raw.probabilities, allowed, {
+        invalidChoiceMessage: `${providerName} provider returned invalid choice answer for question "${q.name}"`,
+        invalidProbabilitiesMessage: `${providerName} provider returned invalid probability map for question "${q.name}"`,
+        contradictoryMessage: `${providerName} provider returned contradictory choice and probabilities for question "${q.name}"`,
+      });
+      answers[q.name] = {
         kind: 'choice',
         name: q.name,
-        choice: raw.choice,
-        confidence: raw.confidence,
-        ...(raw.probabilities !== undefined ? { probabilities: raw.probabilities as Readonly<Record<string, number>> } : {}),
+        choice,
+        confidence: normZero(raw.confidence),
+        ...(probabilities !== undefined ? { probabilities } : {}),
         ...meta,
-      });
+      };
       continue;
     }
     const sq = q as ScoreQuestion;
-    const rawScore = typeof raw.score === 'number' ? raw.score
-      : typeof raw.expected_score === 'number' ? raw.expected_score : undefined;
+    const rawScore = readConsistentNumberAlias(raw, 'score', 'expected_score', fail, 'score answer');
     if ((raw.type !== undefined && raw.type !== 'score') || !isFiniteNumber(rawScore)) fail('returned invalid score answer');
     const rawConf = raw.confidence === null || raw.confidence === undefined
       ? undefined
-      : typeof raw.confidence === 'number' ? raw.confidence : fail('returned invalid score confidence');
+      : typeof raw.confidence === 'number' ? normZero(raw.confidence) : fail('returned invalid score confidence');
     const indexedProbs = parseScoreProbabilitiesFromKeyed(providerName, sq, raw.probabilities);
     answers[q.name] = mapZeroBasedScoreAnswer(providerName, sq, rawScore, rawConf, indexedProbs, meta);
   }
@@ -808,12 +839,11 @@ export function geminiDecisionsProvider(options: GeminiDecisionsProviderOptions)
   requireModel('Gemini Decisions', model);
   const timeoutMs = validateTimeoutMs(options.timeoutMs);
 
-  const clientInvoke = resolveClientInvoke<NonNullable<GeminiDecisionsProviderOptions['client']>, GeminiDecisionCreateRequest>(
+  const clientInvoke = resolveClientInvoke<GeminiDecisionCreateRequest>(
     'Gemini Decisions',
     options.create,
     options.client,
     'decisions',
-    (client, req, signal) => client.decisions.create(req, signal ? { signal } : undefined),
   );
   const { invoke, isCallback } = resolveProviderInvoke<GeminiDecisionCreateRequest>({
     provider: 'Gemini Decisions',
@@ -856,10 +886,11 @@ export function geminiDecisionsProvider(options: GeminiDecisionsProviderOptions)
           : isPlainObject(response.promptFeedback)
             ? response.promptFeedback
             : undefined;
+        const isBlockReason = (v: unknown): v is string => isNonEmptyString(v) && v.trim() !== 'BLOCK_REASON_UNSPECIFIED';
         const blockReason = feedback
-          ? (isNonEmptyString(feedback.block_reason)
+          ? (isBlockReason(feedback.block_reason)
             ? feedback.block_reason
-            : isNonEmptyString(feedback.blockReason)
+            : isBlockReason(feedback.blockReason)
               ? feedback.blockReason
               : undefined)
           : undefined;
@@ -949,16 +980,19 @@ function createStructuredKeyedProvider(config: {
   });
 }
 
-/** Structured engine adapter with JSON state and batched predicates (wire type `noul`), choices and scores. */
-export function structuredEngineDecisions(options: StructuredEngineDecisionsOptions): DecisionProvider {
-  requireOptionsObject('Structured engine provider', options);
-  const {
-    model,
-    evaluate,
-    id = 'structured-engine',
-    displayName = 'Structured engine',
-    path = '/systemone',
-  } = options;
+function buildStructuredEngineProvider(config: {
+  options: DecisionHttpTransportOptions;
+  model: string;
+  callback: unknown;
+  callbackName: string;
+  id: string;
+  displayName: string;
+  defaultBaseUrl?: string;
+  path: string;
+  missingMessage: string;
+}): DecisionProvider {
+  const { options, model, callback, callbackName, id, displayName, defaultBaseUrl, path, missingMessage } = config;
+  if (!isNonEmptyString(displayName)) configError('Structured engine provider requires a non-empty displayName');
   requireModel(displayName, model);
   if (!isNonEmptyString(id)) configError(`${displayName} provider requires an explicit id`);
   if (!isNonEmptyString(path)) configError(`${displayName} provider requires a non-empty path`);
@@ -968,12 +1002,11 @@ export function structuredEngineDecisions(options: StructuredEngineDecisionsOpti
     provider: displayName,
     options,
     timeoutMs,
-    callback: evaluate,
-    callbackName: id === 'jev' ? 'systemOne callback' : 'evaluate callback',
+    callback,
+    callbackName,
+    defaultBaseUrl,
     path,
-    missingMessage: id === 'jev'
-      ? 'Jev provider requires systemOne callback, apiKey, or baseUrl'
-      : `${displayName} provider requires evaluate callback or baseUrl`,
+    missingMessage,
   });
 
   return createStructuredKeyedProvider({
@@ -986,20 +1019,41 @@ export function structuredEngineDecisions(options: StructuredEngineDecisionsOpti
   });
 }
 
+/** Structured engine adapter with JSON state and batched predicates (wire type `noul`), choices and scores. */
+export function structuredEngineDecisions(options: StructuredEngineDecisionsOptions): DecisionProvider {
+  requireOptionsObject('Structured engine provider', options);
+  const {
+    model,
+    evaluate,
+    id = 'structured-engine',
+    displayName = 'Structured engine',
+    path = '/systemone',
+  } = options;
+  return buildStructuredEngineProvider({
+    options,
+    model,
+    callback: evaluate,
+    callbackName: 'evaluate callback',
+    id,
+    displayName,
+    path,
+    missingMessage: `${displayName} provider requires evaluate callback or baseUrl`,
+  });
+}
+
 /** Legacy Jev structured-engine adapter with JSON state and batched predicates (wire type `noul`), choices and scores. */
 export function jevDecisions(options: JevDecisionsOptions): DecisionProvider {
   requireOptionsObject('Jev provider', options);
-  if (options.systemOne !== undefined && typeof options.systemOne !== 'function') {
-    configError('Jev systemOne callback must be a function');
-  }
-  const hasHttp = options.systemOne === undefined && (options.apiKey !== undefined || options.baseUrl !== undefined);
-  return structuredEngineDecisions({
-    ...options,
-    evaluate: options.systemOne,
+  return buildStructuredEngineProvider({
+    options,
+    model: options.model,
+    callback: options.systemOne,
+    callbackName: 'systemOne callback',
     id: 'jev',
     displayName: 'Jev',
-    baseUrl: hasHttp ? (options.baseUrl ?? 'https://api.typesafe.ai/v1') : options.baseUrl,
+    defaultBaseUrl: 'https://api.typesafe.ai/v1',
     path: '/systemone',
+    missingMessage: 'Jev provider requires systemOne callback, apiKey, or baseUrl',
   });
 }
 
@@ -1193,7 +1247,6 @@ export function ollamaDecisions(opts: OllamaDecisionsOptions): DecisionProvider 
     defaultBaseUrl: 'http://127.0.0.1:11434',
     path: '/api/chat',
     allowDefaultBaseUrlWithoutKey: true,
-    missingMessage: 'Ollama provider requires chat callback or baseUrl',
   });
 
   return createSchemaBatchProvider<OllamaDecisionChatRequest>({
@@ -1481,12 +1534,11 @@ export function anthropicDecisions(opts: AnthropicDecisionsOptions): DecisionPro
   }
   const timeoutMs = validateTimeoutMs(opts.timeoutMs);
 
-  const clientInvoke = resolveClientInvoke<NonNullable<AnthropicDecisionsOptions['client']>, AnthropicDecisionRequest>(
+  const clientInvoke = resolveClientInvoke<AnthropicDecisionRequest>(
     'Anthropic Decisions',
     create,
     client,
     'messages',
-    (c, req, signal) => c.messages.create(req, signal ? { signal } : undefined),
   );
   const { invoke, isCallback } = resolveProviderInvoke<AnthropicDecisionRequest>({
     provider: 'Anthropic Decisions',

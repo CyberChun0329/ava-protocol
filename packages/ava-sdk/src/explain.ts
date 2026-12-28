@@ -16,7 +16,7 @@ import {
 } from './canonical-batch.js';
 import { recognitionDependenciesAbi } from './dependencies-abi.js';
 import type { AvaExtensions } from './extensions.js';
-import { createPinnedHelperPoint, hasPinnedHelperScope, peekScopedHelper, storeScopedHelper } from './helper-scope.js';
+import { createPinnedHelperPoint, hasPinnedHelperScope, peekValidScopedHelper, storeScopedHelper } from './helper-scope.js';
 import type { AvaSdk, ReadPoint } from './index.js';
 import { AvaReadError, readRejection } from './read-errors.js';
 import { assertValidReadPoint, runCanonicalSnapshotRead, withVerifiedCanonicalSnapshot } from './read-point.js';
@@ -104,6 +104,8 @@ const explainAbi = /*#__PURE__*/ parseAbi([
   'function supersededByFindingId(uint) view returns (uint)',
   'function getMandate(uint) view returns ((uint,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,address,uint64,uint32,address,uint64,uint32,address,bytes4,uint64,address,uint64,bool,bool,bool))',
   'function isMandateActive(uint) view returns (bool)',
+  'error UnknownReference(uint256)',
+  'error InvalidState(uint256)',
 ]);
 
 const explainDecisionsAbi = /*#__PURE__*/ parseAbi([
@@ -113,6 +115,8 @@ const explainDecisionsAbi = /*#__PURE__*/ parseAbi([
   'function procedureReviewIdByDecision(uint) view returns (uint)',
   'function constitutionalReviewIdByDecision(uint) view returns (uint)',
   'function isProcedureCurrent(uint) view returns (bool)',
+  'error UnknownReference(uint256)',
+  'error InvalidState(uint256)',
 ]);
 
 type OnChainRequestRecord = readonly [
@@ -186,7 +190,7 @@ type OnChainDecision = readonly [
 ];
 type OnChainMandate = readonly [
   id: bigint, Hex, Hex, Hex, Hex, principalSubjectId: Hex, Hex, Hex, Hex, principalAccount: Address,
-  bigint, maxUses: number, delegate: Address, validAfter: bigint, usedCount: number, Address, Hex,
+  bigint, maxUses: number, delegate: Address, validAfter: bigint, usedCount: number, target: Address, Hex,
   validUntil: bigint, Address, bigint, boolean, revoked: boolean, frozen: boolean,
 ];
 
@@ -409,22 +413,6 @@ interface ChallengeCaseDedupe {
   readonly onWave1Done?: () => void;
 }
 
-async function peekCachedHelper(
-  point: ReadPoint | undefined,
-  client: PublicClient,
-  helper: 'corrections' | 'execution' | 'dependencies',
-  hostAddress: Address,
-): Promise<Address | undefined> {
-  const cached = peekScopedHelper(point, client, helper, hostAddress);
-  if (!cached) return undefined;
-  try {
-    const addr = await cached;
-    return isNonZeroAddress(addr) ? addr : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * Read request challenges, core challenges, and linked correction cases/findings/dispositions at one pinned read point.
  */
@@ -468,6 +456,23 @@ async function readChallengesAndCorrectionsInternal(
   let requestChallenges: RequestChallengeSummaryWire[];
   let coreChallenges: CoreChallengeSummaryWire[];
 
+  const pushCaseReads = (calls: CanonicalReadCall[], ids: readonly bigint[]) => {
+    for (const caseId of ids) calls.push(corr('getCase', caseId), corr('findingIdByCase', caseId));
+  };
+  const decodeCaseReads = (
+    targetCases: Map<bigint, OnChainCase>,
+    targetFindings: Map<bigint, bigint>,
+    ids: readonly bigint[],
+    results: readonly unknown[],
+    offset = 0,
+  ) => {
+    for (let i = 0; i < ids.length; i++) {
+      const caseId = ids[i]!;
+      targetCases.set(caseId, results[offset + i * 2] as OnChainCase);
+      targetFindings.set(caseId, results[offset + i * 2 + 1] as bigint);
+    }
+  };
+
   // Always signal wave-1 completion on exit so concurrent extra-challenge readers never deadlock.
   try {
     const reqChallengeIds = uniqueSortedBigInts(input.requestChallengeIds ?? []);
@@ -485,9 +490,7 @@ async function readChallengesAndCorrectionsInternal(
       wave1Calls.push(ch('getChallenge', id), ch('correctionReviewCaseIdByChallenge', id));
     }
     initialCaseStart = wave1Calls.length;
-    for (const caseId of initialCaseIds) {
-      wave1Calls.push(corr('getCase', caseId), corr('findingIdByCase', caseId));
-    }
+    pushCaseReads(wave1Calls, initialCaseIds);
     wave1 = await read(wave1Calls);
 
     requestChallenges = reqChallengeIds.map((_, i) => {
@@ -559,24 +562,13 @@ async function readChallengesAndCorrectionsInternal(
 
   const caseRecordById = new Map<bigint, OnChainCase>();
   const findingIdByCaseId = new Map<bigint, bigint>();
-  for (let i = 0; i < initialCaseIds.length; i++) {
-    const caseId = initialCaseIds[i]!;
-    caseRecordById.set(caseId, wave1[initialCaseStart + i * 2] as OnChainCase);
-    findingIdByCaseId.set(caseId, wave1[initialCaseStart + i * 2 + 1] as bigint);
-  }
+  decodeCaseReads(caseRecordById, findingIdByCaseId, initialCaseIds, wave1, initialCaseStart);
 
   const extraCaseIds = allCaseIds.filter(caseId => !knownCaseIds.has(caseId));
   if (extraCaseIds.length > 0) {
     const caseCalls: CanonicalReadCall[] = [];
-    for (const caseId of extraCaseIds) {
-      caseCalls.push(corr('getCase', caseId), corr('findingIdByCase', caseId));
-    }
-    const caseResults = await read(caseCalls);
-    for (let i = 0; i < extraCaseIds.length; i++) {
-      const caseId = extraCaseIds[i]!;
-      caseRecordById.set(caseId, caseResults[i * 2] as OnChainCase);
-      findingIdByCaseId.set(caseId, caseResults[i * 2 + 1] as bigint);
-    }
+    pushCaseReads(caseCalls, extraCaseIds);
+    decodeCaseReads(caseRecordById, findingIdByCaseId, extraCaseIds, await read(caseCalls));
   }
 
   const caseRecords: OnChainCase[] = [];
@@ -878,7 +870,7 @@ export async function buildUpstreamDependencyTrace(
     }
     const kernelAddress = sdk.deployment.addresses.kernel;
     let dependenciesAddress = explicitDependenciesAddress
-      ?? await peekCachedHelper(options.point, client, 'dependencies', kernelAddress);
+      ?? await peekValidScopedHelper(options.point, client, 'dependencies', kernelAddress);
     let verifyForCache = false;
     if (!dependenciesAddress) {
       dependenciesAddress = (await readMany(client, sdk, snapshot.point, [
@@ -908,7 +900,7 @@ export async function buildUpstreamDependencyTrace(
 
 /**
  * Trace the request, supporting states and any recorded effect at one canonical block.
- * Use RPC alone or supply indexed history from ava-service.
+ * Use RPC alone or supply indexed history from the AVA query service.
  */
 export async function explainRequestOnChain(
   client: PublicClient,
@@ -960,9 +952,9 @@ export async function explainRequestOnChain(
 
     // Read the request and links needed to plan the remaining calls.
     const [cachedExecution, cachedDependencies, cachedCorrections] = await Promise.all([
-      peekCachedHelper(options.point, client, 'execution', a.requests),
-      peekCachedHelper(options.point, client, 'dependencies', a.kernel),
-      peekCachedHelper(options.point, client, 'corrections', a.kernel),
+      peekValidScopedHelper(options.point, client, 'execution', a.requests),
+      peekValidScopedHelper(options.point, client, 'dependencies', a.kernel),
+      peekValidScopedHelper(options.point, client, 'corrections', a.kernel),
     ]);
     const wave1Calls: CanonicalReadCall[] = [
       req('getRequest', requestId),
@@ -1094,6 +1086,7 @@ export async function explainRequestOnChain(
       const delegationLimitations: string[] = [];
       const decodeMandate = (
         role: 'creator' | 'allocator',
+        suppliedMandateId: bigint | undefined,
         idx: number,
         expectedAccount: Address,
         expectedRoleKey: Hex,
@@ -1101,19 +1094,41 @@ export async function explainRequestOnChain(
       ): AuthorityDelegationMandateWire | undefined => {
         if (idx === -1) return undefined;
         const m = unwrapOrRevert<OnChainMandate, undefined>(wave2Settled[idx]!, undefined);
-        if (!m) return undefined;
+        if (!m) {
+          delegationLimitations.push(
+            `Delegation mandate #${suppliedMandateId} supplied for ${role} could not be read (reverted); no attributable delegation reported.`,
+          );
+          return undefined;
+        }
         const active = unwrapOrRevert<boolean, undefined>(wave2Settled[idx + 1]!, undefined);
-        if (active === undefined) return undefined;
-        const [id, appId, workflowKey, roleKey, , principalSubjectId, , , , principalAccount, , maxUses, delegate, validAfter, usedCount, , , validUntil, , , , revoked, frozen] = m;
+        if (active === undefined) {
+          delegationLimitations.push(
+            `Delegation mandate #${suppliedMandateId} supplied for ${role} active status could not be read (reverted); no attributable delegation reported.`,
+          );
+          return undefined;
+        }
+        const [id, appId, workflowKey, roleKey, , principalSubjectId, , , , principalAccount, , maxUses, delegate, validAfter, usedCount, target, , validUntil, , , allowOffchainReceipts, revoked, frozen] = m;
+        if (id !== suppliedMandateId) throw new AvaReadError();
+        const nonExecutionMandate = allowOffchainReceipts === true || usedCount === 0;
+        const targetMismatch = !(
+          low(target) === low(a.requests)
+          || (role === 'allocator' && decisionRequestId > 0n && Boolean(decisionsAddress) && low(target) === low(decisionsAddress!))
+        );
         if (
           low(appId) !== low(reqAppId)
           || low(workflowKey) !== low(reqWorkflowKey)
           || low(roleKey) !== low(expectedRoleKey)
           || low(principalSubjectId) !== low(expectedSubjectId)
           || low(principalAccount) !== low(expectedAccount)
+          || targetMismatch
+          || nonExecutionMandate
         ) {
           delegationLimitations.push(
-            `Delegation mandate #${id} supplied for ${role} does not match request #${requestId} app/workflow/role/principal scope; no attributable delegation reported.`,
+            nonExecutionMandate
+              ? `Delegation mandate #${id} supplied for ${role} is not a consumed on-chain execution mandate for request #${requestId} (allowOffchainReceipts=${allowOffchainReceipts}, usedCount=${usedCount}); no attributable delegation reported.`
+              : targetMismatch
+                ? `Delegation mandate #${id} supplied for ${role} targets ${target}, which does not match request #${requestId} execution target; no attributable delegation reported.`
+                : `Delegation mandate #${id} supplied for ${role} does not match request #${requestId} app/workflow/role/principal scope; no attributable delegation reported.`,
           );
           return undefined;
         }
@@ -1131,8 +1146,8 @@ export async function explainRequestOnChain(
           maxUses,
         };
       };
-      const creatorDelegation = decodeMandate('creator', creatorMandateIdx, creator, creatorRoleKey, creatorAuthorityId);
-      const allocatorDelegation = decodeMandate('allocator', allocatorMandateIdx, allocator, allocatorRoleKey, allocatorAuthorityId);
+      const creatorDelegation = decodeMandate('creator', delegationMatches?.creatorMandateId, creatorMandateIdx, creator, creatorRoleKey, creatorAuthorityId);
+      const allocatorDelegation = decodeMandate('allocator', delegationMatches?.allocatorMandateId, allocatorMandateIdx, allocator, allocatorRoleKey, allocatorAuthorityId);
 
       // Batch the first dependency edges with evidence, transitions and known packages.
       const transitionIdsByState = new Map<bigint, bigint[]>();
@@ -1322,8 +1337,6 @@ export async function explainRequestOnChain(
         };
         for (const pkg of packageById.values()) queueWf(pkg[1], pkg[2], deltaWfPairs);
         if (deltaPackageIds.length > 0) {
-          queueWf(reqAppId, reqWorkflowKey, deltaWfPairs);
-          for (const s of supportingStates) queueWf(s[2], s[3], deltaWfPairs);
           for (const n of upstreamTrace.nodes) queueWf(n.appId, n.workflowKey, deltaWfPairs);
           for (const t of transitionById.values()) queueWf(t[3], t[4], deltaWfPairs);
         }
@@ -1490,15 +1503,15 @@ export async function explainRequestOnChain(
       const seenLimitations = new Set<string>();
       const pushLimitation = (note: string): void => { seenLimitations.add(note); };
       pushLimitation(delegationAddress
-        ? 'Delegation provenance is scoped to v1 AVADelegationRegistry mandates and does not trace standalone v2 AVAHierarchicalDelegation mandate trees.'
-        : 'Delegation registry is not configured; delegated mandate provenance is not evaluated (neither v1 AVADelegationRegistry nor standalone v2 AVAHierarchicalDelegation mandate trees).');
+        ? 'Delegation provenance is scoped to single-hop AVADelegationRegistry mandates and does not trace hierarchical AVAHierarchicalDelegation mandate trees.'
+        : 'Delegation registry is not configured; delegated mandate provenance is not evaluated (neither single-hop AVADelegationRegistry nor hierarchical AVAHierarchicalDelegation mandate trees).');
       if (decisionRequestId > 0n && !decisionsAddress) {
         pushLimitation('Decision registry is not configured; decision choice and witness details are unavailable.');
       }
       if (decisionLimitation) pushLimitation(decisionLimitation);
       for (const note of delegationLimitations) pushLimitation(note);
       if (!supplemental) {
-        pushLimitation('Standalone RPC explanation without indexed event history includes only pinned/latest state transitions and latest request resolution; full historical transition logs, prior challenges, and delegated execution attribution require ava-service indexing.');
+        pushLimitation('Standalone RPC explanation without indexed event history includes only pinned/latest state transitions and latest request resolution; full historical transition logs, prior challenges, and delegated execution attribution require indexed event history from the AVA query service.');
       }
       if (upstreamTrace.truncated) {
         pushLimitation(`Upstream dependency traversal reached configured bound (maxDepth=${maxDepth}, maxNodes=${maxNodes}); deeper ancestors may exist.`);
@@ -1549,7 +1562,7 @@ export async function explainRequestOnChain(
     const snapshot = Object.freeze({
       blockNumber: pinnedBlockNumber,
       blockHash,
-      point: createPinnedHelperPoint({ blockHash, requireCanonical: true as const }),
+      point: createPinnedHelperPoint({ blockHash, requireCanonical: true as const }, pinnedBlockNumber),
     });
     const [chainIdRes, workRes] = await Promise.allSettled([
       Promise.resolve().then(() => client.getChainId()),

@@ -19,7 +19,7 @@ Look for `"status": "scoped-checks-passed"`. The [runner](check.ts) checks this 
 
 ## Compare configurations
 
-Set one option at a time when invoking the same command.
+Use `npm run test:consumer:new-app -- --all-modes` for the default and rule change runs together. For a single comparison, set one variable below and run `npm run test:consumer:new-app`.
 
 | Environment variable | What changes |
 | --- | --- |
@@ -35,7 +35,7 @@ mkdir -p ./orders
 AVA_TEST_OUTPUT_ROOT="$PWD/orders" npm run test:consumer:new-app
 ```
 
-Open the file printed in the `evidence` field. The default run writes `evidence.json`. The rule change run writes `lifecycle-evidence.json`. The runner stops the local services when it exits. You can inspect the saved records offline.
+Open the file printed in the `evidence` field. The default run writes `evidence.json`. The rule change run writes `lifecycle-evidence.json`. The runner stops the local services when it exits. You can inspect the saved records offline. In a profile comparison, look up the fields below inside each entry of `profiles[]`. For either single run, start at the top level.
 
 1. Compare `originalRequest.recognisedStateTransitionId` with `originalRecognition.state.lastTransitionId`. They match for this order.
 2. Compare `originalReceipt.effectHash` with `originalRequest.effectHash`. Both identify the same recorded effect.

@@ -7,7 +7,7 @@ Read the basis for a decision, simulate a call and verify the resulting transact
 ## Install
 
 ```sh
-npm install ./ava-protocol-sdk-0.2.0.tgz
+npm install ./ava-protocol-sdk-0.3.0.tgz
 ```
 
 Use the archive from the same build as your contracts. Ask the operator for the public deployment declaration or [export it from Foundry](#subpath-exports). Save it as `public-deployment.json`. This Node.js example expects the corresponding RPC to be running on port 8545.
@@ -93,7 +93,7 @@ For EIP-5792 wallets, `getWalletCapabilities` discovers capabilities, `sendWalle
 ### Recording policy
 
 Use `validateWorkflowSubstratePolicy` to check the rules and `resolveActionSubstrate` to select a route. A local draft can stay in `offchain-db`. A signed receipt attributes a statement, and an anchor can establish inclusion. Multi-party recognition, binding Allocation and formal dispute flags select `onchain` by default.
-- `prepareOffchainReceipt`, `signOffchainReceipt`, and `verifyOffchainReceiptSignature` handle signed L1 receipts. `buildReceiptMerkleBatch` and `verifyReceiptMerkleProof` prepare batch roots and proofs for the optional anchor extension. Use `AvaExtensions` to build the anchor, revocation, and materialization calls.
+- `prepareOffchainReceipt`, `signOffchainReceipt`, and `verifyOffchainReceiptSignature` handle signed off-chain receipts. `buildReceiptMerkleBatch` and `verifyReceiptMerkleProof` prepare batch roots and proofs for the optional anchor extension. Use `AvaExtensions` to build the anchor, revocation, and materialization calls.
 - `signedEvidenceTypedData` and `signedEvidenceDigest` prepare Core evidence attestations. `sdk.registerSignedEvidence` and `sdk.registerSignedEvidenceBatch` build calls a third party can submit. A signer can invalidate an unused nonce via `sdk.cancelSignedEvidenceNonce`.
 
 ### Service queries
@@ -176,7 +176,7 @@ for (const approvalRule of ['S', 'L', 'U']) {
 
 Standing (`S`) retains the original approval. Live (`L`) requires permission now. Uninterrupted (`U`) also requires the same revocation epoch as at selection. Change `stayBlocked` to `true` to see all three return `STAY_ACTIVE`.
 
-**Supply required facts explicitly.** Every fact active under the chosen configuration (including `effectUnknown`) must be supplied; missing or malformed required inputs fail closed with `INSUFFICIENT_INFO` rather than implying permission. If an external effect may already have occurred, set `effectUnknown: true` and reconcile before retrying. The evaluator performs no RPC, signing, submission, or persistence — see [spec/portable-rule-v1.json](spec/portable-rule-v1.json) for complete decision-table and edge-case semantics.
+Supply every fact the selected rule uses, including `effectUnknown`. Missing or malformed required facts return `INSUFFICIENT_INFO`. If the effect may already have occurred, set `effectUnknown: true` and reconcile before retrying. The evaluator works offline. Your application reads the facts, signs and submits transactions, and keeps the records. See the [decision table](spec/portable-rule-v1.json).
 
 ### Connect the evaluation to an application
 
@@ -189,8 +189,8 @@ Standing (`S`) retains the original approval. Live (`L`) requires permission now
 
 #### Batch settlement and notice records
 
-- **Batch capabilities and retryable reads:** `AVABatchCommitmentExtension` requires `AVAGovernanceKernel.fetchSourceStateTuple`, `AVACoreRulePackageRegistry.hasVerifiedPackageDrift`, `AVAAuthorityMatrix.permissionState`, and `AVADispatchTrackGuard.effectiveProducedRecord`; `AVANoticeObligationExtension` requires `getRecognisedStateReference` and `getRecognisedStateTransitionLink`. Unavailable or malformed origin reads revert with `OriginReadFailed`, and failed module reads or unexpected evidence-policy errors revert so callers can retry without dropping the dependency pin. After `settleBatch`, resume any deferred origins emitted via `BatchNoticeMaterializationDeferred` with `tryMaterializeNoticesForOrigin`, and retain the payload, leaf index, and inclusion proof for `materializeLeaf`.
-- **Direct notice input and tuple mapping:** Pass the struct returned by `effectiveNotice(obligationId)` directly to `evaluateNoticeLifecycle(record, atTick)`. If reading the 11-value `getNoticeState(obligationId, atTimestamp)` tuple (`[exists, owed, closed, voided, canDefer, onTime, triggeredAt, dueAt, actualDeliveredAt, closedAt, latestCorrectionId]`), map the fields explicitly:
+- **Batch reads and deferred origins:** Confirm deployed addresses, active rules, expected handoff epoch, and compatible Kernel/rule-package/authority/guard contracts before calling `settleBatch`. Unavailable or malformed origin reads revert (`OriginReadFailed`) so callers can retry. After settlement, resume deferred origins via `tryMaterializeNoticesForOrigin` and retain each item's payload, leaf index, and inclusion proof for `materializeLeaf`.
+- **Direct notice input and tuple mapping:** Pass `effectiveNotice(obligationId)` directly to `evaluateNoticeLifecycle(record, atTick)`, or map the 11-value `getNoticeState(obligationId, atTimestamp)` tuple (`[exists, owed, closed, voided, canDefer, onTime, triggeredAt, dueAt, actualDeliveredAt, closedAt, latestCorrectionId]`) explicitly:
 
 ```js
 const [exists, , closed, voided, , , triggeredAt, dueAt, actualDeliveredAt, closedAt, latestCorrectionId] = tuple;
@@ -200,17 +200,20 @@ const evaluation = evaluateNoticeLifecycle(
 );
 ```
 
-- **Missing record vs missing duty (`exists: false`):** `evaluateNoticeLifecycle({ exists: false }, atTick)` reports verified absence of a stored notice record (`state: 'absent'`, `nextAction: 'none'`), which does not by itself rule out an unrecorded duty when a source occurrence has narrowed. Check `deriveNoticeFromKernel` (or `deriveNoticeForTransition` for a known narrowing transition):
-  - `DERIVATION_TRIGGERED`: the obligation is triggered with its derived deadline; an authorised producer or resolver may need to record it (`materializeNoticeFromKernel` / `recordNoticeObligation`) and read the stored record back.
-  - `DERIVATION_UNKNOWN`: keep the obligation unresolved and recover via an independent history check.
-  - `DERIVATION_NOT_TRIGGERED`: confirms no notice obligation is derived for that source occurrence.
-- **Completeness, voids, and unresolved effects:**
-  - `evaluateNoticeLifecycle` requires an explicit boolean `exists` (treating `{}` as unknown, distinct from `{ exists: false }`). Existing records (`exists: true` — open, closed, and voided) also require explicit `voided`, closure status (`closed` or `deliveryRecorded`), positive `triggeredAt`, and `dueAt`. Insufficient information — missing fields, malformed timestamps or flags, `DERIVATION_UNKNOWN`, read errors, contradictory closure/delivery flags, or invalid time bounds on closed or voided records — returns `state: 'unknown'`, `status: 'insufficient_info'`, `owed: false`, `deliveryOwed: false`, and `nextAction: 'retry_read'`.
-  - For a complete, open, unvoided notice with no confirmed or recorded delivery, invalid time bounds such as `dueAt < triggeredAt` prevent deferral (`validBounds: false`, `canDefer: false`, `deliveryOverdue: false`). If `effectUnknown: true`, the SDK returns `nextAction: 'investigate_unknown_outcome'`. Check whether delivery already occurred before retrying. Otherwise, the SDK returns `nextAction: 'deliver_now'`.
-  - A separately confirmed, unrecorded delivery (`deliveryConfirmed: true`, `deliveryRecorded: false`, no positive `closedAt`) returns `status: 'delivery_confirmed_unrecorded'` and `nextAction: 'reconcile_closure'`.
-  - A confirmed `voided` record returns `state: 'voided'`, `status: 'voided'`, `owed: false`, and `nextAction: 'none'`, preserving effective `triggeredAt`, `dueAt` (including earlier `AmendDetails` amendments), and `latestCorrectionId` while initial values remain immutable in `notices` and `noticeCorrections`. If `effectUnknown: true` is also set on a confirmed void with `!deliveryRecorded`, it returns `state: 'unknown'`, `status: 'delivery_outcome_unknown'`, `owed: false`, `deliveryOwed: false`, and `nextAction: 'investigate_unknown_outcome'`.
+- **Missing record vs missing duty (`exists: false`):** `evaluateNoticeLifecycle({ exists: false }, atTick)` returns `state: 'absent'` and `nextAction: 'none'`. Before assuming no duty is owed after a narrowed source occurrence, check `deriveNoticeFromKernel` (or `deriveNoticeForTransition`): `DERIVATION_TRIGGERED` indicates a derived duty to materialize and read back; `DERIVATION_UNKNOWN` leaves it unresolved pending an independent history check; `DERIVATION_NOT_TRIGGERED` confirms no derived duty.
+- **Required fields, voids, and unknown outcomes:**
 
-The browser-compatible subpath also exports `commitmentExtensionAbis`, rule constants and `PORTABLE_COMMITMENT_RULE_V1`. Import the full specification separately from `@ava-protocol/sdk/portable-rules/spec.json` (SHA-256 `a03a07c54f392120e16ccc5d400216848284c4fd21e91c688e74bfcb5e89f416`). Record its digest alongside the release, ABI and deployed addresses. Rule format v1 has its own version. The `hostBindingMatrix` entry in `spec.json` also lists external conformance profiles (such as `proof-settlement` tracks) that are not bundled in this package.
+| Condition | `state` | `status` | `owed` | `nextAction` |
+| --- | --- | --- | --- | --- |
+| Missing `exists` boolean; missing `voided`, closure (`closed`/`deliveryRecorded`), `dueAt`, or positive `triggeredAt` when `exists: true`; contradictory flags; invalid bounds on closed/voided records; or `derivationUnverified: true` / unknown `derivationStatus` | `'unknown'` | `'insufficient_info'` | `false` | `'retry_read'` |
+| `effectUnknown: true` without recorded delivery | `'unknown'` (absent/voided) or `'owed'` (open) | `'delivery_outcome_unknown'` | `false` (absent/voided) or `true` (open) | `'investigate_unknown_outcome'` |
+| Confirmed `voided: true` (no recorded/confirmed delivery, `effectUnknown: false`) | `'voided'` | `'voided'` | `false` | `'none'` |
+| `deliveryConfirmed: true`, `deliveryRecorded: false`, no positive `closedAt` (`effectUnknown: false`) | `'owed'` | `'delivery_confirmed_unrecorded'` | `true` | `'reconcile_closure'` |
+| Open, unvoided, `dueAt < triggeredAt`, no recorded/confirmed delivery (`effectUnknown: false`) | `'owed'` | `'pending'` | `true` | `'deliver_now'` |
+
+  `{}` is treated as unknown (`insufficient_info`), confirmed voided records preserve effective `triggeredAt`, `dueAt`, and `latestCorrectionId`, and inverted open bounds return `validBounds: false`, `canDefer: false`, and `deliveryOverdue: false`.
+
+The browser-compatible subpath also exports `commitmentExtensionAbis`, rule constants and `PORTABLE_COMMITMENT_RULE_V1`. Import the full specification separately from `@ava-protocol/sdk/portable-rules/spec.json` (SHA-256 `3faaac446f705a00942267ac432b72a8d22b1fb6a705a28416e73197a8aa4e1a`). Record its digest alongside the release, ABI and deployed addresses. Rule format v1 has its own version.
 
 ## License
 

@@ -9,8 +9,11 @@ const NON_EMPTY_HEX_BYTES_RE = /^0x(?:[\da-fA-F]{2})+$/;
 const SAFE_BATCH_ID_RE = /^[\w.:-]{1,128}$/;
 export const MAX_UINT64 = 0xffffffffffffffffn;
 export const MAX_UINT256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffn;
+export const MAX_TIMER_MS = 2_147_483_647;
+export const nowMs = (): number =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
 export const SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
-export const LOOPBACK_HOSTS: ReadonlySet<string> = /*#__PURE__*/ new Set(['127.0.0.1', 'localhost', '[::1]']);
+const LOOPBACK_HOSTS: ReadonlySet<string> = /*#__PURE__*/ new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 const testStr = (re: RegExp, value: unknown): boolean => typeof value === 'string' && re.test(value);
 
@@ -57,7 +60,7 @@ export function isNonEmptyHexBytes(value: unknown): value is Hex {
 }
 
 export function hasDeployedContractCode(code: Hex | undefined): code is Hex {
-  return !!code && code !== '0x' && !(code.length === 48 && code.toLowerCase().startsWith('0xef0100'));
+  return isNonEmptyHexBytes(code) && !(code.length === 48 && code.toLowerCase().startsWith('0xef0100'));
 }
 
 // Keep own values already read by a rest pattern. Adapter fields may also use prototype getters.
@@ -109,7 +112,8 @@ export function validObservation(tx: TransactionRecord): boolean {
     || typeof tx.updatedAt !== 'string' || !tx.updatedAt || (tx.error !== undefined && typeof tx.error !== 'string')) return false;
   const placed = isNonNegativeDecimal(blockNumber) && isBytes32Hex(blockHash);
   if (status === 'confirmed' || status === 'reverted') return placed && confirmations > 0;
-  return (status === 'pending' || status === 'unknown') && (placed || (blockNumber === undefined && blockHash === undefined));
+  return (status === 'pending' || status === 'unknown')
+    && (placed || (blockNumber === undefined && blockHash === undefined && confirmations === 0));
 }
 
 export function isSafeBatchId(value: unknown): value is string {
@@ -154,7 +158,7 @@ export function readBlockParams(point?: bigint | { blockHash: Hex; requireCanoni
 }
 
 export function parseBigIntField(value: unknown, field: string): bigint {
-  if (typeof value === 'bigint') return value;
+  if (typeof value === 'bigint' && value >= 0n) return value;
   if (isNonNegativeDecimal(value)) return BigInt(value);
   throw new Error(`Invalid serialized bigint field ${field}`);
 }
@@ -200,6 +204,54 @@ export function randomBytes32(): Hex {
   let out = '0x';
   for (let i = 0; i < bytes.length; i++) out += bytes[i]!.toString(16).padStart(2, '0');
   return out as Hex;
+}
+
+export function isAbortTimeout(signal: AbortSignal | undefined): boolean {
+  return signal?.reason instanceof DOMException && signal.reason.name === 'TimeoutError';
+}
+
+export async function raceWithAbort<T>(
+  promise: Promise<T>,
+  options: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    onAbort: (signal: AbortSignal) => Error;
+    onTimeout: () => Error;
+  },
+): Promise<T> {
+  const { signal, timeoutMs, onAbort: makeAbortError, onTimeout: makeTimeoutError } = options;
+  if (signal?.aborted) {
+    promise.catch(() => {});
+    throw makeAbortError(signal);
+  }
+  if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+    promise.catch(() => {});
+    throw makeTimeoutError();
+  }
+  if (!signal && timeoutMs === undefined) return promise;
+  let onAbort: (() => void) | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      if (signal) {
+        onAbort = () => {
+          promise.catch(() => {});
+          reject(makeAbortError(signal));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          promise.catch(() => {});
+          reject(makeTimeoutError());
+        }, Math.min(timeoutMs, MAX_TIMER_MS));
+      }
+      promise.then(resolve, reject);
+    });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
 }
 
 export function sleepUntilAborted(ms: number, signal?: AbortSignal): Promise<void> {

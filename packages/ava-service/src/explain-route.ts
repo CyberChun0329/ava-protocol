@@ -11,10 +11,12 @@ import {
   type CanonicalSettledReadResult,
   type QueryEvent,
 } from '@ava-protocol/sdk';
-import { parseUint256Decimal } from './chain-policy.ts';
+import { FALLBACK_CONCURRENCY, MULTICALL_CHUNK, MULTICALL_CHUNK_CONCURRENCY } from './batch-readers.ts';
+import { parsePositiveUint256Input, parseUint256Decimal } from './chain-policy.ts';
+import { mapChunksBounded, runBounded } from './concurrency.ts';
 import type { AvaQuery } from './query.ts';
 import type { ServiceRouteRuntime } from './route-runtime.ts';
-import { directReadCall, isRevertError, resolveSettledRead } from './settled-read.ts';
+import { directReadCall, resolveSettledRead } from './settled-read.ts';
 import { WorkQueueCancelledError } from './work-queue.ts';
 
 function abiFunctionSelector(abi: Abi, name: string): Hex {
@@ -40,12 +42,12 @@ const DECISION_CHOOSE_SELECTORS: ReadonlySet<string> = new Set([
   abiFunctionSelector(decisionsAbi, 'choose'),
 ]);
 
-export type DecisionCandidateMatch =
+type DecisionCandidateMatch =
   | { readonly candidate: QueryEvent; readonly status: 'unique'; readonly decision: QueryEvent; readonly decisionId?: string }
   | { readonly candidate: QueryEvent; readonly status: 'none' }
   | { readonly candidate: QueryEvent; readonly status: 'multiple' };
 
-export function matchDecisionCandidates(
+function matchDecisionCandidates(
   candidates: readonly QueryEvent[],
   sameTxDecisions: readonly QueryEvent[],
 ): DecisionCandidateMatch[] {
@@ -157,10 +159,7 @@ export function registerExplainRoute(ctx: ExplainRouteContext): void {
   app.get<{ Params: { id: string } }>('/v1/requests/:id/explain', {
     schema: positiveIdParamsSchema,
   }, async (request, reply) => admittedQuery(request, reply, recordQueryWork, async signal => {
-    const requestId = parseUint256Decimal(request.params.id);
-    if (requestId === undefined || requestId === 0n) {
-      return reply.code(400).send({ error: 'invalid_request' });
-    }
+    const requestId = BigInt(request.params.id);
     const asOf = await readSnapshot(async () => query.health(), signal);
     if (signal.aborted) throw new WorkQueueCancelledError();
     const indexSynced = asOf.status === 'synced' && asOf.indexedBlock !== undefined && asOf.indexedBlockHash !== undefined;
@@ -198,11 +197,11 @@ export function registerExplainRoute(ctx: ExplainRouteContext): void {
         extraLimitations.push(`RequestChallengeFiled lookup for request #${requestId} reached cap (100); additional request challenges may exist.`);
       }
       extraLimitations.push(
-        `Indexed event provenance (transition history, challenges, and delegated executions) covers canonical AvaQuery history up to block ${asOf.indexedBlock}.`,
+        `Indexed event provenance (transition history, challenges, and delegated executions) covers canonical indexed history up to block ${asOf.indexedBlock}.`,
       );
     } else {
       extraLimitations.push(
-        'index_not_synced: AvaQuery index is not currently synced; explanation reflects live on-chain storage only and omits indexed transition history, prior challenges, and delegated execution attribution.',
+        'index_not_synced: local index is not currently synced; explanation reflects live on-chain storage only and omits indexed transition history, prior challenges, and delegated execution attribution.',
       );
     }
     extraLimitations.push(
@@ -300,6 +299,7 @@ export function registerExplainRoute(ctx: ExplainRouteContext): void {
       | {
           readonly orderedIds: readonly string[];
           readonly calls: readonly CanonicalReadCall[];
+          readonly abort: () => void;
           readonly settled: Promise<
             | { readonly ok: true; readonly value: CanonicalSettledReadResult[] }
             | { readonly ok: false; readonly reason: unknown }
@@ -334,14 +334,25 @@ export function registerExplainRoute(ctx: ExplainRouteContext): void {
                 functionName: 'getDecision',
                 args: [BigInt(decId)],
               }));
+              const decisionReadController = new AbortController();
+              const onOuterAbort = () => decisionReadController.abort();
+              signal.addEventListener('abort', onOuterAbort, { once: true });
+              const abortDecisionRead = () => {
+                signal.removeEventListener('abort', onOuterAbort);
+                if (!decisionReadController.signal.aborted) {
+                  decisionReadController.abort();
+                }
+              };
               pendingDecisionRead = {
                 orderedIds,
                 calls,
-                settled: readContractsCanonicalSettled(
-                  client,
+                abort: abortDecisionRead,
+                settled: mapChunksBounded(
                   calls,
-                  pinnedPoint,
-                  sdk.batchOptions,
+                  MULTICALL_CHUNK,
+                  MULTICALL_CHUNK_CONCURRENCY,
+                  chunk => readContractsCanonicalSettled(client, chunk, pinnedPoint, sdk.batchOptions),
+                  decisionReadController.signal,
                 ).then(
                   value => ({ ok: true as const, value }),
                   reason => ({ ok: false as const, reason }),
@@ -482,8 +493,15 @@ export function registerExplainRoute(ctx: ExplainRouteContext): void {
           limitation: `Multiple unmatched DelegatedActionExecuted events preceded ${boundaryEventName} at block ${targetEvent.blockNumber}; delegation attribution could not be uniquely determined from logs.`,
         };
       }
+      const mandateId = parsePositiveUint256Input(liveCandidates[0]!.args.mandateId);
+      if (mandateId === undefined) {
+        return {
+          truncated: false,
+          limitation: `Delegated execution attribution for ${boundaryEventName} at block ${targetEvent.blockNumber} could not be uniquely determined from logs.`,
+        };
+      }
       return {
-        mandateId: BigInt(String(liveCandidates[0]!.args.mandateId)),
+        mandateId,
         truncated: false,
       };
     };
@@ -503,30 +521,34 @@ export function registerExplainRoute(ctx: ExplainRouteContext): void {
           },
           resolveDelegationMandates: async ({ creatorAuthorityId, allocatorAuthorityId, decisionRequestId }) => {
             if (signal.aborted) throw new WorkQueueCancelledError();
-            if (pendingDecisionRead && decisionRequestId > 0n) {
-              const readOutcome = await pendingDecisionRead.settled;
-              if (signal.aborted) throw new WorkQueueCancelledError();
-              if (!readOutcome.ok) throw readOutcome.reason;
-              const decisionsById = new Map<string, ImmutableDecisionRef>();
-              for (let i = 0; i < pendingDecisionRead.orderedIds.length; i++) {
+            if (pendingDecisionRead) {
+              if (decisionRequestId > 0n) {
+                const readOutcome = await pendingDecisionRead.settled;
                 if (signal.aborted) throw new WorkQueueCancelledError();
-                const entry = readOutcome.value[i]!;
-                try {
-                  const resolved = await resolveSettledRead<{ readonly requestId: bigint; readonly executionRequestId: bigint }>(
-                    entry,
-                    directReadCall(client, pendingDecisionRead.calls[i]!, pinnedPoint!),
-                  );
-                  if (resolved.ok) {
-                    decisionsById.set(pendingDecisionRead.orderedIds[i]!, {
-                      requestId: resolved.value.requestId,
-                      executionRequestId: resolved.value.executionRequestId,
-                    });
-                  }
-                } catch (error) {
-                  if (!isRevertError(error)) throw error;
-                }
+                if (!readOutcome.ok) throw readOutcome.reason;
+                const decisionsById = new Map<string, ImmutableDecisionRef>();
+                await runBounded(
+                  pendingDecisionRead.orderedIds.length,
+                  FALLBACK_CONCURRENCY,
+                  async i => {
+                    const entry = readOutcome.value[i]!;
+                    const resolved = await resolveSettledRead<{ readonly requestId: bigint; readonly executionRequestId: bigint }>(
+                      entry,
+                      directReadCall(client, pendingDecisionRead.calls[i]!, pinnedPoint!),
+                    );
+                    if (resolved.ok) {
+                      decisionsById.set(pendingDecisionRead.orderedIds[i]!, {
+                        requestId: resolved.value.requestId,
+                        executionRequestId: resolved.value.executionRequestId,
+                      });
+                    }
+                  },
+                  signal,
+                );
+                approvedDecisionCheck = { boundDecisionReqId: decisionRequestId, decisionsById };
+              } else {
+                pendingDecisionRead.abort();
               }
-              approvedDecisionCheck = { boundDecisionReqId: decisionRequestId, decisionsById };
             }
             const creatorTargetSelectors = [
               { target: sdk.deployment.addresses.requests, selectors: REQUEST_CREATED_SELECTORS },
@@ -557,7 +579,10 @@ export function registerExplainRoute(ctx: ExplainRouteContext): void {
       reply.code(404);
       return { error: 'request_not_found' };
     } finally {
-      if (pendingDecisionRead) await pendingDecisionRead.settled;
+      if (pendingDecisionRead) {
+        pendingDecisionRead.abort();
+        await pendingDecisionRead.settled;
+      }
     }
   }));
 }

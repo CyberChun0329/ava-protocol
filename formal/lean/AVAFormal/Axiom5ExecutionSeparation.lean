@@ -654,6 +654,11 @@ theorem split_retry_admissible_iff_failed_no_effect
     exact ⟨_, ExecStep.authoriseRecovery hreq halloc hdecl hrep hauth hnotFrozen hnotComp
       hnoLive hlatestRep hrepReq hrepAtt hkind hneqAlloc hneqExec hunused hnextNz⟩
 
+private theorem isFreezingReportKind_ne_failedNoEffect
+    {kind : ReportKind} (hkind : isFreezingReportKind kind = true) :
+    (kind != .failedNoEffect) = true := by
+  cases kind <;> simp [isFreezingReportKind] at hkind ⊢
+
 /-- Any freezing report (`PartialEffect`, `OutcomeUnknown`, or `ContradictoryEffect`)
     immediately freezes the split declaration and clears `liveAttemptId`. -/
 theorem freezing_report_sets_frozen
@@ -664,14 +669,13 @@ theorem freezing_report_sets_frozen
       decl'.frozen = true ∧ decl'.liveAttemptId = 0 := by
   cases hstep with
   | reportAttempt =>
-      have hne : (kind != .failedNoEffect) = true := by
-        cases kind <;> simp [isFreezingReportKind] at hkind ⊢
+      have hne := isFreezingReportKind_ne_failedNoEffect hkind
       exact ⟨_, by simp only [applyAttemptReport, mapUpdate, ↓reduceIte]; rfl,
         by simp [hne], by simp [hne]⟩
 
 /-- If a freezing report targets an already-retired (or completed) attempt while another
     distinct attempt `live = decl.liveAttemptId ≠ 0` is live, `applyAttemptReport` also
-    retires `attempts[live]` (`AVAExecutionLifecycle.sol:236-244`). -/
+    retires `attempts[live]` (`AVAExecutionLifecycle.report`). -/
 theorem freezing_report_retires_distinct_live_attempt
     {st st' : ExecState} {reqId attemptId receiptHash caller : Nat} {kind : ReportKind}
     {decl : SplitDeclaration} {att liveAtt : AttemptRecord}
@@ -687,8 +691,7 @@ theorem freezing_report_retires_distinct_live_attempt
   cases hstep with
   | @reportAttempt _ _ _ _ _ decl₀ att₀ hdecl₀ hatt₀ _ _ _ _ _ =>
       cases hdecl.symm.trans hdecl₀; cases hatt.symm.trans hatt₀
-      have hne : (kind != .failedNoEffect) = true := by
-        cases kind <;> simp [isFreezingReportKind] at hkind ⊢
+      have hne := isFreezingReportKind_ne_failedNoEffect hkind
       have hnotRet : (!att.completed && !att.retired) = false := by
         rcases halready with h | h <;> simp [h]
       exact ⟨{ liveAtt with retired := true },

@@ -41,11 +41,9 @@ contract ExecutionLifecycleHandler is RequestAllocationFixture {
 
     function createSplitRequest() public {
         if (requestIds.length >= MAX_REQUESTS) return;
-        bytes memory data = abi.encode(uint256(1));
-        bytes32 pHash = keccak256(abi.encode(data, ++nonce));
         // Store exact parameters matching parametersHash for fenced completion.
-        data = abi.encode(uint256(1), nonce);
-        pHash = keccak256(data);
+        bytes memory data = abi.encode(uint256(1), ++nonce);
+        bytes32 pHash = keccak256(data);
         uint64 expiry = uint64(block.timestamp + 7 days);
         uint256 stateId = _createRequestState(address(executor), RESPONSE, pHash, BURDEN, expiry);
         uint256 id = _createRequest(
@@ -155,19 +153,38 @@ contract ExecutionLifecycleHandler is RequestAllocationFixture {
         for (uint256 i; i < requestIds.length; ++i) {
             uint256 id = requestIds[i];
             AVAExecutionLifecycle.Declaration memory decl = exec.getDeclaration(id);
+            AVARequestAllocation.RequestRecord memory req = requestAllocation.getRequest(id);
+            require(req.completed == decl.completed, "request completion diverged from lifecycle");
+            require(req.completed == everCompleted[id], "request completion regressed");
+            require(req.consumed == (decl.latestAttemptId != 0), "request consumed diverged from attempts");
+            require(req.input.executor == decl.executor, "request executor diverged from lifecycle");
+            require(req.input.parametersHash == decl.parametersHash, "request parametersHash diverged");
+            require(req.input.parametersHash == keccak256(rawParams[id]), "stored parametersHash mismatch");
             if (everCompleted[id]) {
                 require(decl.completed, "completion flag regressed");
                 require(decl.liveAttemptId == 0, "completed request still has live attempt");
+                require(req.effectHash != bytes32(0), "completed request missing effectHash");
             }
             if (everFrozen[id]) {
                 require(decl.frozen, "frozen flag regressed");
                 require(decl.liveAttemptId == 0, "frozen request still has live attempt");
             }
+            uint256 completedAttempts;
+            bytes32 completedEffectHash;
             uint256 attemptId = decl.latestAttemptId;
             while (attemptId != 0) {
                 AVAExecutionLifecycle.Attempt memory attempt = exec.getAttempt(attemptId);
                 require(!(attempt.retired && attempt.completed), "attempt both retired and completed");
+                if (attempt.completed) {
+                    ++completedAttempts;
+                    completedEffectHash = attempt.effectHash;
+                }
                 attemptId = attempt.previousAttemptId;
+            }
+            require(completedAttempts <= 1, "multiple completed attempts for request");
+            require(completedAttempts == (decl.completed ? 1 : 0), "completed attempt count diverged");
+            if (completedAttempts == 1) {
+                require(req.effectHash == completedEffectHash, "request effectHash diverged from attempt");
             }
         }
     }

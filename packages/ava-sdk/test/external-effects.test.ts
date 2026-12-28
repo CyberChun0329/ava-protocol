@@ -845,7 +845,7 @@ test('concurrent calls cannot execute twice and a failed preflight permits anoth
   let execCalls = 0;
   let nextAttempt = 1n;
 
-  const delay = () => new Promise<void>(resolve => setTimeout(resolve, 15));
+  const delay = () => new Promise<void>(resolve => setImmediate(resolve));
 
   const driver: FencedExecutionDriver = {
     async checkSupport() {
@@ -922,7 +922,7 @@ test('concurrent resumePendingFinalization() calls cannot race or clobber comple
     async recordCompletion() {
       completionCalls += 1;
       if (shouldFailInitial) throw new Error('RPC timeout');
-      await new Promise<void>(resolve => setTimeout(resolve, 20));
+      await new Promise<void>(resolve => setTimeout(resolve, 1));
       if (completionCalls > 2) throw new Error('nonce too low');
       return { txHash: TX_HASH_1 };
     },
@@ -983,9 +983,9 @@ class TestDurableStore implements FencedExecutionStore {
   private wrap<T>(fn: () => T): T | Promise<T> {
     if (!this.asyncMode) return fn();
     return new Promise<T>((resolve, reject) => {
-      setTimeout(() => {
+      setImmediate(() => {
         try { resolve(fn()); } catch (e) { reject(e); }
-      }, 4);
+      });
     });
   }
 
@@ -1071,7 +1071,7 @@ test('sync getState/isIdempotencyKeyUsed reject async stores synchronously while
     () => rejectingAdapter.isIdempotencyKeyUsed(key),
     (err: unknown) => err instanceof FencedExecutionError && err.code === 'async_store_unsupported',
   );
-  await new Promise(resolve => setTimeout(resolve, 10));
+  await new Promise<void>(resolve => setImmediate(resolve));
 });
 
 test('adapters sharing an asynchronous store in one process serialise execution, reconciliation and finalisation', async () => {
@@ -1088,7 +1088,7 @@ test('adapters sharing an asynchronous store in one process serialise execution,
   const driver: FencedExecutionDriver = {
     async checkSupport() {
       supportCalls += 1;
-      await new Promise(r => setTimeout(r, 15));
+      await new Promise(r => setTimeout(r, 1));
       return { usable: true };
     },
     async beginAttempt() {
@@ -1097,7 +1097,7 @@ test('adapters sharing an asynchronous store in one process serialise execution,
     },
     async executeExternal() {
       execCalls += 1;
-      await new Promise(r => setTimeout(r, 15));
+      await new Promise(r => setTimeout(r, 1));
       return { status: 'completed', effectHash: EFFECT_HASH_1 };
     },
     async recordCompletion() {
@@ -1143,7 +1143,7 @@ test('adapters sharing an asynchronous store in one process serialise execution,
         failOnce = false;
         throw new Error('RPC timeout');
       }
-      await new Promise(r => setTimeout(r, 15));
+      await new Promise(r => setTimeout(r, 1));
       return { txHash: TX_HASH_1 };
     },
     async reportAttempt() { throw new Error('unexpected'); },
@@ -2548,4 +2548,65 @@ test('reconcileInFlight passes recovery to readActiveAttempt, guards legacy repo
     classifyExternalEffectOutcome({ error: noEffectErr }).kind,
     'FailedNoEffect',
   );
+
+  // Invalid or unrecognized probe must yield OutcomeUnknown rather than falling through to FailedNoEffect.
+  for (const badInput of [
+    { error: noEffectErr, probe: 'bad' },
+    { error: noEffectErr, probe: 42 },
+    { error: noEffectErr, probe: [] },
+    { error: noEffectErr, probe: { state: 'bogus' } },
+  ]) {
+    const out = classifyExternalEffectOutcome(badInput);
+    assert.equal(out.kind, 'OutcomeUnknown');
+  }
+  const invalidCtxProbe = classifyExternalEffectOutcome(
+    { error: new Error('socket closed') },
+    { probe: 'bad' as never },
+  );
+  assert.equal(invalidCtxProbe.kind, 'OutcomeUnknown');
+  const noReasonInvalidProbe = classifyExternalEffectOutcome(
+    { error: undefined, probe: { state: 'bogus' } },
+  );
+  assert.equal(noReasonInvalidProbe.kind, 'OutcomeUnknown');
+  assert.equal(noReasonInvalidProbe.reason, 'invalid_probe');
+});
+
+test('explicit null probe fails closed to OutcomeUnknown instead of falling back to FailedNoEffect or context probe', async () => {
+  const noEffectErr = ExternalEffectError.noEffect('driver claimed no effect');
+  const validNoEffectProbe = { state: 'confirmed_no_effect' as const, provenNoEffect: true };
+
+  // Explicit probe: null alone must not fall through to ExternalEffectError.provenNoEffect.
+  const nullAlone = classifyExternalEffectOutcome({ error: noEffectErr, probe: null });
+  assert.equal(nullAlone.kind, 'OutcomeUnknown');
+
+  // Explicit probe: null must not fall back to a valid context.probe.
+  const nullOverCtx = classifyExternalEffectOutcome(
+    { error: noEffectErr, probe: null },
+    { probe: validNoEffectProbe },
+  );
+  assert.equal(nullOverCtx.kind, 'OutcomeUnknown');
+
+  // probeExternalState() returning null must fail closed to OutcomeUnknown during execute().
+  const adapter = new FencedExecutionAdapter();
+  const reportedKinds: number[] = [];
+  const driver: FencedExecutionDriver = {
+    async checkSupport() { return { usable: true }; },
+    async beginAttempt() { return { attemptId: 1n }; },
+    async executeExternal() { throw noEffectErr; },
+    async probeExternalState() { return null as never; },
+    async recordCompletion() { return { txHash: TX_HASH_1 }; },
+    async reportAttempt(input) {
+      reportedKinds.push(input.kind);
+      return { reportId: 1n, txHash: TX_HASH_1 };
+    },
+  };
+  const result = await adapter.execute(baseDescriptor(), driver, {
+    allocator: ALLOCATOR_ADDR,
+    executor: EXECUTOR_ADDR,
+  });
+  assert.equal(result.status, 'frozen');
+  assert.deepEqual(reportedKinds, [SplitReportKind.OutcomeUnknown]);
+  if (result.status === 'frozen') {
+    assert.equal(result.outcome.kind, 'OutcomeUnknown');
+  }
 });

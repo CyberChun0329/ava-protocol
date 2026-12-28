@@ -1,6 +1,7 @@
 import { isAddress, keccak256, type Hex } from 'viem';
 import {
   BYTES32_HEX,
+  MAX_UINT256,
   NON_NEGATIVE_INT_RE,
   VALID_ABSTENTION_REASONS,
   VALID_PROVIDER_ABSTENTION_REASONS,
@@ -10,6 +11,7 @@ import {
   assertValidUsage,
   computeTopMargin,
   defineOwn,
+  evaluatePolicyAbstention,
   hasOnlyKeys,
   invalidAdvice,
   isNonEmptyString,
@@ -20,7 +22,6 @@ import {
   keySet,
   normalizeCommittedDecisionInput,
   validateChoiceProbabilities,
-  validateProbabilityMap,
   validateSystemInstructions,
 } from './decisions-common.js';
 import type {
@@ -239,6 +240,12 @@ export function verifyAdviceInputCommitment(
       }
       normalizedChoices.push({ value: choice.value, description: choice.description });
     }
+    if (
+      normalizedChoices.length !== validated.snapshot.options.length
+      || !normalizedChoices.every((c, i) => c.value === validated.snapshot.options[i]!.key)
+    ) {
+      return false;
+    }
     const normalizedInput = normalizeCommittedDecisionInput(question.input, false);
     const rawSys = (question as { systemInstructions?: unknown }).systemInstructions;
     const normalizedSys = validateSystemInstructions(rawSys);
@@ -253,8 +260,6 @@ export function verifyAdviceInputCommitment(
     return false;
   }
 }
-
-const MAX_UINT256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffn;
 
 function validateBigIntField(value: unknown, coerceStrings: boolean): bigint {
   if (typeof value === 'bigint') {
@@ -295,6 +300,7 @@ function validateSnapshot(rawSnap: unknown, coerceStrings: boolean): DecisionSna
     invalidAdvice('Invalid advice snapshot fields');
   }
 
+  const seenOptionKeys = new Set<string>();
   // Coerce validated bigint strings in place only on the unaliased JSON.parse tree so v1 own-key insertion order is preserved.
   for (let i = 0; i < snapObj.options.length; i++) {
     if (!Object.hasOwn(snapObj.options, i)) invalidAdvice('Invalid decision option');
@@ -304,6 +310,9 @@ function validateSnapshot(rawSnap: unknown, coerceStrings: boolean): DecisionSna
       || !isBytes32(opt.actionKey) || !isBytes32(opt.parametersHash) || !isBytes32(opt.conditionsHash)) {
       invalidAdvice('Invalid decision option');
     }
+    const lowerKey = opt.key.toLowerCase();
+    if (seenOptionKeys.has(lowerKey)) invalidAdvice('Duplicate decision option key');
+    seenOptionKeys.add(lowerKey);
     const notBefore = validateBigIntField(opt.notBefore, coerceStrings);
     if (coerceStrings) opt.notBefore = notBefore;
   }
@@ -366,33 +375,33 @@ function validateAdviceReceipt(
     }
   }
   let probabilities: Readonly<Record<string, number>> | undefined;
-  if (rawRec.probabilities !== undefined) {
-    if (typeof rawRec.choice === 'string') {
-      probabilities = validateChoiceProbabilities(
-        rawRec.probabilities,
-        rawRec.choice,
-        'invalid_advice',
-        'Invalid advice probabilities',
-        {
-          allowedKeys,
-          totalOptions: snapshot.options.length,
-          clone: false,
-          contradictoryMessage: 'Contradictory choice and probabilities in advice receipt',
-        },
-      );
-    } else {
-      probabilities = validateProbabilityMap(rawRec.probabilities, 'invalid_advice', 'Invalid advice probabilities', allowedKeys, false);
-    }
+  if (rawRec.probabilities !== undefined && typeof rawRec.choice === 'string') {
+    probabilities = validateChoiceProbabilities(
+      rawRec.probabilities,
+      rawRec.choice,
+      'invalid_advice',
+      'Invalid advice probabilities',
+      {
+        allowedKeys,
+        totalOptions: snapshot.options.length,
+        clone: false,
+        contradictoryMessage: 'Contradictory choice and probabilities in advice receipt',
+      },
+    );
   }
   const minConfidence = rawRec.minimumConfidence as number | undefined;
   const minMargin = rawRec.minimumMargin as number | undefined;
   const confidence = rawRec.confidence as number | undefined;
   const margin = hasChoice ? computeTopMargin(probabilities, snapshot.options.length) : undefined;
-  const expectedThresholdReason: AbstentionReason | undefined = !hasChoice ? undefined
-    : minConfidence !== undefined && confidence === undefined ? 'missing_confidence'
-      : minConfidence !== undefined && confidence! < minConfidence ? 'low_confidence'
-        : minMargin !== undefined && margin === undefined ? 'missing_probabilities'
-          : minMargin !== undefined && margin! < minMargin ? 'low_margin' : undefined;
+  const expectedThresholdReason = !hasChoice
+    ? undefined
+    : evaluatePolicyAbstention({
+        kind: 'choice',
+        confidence,
+        margin,
+        minimumConfidence: minConfidence,
+        minimumMargin: minMargin,
+      }).abstentionReason;
   if (expectedStatus === 'recommended') {
     if (typeof rawRec.choice !== 'string' || rawRec.abstentionReason !== undefined) {
       invalidAdvice('Recommended advice requires choice and no abstentionReason');

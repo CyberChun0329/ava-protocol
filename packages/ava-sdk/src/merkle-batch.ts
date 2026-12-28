@@ -36,8 +36,16 @@ export function buildReceiptMerkleBatch(receiptDigests: readonly Hex[]): Receipt
   if (!Array.isArray(receiptDigests) || receiptDigests.length === 0) {
     throw new Error('At least one receipt digest is required to build a Merkle batch');
   }
-  const digests = receiptDigests.map((d, i) => normalizeBytes32(d, `receiptDigests[${i}]`));
-  const leaves = digests.map(hashLeafNormalized);
+  const digests = new Array<Hex>(receiptDigests.length);
+  const leaves = new Array<Hex>(receiptDigests.length);
+  for (let i = 0; i < receiptDigests.length; i += 1) {
+    if (!Object.hasOwn(receiptDigests, i)) {
+      throw new Error(`Invalid bytes32 receiptDigests[${i}]`);
+    }
+    const digest = normalizeBytes32(receiptDigests[i]!, `receiptDigests[${i}]`);
+    digests[i] = digest;
+    leaves[i] = hashLeafNormalized(digest);
+  }
   const levels: Hex[][] = [leaves];
 
   while (levels[levels.length - 1]!.length > 1) {
@@ -66,6 +74,8 @@ export function buildReceiptMerkleBatch(receiptDigests: readonly Hex[]): Receipt
     return proof;
   }
 
+  Object.freeze(digests);
+  Object.freeze(leaves);
   return { root, digests, leaves, getProof };
 }
 
@@ -73,11 +83,15 @@ const MAX_RECEIPT_MERKLE_PROOF_LENGTH = 64;
 
 /** Verify a sorted domain-separated Merkle inclusion proof for a receipt digest against a batch root. */
 export function verifyReceiptMerkleProof(receiptDigest: Hex, proof: readonly Hex[], root: Hex): boolean {
-  if (!isBytes32Hex(receiptDigest) || !isBytes32Hex(root) || !Array.isArray(proof) || proof.length > MAX_RECEIPT_MERKLE_PROOF_LENGTH) {
+  if (!isBytes32Hex(receiptDigest) || !isBytes32Hex(root) || !Array.isArray(proof)) {
     return false;
   }
+  const len = proof.length;
+  if (!Number.isSafeInteger(len) || len < 0 || len > MAX_RECEIPT_MERKLE_PROOF_LENGTH) return false;
   let computed = hashLeafNormalized(receiptDigest.toLowerCase() as Hex);
-  for (const sibling of proof) {
+  for (let i = 0; i < len; i += 1) {
+    if (!Object.hasOwn(proof, i)) return false;
+    const sibling = proof[i];
     if (!isBytes32Hex(sibling)) return false;
     computed = hashNodeNormalized(computed, sibling.toLowerCase() as Hex);
   }

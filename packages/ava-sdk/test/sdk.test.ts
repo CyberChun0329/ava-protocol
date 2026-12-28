@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { createPublicClient, custom, decodeFunctionData, encodeFunctionResult, zeroHash, type Abi, type Address, type Hex } from 'viem';
+import { createPublicClient, custom, decodeFunctionData, encodeFunctionResult, parseAbi, zeroHash, type Abi, type Address, type Hex } from 'viem';
 import { AvaSdk, AvaReceiptError, Stage, RecognitionStatus, RequestChallengeTarget,
   RequestResolutionOutcome, CorrectionReviewOutcome, type ChallengeResolutionInput, type FormationInput,
   type RequestResolutionInput, type CorrectionReviewInput } from '../src/index.ts';
@@ -132,7 +132,7 @@ test('independent review and its evidence use the registry selected by Core', as
     assert.equal(call.to.toLowerCase(), addresses.kernel);
     assert.equal(decodeFunctionData({ abi: kernelAbi, data: call.data }).functionName, 'CORRECTIONS');
     return encodeFunctionResult({ abi: kernelAbi, functionName: 'CORRECTIONS', result: registry });
-  } }) });
+  } }, { retryCount: 0 }) });
   const input: CorrectionReviewInput = { caseId: 7n, expectedTargetVersion: 19n,
     outcome: CorrectionReviewOutcome.Residual, evidenceId: 8n, roleKey: zeroHash,
     authorityId: `0x${'11'.repeat(32)}`, reasonHash: `0x${'22'.repeat(32)}`,
@@ -366,7 +366,7 @@ test('correction queries preserve the finding namespace and one canonical read p
     if (name === 'supersededByFindingId') return encodeFunctionResult({ abi: correctionsAbi, functionName: name, result: 0n });
     if (name === 'getReview') return encodeFunctionResult({ abi: correctionsAbi, functionName: name, result: review });
     throw new Error(`Unexpected correction query: ${name}`);
-  } }) });
+  } }, { retryCount: 0 }) });
   const result = await sdk.correctionCase(client, 7n, { blockHash, requireCanonical: true });
   assert.equal(result.record.input.sourceStateId, 9n);
   assert.equal(result.finding?.id, 11n);
@@ -428,7 +428,7 @@ test('a correction retains its own compensation after a newer non-compensatory r
       else throw new Error(`Unexpected correction query: ${name}`);
     }
     return encodeFunctionResult({ abi, functionName: name, result } as never);
-  } }) });
+  } }, { retryCount: 0 }) });
   assert.deepEqual(await sdk.compensation(client, 4n, point), compensation);
   assert.deepEqual((await sdk.correctionCase(client, 7n, point)).compensation, compensation);
   latestResolutionId = 29n;
@@ -508,4 +508,243 @@ test('deployment verification and helper createdId reject EIP-7702 delegation de
     codeOverrides.set(execution, validCode);
     await sdk.verify(client, defaultPoint);
   }
+});
+
+test('verify does not poison caller pinned helper scope on chain mismatch, missing helper code, or mismatched reverse links', async () => {
+  const multicall3 = '0xcA11bde05977b3631167028862bE2a173976CA11' as Address;
+  const multicall3Abi = parseAbi([
+    'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)',
+  ]);
+  const badCorrections = '0x000000000000000000000000000000000000bad1' as Address;
+  const badExecution = '0x000000000000000000000000000000000000bad2' as Address;
+  const goodCorrections = '0x0000000000000000000000000000000000000091' as Address;
+  const goodExecution = '0x0000000000000000000000000000000000000092' as Address;
+  const blockHash = `0x${'c1'.repeat(32)}` as Hex;
+  const basePoint = { blockHash, requireCanonical: true as const };
+
+  const scenarios: readonly { label: string; useMulticall: boolean; failMode: 'chain' | 'corrections_code' | 'execution_code' | 'reverse_kernel' | 'reverse_requests' }[] = [
+    { label: 'direct chain mismatch', useMulticall: false, failMode: 'chain' },
+    { label: 'direct missing corrections code', useMulticall: false, failMode: 'corrections_code' },
+    { label: 'direct missing execution code', useMulticall: false, failMode: 'execution_code' },
+    { label: 'direct reverse kernel mismatch', useMulticall: false, failMode: 'reverse_kernel' },
+    { label: 'direct reverse requests mismatch', useMulticall: false, failMode: 'reverse_requests' },
+    { label: 'multicall chain mismatch', useMulticall: true, failMode: 'chain' },
+    { label: 'multicall missing corrections code', useMulticall: true, failMode: 'corrections_code' },
+    { label: 'multicall missing execution code', useMulticall: true, failMode: 'execution_code' },
+    { label: 'multicall reverse kernel mismatch', useMulticall: true, failMode: 'reverse_kernel' },
+    { label: 'multicall reverse requests mismatch', useMulticall: true, failMode: 'reverse_requests' },
+  ];
+
+  const expectedErrors: Record<(typeof scenarios)[number]['failMode'], RegExp> = {
+    chain: /AVA chain mismatch/,
+    corrections_code: /No code at corrections/,
+    execution_code: /No code at execution/,
+    reverse_kernel: /configured Core/,
+    reverse_requests: /configured Core/,
+  };
+
+  for (const scenario of scenarios) {
+    const sdk = new AvaSdk(
+      { chainId: 31337, addresses },
+      scenario.useMulticall ? { multicallAddress: multicall3 } : undefined,
+    );
+    let failing = true;
+    const helperCalls: { fn: string; target: Address }[] = [];
+    const bindings: Record<string, Address> = {
+      APPLICATION_REGISTRY: addresses.applications,
+      IDENTITY_REGISTRY: addresses.identities,
+      AUTHORITY_MATRIX: addresses.authority,
+      RULE_PACKAGE_REGISTRY: addresses.packages,
+      EVIDENCE_REGISTRY: addresses.evidence,
+      DISCLOSURE_REGISTRY: addresses.disclosure,
+      GOVERNANCE_KERNEL: addresses.kernel,
+      REQUEST_ALLOCATION: addresses.requests,
+    };
+
+    const resolveSingleCall = (to: Address, data: Hex): Hex => {
+      const lower = to.toLowerCase();
+      const entry = Object.entries(addresses).find(([, addr]) => addr.toLowerCase() === lower);
+      const isCorr = lower === badCorrections.toLowerCase() || lower === goodCorrections.toLowerCase();
+      const isExec = lower === badExecution.toLowerCase() || lower === goodExecution.toLowerCase();
+      const abi: Abi = entry ? avaAbis[entry[0] as keyof typeof avaAbis] : isExec ? executionAbi : correctionsAbi;
+      const fn = decodeFunctionData({ abi, data }).functionName;
+      if (fn === 'CORRECTIONS' || fn === 'EXECUTION') helperCalls.push({ fn, target: to });
+      let result: Address;
+      if (fn === 'CORRECTIONS') result = failing ? badCorrections : goodCorrections;
+      else if (fn === 'EXECUTION') result = failing ? badExecution : goodExecution;
+      else if (isCorr) result = failing && scenario.failMode === 'reverse_kernel' ? addresses.applications : addresses.kernel;
+      else if (isExec) result = failing && scenario.failMode === 'reverse_requests' ? addresses.challenges : addresses.requests;
+      else {
+        const mapped = bindings[fn];
+        assert.ok(mapped, `Unexpected call ${fn}`);
+        result = mapped;
+      }
+      return encodeFunctionResult({ abi, functionName: fn, result });
+    };
+
+    const client = createPublicClient({
+      cacheTime: 0,
+      transport: custom({
+        request: async ({ method, params }) => {
+          if (method === 'eth_chainId') {
+            if (failing && scenario.failMode === 'chain') {
+              await setImmediate();
+              return '0x1';
+            }
+            return '0x7a69';
+          }
+          if (method === 'eth_getCode') {
+            const [addr] = params as [Address];
+            const lower = addr.toLowerCase();
+            if (failing && scenario.failMode === 'corrections_code' && lower === badCorrections.toLowerCase()) return '0x';
+            if (failing && scenario.failMode === 'execution_code' && lower === badExecution.toLowerCase()) return '0x';
+            return '0x6000';
+          }
+          assert.equal(method, 'eth_call');
+          const [{ to, data }] = params as [{ to: Address; data: Hex }];
+          if (scenario.useMulticall && to.toLowerCase() === multicall3.toLowerCase()) {
+            const decoded = decodeFunctionData({ abi: multicall3Abi, data });
+            const returnData = decoded.args[0].map(c => ({
+              success: true,
+              returnData: resolveSingleCall(c.target, c.callData),
+            }));
+            return encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result: returnData });
+          }
+          return resolveSingleCall(to, data);
+        },
+      }, { retryCount: 0 }),
+    });
+
+    await sdk.withPinnedHelpers(basePoint, async pinned => {
+      await assert.rejects(() => sdk.verify(client, pinned), expectedErrors[scenario.failMode], scenario.label);
+      failing = false;
+      helperCalls.length = 0;
+
+      const corr = await sdk.corrections(client, pinned);
+      const exec = await sdk.execution(client, pinned);
+      assert.equal(corr.address.toLowerCase(), goodCorrections.toLowerCase(), `${scenario.label}: corrections cache poisoned`);
+      assert.equal(exec.address.toLowerCase(), goodExecution.toLowerCase(), `${scenario.label}: execution cache poisoned`);
+      assert.equal(helperCalls.filter(c => c.fn === 'CORRECTIONS').length, 1, `${scenario.label}: corrections must be rediscovered`);
+      assert.equal(helperCalls.filter(c => c.fn === 'EXECUTION').length, 1, `${scenario.label}: execution must be rediscovered`);
+    });
+  }
+
+  // Verified verify() populates pinned helper scope so subsequent helper reads reuse verified addresses.
+  const sdk = new AvaSdk({ chainId: 31337, addresses }, { multicallAddress: multicall3 });
+  let helperReads = 0;
+  const resolveValid = (to: Address, data: Hex): Hex => {
+    const lower = to.toLowerCase();
+    const entry = Object.entries(addresses).find(([, addr]) => addr.toLowerCase() === lower);
+    const abi: Abi = entry ? avaAbis[entry[0] as keyof typeof avaAbis]
+      : lower === goodExecution.toLowerCase() ? executionAbi : correctionsAbi;
+    const fn = decodeFunctionData({ abi, data }).functionName;
+    if (fn === 'CORRECTIONS' || fn === 'EXECUTION') helperReads++;
+    const map: Record<string, Address> = {
+      APPLICATION_REGISTRY: addresses.applications,
+      IDENTITY_REGISTRY: addresses.identities,
+      AUTHORITY_MATRIX: addresses.authority,
+      RULE_PACKAGE_REGISTRY: addresses.packages,
+      EVIDENCE_REGISTRY: addresses.evidence,
+      DISCLOSURE_REGISTRY: addresses.disclosure,
+      GOVERNANCE_KERNEL: addresses.kernel,
+      REQUEST_ALLOCATION: addresses.requests,
+      CORRECTIONS: goodCorrections,
+      EXECUTION: goodExecution,
+    };
+    return encodeFunctionResult({ abi, functionName: fn, result: map[fn]! });
+  };
+  const validClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getCode') return '0x6000';
+        const [{ to, data }] = params as [{ to: Address; data: Hex }];
+        if (to.toLowerCase() === multicall3.toLowerCase()) {
+          const decoded = decodeFunctionData({ abi: multicall3Abi, data });
+          return encodeFunctionResult({
+            abi: multicall3Abi,
+            functionName: 'aggregate3',
+            result: decoded.args[0].map(c => ({ success: true, returnData: resolveValid(c.target, c.callData) })),
+          });
+        }
+        return resolveValid(to, data);
+      },
+    }, { retryCount: 0 }),
+  });
+  await sdk.withPinnedHelpers(basePoint, async pinned => {
+    await sdk.verify(validClient, pinned);
+    assert.equal(helperReads, 2);
+    const corr = await sdk.corrections(validClient, pinned);
+    const exec = await sdk.execution(validClient, pinned);
+    assert.equal(corr.address.toLowerCase(), goodCorrections.toLowerCase());
+    assert.equal(exec.address.toLowerCase(), goodExecution.toLowerCase());
+    assert.equal(helperReads, 2, 'verified helper addresses must be reused after clean verify');
+  });
+
+  // Partial cache (corrections already cached, execution missing) must not cache failed execution.
+  let partialFail = true;
+  let execLookups = 0;
+  const partialClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getCode') {
+          const [addr] = params as [Address];
+          if (partialFail && addr.toLowerCase() === badExecution.toLowerCase()) return '0x';
+          return '0x6000';
+        }
+        const [{ to, data }] = params as [{ to: Address; data: Hex }];
+        if (to.toLowerCase() === multicall3.toLowerCase()) {
+          const decoded = decodeFunctionData({ abi: multicall3Abi, data });
+          return encodeFunctionResult({
+            abi: multicall3Abi,
+            functionName: 'aggregate3',
+            result: decoded.args[0].map(c => {
+              const lower = c.target.toLowerCase();
+              const entry = Object.entries(addresses).find(([, addr]) => addr.toLowerCase() === lower);
+              const abi: Abi = entry ? avaAbis[entry[0] as keyof typeof avaAbis]
+                : (lower === badExecution.toLowerCase() || lower === goodExecution.toLowerCase()) ? executionAbi : correctionsAbi;
+              const fn = decodeFunctionData({ abi, data: c.callData }).functionName;
+              const map: Record<string, Address> = {
+                APPLICATION_REGISTRY: addresses.applications,
+                IDENTITY_REGISTRY: addresses.identities,
+                AUTHORITY_MATRIX: addresses.authority,
+                RULE_PACKAGE_REGISTRY: addresses.packages,
+                EVIDENCE_REGISTRY: addresses.evidence,
+                DISCLOSURE_REGISTRY: addresses.disclosure,
+                GOVERNANCE_KERNEL: addresses.kernel,
+                REQUEST_ALLOCATION: addresses.requests,
+              };
+              return { success: true, returnData: encodeFunctionResult({ abi, functionName: fn, result: map[fn]! }) };
+            }),
+          });
+        }
+        const lower = to.toLowerCase();
+        if (lower === addresses.requests.toLowerCase()) {
+          execLookups++;
+          return encodeFunctionResult({
+            abi: requestsAbi,
+            functionName: 'EXECUTION',
+            result: partialFail ? badExecution : goodExecution,
+          });
+        }
+        return encodeFunctionResult({
+          abi: kernelAbi,
+          functionName: 'CORRECTIONS',
+          result: goodCorrections,
+        });
+      },
+    }, { retryCount: 0 }),
+  });
+  await sdk.withPinnedHelpers(basePoint, async pinned => {
+    await sdk.corrections(partialClient, pinned);
+    await assert.rejects(() => sdk.verify(partialClient, pinned), /No code at execution/);
+    partialFail = false;
+    execLookups = 0;
+    const exec = await sdk.execution(partialClient, pinned);
+    assert.equal(exec.address.toLowerCase(), goodExecution.toLowerCase());
+    assert.equal(execLookups, 1, 'execution must not be cached when verify failed with partial helper cache');
+  });
 });

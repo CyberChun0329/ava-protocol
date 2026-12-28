@@ -1,13 +1,13 @@
 # AVA Protocol Contracts
 
-Use `@ava-protocol/contracts` for Solidity interfaces, registries, the governance kernel and optional extensions. This source archive matches the 0.2.0 SDK developer preview. The application supplies its own rules, permissions, executor and effect records.
+Use `@ava-protocol/contracts` for Solidity interfaces, registries, the governance kernel and optional extensions. This source archive matches the 0.3.0 SDK developer preview. The application supplies its own rules, permissions, executor and effect records.
 
 ## Install and configure
 
-Copy the contracts archive from `.local/sdk-artifacts/` to the consumer project and install it there.
+Download the matching contracts archive from [GitHub Releases](https://github.com/CyberChun0329/ava-protocol/releases), or run `npm run pack:sdk` at the repository root and copy the archive from `.local/sdk-artifacts/`. Install it in your application.
 
 ```sh
-npm install ./ava-protocol-contracts-0.2.0.tgz
+npm install ./ava-protocol-contracts-0.3.0.tgz
 ```
 
 Merge the following settings into `foundry.toml`, retaining any existing library paths and remappings.
@@ -37,7 +37,7 @@ For a batch of approved obligations, use `src/extensions/commitment/AVABatchComm
 
 - Start with `src/interfaces/` and `src/core/interfaces/` to implement an application policy. `script/AVADefaultBindings.sol` assembles standard bindings. `script/AVADefaultPolicies.sol` checks reusable stateless defaults.
 - Use `src/core/` for evidence, governed objects, recognition and dependencies. `AVAEvidenceRegistry.registerSignedEvidenceBatch` accepts up to 20 signed items. Signed evidence and an authorised assessment are separate records.
-- Select modules in `src/extensions/` for decisions, requests, challenges, rule revisions, disclosure, downstream records, delegation, timers, anchors or cross-kernel evidence. `src/canonical/AVAProtocolSurface.sol` collects build targets. Importing it does not install those modules.
+- Select modules in `src/extensions/` for decisions, requests, challenges, rule revisions, disclosure, downstream records, delegation, timers, anchors or cross-kernel evidence. `src/canonical/AVAProtocolSurface.sol` is an umbrella compilation file that imports the protocol's core and extension contracts together for build and bytecode verification. Importing it does not deploy or install those modules.
 
 Use the public ABI for history reads. Private storage layouts can differ between deployments.
 

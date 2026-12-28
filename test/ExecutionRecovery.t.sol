@@ -379,6 +379,59 @@ contract ExecutionRecoveryTest is RequestAllocationFixture {
         require(!requestAllocation.EXECUTION().getRecovery(recovery).used, "expired recovery used");
     }
 
+    function testAuthoriseRecoveryRejectsExpiredRequest() public {
+        uint256 id = _split();
+        uint256 attempt = executor.start(id, RESPONSE, keccak256(effectData));
+        uint256 report =
+            executor.report(id, attempt, AVAExecutionLifecycle.ReportKind.FailedNoEffect, keccak256("no effect"));
+        uint256 evidence = _recoveryEvidence();
+        requestVm.warp(requestAllocation.getRequest(id).input.validUntil);
+        AVAExecutionLifecycle.RecoveryInput memory input = _recoveryInput(id, report, evidence);
+        RecoveryExactVm(address(requestVm)).expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, id));
+        requestVm.prank(VERIFIER_ACTOR);
+        requestAllocation.authoriseRecovery(input);
+        require(requestAllocation.EXECUTION().getDeclaration(id).latestRecoveryId == 0, "expired recovery authorised");
+    }
+
+    function testLateFailedNoEffectOnOlderRetiredAttemptRejected() public {
+        uint256 id = _split();
+        uint256 firstAttempt = executor.start(id, RESPONSE, keccak256(effectData));
+        uint256 firstReport =
+            executor.report(id, firstAttempt, AVAExecutionLifecycle.ReportKind.FailedNoEffect, keccak256("first fail"));
+        uint256 firstRecovery = _authorise(id, firstReport);
+        uint256 secondAttempt = executor.recover(id, firstRecovery);
+
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, firstAttempt));
+        executor.report(
+            id, firstAttempt, AVAExecutionLifecycle.ReportKind.FailedNoEffect, keccak256("stale first fail")
+        );
+        AVAExecutionLifecycle.Declaration memory afterRejected = requestAllocation.EXECUTION().getDeclaration(id);
+        require(
+            afterRejected.latestReportId == firstReport && afterRejected.liveAttemptId == secondAttempt
+                && !afterRejected.frozen,
+            "stale failure disturbed live replacement"
+        );
+
+        uint256 secondReport = executor.report(
+            id, secondAttempt, AVAExecutionLifecycle.ReportKind.FailedNoEffect, keccak256("second fail")
+        );
+        uint256 secondRecovery = _authorise(id, secondReport);
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, firstAttempt));
+        executor.report(
+            id, firstAttempt, AVAExecutionLifecycle.ReportKind.FailedNoEffect, keccak256("stale fail after authorise")
+        );
+        require(
+            requestAllocation.EXECUTION().getDeclaration(id).latestReportId == secondReport,
+            "stale failure overwrote pending recovery report"
+        );
+
+        uint256 thirdAttempt = executor.recover(id, secondRecovery);
+        executor.finish(id, thirdAttempt, effectData);
+        require(executor.effects() == 1 && requestAllocation.getRequest(id).completed, "recovery did not complete");
+    }
+
     function testSplitModeAndConsumedMeaningCannotSwitchToAtomicReplay() public {
         uint256 id = _split();
         requestVm.expectRevert();
@@ -393,18 +446,141 @@ contract ExecutionRecoveryTest is RequestAllocationFixture {
         requestVm.warp(block.timestamp + 1);
         uint64 deadline = uint64(block.timestamp + 1 days);
         uint256 state = _createRequestState(address(executor), RESPONSE, keccak256(effectData), BURDEN, deadline);
-        uint256 fresh = _createRequest(
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, state));
+        requestVm.prank(SOURCE_ACTOR);
+        requestAllocation.createRequest(
             AVARequestAllocation.RequestInput(
                 state, address(executor), RESPONSE, keccak256(effectData), BURDEN, deadline
-            )
+            ),
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE)
         );
-        requestVm.expectRevert();
-        requestVm.prank(ALLOCATOR_ACTOR);
-        requestAllocation.approve(fresh, ROLE_ALLOCATOR, _authority(ROLE_ALLOCATOR));
+        require(
+            requestAllocation.requestIdByRecognisedState(state) == 0,
+            "consumed meaning polluted latestRequests"
+        );
         require(
             requestAllocation.getRequest(id).consumed && !requestAllocation.getRequest(id).completed,
             "consumption was erased"
         );
+    }
+
+    function testWrongModeExecutionAndDuplicateSplitFailFastWithoutSupport() public {
+        // 1. Atomic consume on a split-mode request reverts InvalidState(id) without calling SUPPORT.
+        uint256 splitId = _split();
+        authorityMatrix.setPermission(APP, ROLE_ALLOCATOR, AVACoreTypes.ACTION_RECORD_ALLOCATION, false);
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, splitId));
+        requestVm.prank(address(executor));
+        requestAllocation.consume(splitId, RESPONSE, keccak256(effectData), address(this));
+        authorityMatrix.setPermission(APP, ROLE_ALLOCATOR, AVACoreTypes.ACTION_RECORD_ALLOCATION, true);
+
+        // 2. Split-only entrypoints on a non-split request revert InvalidState(id) without calling SUPPORT or EXECUTION.
+        bytes memory atomicEffectData = abi.encode(uint256(99));
+        bytes32 atomicParamsHash = keccak256(atomicEffectData);
+        uint64 deadline = uint64(block.timestamp + 1 days);
+        uint256 atomicState = _createRequestState(address(executor), RESPONSE, atomicParamsHash, BURDEN, deadline);
+        uint256 atomicId = _createRequest(
+            AVARequestAllocation.RequestInput(atomicState, address(executor), RESPONSE, atomicParamsHash, BURDEN, deadline)
+        );
+        _approveRequest(atomicId);
+
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, atomicId));
+        executor.start(atomicId, RESPONSE, atomicParamsHash);
+
+        authorityMatrix.setPermission(APP, ROLE_ALLOCATOR, AVACoreTypes.ACTION_RECORD_ALLOCATION, false);
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, atomicId));
+        executor.start(atomicId, RESPONSE, atomicParamsHash);
+        authorityMatrix.setPermission(APP, ROLE_ALLOCATOR, AVACoreTypes.ACTION_RECORD_ALLOCATION, true);
+
+        requestVm.prank(address(executor));
+        requestAllocation.consume(atomicId, RESPONSE, atomicParamsHash, address(this));
+
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, atomicId));
+        executor.finish(atomicId, 1, atomicEffectData);
+
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, atomicId));
+        executor.recover(atomicId, 1);
+
+        authorityMatrix.setPermission(APP, ROLE_ALLOCATOR, AVACoreTypes.ACTION_RECORD_ALLOCATION, false);
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, atomicId));
+        executor.finish(atomicId, 1, atomicEffectData);
+
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, atomicId));
+        executor.recover(atomicId, 1);
+        authorityMatrix.setPermission(APP, ROLE_ALLOCATOR, AVACoreTypes.ACTION_RECORD_ALLOCATION, true);
+
+        // 3. Duplicate declareSplitMode fails fast with InvalidState(id) without calling AUTHORITY_MATRIX.
+        bytes32 dupParamsHash = keccak256(abi.encode(uint256(100)));
+        uint256 dupState = _createRequestState(address(executor), RESPONSE, dupParamsHash, BURDEN, deadline);
+        uint256 dupId = _createRequest(
+            AVARequestAllocation.RequestInput(dupState, address(executor), RESPONSE, dupParamsHash, BURDEN, deadline)
+        );
+        bytes32 configuration = executor.configuration();
+        requestVm.prank(SOURCE_ACTOR);
+        requestAllocation.declareSplitMode(dupId, configuration);
+
+        authorityMatrix.setPermission(APP, ROLE_SOURCE, requestAllocation.ACTION_CREATE_REQUEST(), false);
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, dupId));
+        requestVm.prank(SOURCE_ACTOR);
+        requestAllocation.declareSplitMode(dupId, configuration);
+        authorityMatrix.setPermission(APP, ROLE_SOURCE, requestAllocation.ACTION_CREATE_REQUEST(), true);
+    }
+
+    function testReportAttemptAndAuthoriseRecoveryFailFastOnNonSplitRequest() public {
+        bytes memory atomicEffectData = abi.encode(uint256(101));
+        bytes32 atomicParamsHash = keccak256(atomicEffectData);
+        uint64 deadline = uint64(block.timestamp + 1 days);
+        uint256 atomicState = _createRequestState(address(executor), RESPONSE, atomicParamsHash, BURDEN, deadline);
+        uint256 atomicId = _createRequest(
+            AVARequestAllocation.RequestInput(atomicState, address(executor), RESPONSE, atomicParamsHash, BURDEN, deadline)
+        );
+        _approveRequest(atomicId);
+
+        uint256 evidence = _recoveryEvidence();
+        AVAExecutionLifecycle.RecoveryInput memory recoveryInput = _recoveryInput(atomicId, 1, evidence);
+
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, atomicId));
+        executor.report(atomicId, 1, AVAExecutionLifecycle.ReportKind.FailedNoEffect, keccak256("non-split-report"));
+
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, atomicId));
+        requestVm.prank(VERIFIER_ACTOR);
+        requestAllocation.authoriseRecovery(recoveryInput);
+
+        requestVm.prank(address(executor));
+        requestAllocation.consume(atomicId, RESPONSE, atomicParamsHash, address(this));
+
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, atomicId));
+        executor.report(atomicId, 1, AVAExecutionLifecycle.ReportKind.FailedNoEffect, keccak256("non-split-report-2"));
+
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, atomicId));
+        requestVm.prank(VERIFIER_ACTOR);
+        requestAllocation.authoriseRecovery(recoveryInput);
+
+        // Replace EXECUTION and GOVERNANCE_KERNEL with invalid opcode to prove neither is called on non-split requests.
+        requestVm.etch(address(requestAllocation.EXECUTION()), hex"fe");
+        requestVm.etch(address(kernel), hex"fe");
+
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, atomicId));
+        executor.report(atomicId, 1, AVAExecutionLifecycle.ReportKind.FailedNoEffect, keccak256("no-exec-call"));
+
+        RecoveryExactVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, atomicId));
+        requestVm.prank(VERIFIER_ACTOR);
+        requestAllocation.authoriseRecovery(recoveryInput);
     }
 
     function testExecutorCodeAndConfigurationStayPinnedAcrossAttempts() public {

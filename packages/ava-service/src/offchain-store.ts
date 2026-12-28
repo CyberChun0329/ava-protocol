@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { encodeFunctionData, isAddress, zeroAddress, zeroHash, type Address, type Hex, type PublicClient } from 'viem';
 import {
   avaAbis,
+  AvaReadError,
   buildReceiptMerkleBatch,
   offchainAnchorAbi,
   offchainReceiptHash,
@@ -13,12 +14,23 @@ import {
   type AvaCall,
   type CanonicalBatchOptions,
   type CanonicalReadCall,
+  type CanonicalSnapshot,
   type OffchainReceipt,
   type OffchainReceiptDomain,
   type QueryEvent,
   type SignedOffchainReceipt,
 } from '@ava-protocol/sdk';
-import { BYTES32_HEX, HEX_BYTES_RE, MAX_UINT256, parseUint256Decimal } from './chain-policy.ts';
+import {
+  BYTES32_HEX,
+  HEX_BYTES_RE,
+  MAX_SAFE_BIGINT,
+  isAddressHex,
+  isBytes32Hex,
+  isObjectRecord,
+  isPositiveUint256BigInt,
+  parseUint256Decimal,
+  parseUint256Input,
+} from './chain-policy.ts';
 import { QueryCursorError, QueryFilterError } from './query.ts';
 import { directReadCall, resolveSettledRead } from './settled-read.ts';
 import { decodeCursorPayload, encodeCursorPayload, inImmediateTxn, openWalDatabase, prepareCachedStatement } from './sqlite.ts';
@@ -107,8 +119,13 @@ function statusToSubstrate(status: string): StoredOffchainReceipt['substrate'] {
   return 'signed-receipt';
 }
 
+function parseSafeNonNegativeInt(value: unknown): number | undefined {
+  const parsed = parseUint256Input(value);
+  return parsed !== undefined && parsed <= MAX_SAFE_BIGINT ? Number(parsed) : undefined;
+}
+
 function normalizePageLimit(limit?: number): number {
-  const value = limit ?? 50;
+  const value = limit === undefined ? 50 : limit;
   if (!Number.isSafeInteger(value) || value < 1 || value > 100) {
     throw new QueryFilterError('limit must be an integer between 1 and 100');
   }
@@ -136,7 +153,7 @@ function decodeOffchainCursor(raw: string, expectedFingerprint: string): { c: st
     const parsed = decodeCursorPayload(raw, 2000) as {
       v?: unknown; f?: unknown; c?: unknown; k?: unknown;
     };
-    if (!parsed || typeof parsed !== 'object' || parsed.v !== 1 || parsed.f !== expectedFingerprint
+    if (!isObjectRecord(parsed) || parsed.v !== 1 || parsed.f !== expectedFingerprint
       || typeof parsed.c !== 'string' || !parsed.c || typeof parsed.k !== 'string' || !parsed.k) {
       throw new Error();
     }
@@ -147,33 +164,46 @@ function decodeOffchainCursor(raw: string, expectedFingerprint: string): { c: st
 }
 
 function parseReceiptBigInt(value: unknown, field: string): bigint {
-  if (typeof value === 'bigint') {
-    if (value >= 0n && value <= MAX_UINT256) return value;
-    throw new Error(`Invalid serialized bigint field ${field}`);
-  }
-  const parsed = parseUint256Decimal(value);
+  const parsed = typeof value === 'number' ? undefined : parseUint256Input(value);
   if (parsed !== undefined) return parsed;
   throw new Error(`Invalid serialized bigint field ${field}`);
+}
+
+const MAX_RECEIPT_URI_LENGTH = 2048;
+const MAX_SIGNATURE_HEX_LENGTH = 65_538;
+
+function assertOffchainReceiptBounds(signed: SignedOffchainReceipt): SignedOffchainReceipt {
+  if (typeof signed.signature !== 'string' || signed.signature.length > MAX_SIGNATURE_HEX_LENGTH) {
+    throw new Error('Offchain receipt signature exceeds maximum length');
+  }
+  if (typeof signed.receipt.uri !== 'string' || signed.receipt.uri.length > MAX_RECEIPT_URI_LENGTH) {
+    throw new Error('Offchain receipt uri exceeds maximum length');
+  }
+  return signed;
 }
 
 function parseOffchainReceiptInput(
   rawEnvelope: string | SignedOffchainReceipt | Record<string, unknown>,
 ): SignedOffchainReceipt {
-  if (typeof rawEnvelope === 'string') return parseSignedOffchainReceipt(rawEnvelope);
-  if (!rawEnvelope || typeof rawEnvelope !== 'object' || Array.isArray(rawEnvelope)) {
+  if (typeof rawEnvelope === 'string') {
+    return assertOffchainReceiptBounds(parseSignedOffchainReceipt(rawEnvelope));
+  }
+  if (!isObjectRecord(rawEnvelope)) {
     throw new Error('Invalid offchain receipt envelope');
   }
-  const { domain: dom, receipt: rec, signature, digest } = rawEnvelope as Record<string, unknown>;
-  if (!dom || typeof dom !== 'object' || Array.isArray(dom)
-    || !rec || typeof rec !== 'object' || Array.isArray(rec)) {
+  const { domain: dom, receipt: rec, signature, digest } = rawEnvelope;
+  if (!isObjectRecord(dom) || !isObjectRecord(rec)) {
     throw new Error('Missing domain or receipt in offchain receipt envelope');
   }
-  if (typeof signature !== 'string' || !HEX_BYTES_RE.test(signature)
+  if (typeof signature !== 'string' || signature.length > MAX_SIGNATURE_HEX_LENGTH || !HEX_BYTES_RE.test(signature)
     || typeof digest !== 'string' || !BYTES32_HEX.test(digest)) {
     throw new Error('Invalid signature or digest in offchain receipt envelope');
   }
-  const d = dom as Record<string, unknown>;
-  const r = rec as Record<string, unknown>;
+  const d = dom;
+  const r = rec;
+  if (typeof r.uri !== 'string' || r.uri.length > MAX_RECEIPT_URI_LENGTH) {
+    throw new Error('Offchain receipt uri exceeds maximum length');
+  }
   const domain: OffchainReceiptDomain = {
     chainId: d.chainId as number,
     verifyingContract: d.verifyingContract as Address,
@@ -248,7 +278,7 @@ function deserializeStoredEnvelope(serialized: string): SignedOffchainReceipt {
     signature: Hex;
     digest: Hex;
   };
-  if (!raw || typeof raw !== 'object' || !raw.domain || !raw.receipt
+  if (!isObjectRecord(raw) || !isObjectRecord(raw.domain) || !isObjectRecord(raw.receipt)
     || typeof raw.signature !== 'string' || typeof raw.digest !== 'string') {
     throw new Error('Corrupted stored offchain receipt envelope');
   }
@@ -278,6 +308,23 @@ type CachedMerkleBatch = {
   readonly tree: ReturnType<typeof buildReceiptMerkleBatch>;
 };
 
+async function withVerifiedCanonicalSnapshot<T>(
+  client: PublicClient,
+  chainId: number,
+  read: (snapshot: CanonicalSnapshot) => Promise<T>,
+): Promise<T> {
+  // Check chainId concurrently with the canonical snapshot read to avoid an added round-trip.
+  const [chainIdRes, snapRes] = await Promise.allSettled([
+    Promise.resolve().then(() => client.getChainId()),
+    withCanonicalSnapshot(client, read),
+  ]);
+  if (chainIdRes.status === 'rejected' || chainIdRes.value !== chainId) {
+    throw new AvaReadError();
+  }
+  if (snapRes.status === 'rejected') throw snapRes.reason;
+  return snapRes.value;
+}
+
 /** Store signed off-chain receipts in SQLite and prepare batches for caller-submitted anchoring transactions. */
 export class AvaOffchainStore {
   private static readonly MAX_MERKLE_BATCH_CACHE = 64;
@@ -294,6 +341,7 @@ export class AvaOffchainStore {
   private readonly stmtCache = new Map<string, Stmt>();
   private readonly stmtSelectReceipt: Stmt;
   private readonly stmtInsertReceipt: Stmt;
+  private readonly stmtUpdateVerifiedSnapshot: Stmt;
   private readonly stmtSelectBatch: Stmt;
   private readonly stmtSelectBatchStatus: Stmt;
   private readonly stmtSelectBatchItems: Stmt;
@@ -494,6 +542,9 @@ export class AvaOffchainStore {
       this.stmtRevokeByApp = this.db.prepare("UPDATE o_receipts SET status = 'revoked' WHERE digest = ? AND app_id = ? AND status != 'materialized'");
       this.stmtMetaGet = this.db.prepare('SELECT value FROM o_meta WHERE key = ?');
       this.stmtMetaSet = this.db.prepare('INSERT INTO o_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+      this.stmtUpdateVerifiedSnapshot = this.db.prepare(
+        'UPDATE o_receipts SET verified_block_number = ?, verified_block_hash = ? WHERE digest = ?',
+      );
     } catch (error) {
       try { this.db.close(); } catch { /* ignore */ }
       throw error;
@@ -517,6 +568,15 @@ export class AvaOffchainStore {
     this.stmtMetaSet.run(
       'reconcile_checkpoint',
       checkpoint ? JSON.stringify({ block: checkpoint.block.toString(), hash: checkpoint.hash }) : '',
+    );
+  }
+
+  /** Update or clear a stored receipt's verification snapshot after canonical re-sync proves it orphaned. */
+  setVerifiedSnapshot(digest: Hex, snapshot: { blockNumber: bigint; blockHash: Hex } | null): void {
+    this.stmtUpdateVerifiedSnapshot.run(
+      snapshot ? snapshot.blockNumber.toString() : null,
+      snapshot ? snapshot.blockHash.toLowerCase() : null,
+      digest.toLowerCase(),
     );
   }
 
@@ -558,7 +618,7 @@ export class AvaOffchainStore {
     type SubmitVerificationResult =
       | { readonly ok: true; readonly snapshot: { blockNumber: bigint; blockHash: Hex } }
       | { readonly ok: false; readonly error: OffchainReceiptValidationError };
-    const verification = await withCanonicalSnapshot<SubmitVerificationResult>(this.client, async snapshot => {
+    const verification = await withVerifiedCanonicalSnapshot<SubmitVerificationResult>(this.client, this.chainId, async snapshot => {
       if (signed.receipt.expiresAt !== 0n && snapshot.timestamp > signed.receipt.expiresAt) {
         return { ok: false, error: new OffchainReceiptValidationError('Offchain receipt is expired') };
       }
@@ -791,15 +851,27 @@ export class AvaOffchainStore {
     mapRows: (rows: Row[]) => T[],
     cursorFor: (item: T) => { createdAt: string; key: string },
   ): { items: T[]; nextCursor?: string } {
+    if (!isObjectRecord(filter)) {
+      throw new QueryFilterError('invalid offchain filter');
+    }
     const limit = normalizePageLimit(filter.limit);
+    if (filter.appId !== undefined && !isBytes32Hex(filter.appId)) {
+      throw new QueryFilterError('invalid appId');
+    }
+    if (filter.workflowKey !== undefined && !isBytes32Hex(filter.workflowKey)) {
+      throw new QueryFilterError('invalid workflowKey');
+    }
+    if (filter.status !== undefined && (typeof filter.status !== 'string' || filter.status.length === 0)) {
+      throw new QueryFilterError('invalid status');
+    }
     let cachedFingerprint: string | undefined;
     const getFingerprint = () => (cachedFingerprint ??= offchainCursorFingerprint(kind, filter));
     const col = table === 'o_receipts' ? 'r.' : '';
     const where: string[] = [];
     const params: (string | number)[] = [];
-    if (filter.appId) { where.push(`${col}app_id = ?`); params.push(filter.appId.toLowerCase()); }
-    if (filter.workflowKey) { where.push(`${col}workflow_key = ?`); params.push(filter.workflowKey.toLowerCase()); }
-    if (filter.status) { where.push(`${col}status = ?`); params.push(filter.status); }
+    if (filter.appId !== undefined) { where.push(`${col}app_id = ?`); params.push(filter.appId.toLowerCase()); }
+    if (filter.workflowKey !== undefined) { where.push(`${col}workflow_key = ?`); params.push(filter.workflowKey.toLowerCase()); }
+    if (filter.status !== undefined) { where.push(`${col}status = ?`); params.push(filter.status); }
     if (filter.after !== undefined) {
       const cursor = decodeOffchainCursor(filter.after, getFingerprint());
       where.push(`(${col}created_at, ${col}${keyColumn}) > (?, ?)`);
@@ -832,14 +904,17 @@ export class AvaOffchainStore {
     batchURI?: string;
     maxReceipts?: number;
   }): PreparedOffchainBatch {
+    if (!isObjectRecord(input)) {
+      throw new OffchainReceiptValidationError('Invalid prepareBatch input');
+    }
     if (!isNonZeroBytes32(input.appId) || !isNonZeroBytes32(input.workflowKey)
       || !isNonZeroBytes32(input.roleKey) || !isNonZeroBytes32(input.authorityId)) {
       throw new OffchainReceiptValidationError('prepareBatch requires non-zero bytes32 appId, workflowKey, roleKey, and authorityId');
     }
-    if (typeof input.packageId !== 'bigint' || input.packageId < 1n) {
+    if (!isPositiveUint256BigInt(input.packageId)) {
       throw new OffchainReceiptValidationError('prepareBatch requires positive packageId');
     }
-    const maxReceipts = input.maxReceipts ?? 100;
+    const maxReceipts = input.maxReceipts === undefined ? 100 : input.maxReceipts;
     if (!Number.isSafeInteger(maxReceipts) || maxReceipts < 1 || maxReceipts > 1000) {
       throw new OffchainReceiptValidationError('maxReceipts must be an integer between 1 and 1000');
     }
@@ -973,30 +1048,38 @@ export class AvaOffchainStore {
     const needsTxnWithoutEvents = options.fullReset === true || options.checkpoint !== undefined;
     if (!needsTxnWithoutEvents && Array.isArray(events) && events.length === 0) return;
     const applyEvent = (ev: QueryEvent): void => {
-      if (ev.event === 'OffchainBatchAnchored'
-        && typeof ev.args.batchRoot === 'string'
-        && typeof ev.args.appId === 'string'
-        && typeof ev.args.workflowKey === 'string'
-        && ev.args.batchId !== undefined
-        && ev.args.packageId !== undefined
-        && ev.args.leafCount !== undefined) {
-        this.applyBatchAnchored({
-          merkleRoot: ev.args.batchRoot as Hex,
-          chainBatchId: BigInt(String(ev.args.batchId)),
-          appId: ev.args.appId as Hex,
-          workflowKey: ev.args.workflowKey as Hex,
-          packageId: BigInt(String(ev.args.packageId)),
-          leafCount: Number(ev.args.leafCount),
-        });
-      } else if (ev.event === 'OffchainReceiptMaterialized' && typeof ev.args.receiptDigest === 'string') {
-        this.stmtMaterializeReceipt.run(ev.args.receiptDigest.toLowerCase());
+      if (!ev || !isObjectRecord(ev.args)) return;
+      const args = ev.args;
+      if (ev.event === 'OffchainBatchAnchored') {
+        const chainBatchId = parseUint256Input(args.batchId);
+        const packageId = parseUint256Input(args.packageId);
+        const leafCount = parseSafeNonNegativeInt(args.leafCount);
+        if (
+          isBytes32Hex(args.batchRoot)
+          && isBytes32Hex(args.appId)
+          && isBytes32Hex(args.workflowKey)
+          && chainBatchId !== undefined
+          && packageId !== undefined
+          && leafCount !== undefined
+        ) {
+          this.applyBatchAnchored({
+            merkleRoot: args.batchRoot,
+            chainBatchId,
+            appId: args.appId,
+            workflowKey: args.workflowKey,
+            packageId,
+            leafCount,
+          });
+        }
+      } else if (ev.event === 'OffchainReceiptMaterialized' && isBytes32Hex(args.receiptDigest)) {
+        this.stmtMaterializeReceipt.run(args.receiptDigest.toLowerCase());
       } else if (ev.event === 'OffchainReceiptRevoked'
-        && typeof ev.args.receiptDigest === 'string'
-        && typeof ev.args.appId === 'string'
-        && typeof ev.args.actor === 'string') {
-        this.applyReceiptRevoked(ev.args.receiptDigest as Hex, {
-          appId: ev.args.appId as Hex,
-          actor: ev.args.actor as Address,
+        && isBytes32Hex(args.receiptDigest)
+        && isBytes32Hex(args.appId)
+        && isAddressHex(args.actor)) {
+        this.applyReceiptRevoked(args.receiptDigest, {
+          appId: args.appId,
+          actor: args.actor,
         });
       }
     };
@@ -1051,9 +1134,6 @@ export class AvaOffchainStore {
           iter.return?.();
         }
       }
-    }
-    if (options.fullReset === true) {
-      this.merkleBatchCache.clear();
     }
   }
 

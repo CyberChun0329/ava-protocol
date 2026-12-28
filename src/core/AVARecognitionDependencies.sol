@@ -48,6 +48,23 @@ contract AVARecognitionDependencies {
     uint256 private constant STAGE_VERIFICATION = uint256(AVACoreTypes.Stage.Verification);
     uint256 private constant STATUS_VESTED = uint256(AVACoreTypes.RecognisedStateStatus.Vested);
     uint256 private constant STATUS_RESTORED = uint256(AVACoreTypes.RecognisedStateStatus.Restored);
+    // stateBuf layout (16 slots = 0x200 B per column).
+    uint256 private constant SB_ROOT_APP = 0x200;
+    uint256 private constant SB_PARENT = 0x400;
+    uint256 private constant SB_CUR_PACKED = 0x600;
+    uint256 private constant SB_FAIL_WAVE = 0x800;
+    uint256 private constant SB_MERGE_INFO = 0xa00;
+    uint256 private constant SB_TOTAL_EDGES = 0xc00;
+    uint256 private constant SB_ZERO_BYTES = 0xe00;
+    uint256 private constant SB_WAVE_STATE_IDS = 0xe00;
+    uint256 private constant SB_WAVE_LEADER_CHAIN = 0x1000;
+    uint256 private constant SB_WAVE_CHAIN_SLOT = 0x1200;
+    uint256 private constant SB_WAVE_ANCESTOR = 0x1400;
+    uint256 private constant SB_WAVE_RET_BUF = 0x1600;
+    uint256 private constant SB_WAVE_RET_DATA = 0x1640;
+    uint256 private constant SB_WAVE_HASH = 0x1c40;
+    uint256 private constant SB_WAVE_HASH_BYTES = 0x400;
+    uint256 private constant SB_TOTAL_BYTES = 0x2040;
     AVAGovernanceKernel public immutable GOVERNANCE_KERNEL;
     AVACoreRulePackageRegistry private immutable RULE_PACKAGE_REGISTRY;
     AVAEvidenceRegistry private immutable EVIDENCE_REGISTRY;
@@ -275,8 +292,8 @@ contract AVARecognitionDependencies {
         uint256 stateBuf;
         assembly ("memory-safe") {
             stateBuf := mload(0x40)
-            mstore(0x40, add(stateBuf, 0x2040))
-            calldatacopy(stateBuf, calldatasize(), 0xe00)
+            mstore(0x40, add(stateBuf, SB_TOTAL_BYTES))
+            calldatacopy(stateBuf, calldatasize(), SB_ZERO_BYTES)
         }
         wctx.stateBuf = stateBuf;
 
@@ -298,9 +315,9 @@ contract AVARecognitionDependencies {
                 assembly ("memory-safe") {
                     let off := shl(5, c)
                     mstore(add(stateBuf, off), objId)
-                    mstore(add(stateBuf, add(0x200, off)), appId)
-                    mstore(add(stateBuf, add(0x400, off)), objId)
-                    mstore(add(stateBuf, add(0x600, off)), packed)
+                    mstore(add(stateBuf, add(SB_ROOT_APP, off)), appId)
+                    mstore(add(stateBuf, add(SB_PARENT, off)), objId)
+                    mstore(add(stateBuf, add(SB_CUR_PACKED, off)), packed)
                 }
                 unchecked {
                     ++activeCount;
@@ -346,12 +363,12 @@ contract AVARecognitionDependencies {
                 let minWave := 1
                 for {} 1 {} {
                     let curOff := shl(5, cur)
-                    let fw := mload(add(stateBuf, add(0x800, curOff)))
+                    let fw := mload(add(stateBuf, add(SB_FAIL_WAVE, curOff)))
                     if iszero(lt(fw, minWave)) {
                         ok := 0
                         break
                     }
-                    let mInfo := mload(add(stateBuf, add(0xa00, curOff)))
+                    let mInfo := mload(add(stateBuf, add(SB_MERGE_INFO, curOff)))
                     if iszero(mInfo) { break }
                     cur := sub(and(mInfo, 0xff), 1)
                     minWave := shr(8, mInfo)
@@ -374,16 +391,16 @@ contract AVARecognitionDependencies {
         bytes4 invalidStateSel = AVACoreTypes.InvalidState.selector;
         nextActiveCount = activeCount;
         assembly ("memory-safe") {
-            let waveHash := add(stateBuf, 0x1c40)
-            calldatacopy(waveHash, calldatasize(), 0x400)
+            let waveHash := add(stateBuf, SB_WAVE_HASH)
+            calldatacopy(waveHash, calldatasize(), SB_WAVE_HASH_BYTES)
             for { let c := 0 } lt(c, n) { c := add(c, 1) } {
                 let off := shl(5, c)
-                let packed := mload(add(stateBuf, add(0x600, off)))
+                let packed := mload(add(stateBuf, add(SB_CUR_PACKED, off)))
                 if iszero(packed) {
-                    mstore(add(stateBuf, add(0x1200, off)), 0xff)
+                    mstore(add(stateBuf, add(SB_WAVE_CHAIN_SLOT, off)), 0xff)
                     continue
                 }
-                let appId := mload(add(stateBuf, add(0x200, off)))
+                let appId := mload(add(stateBuf, add(SB_ROOT_APP, off)))
                 let stateId := and(shr(64, packed), 0xffffffffffffffff)
                 let hitMemo := 0
                 if memoBuf {
@@ -396,10 +413,10 @@ contract AVARecognitionDependencies {
                             if and(eq(existing, packed), eq(mload(add(mPtr, 0x20)), appId)) {
                                 let val := mload(add(mPtr, 0x40))
                                 let ownerChain := and(shr(40, val), 0xff)
-                                let ownerTotal := mload(add(stateBuf, add(0xc00, shl(5, ownerChain))))
+                                let ownerTotal := mload(add(stateBuf, add(SB_TOTAL_EDGES, shl(5, ownerChain))))
                                 if ownerTotal {
                                     let memoAnc := and(val, 0xffffffffff)
-                                    let parentObj := mload(add(stateBuf, add(0x400, off)))
+                                    let parentObj := mload(add(stateBuf, add(SB_PARENT, off)))
                                     if iszero(lt(memoAnc, parentObj)) {
                                         mstore(0x00, invalidStateSel)
                                         mstore(0x04, stateId)
@@ -412,10 +429,10 @@ contract AVARecognitionDependencies {
                                         mstore(0x04, mload(add(stateBuf, off)))
                                         revert(0x00, 0x24)
                                     }
-                                    mstore(add(stateBuf, add(0xa00, off)), or(add(ownerChain, 1), shl(8, ownerWave)))
-                                    mstore(add(stateBuf, add(0xc00, off)), total)
-                                    mstore(add(stateBuf, add(0x600, off)), 0)
-                                    mstore(add(stateBuf, add(0x1200, off)), 0xff)
+                                    mstore(add(stateBuf, add(SB_MERGE_INFO, off)), or(add(ownerChain, 1), shl(8, ownerWave)))
+                                    mstore(add(stateBuf, add(SB_TOTAL_EDGES, off)), total)
+                                    mstore(add(stateBuf, add(SB_CUR_PACKED, off)), 0)
+                                    mstore(add(stateBuf, add(SB_WAVE_CHAIN_SLOT, off)), 0xff)
                                     nextActiveCount := sub(nextActiveCount, 1)
                                     memoHits := add(memoHits, 1)
                                     hitMemo := 1
@@ -442,22 +459,22 @@ contract AVARecognitionDependencies {
                     if iszero(entry) {
                         foundSlot := uniqueCount
                         let uOff := shl(5, foundSlot)
-                        mstore(add(stateBuf, add(0x1000, uOff)), c)
-                        mstore(add(stateBuf, add(0xe00, uOff)), stateId)
+                        mstore(add(stateBuf, add(SB_WAVE_LEADER_CHAIN, uOff)), c)
+                        mstore(add(stateBuf, add(SB_WAVE_STATE_IDS, uOff)), stateId)
                         mstore(hPtr, add(foundSlot, 1))
                         uniqueCount := add(uniqueCount, 1)
                         break
                     }
                     let u := sub(entry, 1)
-                    let leader := mload(add(stateBuf, add(0x1000, shl(5, u))))
+                    let leader := mload(add(stateBuf, add(SB_WAVE_LEADER_CHAIN, shl(5, u))))
                     let lOff := shl(5, leader)
-                    if and(eq(packed, mload(add(stateBuf, add(0x600, lOff)))), eq(appId, mload(add(stateBuf, add(0x200, lOff))))) {
+                    if and(eq(packed, mload(add(stateBuf, add(SB_CUR_PACKED, lOff)))), eq(appId, mload(add(stateBuf, add(SB_ROOT_APP, lOff))))) {
                         foundSlot := u
-                        mstore(add(stateBuf, add(0xa00, off)), or(add(leader, 1), shl(8, wave)))
+                        mstore(add(stateBuf, add(SB_MERGE_INFO, off)), or(add(leader, 1), shl(8, wave)))
                         break
                     }
                 }
-                mstore(add(stateBuf, add(0x1200, off)), foundSlot)
+                mstore(add(stateBuf, add(SB_WAVE_CHAIN_SLOT, off)), foundSlot)
             }
         }
         wctx.memoMisses = memoMisses;
@@ -471,11 +488,11 @@ contract AVARecognitionDependencies {
         bytes4 batchSel = AVAGovernanceKernel.stateDependencyTupleBatch.selector;
         assembly ("memory-safe") {
             let ptr := mload(0x40)
-            let retBuf := add(stateBuf, 0x1600)
+            let retBuf := add(stateBuf, SB_WAVE_RET_BUF)
             switch uniqueCount
             case 1 {
                 mstore(ptr, singleSel)
-                mstore(add(ptr, 0x04), mload(add(stateBuf, 0xe00)))
+                mstore(add(ptr, 0x04), mload(add(stateBuf, SB_WAVE_STATE_IDS)))
                 let ok := staticcall(gas(), kernel, ptr, 0x24, add(retBuf, 0x40), 0x60)
                 if iszero(ok) {
                     returndatacopy(ptr, 0, returndatasize())
@@ -488,7 +505,7 @@ contract AVARecognitionDependencies {
                 mstore(add(ptr, 0x04), 0x20)
                 mstore(add(ptr, 0x24), uniqueCount)
                 let idsBytes := shl(5, uniqueCount)
-                mcopy(add(ptr, 0x44), add(stateBuf, 0xe00), idsBytes)
+                mcopy(add(ptr, 0x44), add(stateBuf, SB_WAVE_STATE_IDS), idsBytes)
                 let ok := staticcall(gas(), kernel, ptr, add(0x44, idsBytes), 0, 0)
                 let rsize := returndatasize()
                 if iszero(ok) {
@@ -515,14 +532,13 @@ contract AVARecognitionDependencies {
         // Lazily allocate or grow evBuf before entering the inner loop.
         uint256 needed = wctx.evCount + uniqueCount;
         if (wctx.evBuf == 0) {
-            uint256 cap = needed > 64 ? 528 : 64;
             uint256 buf;
             assembly ("memory-safe") {
                 buf := mload(0x40)
-                mstore(0x40, add(buf, shl(5, cap)))
+                mstore(0x40, add(buf, shl(5, 64)))
             }
             wctx.evBuf = buf;
-            wctx.evCap = cap;
+            wctx.evCap = 64;
         } else if (needed > wctx.evCap) {
             uint256 oldBuf = wctx.evBuf;
             uint256 oldCount = wctx.evCount;
@@ -562,14 +578,14 @@ contract AVARecognitionDependencies {
 
         while (u < uniqueCount) {
             assembly ("memory-safe") {
-                let retData := add(stateBuf, 0x1640)
+                let retData := add(stateBuf, SB_WAVE_RET_DATA)
                 let evBase := add(evBuf, shl(5, evCount))
                 let waveShifted := shl(88, wave)
                 for {} lt(u, uniqueCount) { u := add(u, 1) } {
                     let uOff := shl(5, u)
-                    let c := mload(add(stateBuf, add(0x1000, uOff)))
+                    let c := mload(add(stateBuf, add(SB_WAVE_LEADER_CHAIN, uOff)))
                     let cOff := shl(5, c)
-                    let packed := mload(add(stateBuf, add(0x600, cOff)))
+                    let packed := mload(add(stateBuf, add(SB_CUR_PACKED, cOff)))
                     let rPtr := add(retData, mul(u, 0x60))
                     let stateWord := mload(rPtr)
                     let srcPkg := and(shr(120, stateWord), 0xffffffffff)
@@ -578,8 +594,8 @@ contract AVARecognitionDependencies {
                     let anc := and(stateWord, 0xffffffffff)
                     if or(
                         or(
-                            iszero(eq(mload(add(rPtr, 0x20)), mload(add(stateBuf, add(0x200, cOff))))),
-                            iszero(lt(anc, mload(add(stateBuf, add(0x400, cOff)))))
+                            iszero(eq(mload(add(rPtr, 0x20)), mload(add(stateBuf, add(SB_ROOT_APP, cOff))))),
+                            iszero(lt(anc, mload(add(stateBuf, add(SB_PARENT, cOff)))))
                         ),
                         or(iszero(eq(app0, mload(add(rPtr, 0x20)))), iszero(eq(wf0, mload(add(rPtr, 0x40)))))
                     ) {
@@ -587,7 +603,7 @@ contract AVARecognitionDependencies {
                         mstore(0x04, and(shr(64, packed), 0xffffffffffffffff))
                         revert(0x00, 0x24)
                     }
-                    mstore(add(stateBuf, add(0x1400, uOff)), anc)
+                    mstore(add(stateBuf, add(SB_WAVE_ANCESTOR, uOff)), anc)
                     let status := and(shr(248, stateWord), 0xff)
                     switch and(
                         and(
@@ -596,7 +612,7 @@ contract AVARecognitionDependencies {
                         ),
                         or(eq(status, 5), eq(status, 9))
                     )
-                    case 0 { mstore(add(stateBuf, add(0x800, cOff)), wave) }
+                    case 0 { mstore(add(stateBuf, add(SB_FAIL_WAVE, cOff)), wave) }
                     default {
                         mstore(
                             evBase,
@@ -621,12 +637,12 @@ contract AVARecognitionDependencies {
                 uint256 parentObj;
                 assembly ("memory-safe") {
                     let uOff := shl(5, u)
-                    c := mload(add(stateBuf, add(0x1000, uOff)))
+                    c := mload(add(stateBuf, add(SB_WAVE_LEADER_CHAIN, uOff)))
                     let cOff := shl(5, c)
-                    packed := mload(add(stateBuf, add(0x600, cOff)))
-                    rootApp := mload(add(stateBuf, add(0x200, cOff)))
-                    parentObj := mload(add(stateBuf, add(0x400, cOff)))
-                    let rPtr := add(add(stateBuf, 0x1640), mul(u, 0x60))
+                    packed := mload(add(stateBuf, add(SB_CUR_PACKED, cOff)))
+                    rootApp := mload(add(stateBuf, add(SB_ROOT_APP, cOff)))
+                    parentObj := mload(add(stateBuf, add(SB_PARENT, cOff)))
+                    let rPtr := add(add(stateBuf, SB_WAVE_RET_DATA), mul(u, 0x60))
                     stateWord := mload(rPtr)
                     srcApp := mload(add(rPtr, 0x20))
                     srcWf := mload(add(rPtr, 0x40))
@@ -654,9 +670,9 @@ contract AVARecognitionDependencies {
                 assembly ("memory-safe") {
                     let uOff := shl(5, u)
                     let cOff := shl(5, c)
-                    mstore(add(stateBuf, add(0x1400, uOff)), anc)
+                    mstore(add(stateBuf, add(SB_WAVE_ANCESTOR, uOff)), anc)
                     switch baseOk
-                    case 0 { mstore(add(stateBuf, add(0x800, cOff)), wave) }
+                    case 0 { mstore(add(stateBuf, add(SB_FAIL_WAVE, cOff)), wave) }
                     default {
                         let evId := and(shr(160, stateWord), 0xffffffffff)
                         mstore(
@@ -676,11 +692,11 @@ contract AVARecognitionDependencies {
                 for { let i := 0 } lt(i, uniqueCount) { i := add(i, 1) } {
                     if iszero(lt(memoCount, 224)) { break }
                     let uOff := shl(5, i)
-                    let c := mload(add(stateBuf, add(0x1000, uOff)))
+                    let c := mload(add(stateBuf, add(SB_WAVE_LEADER_CHAIN, uOff)))
                     let cOff := shl(5, c)
-                    let packed := mload(add(stateBuf, add(0x600, cOff)))
-                    let rootApp := mload(add(stateBuf, add(0x200, cOff)))
-                    let anc := mload(add(stateBuf, add(0x1400, uOff)))
+                    let packed := mload(add(stateBuf, add(SB_CUR_PACKED, cOff)))
+                    let rootApp := mload(add(stateBuf, add(SB_ROOT_APP, cOff)))
+                    let anc := mload(add(stateBuf, add(SB_WAVE_ANCESTOR, uOff)))
                     let stId := and(shr(64, packed), 0xffffffffffffffff)
                     let h := and(xor(mul(stId, 2654435761), and(packed, 0xffffffffffffffff)), MEMO_MASK)
                     for { let p := 0 } lt(p, 4) { p := add(p, 1) } {
@@ -718,20 +734,20 @@ contract AVARecognitionDependencies {
         assembly ("memory-safe") {
             for { let c := 0 } lt(c, n) { c := add(c, 1) } {
                 let off := shl(5, c)
-                let slot := mload(add(stateBuf, add(0x1200, off)))
+                let slot := mload(add(stateBuf, add(SB_WAVE_CHAIN_SLOT, off)))
                 if eq(slot, 0xff) { continue }
                 let sOff := shl(5, slot)
-                let leader := mload(add(stateBuf, add(0x1000, sOff)))
-                let anc := mload(add(stateBuf, add(0x1400, sOff)))
+                let leader := mload(add(stateBuf, add(SB_WAVE_LEADER_CHAIN, sOff)))
+                let anc := mload(add(stateBuf, add(SB_WAVE_ANCESTOR, sOff)))
                 if iszero(eq(c, leader)) {
                     // Follower merged into leader in this wave; check ordering edge on follower.
-                    if iszero(lt(anc, mload(add(stateBuf, add(0x400, off))))) {
-                        let stId := and(shr(64, mload(add(stateBuf, add(0x600, off)))), 0xffffffffffffffff)
+                    if iszero(lt(anc, mload(add(stateBuf, add(SB_PARENT, off))))) {
+                        let stId := and(shr(64, mload(add(stateBuf, add(SB_CUR_PACKED, off)))), 0xffffffffffffffff)
                         mstore(0x00, invalidStateSel)
                         mstore(0x04, stId)
                         revert(0x00, 0x24)
                     }
-                    mstore(add(stateBuf, add(0x600, off)), 0)
+                    mstore(add(stateBuf, add(SB_CUR_PACKED, off)), 0)
                     nextActiveCount := sub(nextActiveCount, 1)
                     continue
                 }
@@ -741,14 +757,14 @@ contract AVARecognitionDependencies {
                 let nextPacked := sload(keccak256(0x00, 0x40))
                 switch nextPacked
                 case 0 {
-                    mstore(add(stateBuf, add(0xc00, off)), wave)
-                    mstore(add(stateBuf, add(0x600, off)), 0)
+                    mstore(add(stateBuf, add(SB_TOTAL_EDGES, off)), wave)
+                    mstore(add(stateBuf, add(SB_CUR_PACKED, off)), 0)
                     nextActiveCount := sub(nextActiveCount, 1)
                 }
                 case 1 {
                     // Multi-parent sentinel: defer to _traverseDag after this assembly loop.
-                    mstore(add(stateBuf, add(0x400, off)), anc)
-                    mstore(add(stateBuf, add(0x600, off)), 0)
+                    mstore(add(stateBuf, add(SB_PARENT, off)), anc)
+                    mstore(add(stateBuf, add(SB_CUR_PACKED, off)), 0)
                     nextActiveCount := sub(nextActiveCount, 1)
                     dagMask := or(dagMask, shl(c, 1))
                 }
@@ -758,8 +774,8 @@ contract AVARecognitionDependencies {
                         mstore(0x04, mload(add(stateBuf, off)))
                         revert(0x00, 0x24)
                     }
-                    mstore(add(stateBuf, add(0x400, off)), anc)
-                    mstore(add(stateBuf, add(0x600, off)), nextPacked)
+                    mstore(add(stateBuf, add(SB_PARENT, off)), anc)
+                    mstore(add(stateBuf, add(SB_CUR_PACKED, off)), nextPacked)
                 }
             }
         }
@@ -772,8 +788,8 @@ contract AVARecognitionDependencies {
                     assembly ("memory-safe") {
                         let off := shl(5, c)
                         rootObj := mload(add(stateBuf, off))
-                        appId := mload(add(stateBuf, add(0x200, off)))
-                        firstParent := mload(add(stateBuf, add(0x400, off)))
+                        appId := mload(add(stateBuf, add(SB_ROOT_APP, off)))
+                        firstParent := mload(add(stateBuf, add(SB_PARENT, off)))
                     }
                     DagTraversal memory dag;
                     dag.objectId = rootObj;
@@ -783,7 +799,7 @@ contract AVARecognitionDependencies {
                     dag.current = true;
                     if (!_traverseDag(dag, sourcePackage)) {
                         assembly ("memory-safe") {
-                            mstore(add(stateBuf, add(0x800, shl(5, c))), wave)
+                            mstore(add(stateBuf, add(SB_FAIL_WAVE, shl(5, c))), wave)
                         }
                     }
                 }
@@ -804,7 +820,7 @@ contract AVARecognitionDependencies {
                 uint256 c = (item >> 80) & 0xff;
                 uint256 w = (item >> 88) & 0xff;
                 assembly ("memory-safe") {
-                    let fwPtr := add(stateBuf, add(0x800, shl(5, c)))
+                    let fwPtr := add(stateBuf, add(SB_FAIL_WAVE, shl(5, c)))
                     if gt(w, mload(fwPtr)) { mstore(fwPtr, w) }
                 }
             }
@@ -840,7 +856,7 @@ contract AVARecognitionDependencies {
                         let item := mload(add(evBuf, shl(5, j)))
                         let c := and(shr(80, item), 0xff)
                         let w := and(shr(88, item), 0xff)
-                        let fwPtr := add(stateBuf, add(0x800, shl(5, c)))
+                        let fwPtr := add(stateBuf, add(SB_FAIL_WAVE, shl(5, c)))
                         if gt(w, mload(fwPtr)) { mstore(fwPtr, w) }
                     }
                 }
@@ -1246,12 +1262,7 @@ contract AVARecognitionDependencies {
         bytes32 decisionAppId = rulesAppId;
         bytes32 decisionCompat = rulesCompat;
         if (decisionPackageId != packageId) {
-            if (decisionPackageId != 0 && sourcePackage.pkg0 == decisionPackageId) {
-                decisionAppId = sourcePackage.app0;
-                decisionCompat = sourcePackage.compat0;
-            } else {
-                (decisionAppId,, decisionCompat) = _cachedPackage(decisionPackageId, sourcePackage);
-            }
+            (decisionAppId,, decisionCompat) = _cachedPackage(decisionPackageId, sourcePackage);
         }
         // Immutable subject/evidence scope bindings were verified by GOVERNANCE_KERNEL on object registration;
         // transition ownership, Vested/Restored target status, and decisionPackageId were verified immutably at bind().
@@ -1274,7 +1285,18 @@ contract AVARecognitionDependencies {
     {
         if (packageId != 0) {
             if (cache.pkg0 == packageId) return (cache.app0, cache.wf0, cache.compat0);
-            if (cache.pkg1 == packageId) return (cache.app1, cache.wf1, cache.compat1);
+            if (cache.pkg1 == packageId) {
+                (pkgAppId, pkgWorkflowKey, pkgCompat) = (cache.app1, cache.wf1, cache.compat1);
+                cache.pkg1 = cache.pkg0;
+                cache.app1 = cache.app0;
+                cache.wf1 = cache.wf0;
+                cache.compat1 = cache.compat0;
+                cache.pkg0 = packageId;
+                cache.app0 = pkgAppId;
+                cache.wf0 = pkgWorkflowKey;
+                cache.compat0 = pkgCompat;
+                return (pkgAppId, pkgWorkflowKey, pkgCompat);
+            }
         }
         address registry = address(RULE_PACKAGE_REGISTRY);
         bytes4 sel = AVACoreRulePackageRegistry.getVerifiedPackageContext.selector;

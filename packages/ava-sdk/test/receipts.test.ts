@@ -29,12 +29,12 @@ function rpc() {
     if (method === 'eth_getBlockByNumber') {
       const [tag] = params as [string, boolean];
       if (tag === 'latest') {
-        return { number: state.head, hash: state.head === '0x2a' ? state.canonical : state.headHash, transactions: [] };
+        return { number: state.head, hash: state.head === '0x2a' ? state.canonical : state.headHash, timestamp: '0x1', transactions: [] };
       }
       if (tag === state.head && tag !== '0x2a') {
-        return { number: state.head, hash: state.headCanonical, transactions: [] };
+        return { number: state.head, hash: state.headCanonical, timestamp: '0x1', transactions: [] };
       }
-      return { number: state.canonicalNumber, hash: state.canonical, transactions: state.transactions };
+      return { number: state.canonicalNumber, hash: state.canonical, timestamp: '0x1', transactions: state.transactions };
     }
     assert.equal(method, 'eth_getTransactionReceipt');
     return state.missing ? null : state.receipt;
@@ -369,8 +369,8 @@ test('readEvents checks receipt inclusion and block hashes while accepting mixed
       }),
       getBlock: async ({ blockTag }: { blockTag?: string } = {}) =>
         blockTag === 'latest'
-          ? { number: 43n, hash: `0x${'44'.repeat(32)}`, transactions: [] }
-          : { number: 42n, hash: blockHash, transactions: [hash] },
+          ? { number: 43n, hash: `0x${'44'.repeat(32)}`, timestamp: 1n, transactions: [] }
+          : { number: 42n, hash: blockHash, timestamp: 1n, transactions: [hash] },
     } as unknown as PublicClient;
     await assert.rejects(readCanonicalEvent(unsafeIndexClient, hash, eventInput), { code: 'invalid_receipt' });
     await assert.rejects(readCreatedId(unsafeIndexClient, hash, input), { code: 'invalid_receipt' });
@@ -489,8 +489,8 @@ test('malformed receipt blockNumber/logs classify as invalid_receipt and AvaSdk.
       getTransactionReceipt: async () => badReceipt,
       getBlock: async ({ blockTag }: { blockTag?: string } = {}) =>
         blockTag === 'latest'
-          ? { number: 43n, hash: `0x${'44'.repeat(32)}`, transactions: [] }
-          : { number: 42n, hash: blockHash, transactions: [hash] },
+          ? { number: 43n, hash: `0x${'44'.repeat(32)}`, timestamp: 1n, transactions: [] }
+          : { number: 42n, hash: blockHash, timestamp: 1n, transactions: [hash] },
     } as unknown as PublicClient;
     await assert.rejects(readCreatedId(malformedClient, hash, input), error =>
       error instanceof AvaReceiptError && error.code === 'invalid_receipt');
@@ -542,11 +542,11 @@ test('malformed receipt blockNumber/logs classify as invalid_receipt and AvaSdk.
       if (blockTag === 'latest') {
         latestCalls += 1;
         return latestCalls === 1
-          ? { number: 42n, hash: `0x${'42'.repeat(32)}`, transactions: [] }
-          : { number: 43n, hash: blockHash, transactions: [hash] };
+          ? { number: 42n, hash: `0x${'42'.repeat(32)}`, timestamp: 1n, transactions: [] }
+          : { number: 43n, hash: blockHash, timestamp: 1n, transactions: [hash] };
       }
-      if (blockNumber === 42n) return { number: 42n, hash: `0x${'42'.repeat(32)}`, transactions: [] };
-      if (blockNumber === 43n) return { number: 43n, hash: blockHash, transactions: [hash] };
+      if (blockNumber === 42n) return { number: 42n, hash: `0x${'42'.repeat(32)}`, timestamp: 1n, transactions: [] };
+      if (blockNumber === 43n) return { number: 43n, hash: blockHash, timestamp: 1n, transactions: [hash] };
       return null;
     },
     getCode: async () => '0x6000',
@@ -589,7 +589,7 @@ test('readEvents re-confirms canonical head hash to reject split-brain confirmat
           if (req.method === 'eth_getBlockByNumber') {
             blockCalls += 1;
             const [tag] = req.params as [string, boolean];
-            if (tag === 'latest') return { number: '0x2a', hash: `0x${'99'.repeat(32)}`, transactions: [] };
+            if (tag === 'latest') return { number: '0x2a', hash: `0x${'99'.repeat(32)}`, timestamp: '0x1', transactions: [] };
           }
           return client.request(req as never);
         },
@@ -638,10 +638,10 @@ test('AvaSdk.createdId detects reorgs during helper verification across equal, l
         status: 'success', logs: [makeLog(hashA, 42n)],
       }),
       getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint } = {}) => {
-        if (blockTag === 'latest') return { number: 42n, hash: reorged ? hashB : hashA, transactions: [hash] };
+        if (blockTag === 'latest') return { number: 42n, hash: reorged ? hashB : hashA, timestamp: 1n, transactions: [hash] };
         if (blockNumber === 42n) {
           block42Reads += 1;
-          return { number: 42n, hash: reorged ? hashB : hashA, transactions: reorged ? [] : [hash] };
+          return { number: 42n, hash: reorged ? hashB : hashA, timestamp: 1n, transactions: reorged ? [] : [hash] };
         }
         return null;
       },
@@ -677,11 +677,11 @@ test('AvaSdk.createdId detects reorgs during helper verification across equal, l
         if (blockTag === 'latest') {
           latestCalls += 1;
           return latestCalls === 1
-            ? { number: 42n, hash: hashA, transactions: [] }
-            : { number: 43n, hash: hashC, transactions: [hash] };
+            ? { number: 42n, hash: hashA, timestamp: 1n, transactions: [] }
+            : { number: 43n, hash: hashC, timestamp: 1n, transactions: [hash] };
         }
-        if (blockNumber === 42n) return { number: 42n, hash: reorged ? hashB : hashA, transactions: [] };
-        if (blockNumber === 43n) return { number: 43n, hash: hashC, transactions: [hash] };
+        if (blockNumber === 42n) return { number: 42n, hash: reorged ? hashB : hashA, timestamp: 1n, transactions: [] };
+        if (blockNumber === 43n) return { number: 43n, hash: hashC, timestamp: 1n, transactions: [hash] };
         return null;
       },
       getCode: async () => '0x6000',
@@ -711,9 +711,9 @@ test('AvaSdk.createdId detects reorgs during helper verification across equal, l
         status: 'success', logs: [makeLog(hashA, 42n)],
       }),
       getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint } = {}) => {
-        if (blockTag === 'latest') return { number: 43n, hash: reorged ? hashB : hashC, transactions: [] };
-        if (blockNumber === 42n) return { number: 42n, hash: hashA, transactions: [hash] };
-        if (blockNumber === 43n) return { number: 43n, hash: reorged ? hashB : hashC, transactions: [] };
+        if (blockTag === 'latest') return { number: 43n, hash: reorged ? hashB : hashC, timestamp: 1n, transactions: [] };
+        if (blockNumber === 42n) return { number: 42n, hash: hashA, timestamp: 1n, transactions: [hash] };
+        if (blockNumber === 43n) return { number: 43n, hash: reorged ? hashB : hashC, timestamp: 1n, transactions: [] };
         return null;
       },
       getCode: async () => {
@@ -751,8 +751,8 @@ test('malformed receipt transactionHash and log entries classify as invalid_rece
     getTransactionReceipt: async () => receipt,
     getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint } = {}) =>
       blockTag === 'latest' || blockNumber === 43n
-        ? { number: 43n, hash: `0x${'44'.repeat(32)}`, transactions: [] }
-        : { number: 42n, hash: blockHash, transactions: [hash] },
+        ? { number: 43n, hash: `0x${'44'.repeat(32)}`, timestamp: 1n, transactions: [] }
+        : { number: 42n, hash: blockHash, timestamp: 1n, transactions: [hash] },
   }) as unknown as PublicClient;
 
   const baseReceipt = {
@@ -786,4 +786,158 @@ test('malformed receipt transactionHash and log entries classify as invalid_rece
       `readCreatedId: ${label}`,
     );
   }
+});
+
+test('readEvents rejects post-read confirmed head block with mismatched block number', async () => {
+  const { client, state } = rpc();
+  const wrappedClient = Object.assign(Object.create(client), {
+    getBlock: async (params?: Parameters<typeof client.getBlock>[0]) => {
+      if (params && 'blockNumber' in params && params.blockNumber === 0x2bn) {
+        return { number: 0x2an, hash: state.headHash, transactions: [] };
+      }
+      return client.getBlock(params);
+    },
+  }) as typeof client;
+  await assert.rejects(
+    readCreatedId(wrappedClient, hash, input),
+    error => error instanceof AvaReceiptError && error.code === 'rpc_unavailable',
+  );
+  await assert.rejects(
+    readCanonicalEvent(wrappedClient, hash, { chainId: input.chainId, emitter, abi, eventName: 'Created', confirmations: 2 }),
+    error => error instanceof AvaReceiptError && error.code === 'rpc_unavailable',
+  );
+});
+
+test('readEvents prevents single-reorg fork-mixing by fetching latest before canonical block', async () => {
+  const forkABlock42 = `0x${'a2'.repeat(32)}` as Hex;
+  const forkBBlock42 = `0x${'b2'.repeat(32)}` as Hex;
+  const forkBHead43 = `0x${'b3'.repeat(32)}` as Hex;
+  const order: string[] = [];
+  const log = {
+    address: emitter,
+    data: encodeAbiParameters([{ type: 'address' }], [actor]),
+    topics: encodeEventTopics({ abi, eventName: 'Created', args: { id: 7n } }),
+    blockHash: forkABlock42,
+    blockNumber: 42n,
+    transactionHash: hash,
+    transactionIndex: 0,
+    logIndex: 3,
+    removed: false,
+  };
+  let releaseReceipt!: () => void;
+  const receiptGate = new Promise<void>(resolve => { releaseReceipt = resolve; });
+  let receiptEnded = false;
+  let latestStartedDuringWave1 = false;
+  const waveClient = {
+    getChainId: async () => input.chainId,
+    getTransactionReceipt: async () => {
+      order.push('receipt-start');
+      await receiptGate;
+      receiptEnded = true;
+      order.push('receipt-end');
+      return {
+        transactionHash: hash,
+        blockHash: forkABlock42,
+        blockNumber: 42n,
+        transactionIndex: 0,
+        status: 'success',
+        logs: [log],
+      };
+    },
+    getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint }) => {
+      if (blockTag === 'latest') {
+        latestStartedDuringWave1 = !receiptEnded;
+        order.push('latest');
+        if (!receiptEnded) releaseReceipt();
+        return { number: 43n, hash: forkBHead43, timestamp: 1n, transactions: [] };
+      }
+      if (blockNumber === 42n) {
+        order.push('block42');
+        // After latest (on fork B) resolved, the single reorg is visible when querying block 42.
+        return { number: 42n, hash: forkBBlock42, transactions: [] };
+      }
+      if (blockNumber === 43n) {
+        order.push('block43');
+        return { number: 43n, hash: forkBHead43, timestamp: 1n, transactions: [] };
+      }
+      return null;
+    },
+  } as unknown as PublicClient;
+
+  // Release receiptGate after a timer so the old code fails on the assertion instead of hanging.
+  const timer = setTimeout(() => releaseReceipt(), 20);
+  try {
+    await assert.rejects(
+      readCreatedId(waveClient, hash, input),
+      error => error instanceof AvaReceiptError && error.code === 'orphaned',
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  assert.equal(latestStartedDuringWave1, true, 'latest must start in Wave 1 before receipt resolves');
+  assert.ok(
+    order.indexOf('latest') < order.indexOf('block42'),
+    `expected latest strictly before block42, got ${JSON.stringify(order)}`,
+  );
+});
+
+test('scanReceiptEvents rejects logs whose transactionIndex does not match receipt.transactionIndex', async () => {
+  const { observeBroadcastIntent } = await import('../src/receipts.ts');
+  const eventInput = { chainId: input.chainId, emitter, abi, eventName: 'Created', confirmations: 2 };
+
+  for (const badTxIndex of ['0x1', null] as const) {
+    const { client, state, log } = rpc();
+    state.receipt.logs = [{ ...log, transactionIndex: badTxIndex as unknown as string }];
+
+    await assert.rejects(
+      readCanonicalEvent(client, hash, eventInput),
+      error => error instanceof AvaReceiptError && error.code === 'receipt_mismatch',
+      `readCanonicalEvent badTxIndex=${String(badTxIndex)}`,
+    );
+    await assert.rejects(
+      readCreatedId(client, hash, input),
+      error => error instanceof AvaReceiptError && error.code === 'receipt_mismatch',
+      `readCreatedId badTxIndex=${String(badTxIndex)}`,
+    );
+  }
+
+  // observeBroadcastIntent with event verification must also report receipt_mismatch on mismatched log.transactionIndex.
+  const { state, log } = rpc();
+  const txClient = {
+    getChainId: async () => input.chainId,
+    getTransaction: async () => ({
+      hash,
+      from: actor,
+      to: emitter,
+      input: '0x1234',
+      value: 0n,
+      chainId: input.chainId,
+      blockNumber: 42n,
+      blockHash,
+      transactionIndex: 0,
+    }),
+    getTransactionReceipt: async () => ({
+      transactionHash: hash,
+      from: actor,
+      to: emitter,
+      blockHash,
+      blockNumber: 42n,
+      transactionIndex: 0,
+      status: 'success',
+      logs: [{ ...log, blockNumber: 42n, transactionIndex: 1, logIndex: 3 }],
+    }),
+    getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint } = {}) =>
+      blockTag === 'latest' || blockNumber === 43n
+        ? { number: 43n, hash: state.headHash, timestamp: 1n, transactions: [] }
+        : { number: 42n, hash: blockHash, timestamp: 1n, transactions: [hash] },
+  } as unknown as PublicClient;
+
+  const obs = await observeBroadcastIntent(txClient, hash, {
+    chainId: input.chainId,
+    account: actor,
+    call: { to: emitter, data: '0x1234' },
+    confirmations: 2,
+    event: { emitter, abi, eventName: 'Created' },
+  });
+  assert.deepEqual(obs, { hash, status: 'mismatch', code: 'receipt_mismatch' });
 });

@@ -39,7 +39,6 @@ contract AVARequestAllocation {
     bytes32 public constant ACTION_RESOLVE_REQUEST_CHALLENGE = AVARequestCorrectionActions.RESOLVE;
     bytes32 public constant ACTION_AUTHORISE_REMEDY = AVARequestCorrectionActions.AUTHORISE_REMEDY;
     bytes32 public constant ACTION_AUTHORISE_RECOVERY = AVACoreTypes.ACTION_AUTHORISE_REQUEST_RECOVERY;
-    bytes32 private constant REQUEST_DOMAIN = keccak256("ava.request-allocation.commitment.v1");
     uint256 public constant MAX_SUPPORT_WITNESSES = 16;
     uint256 public constant REQUEST_POLICY_INTERFACE_VERSION = 1;
     uint256 public constant EXECUTION_APPROVAL_INTERFACE_VERSION = 1;
@@ -363,22 +362,9 @@ contract AVARequestAllocation {
         bytes32 burdenHash,
         uint64 validUntil
     ) public view returns (bytes32) {
-        bytes32 domain = REQUEST_DOMAIN;
-        bytes32 h;
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, domain)
-            mstore(add(ptr, 0x20), chainid())
-            mstore(add(ptr, 0x40), address())
-            mstore(add(ptr, 0x60), appId)
-            mstore(add(ptr, 0x80), executor)
-            mstore(add(ptr, 0xa0), responseClass)
-            mstore(add(ptr, 0xc0), parametersHash)
-            mstore(add(ptr, 0xe0), burdenHash)
-            mstore(add(ptr, 0x100), validUntil)
-            h := keccak256(ptr, 0x120)
-        }
-        return h;
+        return AVAExtensionHelpers.requestCommitment(
+            address(this), appId, executor, responseClass, parametersHash, burdenHash, validUntil
+        );
     }
 
     function createRequest(RequestInput calldata input, bytes32 roleKey, bytes32 authorityId)
@@ -407,13 +393,12 @@ contract AVARequestAllocation {
     /// @notice The authorised creator can select split execution before approval.
     function declareSplitMode(uint256 requestId, bytes32 configurationHash) external {
         StoredRequestRecord storage record = _request(requestId);
-        _requireOpen(requestId, record);
-        if (record.creator != msg.sender || record.allocator != address(0)) {
+        if ((record.flags & FLAG_SPLIT_MODE) != 0 || record.creator != msg.sender || record.allocator != address(0)) {
             revert AVACoreTypes.InvalidState(requestId);
         }
-        uint8 flags = record.flags;
+        (, address executor,, bytes32 parametersHash, uint8 flags) = _requireOpen(requestId, record);
         _requireCreatorAuthority(record, flags);
-        EXECUTION.declareSplit(requestId, record.executor, record.parametersHash, configurationHash);
+        EXECUTION.declareSplit(requestId, executor, parametersHash, configurationHash);
         record.flags = flags | FLAG_SPLIT_MODE;
     }
 
@@ -424,6 +409,10 @@ contract AVARequestAllocation {
         RequestInput calldata input = _calldataRequestInput();
         AVAGovernanceKernel.RecognisedStateReference memory source = _source(input);
         AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender, source.appId, roleKey, ACTION_CREATE_REQUEST, authorityId);
+        bytes32 meaning = _meaningKey(source.appId, input.executor, input.responseClass, input.parametersHash);
+        if (consumedRequestIdByMeaning[meaning] != 0) {
+            revert AVACoreTypes.InvalidState(input.recognisedStateId);
+        }
         uint64[4] storage latest = latestRequests[input.recognisedStateId >> 2];
         uint256 index = input.recognisedStateId & 3;
         uint256 previousId = latest[index];
@@ -455,7 +444,7 @@ contract AVARequestAllocation {
         emit RequestCreated(id, input.recognisedStateId, source.appId, msg.sender);
     }
 
-    /// @notice Commit the scope in the governed object’s metadata before recognition.
+    /// @notice Commit the scope in the governed object's metadata before recognition.
     function recognitionScopeHash(IAVARequestPolicy.RecognitionScope memory scope) public pure returns (bytes32) {
         return AVAExtensionHelpers.recognitionScopeHash(scope);
     }
@@ -519,6 +508,10 @@ contract AVARequestAllocation {
     function _calldataRequestInput() private pure returns (RequestInput calldata input) {
         bytes4 sig = msg.sig;
         uint256 off = 0x04;
+        // ABI head-offset coupling: RequestInput is a static 6-word struct.
+        // createRequest/createAndApproveRequest/createSupported* place input at 0x04;
+        // createDecisionRequest puts decisionRequestId at 0x04 and input at 0x24;
+        // createDecisionRequestForPackage puts decisionRequestId at 0x04, receivingPackageId at 0x24, and input at 0x44.
         if (sig == this.createDecisionRequest.selector) off = 0x24;
         else if (sig == this.createDecisionRequestForPackage.selector) off = 0x44;
         assembly ("memory-safe") {
@@ -685,27 +678,30 @@ contract AVARequestAllocation {
         view
         returns (bool)
     {
-        _validateExecution(requestId, responseClass, parametersHash, executor);
+        StoredRequestRecord storage record = _request(requestId);
+        _validateExecutionRecord(requestId, record, responseClass, parametersHash, executor);
         return true;
     }
 
-    function _validateExecution(uint256 requestId, bytes32 responseClass, bytes32 parametersHash, address executor)
-        private
-        view
-        returns (bytes32)
-    {
-        StoredRequestRecord storage record = _request(requestId);
-        (bytes32 meaning, address target, bytes32 expectedClass, bytes32 expectedHash) = _requireOpen(requestId, record);
+    function _validateExecutionRecord(
+        uint256 requestId,
+        StoredRequestRecord storage record,
+        bytes32 responseClass,
+        bytes32 parametersHash,
+        address executor
+    ) private view returns (bytes32 meaning, uint8 flags) {
+        address target;
+        bytes32 expectedClass;
+        bytes32 expectedHash;
+        (meaning, target, expectedClass, expectedHash, flags) = _requireOpen(requestId, record);
         if (
             record.allocator == address(0) || target != executor || expectedClass != responseClass
                 || expectedHash != parametersHash
         ) revert AVACoreTypes.InvalidState(requestId);
         _validateSupportExecution(requestId, record);
-        return meaning;
     }
 
     function consume(uint256 requestId, bytes32 responseClass, bytes32 parametersHash, address triggeredBy) external {
-        if ((requests[requestId].flags & FLAG_SPLIT_MODE) != 0) revert AVACoreTypes.InvalidState(requestId);
         _consumeExecution(requestId, responseClass, parametersHash, triggeredBy);
     }
 
@@ -717,13 +713,20 @@ contract AVARequestAllocation {
         return EXECUTION.begin(requestId, triggeredBy);
     }
 
-    function _consumeExecution(uint256 requestId, bytes32 responseClass, bytes32 parametersHash, address triggeredBy)
-        private
-    {
-        bytes32 meaning = _validateExecution(requestId, responseClass, parametersHash, msg.sender);
-        StoredRequestRecord storage record = requests[requestId];
+    function _consumeExecution(
+        uint256 requestId,
+        bytes32 responseClass,
+        bytes32 parametersHash,
+        address triggeredBy
+    ) private {
+        StoredRequestRecord storage record = _request(requestId);
+        if ((msg.sig == this.consumeSplit.selector) != ((record.flags & FLAG_SPLIT_MODE) != 0)) {
+            revert AVACoreTypes.InvalidState(requestId);
+        }
+        (bytes32 meaning, uint8 flags) =
+            _validateExecutionRecord(requestId, record, responseClass, parametersHash, msg.sender);
         consumedRequestIdByMeaning[meaning] = requestId;
-        record.flags |= FLAG_CONSUMED;
+        record.flags = flags | FLAG_CONSUMED;
         uint256 slot13 = uint256(uint160(triggeredBy)) | (uint256(uint64(block.timestamp)) << 160);
         assembly ("memory-safe") {
             sstore(add(record.slot, 13), slot13)
@@ -740,16 +743,16 @@ contract AVARequestAllocation {
         ) {
             revert AVACoreTypes.InvalidState(requestId);
         }
-        _complete(requestId, record, effectHash);
+        _complete(requestId, record, flags, effectHash);
     }
 
-    /// @notice The adapter’s on-chain changes and the completion record commit or revert together.
+    /// @notice The adapter's on-chain changes and the completion record commit or revert together.
     function completeAttempt(uint256 requestId, uint256 attemptId, bytes calldata parameters) external {
         StoredRequestRecord storage record = _request(requestId);
         if (msg.sender != record.executor) revert AVACoreTypes.InvalidState(requestId);
-        _requireConsumedExecution(requestId, record);
+        uint8 flags = _requireConsumedSplitExecution(requestId, record);
         bytes32 effectHash = EXECUTION.complete(requestId, attemptId, parameters);
-        _complete(requestId, record, effectHash);
+        _complete(requestId, record, flags, effectHash);
     }
 
     function reportAttempt(
@@ -758,12 +761,16 @@ contract AVARequestAllocation {
         AVAExecutionLifecycle.ReportKind kind,
         bytes32 receiptHash
     ) external returns (uint256) {
-        _request(requestId);
+        StoredRequestRecord storage record = _request(requestId);
+        if ((record.flags & FLAG_SPLIT_MODE) == 0) revert AVACoreTypes.InvalidState(requestId);
         return EXECUTION.report(requestId, attemptId, kind, receiptHash, msg.sender);
     }
 
     function authoriseRecovery(AVAExecutionLifecycle.RecoveryInput calldata input) external returns (uint256) {
         StoredRequestRecord storage record = _request(input.requestId);
+        if ((record.flags & FLAG_SPLIT_MODE) == 0 || block.timestamp >= record.validUntil) {
+            revert AVACoreTypes.InvalidState(input.requestId);
+        }
         (uint256 stateWord,,) = GOVERNANCE_KERNEL.fetchSourceStateTuple(record.recognisedStateId);
         bytes32 action = ACTION_AUTHORISE_RECOVERY;
         bytes32 ctxHash = _correctionContextHash(
@@ -788,21 +795,26 @@ contract AVARequestAllocation {
     function consumeRecovery(uint256 requestId, uint256 recoveryId, address triggeredBy) external returns (uint256) {
         StoredRequestRecord storage record = _request(requestId);
         if (msg.sender != record.executor) revert AVACoreTypes.InvalidState(requestId);
-        _requireConsumedExecution(requestId, record);
+        _requireConsumedSplitExecution(requestId, record);
         return EXECUTION.recover(requestId, recoveryId, triggeredBy);
     }
 
-    function _requireConsumedExecution(uint256 requestId, StoredRequestRecord storage record) private view {
-        _requireActiveState(requestId, record, true);
+    function _requireConsumedSplitExecution(uint256 requestId, StoredRequestRecord storage record)
+        private
+        view
+        returns (uint8 flags)
+    {
+        flags = _requireActiveState(requestId, record, true);
+        if ((flags & FLAG_SPLIT_MODE) == 0) revert AVACoreTypes.InvalidState(requestId);
         _validateSupportExecution(requestId, record);
     }
 
-    function _complete(uint256 requestId, StoredRequestRecord storage record, bytes32 effectHash) private {
+    function _complete(uint256 requestId, StoredRequestRecord storage record, uint8 flags, bytes32 effectHash) private {
         uint64 nowTs = uint64(block.timestamp);
         if (nowTs == record.consumedAt) {
-            record.flags |= (FLAG_COMPLETED | FLAG_COMPLETED_AT_CONSUMED);
+            record.flags = flags | FLAG_COMPLETED | FLAG_COMPLETED_AT_CONSUMED;
         } else {
-            record.flags |= FLAG_COMPLETED;
+            record.flags = flags | FLAG_COMPLETED;
             record.completedAt = nowTs;
         }
         record.effectHash = effectHash;
@@ -949,20 +961,39 @@ contract AVARequestAllocation {
             revert AVACoreTypes.InvalidState(requestId);
         }
         id = nextRequestChallengeId;
-        (uint256 sourceTransitionId, AVACoreTypes.RecognisedStateStatus sourceStatus) = SUPPORT.validateFiling(
-            AVARequestSupport.FilingValidationInput({
-                requestId: requestId,
-                challengeId: id,
-                target: uint8(target),
-                evidenceId: evidenceId,
-                roleKey: roleKey,
-                authorityId: authorityId,
-                reasonHash: reasonHash,
-                witnessHash: _supportWitnessHash(requestId),
-                pinnedTransitionId: record.recognisedStateTransitionId,
-                actor: msg.sender
-            })
-        );
+        uint256 sourceTransitionId;
+        AVACoreTypes.RecognisedStateStatus sourceStatus;
+        {
+            AVARequestSupport support = SUPPORT;
+            bytes4 filingSel = AVARequestSupport.validateFiling.selector;
+            bytes32 witnessHash = _supportWitnessHash(requestId);
+            uint256 pinnedTransitionId = record.recognisedStateTransitionId;
+            uint256 rawStatus;
+            assembly ("memory-safe") {
+                let ptr := mload(0x40)
+                mstore(ptr, filingSel)
+                mstore(add(ptr, 0x04), requestId)
+                mstore(add(ptr, 0x24), id)
+                mstore(add(ptr, 0x44), and(target, 0xff))
+                mstore(add(ptr, 0x64), evidenceId)
+                mstore(add(ptr, 0x84), roleKey)
+                mstore(add(ptr, 0xa4), authorityId)
+                mstore(add(ptr, 0xc4), reasonHash)
+                mstore(add(ptr, 0xe4), witnessHash)
+                mstore(add(ptr, 0x104), pinnedTransitionId)
+                mstore(add(ptr, 0x124), caller())
+                if iszero(staticcall(gas(), support, ptr, 0x144, 0, 0)) {
+                    returndatacopy(ptr, 0, returndatasize())
+                    revert(ptr, returndatasize())
+                }
+                if lt(returndatasize(), 0x40) { revert(0, 0) }
+                returndatacopy(0x00, 0, 0x40)
+                sourceTransitionId := mload(0x00)
+                rawStatus := mload(0x20)
+                if iszero(lt(rawStatus, 10)) { revert(0, 0) }
+            }
+            sourceStatus = AVACoreTypes.RecognisedStateStatus(rawStatus);
+        }
         bytes32 issue;
         assembly ("memory-safe") {
             let ptr := mload(0x40)
@@ -978,26 +1009,47 @@ contract AVARequestAllocation {
         filedIssues[issue] = true;
         uint256 packageId = record.packageId;
         PackageScope storage scope = packageScopes[packageId];
-        uint256 reviewCaseId = CORRECTIONS.registerCase(
-                IAVACorrectionReview.CaseInput({
-                    kind: target == ChallengeTarget.Allocation
-                        ? IAVACorrectionReview.TargetKind.Allocation
-                        : IAVACorrectionReview.TargetKind.Effect,
-                    appId: scope.appId,
-                    workflowKey: scope.workflowKey,
-                    packageId: packageId,
-                    targetPackageId: packageId,
-                    sourceStateId: record.recognisedStateId,
-                    originCaseId: id,
-                    targetId: requestId,
-                    originalTargetVersion: record.lastResolutionId,
-                    filingEvidenceId: evidenceId,
-                    challengerSubjectId: authorityId,
-                    originalActor: record.allocator,
-                    challenger: msg.sender,
-                    affectedActor: record.executor
-                })
+        uint256 reviewCaseId;
+        {
+            IAVACorrectionReview corrections = CORRECTIONS;
+            bytes4 regSel = IAVACorrectionReview.registerCase.selector;
+            uint256 kindWord = uint8(
+                target == ChallengeTarget.Allocation
+                    ? IAVACorrectionReview.TargetKind.Allocation
+                    : IAVACorrectionReview.TargetKind.Effect
             );
+            bytes32 appId = scope.appId;
+            bytes32 workflowKey = scope.workflowKey;
+            uint256 sourceStateId = record.recognisedStateId;
+            uint256 origVersion = record.lastResolutionId;
+            address origActor = record.allocator;
+            address affected = record.executor;
+            assembly ("memory-safe") {
+                let ptr := mload(0x40)
+                mstore(ptr, regSel)
+                mstore(add(ptr, 0x04), kindWord)
+                mstore(add(ptr, 0x24), appId)
+                mstore(add(ptr, 0x44), workflowKey)
+                mstore(add(ptr, 0x64), packageId)
+                mstore(add(ptr, 0x84), packageId)
+                mstore(add(ptr, 0xa4), sourceStateId)
+                mstore(add(ptr, 0xc4), id)
+                mstore(add(ptr, 0xe4), requestId)
+                mstore(add(ptr, 0x104), origVersion)
+                mstore(add(ptr, 0x124), evidenceId)
+                mstore(add(ptr, 0x144), authorityId)
+                mstore(add(ptr, 0x164), origActor)
+                mstore(add(ptr, 0x184), caller())
+                mstore(add(ptr, 0x1a4), affected)
+                if iszero(call(gas(), corrections, 0, ptr, 0x1c4, 0, 0)) {
+                    returndatacopy(ptr, 0, returndatasize())
+                    revert(ptr, returndatasize())
+                }
+                if lt(returndatasize(), 0x20) { revert(0, 0) }
+                returndatacopy(0x00, 0, 0x20)
+                reviewCaseId := mload(0x00)
+            }
+        }
         if ((requestId | evidenceId | sourceTransitionId | reviewCaseId | id) > type(uint48).max) {
             revert AVACoreTypes.InvalidState(id);
         }
@@ -1038,7 +1090,7 @@ contract AVARequestAllocation {
             record.lastResolutionId,
             record.withdrawalResolutionId,
             challenge.evidenceId,
-            challenge.challengerEqualsSubject ? record.subjectId : challenge.challengerSubjectId,
+            bytes32(0),
             record.allocator,
             challenge.filedBy,
             uint8(challenge.target),
@@ -1126,20 +1178,39 @@ contract AVARequestAllocation {
             }),
             _correctionReviewTarget(challenge, record)
         );
-        CORRECTIONS.recordFinding(
-                IAVACorrectionReview.FindingFormation({
-                    caseId: challenge.reviewCaseId,
-                    targetVersion: input.expectedPreviousResolutionId,
-                    evidenceId: input.decisionEvidenceId,
-                    roleKey: input.roleKey,
-                    authorityId: input.authorityId,
-                    verifier: msg.sender,
-                    substantive: input.outcome == ResolutionOutcome.Rejected
-                        || input.outcome == ResolutionOutcome.Withdrawn || input.outcome == ResolutionOutcome.Residual
-                        || input.outcome == ResolutionOutcome.Compensate,
-                    finding: input.finding
-                })
-            );
+        {
+            IAVACorrectionReview corrections = CORRECTIONS;
+            bytes4 findSel = IAVACorrectionReview.recordFinding.selector;
+            uint256 reviewCaseId = challenge.reviewCaseId;
+            uint256 expectedPrev = input.expectedPreviousResolutionId;
+            uint256 decisionEvId = input.decisionEvidenceId;
+            bytes32 roleKey = input.roleKey;
+            bytes32 authorityId = input.authorityId;
+            uint256 substantive = (
+                input.outcome == ResolutionOutcome.Rejected || input.outcome == ResolutionOutcome.Withdrawn
+                    || input.outcome == ResolutionOutcome.Residual || input.outcome == ResolutionOutcome.Compensate
+            )
+                ? 1
+                : 0;
+            IAVACorrectionReview.FindingInput calldata finding = input.finding;
+            assembly ("memory-safe") {
+                let ptr := mload(0x40)
+                mstore(ptr, findSel)
+                mstore(add(ptr, 0x04), reviewCaseId)
+                mstore(add(ptr, 0x24), expectedPrev)
+                mstore(add(ptr, 0x44), decisionEvId)
+                mstore(add(ptr, 0x64), roleKey)
+                mstore(add(ptr, 0x84), authorityId)
+                mstore(add(ptr, 0xa4), caller())
+                mstore(add(ptr, 0xc4), substantive)
+                calldatacopy(add(ptr, 0xe4), finding, 0xa0)
+                if iszero(call(gas(), corrections, 0, ptr, 0x184, 0, 0)) {
+                    returndatacopy(ptr, 0, returndatasize())
+                    revert(ptr, returndatasize())
+                }
+                if lt(returndatasize(), 0x20) { revert(0, 0) }
+            }
+        }
         if (input.outcome == ResolutionOutcome.Compensate) {
             _storeCompensation(challengeId, input.remedy.asset, input.remedy.recipient, input.remedy.amount);
         }
@@ -1164,9 +1235,14 @@ contract AVARequestAllocation {
 
     function _storeCompensation(uint256 challengeId, address asset, address recipient, uint256 amount) private {
         StoredCompensationRecord storage comp = compensations[challengeId];
-        comp.asset = asset;
-        comp.recipient = recipient;
-        comp.amount = amount;
+        uint256 assetWord = uint256(uint160(asset));
+        uint256 recipientWord = uint256(uint160(recipient));
+        assembly ("memory-safe") {
+            let s := comp.slot
+            sstore(s, assetWord)
+            sstore(add(s, 1), recipientWord)
+            sstore(add(s, 2), amount)
+        }
     }
 
     function _resolutionDecisionHash(uint256 requestId, ResolutionInput calldata input, bytes32 contextHash)
@@ -1388,9 +1464,9 @@ contract AVARequestAllocation {
     function _requireOpen(uint256 requestId, StoredRequestRecord storage record)
         private
         view
-        returns (bytes32 meaning, address executor, bytes32 responseClass, bytes32 parametersHash)
+        returns (bytes32 meaning, address executor, bytes32 responseClass, bytes32 parametersHash, uint8 flags)
     {
-        _requireActiveState(requestId, record, false);
+        flags = _requireActiveState(requestId, record, false);
         executor = record.executor;
         responseClass = _responseClass(record);
         parametersHash = record.parametersHash;
@@ -1401,8 +1477,9 @@ contract AVARequestAllocation {
     function _requireActiveState(uint256 requestId, StoredRequestRecord storage record, bool expectConsumed)
         private
         view
+        returns (uint8 flags)
     {
-        uint8 flags = record.flags;
+        flags = record.flags;
         if (
             ((flags & FLAG_CONSUMED) != 0) != expectConsumed || (flags & (FLAG_CANCELLED | FLAG_COMPLETED)) != 0
                 || block.timestamp >= record.validUntil || record.withdrawalResolutionId != 0
@@ -1549,9 +1626,10 @@ library AVARequestCompensation {
         if (asset.balanceOf(address(this)) != beforeBalance + amount) {
             revert AVACoreTypes.InvalidState(challengeId);
         }
-        compensation.funded = true;
-        compensation.funder = msg.sender;
-        compensation.fundedAt = uint64(block.timestamp);
+        uint256 slot3 = 1 | (uint256(uint160(msg.sender)) << 8) | (uint256(uint64(block.timestamp)) << 168);
+        assembly ("memory-safe") {
+            sstore(add(compensation.slot, 3), slot3)
+        }
         emit CompensationFunded(challengeId, msg.sender, assetAddr, amount);
     }
 
@@ -1574,8 +1652,10 @@ library AVARequestCompensation {
         uint256 recipientBefore = asset.balanceOf(recipient);
         uint256 escrowBefore = asset.balanceOf(address(this));
         uint64 paidAt = uint64(block.timestamp);
-        compensation.paid = true;
-        compensation.paidAt = paidAt;
+        uint256 slot1 = uint256(uint160(recipient)) | (uint256(1) << 160) | (uint256(paidAt) << 168);
+        assembly ("memory-safe") {
+            sstore(add(compensation.slot, 1), slot1)
+        }
         bytes32 paymentHash = keccak256(
             abi.encode(
                 PAYMENT_DOMAIN,
@@ -1600,7 +1680,6 @@ library AVARequestCompensation {
     }
 
     function _transferAsset(address asset, bytes memory data) private {
-        if (!AVACoreTypes.hasContractCode(asset)) revert AVACoreTypes.EmptyValue();
         bool ok;
         assembly ("memory-safe") {
             let callOk := call(gas(), asset, 0, add(data, 0x20), mload(data), 0x00, 0x20)

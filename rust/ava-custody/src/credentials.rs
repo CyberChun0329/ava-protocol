@@ -7,13 +7,14 @@ use crate::json::{
     append_canonical_json, has_exact_keys, has_exact_keys_with_extra, json_obj, JsonValue,
 };
 use crate::private_files::{
-    b64_decode, b64_decode_array, b64_encode, check_private_dir_fd, ct_eq, entry_exists_at, fchmod,
-    fstat, fsync, hex_encode, is_lower_hex_len, is_mode_dir_0700, is_mode_reg_0600_unique, mkdirat,
-    open_dir_fd, open_dir_fd_parts, open_parent_dir_fd, openat_dir, openat_file_ro, project_path,
-    project_relative_parts, random_bytes, read_fd_once, read_private_at, readdir_fd,
+    b64_decode, b64_decode_array, b64_encode, check_private_dir_fd, create_dir_0700_excl_at,
+    ct_eq, entry_exists_at, fstat, fsync, hex_encode, is_lower_hex_len, is_mode_reg_0600_unique,
+    open_dir_fd, open_dir_fd_parts, open_parent_dir_fd, openat_dir, openat_file_ro,
+    project_file_path, project_path, project_relative_parts, random_bytes, read_fd_once,
+    read_private_at, readdir_fd,
     relative_path_string, renameat, sha256_hex, sha256_hex_0x_buf, sha256_hex_scrubbed,
-    unlink_if_same_dir_at, unlinkat, write_private_at, DirFlock, OwnedFd, PrivateFileError,
-    ProjectRoot, TempName, RECEIPT_FIELDS,
+    unlink_if_same_dir_at, unlink_if_same_reg_at, unlinkat, write_private_with_identity_at,
+    DirFlock, Hex32Buf, OwnedFd, PrivateFileError, ProjectRoot, TempName, RECEIPT_FIELDS,
 };
 use crate::vault::{
     deny_all, encode_canonical_json, parse_record_json, AuthorizerFn, CustodyError, KeyBytes,
@@ -51,11 +52,6 @@ fn is_valid_hash(s: &str) -> bool {
     is_lower_hex_len(s, 64)
 }
 
-fn is_valid_record_name(s: &str) -> bool {
-    s.strip_suffix(".json")
-        .is_some_and(|hex| is_lower_hex_len(hex, 64))
-}
-
 fn is_valid_temp_name(s: &str, prefix: &str) -> bool {
     s.strip_prefix(prefix)
         .is_some_and(|rest| is_lower_hex_len(rest, 32))
@@ -85,6 +81,13 @@ fn confined_path(
     value: impl AsRef<Path>,
 ) -> Result<PathBuf, CustodyError> {
     project_path(project_root, value).map_err(|_| CustodyError::vault("Invalid custody path"))
+}
+
+fn confined_file_path(
+    project_root: &ProjectRoot,
+    value: impl AsRef<Path>,
+) -> Result<PathBuf, CustodyError> {
+    project_file_path(project_root, value).map_err(|_| CustodyError::vault("Invalid custody path"))
 }
 
 fn read_exact_32_zeroizing(fd: RawFd) -> io::Result<Option<KeyBytes>> {
@@ -143,12 +146,7 @@ fn open_private_resolved_dir_fd(
     project_root: &ProjectRoot,
     resolved: &Path,
 ) -> Result<OwnedFd, CustodyError> {
-    (|| -> Result<OwnedFd, ()> {
-        let fd = open_dir_fd(project_root, resolved).map_err(|_| ())?;
-        check_private_dir_fd(fd.as_raw_fd()).map_err(|_| ())?;
-        Ok(fd)
-    })()
-    .map_err(|_| CustodyError::vault("Unsafe credential directory"))
+    open_private_dir_fd(project_root, resolved).map(|(_, fd)| fd)
 }
 
 fn open_private_dir_fd(
@@ -177,17 +175,23 @@ fn open_private_subdir_at(parent_fd: RawFd, name: &str) -> Result<OwnedFd, Custo
 
 fn parse_canonical_object(data: &[u8]) -> Result<BTreeMap<String, JsonValue>, CustodyError> {
     let obj = parse_record_json(data)?;
-    if obj.as_object().is_none() || encode_canonical_json(&obj)? != data {
-        return Err(CustodyError::vault("Invalid credential material"));
-    }
     match obj {
-        JsonValue::Object(map) => Ok(map),
+        JsonValue::Object(_) if encode_canonical_json(&obj)? == data => {
+            let JsonValue::Object(map) = obj else {
+                unreachable!();
+            };
+            Ok(map)
+        }
         _ => Err(CustodyError::vault("Invalid credential material")),
     }
 }
 
-fn write_cred_file_at(dir_fd: RawFd, name: &str, data: &[u8]) -> Result<(), CustodyError> {
-    write_private_at(dir_fd, OsStr::new(name), data, true)
+fn write_cred_file_at(
+    dir_fd: RawFd,
+    name: &str,
+    data: &[u8],
+) -> Result<(libc::dev_t, libc::ino_t), CustodyError> {
+    write_private_with_identity_at(dir_fd, OsStr::new(name), data, true)
         .map_err(|_| CustodyError::vault("Credential write failed"))
 }
 
@@ -199,7 +203,7 @@ pub(crate) fn write_cred_file(
 ) -> Result<(), CustodyError> {
     let (dir_fd, name) = open_parent_dir_fd(project_root, path)
         .map_err(|_| CustodyError::vault("Credential write failed"))?;
-    write_cred_file_at(dir_fd.as_raw_fd(), &name.to_string_lossy(), data)
+    write_cred_file_at(dir_fd.as_raw_fd(), &name.to_string_lossy(), data).map(|_| ())
 }
 
 fn sync_dir_fd(fd: RawFd) -> Result<(), CustodyError> {
@@ -415,7 +419,10 @@ fn validate_portable_map(
     Ok(keys)
 }
 
-fn validate_portable(value: &JsonValue, active: &KeyBytes) -> Result<Vec<KeyBytes>, CustodyError> {
+pub(crate) fn validate_portable(
+    value: &JsonValue,
+    active: &KeyBytes,
+) -> Result<Vec<KeyBytes>, CustodyError> {
     let obj = value
         .as_object()
         .ok_or(CustodyError::vault("Invalid credential profile"))?;
@@ -548,7 +555,6 @@ fn load_manifest_from_dir(
 #[derive(Clone)]
 pub struct CredentialState {
     project_root: ProjectRoot,
-    root: PathBuf,
     pub generation_id: String,
     pub selector_bytes: Vec<u8>,
     pub generation: JsonValue,
@@ -558,25 +564,16 @@ pub struct CredentialState {
 }
 
 impl CredentialState {
-    pub fn validate(&self, dir_fd: Option<RawFd>) -> Result<(), CustodyError> {
+    pub fn validate(&self, dir_fd: RawFd) -> Result<(), CustodyError> {
         if !is_valid_gen_id(&self.generation_id) {
             return Err(CustodyError::vault(
                 "Invalid credential generation identifier",
             ));
         }
 
-        let (owned_fd, root_raw) = match dir_fd {
-            Some(fd) => (None, fd),
-            None => {
-                let fd = open_private_resolved_dir_fd(&self.project_root, &self.root)?;
-                let raw = fd.as_raw_fd();
-                (Some(fd), raw)
-            }
-        };
+        require_managed_marker_at(dir_fd)?;
 
-        require_managed_marker_at(root_raw)?;
-
-        let selector_data = read_private_at(root_raw, OsStr::new(SELECTOR), 4096)
+        let selector_data = read_private_at(dir_fd, OsStr::new(SELECTOR), 4096)
             .map_err(|_| CustodyError::vault("Credential material unavailable or unsafe"))?;
         if !ct_eq(&selector_data, &self.selector_bytes) {
             return Err(CustodyError::vault(
@@ -584,7 +581,7 @@ impl CredentialState {
             ));
         }
 
-        let generation_dir_fd = open_generation_dir_at(root_raw, &self.generation_id)?;
+        let generation_dir_fd = open_generation_dir_at(dir_fd, &self.generation_id)?;
         let gen_data = read_private_at(
             generation_dir_fd.as_raw_fd(),
             OsStr::new("generation.json"),
@@ -597,7 +594,6 @@ impl CredentialState {
             ));
         }
         drop(generation_dir_fd);
-        drop(owned_fd);
 
         let current_key = read_key_file(
             &self.project_root,
@@ -625,6 +621,15 @@ pub enum CredentialSource<'a> {
     CredentialProfileFile(&'a Path),
 }
 
+impl CredentialSource<'_> {
+    pub(crate) const fn field_name(&self) -> &'static str {
+        match self {
+            CredentialSource::MasterKeyFile(_) => "masterKeyFile",
+            CredentialSource::CredentialProfileFile(_) => "credentialProfileFile",
+        }
+    }
+}
+
 fn open_profile_vault_at(
     project_root: &ProjectRoot,
     root: &Path,
@@ -645,7 +650,6 @@ fn open_profile_vault_at(
         .clone();
     let state = CredentialState {
         project_root: project_root.clone(),
-        root: root.to_path_buf(),
         generation_id: selector.generation_id,
         selector_bytes: selector.bytes,
         generation: loaded.generation,
@@ -653,15 +657,31 @@ fn open_profile_vault_at(
         active_path: PathBuf::from(loaded.active_key_file),
         keys: loaded.keys,
     };
-    Vault::new_internal(root, &*active_key, authorizer, Some(state), true)
+    Vault::new_internal(
+        root,
+        &*active_key,
+        authorizer,
+        Some(state),
+        true,
+        false,
+        Some(root_fd),
+    )
 }
 
-pub fn open_vault(
+enum VaultDirMode {
+    Unlocked,
+    LockShared,
+    Borrowed(RawFd),
+}
+
+fn open_vault_core(
     project_root: &ProjectRoot,
     root: impl AsRef<Path>,
     authorizer: AuthorizerFn,
     credential: Option<CredentialSource<'_>>,
-) -> Result<Vault, CustodyError> {
+    create: bool,
+    mode: VaultDirMode,
+) -> Result<(Vault, Option<DirFlock>), CustodyError> {
     let cred = credential.ok_or(CustodyError::vault(
         "Exactly one custody credential is required",
     ))?;
@@ -675,31 +695,91 @@ pub fn open_vault(
                 None,
                 "Invalid private credential file",
             )?;
-            Vault::new(&root, &*key, authorizer)
+            let (dir_lock, dir_fd) = match mode {
+                VaultDirMode::Unlocked => (None, None),
+                VaultDirMode::LockShared => {
+                    let fd = Vault::open_directory_path(&root, create)?;
+                    let lock = lock_vault_shared(fd)?;
+                    let raw = lock.as_raw_fd();
+                    (Some(lock), Some(raw))
+                }
+                VaultDirMode::Borrowed(fd) => (None, Some(fd)),
+            };
+            let vault =
+                Vault::new_internal(&root, &*key, authorizer, None, false, create, dir_fd)?;
+            Ok((vault, dir_lock))
         }
         CredentialSource::CredentialProfileFile(profile_file) => {
-            if confined_path(project_root, profile_file)? != root.join(SELECTOR) {
+            if confined_file_path(project_root, profile_file)? != root.join(SELECTOR) {
                 return Err(CustodyError::vault(
                     "Credential profile must be the vault selector",
                 ));
             }
-            let root_fd = open_private_resolved_dir_fd(project_root, &root)?;
-            let selector = read_selector_at(root_fd.as_raw_fd())?
+            let (_owned_fd, dir_lock, root_raw) = match mode {
+                VaultDirMode::Unlocked => {
+                    let fd = open_private_resolved_dir_fd(project_root, &root)?;
+                    let raw = fd.as_raw_fd();
+                    (Some(fd), None, raw)
+                }
+                VaultDirMode::LockShared => {
+                    let fd = open_private_resolved_dir_fd(project_root, &root)?;
+                    let lock = lock_vault_shared(fd)?;
+                    let raw = lock.as_raw_fd();
+                    (None, Some(lock), raw)
+                }
+                VaultDirMode::Borrowed(fd) => (None, None, fd),
+            };
+            let selector = read_selector_at(root_raw)?
                 .ok_or(CustodyError::vault("Credential profile unavailable"))?;
-            open_profile_vault_at(
-                project_root,
-                &root,
-                root_fd.as_raw_fd(),
-                selector,
-                authorizer,
-            )
+            let vault = open_profile_vault_at(project_root, &root, root_raw, selector, authorizer)?;
+            Ok((vault, dir_lock))
         }
     }
+}
+
+/// Acquire `LOCK_SH` on the vault directory once, load and validate credentials under
+/// that lock, and return `(Vault, DirFlock)` for callers that perform a single operation
+/// without releasing the lock between credential validation and record I/O.
+pub(crate) fn open_vault_locked_shared(
+    project_root: &ProjectRoot,
+    root: impl AsRef<Path>,
+    authorizer: AuthorizerFn,
+    credential: Option<CredentialSource<'_>>,
+    create: bool,
+) -> Result<(Vault, DirFlock), CustodyError> {
+    let (vault, dir_lock) = open_vault_core(
+        project_root,
+        root,
+        authorizer,
+        credential,
+        create,
+        VaultDirMode::LockShared,
+    )?;
+    let dir_lock = dir_lock.expect("LockShared always returns DirFlock");
+    Ok((vault, dir_lock))
+}
+
+pub fn open_vault(
+    project_root: &ProjectRoot,
+    root: impl AsRef<Path>,
+    authorizer: AuthorizerFn,
+    credential: Option<CredentialSource<'_>>,
+) -> Result<Vault, CustodyError> {
+    open_vault_core(
+        project_root,
+        root,
+        authorizer,
+        credential,
+        true,
+        VaultDirMode::Unlocked,
+    )
+    .map(|(vault, _)| vault)
 }
 
 enum InventoryCheck<'a> {
     Vault(&'a Vault),
     RequireUnselected,
+    AlreadyVerified,
 }
 
 fn check_inventory_temp_entry_at(dir_fd: RawFd, name: &str) -> Result<bool, CustodyError> {
@@ -726,7 +806,7 @@ fn check_inventory_temp_entry_at(dir_fd: RawFd, name: &str) -> Result<bool, Cust
     Ok(false)
 }
 
-fn list_inventory_record_names_at(dir_fd: RawFd) -> Result<Vec<String>, CustodyError> {
+fn list_inventory_records_at(dir_fd: RawFd) -> Result<Vec<Hex32Buf>, CustodyError> {
     let names =
         readdir_fd(dir_fd).map_err(|_| CustodyError::vault("Vault inventory unavailable"))?;
     let mut records = Vec::with_capacity(names.len());
@@ -737,38 +817,16 @@ fn list_inventory_record_names_at(dir_fd: RawFd) -> Result<Vec<String>, CustodyE
         if check_inventory_temp_entry_at(dir_fd, &name)? {
             continue;
         }
-        if !is_valid_record_name(&name) {
-            return Err(CustodyError::vault("Unexpected vault inventory entry"));
-        }
-        records.push(name);
+        let res_buf = Hex32Buf::try_from_record_filename(&name)
+            .ok_or(CustodyError::vault("Unexpected vault inventory entry"))?;
+        records.push(res_buf);
     }
     Ok(records)
 }
 
-#[inline]
-fn resource_id_buf(record_name: &str) -> [u8; 66] {
-    let mut buf = [0u8; 66];
-    buf[0] = b'0';
-    buf[1] = b'x';
-    buf[2..].copy_from_slice(&record_name.as_bytes()[..64]);
-    buf
-}
-
-fn verify_inventory_at(
-    check: InventoryCheck<'_>,
-    dir_fd: RawFd,
-    keys: &[KeyBytes],
+fn parse_expected_receipts(
     expected_receipts: &JsonValue,
-) -> Result<BTreeMap<String, JsonValue>, CustodyError> {
-    match check {
-        InventoryCheck::Vault(vault) => vault.check_credentials(Some(dir_fd))?,
-        InventoryCheck::RequireUnselected => {
-            if read_selector_at(dir_fd)?.is_some() {
-                return Err(CustodyError::vault("Credential baseline changed"));
-            }
-        }
-    }
-
+) -> Result<(usize, BTreeMap<&str, &JsonValue>), CustodyError> {
     let expected_arr = expected_receipts.as_array().ok_or(CustodyError::vault(
         "Expected receipts must be a complete list",
     ))?;
@@ -788,25 +846,51 @@ fn verify_inventory_at(
             return Err(CustodyError::vault("Duplicate expected receipt"));
         }
     }
+    Ok((expected_arr.len(), expected))
+}
 
-    let record_names = list_inventory_record_names_at(dir_fd)?;
+fn verify_inventory_at(
+    check: InventoryCheck<'_>,
+    dir_fd: RawFd,
+    keys: &[KeyBytes],
+    expected_receipts: &JsonValue,
+) -> Result<BTreeMap<String, JsonValue>, CustodyError> {
+    let (_, expected) = parse_expected_receipts(expected_receipts)?;
+    verify_inventory_with_expected_at(check, dir_fd, keys, &expected)
+}
+
+fn verify_inventory_with_expected_at(
+    check: InventoryCheck<'_>,
+    dir_fd: RawFd,
+    keys: &[KeyBytes],
+    expected: &BTreeMap<&str, &JsonValue>,
+) -> Result<BTreeMap<String, JsonValue>, CustodyError> {
+    match check {
+        InventoryCheck::Vault(vault) => vault.check_credentials(dir_fd)?,
+        InventoryCheck::RequireUnselected => {
+            if read_selector_at(dir_fd)?.is_some() {
+                return Err(CustodyError::vault("Credential baseline changed"));
+            }
+        }
+        InventoryCheck::AlreadyVerified => {}
+    }
+
+    let records = list_inventory_records_at(dir_fd)?;
     let mut inventory: BTreeMap<String, JsonValue> = BTreeMap::new();
     let mut key_cache = KeyScheduleCache::new(keys);
-    for name in record_names {
-        let res_buf = resource_id_buf(&name);
-        let resource = std::str::from_utf8(&res_buf).unwrap();
-        let (encoded, decoded) = Vault::load_decoded_at(dir_fd, resource)?;
+    for res_buf in records {
+        let resource = res_buf.as_str();
+        let (encoded, header) = Vault::load_header_with_buf_at(dir_fd, &res_buf)?;
         let digest_0x_buf = sha256_hex_0x_buf(&encoded);
-        let digest_0x = std::str::from_utf8(&digest_0x_buf).unwrap();
         if let Some(exp) = expected.get(resource) {
-            if !decoded.matches_receipt(exp, digest_0x) {
+            if !header.matches_receipt(exp, digest_0x_buf.as_str()) {
                 return Err(CustodyError::vault("Expected receipt mismatch"));
             }
         }
-        let _dek = Vault::verify_record_cached(decoded, &mut key_cache)?;
+        let _dek = Vault::verify_record_header_cached(header, &encoded, &mut key_cache)?;
         inventory.insert(
             resource.to_string(),
-            JsonValue::String(digest_0x[2..].to_string()),
+            JsonValue::String(digest_0x_buf.hex_str().to_string()),
         );
     }
     drop(key_cache);
@@ -831,20 +915,16 @@ fn verify_inventory_hashes_unchanged_at(
     if read_selector_at(dir_fd)?.is_some() {
         return Err(CustodyError::vault("Credential baseline changed"));
     }
-    let record_names = list_inventory_record_names_at(dir_fd)?;
+    let records = list_inventory_records_at(dir_fd)?;
     let mut seen: HashSet<&str> = HashSet::with_capacity(expected_inventory.len());
-    for name in record_names {
-        let res_buf = resource_id_buf(&name);
-        let resource = std::str::from_utf8(&res_buf).unwrap();
-        let encoded =
-            read_private_at(dir_fd, OsStr::new(&name), MAX_RECORD_BYTES).map_err(|e| match e {
-                PrivateFileError::TooLarge => CustodyError::vault("Encrypted record too large"),
-                _ => CustodyError::vault("Encrypted record unavailable or unsafe"),
-            })?;
+    for res_buf in records {
+        let resource = res_buf.as_str();
+        let encoded = Vault::read_record_bytes_at(dir_fd, &res_buf)?;
         let Some((key, expected_hash)) = expected_inventory.get_key_value(resource) else {
             return Err(CustodyError::vault("Vault inventory changed"));
         };
-        if expected_hash.as_str() != Some(sha256_hex(&encoded).as_str()) {
+        let digest_0x_buf = sha256_hex_0x_buf(&encoded);
+        if expected_hash.as_str() != Some(digest_0x_buf.hex_str()) {
             return Err(CustodyError::vault("Vault inventory changed"));
         }
         seen.insert(key.as_str());
@@ -859,33 +939,8 @@ fn mkdir_0700_with_identity_at(
     parent_fd: RawFd,
     name: &str,
 ) -> Result<(OwnedFd, (libc::dev_t, libc::ino_t)), CustodyError> {
-    let os_name = OsStr::new(name);
-    mkdirat(parent_fd, os_name, 0o700)
-        .map_err(|_| CustodyError::vault("Cannot create credential generation"))?;
-    let mut identity: Option<(libc::dev_t, libc::ino_t)> = None;
-    let res = (|| -> Result<(OwnedFd, (libc::dev_t, libc::ino_t)), ()> {
-        let child_fd = openat_dir(parent_fd, os_name, true).map_err(|_| ())?;
-        let initial = fstat(child_fd.as_raw_fd()).map_err(|_| ())?;
-        identity = Some((initial.st_dev, initial.st_ino));
-        fchmod(child_fd.as_raw_fd(), 0o700).map_err(|_| ())?;
-        let info = fstat(child_fd.as_raw_fd()).map_err(|_| ())?;
-        if !is_mode_dir_0700(&info) {
-            return Err(());
-        }
-        Ok((child_fd, (info.st_dev, info.st_ino)))
-    })();
-    match res {
-        Ok(pair) => Ok(pair),
-        Err(()) => {
-            if let Some((dev, ino)) = identity {
-                unlink_if_same_dir_at(parent_fd, os_name, dev, ino, true);
-            } else {
-                let _ = unlinkat(parent_fd, os_name, true);
-                let _ = fsync(parent_fd);
-            }
-            Err(CustodyError::vault("Cannot create credential generation"))
-        }
-    }
+    create_dir_0700_excl_at(parent_fd, OsStr::new(name))
+        .map_err(|_| CustodyError::vault("Cannot create credential generation"))
 }
 
 fn mkdir_0700_at(parent_fd: RawFd, name: &str) -> Result<OwnedFd, CustodyError> {
@@ -903,7 +958,7 @@ fn publish_cred_atomic_at(
     let temp_name =
         TempName::new::<16>(temp_prefix).map_err(|_| CustodyError::vault("CSPRNG failure"))?;
     let temp_os = temp_name.as_os_str();
-    write_cred_file_at(dir_fd, temp_name.as_str(), data)?;
+    let (dev, ino) = write_cred_file_at(dir_fd, temp_name.as_str(), data)?;
 
     let mut renamed = false;
     let replace_res = (if check_dir {
@@ -918,8 +973,7 @@ fn publish_cred_atomic_at(
     });
 
     if !renamed {
-        let _ = unlinkat(dir_fd, temp_os, false);
-        let _ = fsync(dir_fd);
+        unlink_if_same_reg_at(dir_fd, temp_os, dev, ino, true);
     }
 
     if replace_res.is_err() {
@@ -969,6 +1023,18 @@ pub fn prepare_rotation(
     credential: Option<CredentialSource<'_>>,
 ) -> Result<JsonValue, CustodyError> {
     let root = confined_path(project_root, root)?;
+    // Validate inputs before `open_vault` so rejected requests never create an orphan directory.
+    let (expected_receipt_count, expected_map) = parse_expected_receipts(expected_receipts)?;
+    let active_path = confined_file_path(project_root, new_master_key_file)?;
+    let rel_active = relative_path_string(project_root, &active_path)
+        .map_err(|_| CustodyError::vault("Invalid custody path"))?;
+    let new_key = read_key_file(
+        project_root,
+        &active_path,
+        false,
+        None,
+        "Invalid private credential file",
+    )?;
     let root_lock = match open_dir_fd(project_root, &root) {
         Ok(fd) => {
             check_private_dir_fd(fd.as_raw_fd())
@@ -978,7 +1044,46 @@ pub fn prepare_rotation(
         Err(PrivateFileError::NotFound) => None,
         Err(_) => return Err(CustodyError::vault("Unsafe credential directory")),
     };
-    let vault = open_vault(project_root, &root, deny_all(), credential)?;
+    let preloaded_legacy_key = if root_lock.is_none() {
+        if let Some(CredentialSource::MasterKeyFile(key_file)) = credential.as_ref() {
+            let old_key = read_key_file(
+                project_root,
+                key_file,
+                false,
+                None,
+                "Invalid private credential file",
+            )?;
+            if ct_eq(&*new_key, &*old_key) {
+                return Err(CustodyError::vault(
+                    "Reused key or credential capacity exceeded",
+                ));
+            }
+            if !expected_map.is_empty() {
+                return Err(CustodyError::vault("Expected receipt unavailable"));
+            }
+            Some(old_key)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let already_locked = root_lock.is_some();
+    let vault = match preloaded_legacy_key {
+        Some(old_key) => Vault::new(&root, &*old_key, deny_all())?,
+        None => open_vault_core(
+            project_root,
+            &root,
+            deny_all(),
+            credential,
+            true,
+            match root_lock.as_ref() {
+                Some(lock) => VaultDirMode::Borrowed(lock.as_raw_fd()),
+                None => VaultDirMode::Unlocked,
+            },
+        )?
+        .0,
+    };
     let root_lock = match root_lock {
         Some(lock) => lock,
         None => {
@@ -987,14 +1092,6 @@ pub fn prepare_rotation(
         }
     };
     let old_keys = vault.key_ring_slice();
-    let active_path = confined_path(project_root, new_master_key_file)?;
-    let new_key = read_key_file(
-        project_root,
-        &active_path,
-        true,
-        None,
-        "Invalid private credential file",
-    )?;
     if old_keys.iter().any(|old| ct_eq(&*new_key, &**old)) || old_keys.len() >= MAX_KEYS {
         return Err(CustodyError::vault(
             "Reused key or credential capacity exceeded",
@@ -1005,16 +1102,16 @@ pub fn prepare_rotation(
     keys.extend(old_keys.iter().cloned());
 
     let root_raw = root_lock.as_raw_fd();
-    let inventory = verify_inventory_at(
-        InventoryCheck::Vault(&vault),
-        root_raw,
-        old_keys,
-        expected_receipts,
-    )?;
-    let selector_bytes = match vault.credential_state() {
-        Some(st) => Some(st.selector_bytes.clone()),
-        None => read_selector_at(root_raw)?.map(|sel| sel.bytes),
+    let check = if already_locked {
+        InventoryCheck::AlreadyVerified
+    } else {
+        InventoryCheck::Vault(&vault)
     };
+    let inventory = verify_inventory_with_expected_at(check, root_raw, old_keys, &expected_map)?;
+    sync_key(project_root, &active_path, &new_key)?;
+    let selector_bytes = vault
+        .credential_state()
+        .map(|st| st.selector_bytes.clone());
 
     // Write the manifest in sorted key order (`baseline`, `expectedReceipts`, `inventory`,
     // `version`) while borrowing the receipts and inventory.
@@ -1041,8 +1138,6 @@ pub fn prepare_rotation(
 
     let generation_id =
         hex_encode(&random_bytes::<16>().map_err(|_| CustodyError::vault("CSPRNG failure"))?);
-    let rel_active = relative_path_string(project_root, &active_path)
-        .map_err(|_| CustodyError::vault("Invalid custody path"))?;
     let nonce = random_bytes::<12>().map_err(|_| CustodyError::vault("CSPRNG failure"))?;
     let mut portable_map = BTreeMap::new();
     portable_map.insert(
@@ -1138,12 +1233,6 @@ pub fn prepare_rotation(
     drop(generations_dir_fd);
     drop(root_lock);
 
-    let expected_receipt_count = expected_receipts
-        .as_array()
-        .ok_or(CustodyError::vault(
-            "Expected receipts must be a complete list",
-        ))?
-        .len();
     Ok(json_obj! {
         "expectedReceiptCount" => JsonValue::int_usize(expected_receipt_count),
         "generationId" => JsonValue::String(generation_id),
@@ -1253,16 +1342,11 @@ pub fn activate_rotation(
 }
 
 fn snapshot_inventory_hashes_at(dir_fd: RawFd) -> Result<JsonValue, CustodyError> {
-    let record_names = list_inventory_record_names_at(dir_fd)?;
+    let records = list_inventory_records_at(dir_fd)?;
     let mut inventory: BTreeMap<String, JsonValue> = BTreeMap::new();
-    for name in record_names {
-        let res_buf = resource_id_buf(&name);
-        let resource = std::str::from_utf8(&res_buf).unwrap();
-        let encoded =
-            read_private_at(dir_fd, OsStr::new(&name), MAX_RECORD_BYTES).map_err(|e| match e {
-                PrivateFileError::TooLarge => CustodyError::vault("Encrypted record too large"),
-                _ => CustodyError::vault("Encrypted record unavailable or unsafe"),
-            })?;
+    for res_buf in records {
+        let resource = res_buf.as_str();
+        let encoded = Vault::read_record_bytes_at(dir_fd, &res_buf)?;
         inventory.insert(
             resource.to_string(),
             JsonValue::String(sha256_hex(&encoded)),
@@ -1318,7 +1402,7 @@ pub fn inspect_credentials(
                         return Ok(false);
                     }
                     let inv = verify_inventory_at(
-                        InventoryCheck::RequireUnselected,
+                        InventoryCheck::AlreadyVerified,
                         root_raw,
                         &loaded.keys[1..],
                         &manifest.expected_receipts,
@@ -1354,9 +1438,11 @@ pub fn inspect_credentials(
 }
 
 pub fn portable_profile(vault: &Vault, verified: bool) -> Result<Option<JsonValue>, CustodyError> {
-    if !verified {
-        vault.check_credentials(None)?;
-    }
+    let _dir_lock = if !verified {
+        Some(vault.lock_shared_and_check()?)
+    } else {
+        None
+    };
     let Some(state) = vault.credential_state() else {
         return Ok(None);
     };
@@ -1379,9 +1465,11 @@ pub fn authenticate_portable_profile(
     vault: &Vault,
     verified: bool,
 ) -> Result<(), CustodyError> {
-    if !verified {
-        vault.check_credentials(None)?;
-    }
+    let _dir_lock = if !verified {
+        Some(vault.lock_shared_and_check()?)
+    } else {
+        None
+    };
     let keys = vault.key_ring_slice();
     let obj = portable
         .as_object()
@@ -1410,15 +1498,23 @@ pub fn authenticate_portable_profile(
 }
 
 /// Try to remove a newly staged portable generation before publishing `MANAGED`.
-/// Open directories with `O_NOFOLLOW`, unlink through those descriptors, and sync the root.
+/// Open directories with `O_NOFOLLOW`, verify each directory's `(st_dev, st_ino)` via
+/// `fstat`, unlink contents through those descriptors, drop each descriptor, and remove
+/// the directory only if it still matches its verified identity.
 fn rollback_staged_portable_generation_at(root_fd: RawFd, gen_id: &str) {
     if check_private_dir_fd(root_fd).is_err() {
         return;
     }
     if let Ok(generations_dir_fd) = open_private_subdir_at_raw(root_fd, GENERATIONS) {
+        let gens_id = fstat(generations_dir_fd.as_raw_fd())
+            .ok()
+            .map(|info| (info.st_dev, info.st_ino));
         if let Ok(generation_dir_fd) =
             open_private_subdir_at_raw(generations_dir_fd.as_raw_fd(), gen_id)
         {
+            let gen_dir_id = fstat(generation_dir_fd.as_raw_fd())
+                .ok()
+                .map(|info| (info.st_dev, info.st_ino));
             if let Ok(entries) = readdir_fd(generation_dir_fd.as_raw_fd()) {
                 for entry in entries {
                     if entry == "generation.json" || is_valid_temp_name(&entry, ".ava-gen-") {
@@ -1433,12 +1529,22 @@ fn rollback_staged_portable_generation_at(root_fd: RawFd, gen_id: &str) {
                 );
             }
             let _ = fsync(generation_dir_fd.as_raw_fd());
+            drop(generation_dir_fd);
+            if let Some((dev, ino)) = gen_dir_id {
+                unlink_if_same_dir_at(
+                    generations_dir_fd.as_raw_fd(),
+                    OsStr::new(gen_id),
+                    dev,
+                    ino,
+                    true,
+                );
+            }
         }
-        let _ = unlinkat(generations_dir_fd.as_raw_fd(), OsStr::new(gen_id), true);
-        let _ = fsync(generations_dir_fd.as_raw_fd());
+        drop(generations_dir_fd);
+        if let Some((dev, ino)) = gens_id {
+            unlink_if_same_dir_at(root_fd, OsStr::new(GENERATIONS), dev, ino, true);
+        }
     }
-    let _ = unlinkat(root_fd, OsStr::new(GENERATIONS), true);
-    let _ = fsync(root_fd);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1525,6 +1631,22 @@ fn inspect_staged_portable_install_at(
     .map_err(|_| CustodyError::vault("Destination already has credentials"))
 }
 
+pub(crate) fn install_portable_profile_at(
+    project_root: &ProjectRoot,
+    root_fd: RawFd,
+    portable: &JsonValue,
+    active_key_file: &Path,
+    prevalidated_keys: &[KeyBytes],
+) -> Result<JsonValue, CustodyError> {
+    install_portable_profile_locked(
+        project_root,
+        root_fd,
+        portable,
+        active_key_file,
+        Some(prevalidated_keys),
+    )
+}
+
 pub fn install_portable_profile(
     project_root: &ProjectRoot,
     root: impl AsRef<Path>,
@@ -1533,7 +1655,22 @@ pub fn install_portable_profile(
 ) -> Result<JsonValue, CustodyError> {
     let (_, root_fd) = open_private_dir_fd(project_root, root)?;
     let root_lock = lock_vault_exclusive(root_fd)?;
-    let root_raw = root_lock.as_raw_fd();
+    install_portable_profile_locked(
+        project_root,
+        root_lock.as_raw_fd(),
+        portable,
+        active_key_file.as_ref(),
+        None,
+    )
+}
+
+fn install_portable_profile_locked(
+    project_root: &ProjectRoot,
+    root_raw: RawFd,
+    portable: &JsonValue,
+    active_key_file: &Path,
+    prevalidated_keys: Option<&[KeyBytes]>,
+) -> Result<JsonValue, CustodyError> {
     let has_selector = entry_present_at(root_raw, SELECTOR)?;
     let has_generations = entry_present_at(root_raw, GENERATIONS)?;
     let has_managed = entry_present_at(root_raw, MANAGED)?;
@@ -1547,18 +1684,25 @@ pub fn install_portable_profile(
         _ => return Err(CustodyError::vault("Destination already has credentials")),
     };
 
-    let active_path = confined_path(project_root, active_key_file)?;
-    let active_key = read_key_file(
-        project_root,
-        &active_path,
-        false,
-        None,
-        "Invalid private credential file",
-    )?;
+    let active_path = confined_file_path(project_root, active_key_file)?;
     let portable_obj = portable
         .as_object()
         .ok_or(CustodyError::vault("Invalid credential profile"))?;
-    let keys = validate_portable_map(portable_obj, &active_key, false)?;
+    let owned_keys;
+    let keys: &[KeyBytes] = match prevalidated_keys {
+        Some(pre) => pre,
+        None => {
+            let active_key = read_key_file(
+                project_root,
+                &active_path,
+                false,
+                None,
+                "Invalid private credential file",
+            )?;
+            owned_keys = validate_portable_map(portable_obj, &active_key, false)?;
+            &owned_keys
+        }
+    };
     let gen_id = portable_obj
         .get("generationId")
         .and_then(JsonValue::as_str)
@@ -1580,12 +1724,12 @@ pub fn install_portable_profile(
         )?),
     };
 
-    let empty_receipts = JsonValue::Array(Vec::new());
-    let inventory = verify_inventory_at(
+    let empty_expected = BTreeMap::new();
+    let inventory = verify_inventory_with_expected_at(
         InventoryCheck::RequireUnselected,
         root_raw,
-        &keys,
-        &empty_receipts,
+        keys,
+        &empty_expected,
     )?;
     let active_synced_key = keys
         .first()
@@ -1619,7 +1763,13 @@ pub fn install_portable_profile(
                         }
                     };
                 for tmp in &stale_temps {
-                    let _ = unlinkat(generation_dir_fd.as_raw_fd(), OsStr::new(tmp), false);
+                    if let Err(err) =
+                        unlinkat(generation_dir_fd.as_raw_fd(), OsStr::new(tmp), false)
+                    {
+                        if err.kind() != io::ErrorKind::NotFound {
+                            return Err(CustodyError::vault("Credential write failed"));
+                        }
+                    }
                 }
                 if !has_valid_gen_json {
                     publish_generation_atomic_at(generation_dir_fd.as_raw_fd(), &encoded)?;
@@ -1722,14 +1872,13 @@ mod tests {
         // Multi-byte UTF-8 69-byte filename ending in ".json" must not panic.
         let non_ascii_69 = format!("{}é.json", "a".repeat(62));
         assert_eq!(non_ascii_69.len(), 69);
-        assert!(!is_valid_record_name(&non_ascii_69));
+        assert!(Hex32Buf::try_from_record_filename(&non_ascii_69).is_none());
 
         // Non-object or incomplete CredentialState.generation fails closed in portable_profile.
         let key = [0x42u8; 32];
         for bad_generation in [JsonValue::Null, json_obj! { "version" => JsonValue::int_u64(1) }] {
             let state = CredentialState {
                 project_root: root.clone(),
-                root: vault_dir.clone(),
                 generation_id: "0".repeat(32),
                 selector_bytes: Vec::new(),
                 generation: bad_generation,
@@ -1737,12 +1886,266 @@ mod tests {
                 active_path: PathBuf::from("key.bin"),
                 keys: vec![Zeroizing::new(key)],
             };
-            let vault = Vault::new_internal(&vault_dir, &key, deny_all(), Some(state), true).unwrap();
+            let vault =
+                Vault::new_internal(&vault_dir, &key, deny_all(), Some(state), true, true, None)
+                    .unwrap();
             assert_eq!(
                 portable_profile(&vault, true).unwrap_err(),
                 CustodyError::vault("Invalid credential profile")
             );
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prepare_rotation_rejects_invalid_inputs_without_creating_vault_dir() {
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "ava-cred-prepare-no-orphan-{}-{}",
+            std::process::id(),
+            CTR.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = ProjectRoot::new(&base).unwrap();
+        let vault_dir = base.join("missing-vault");
+
+        let old_key = base.join("old.key");
+        let new_key = base.join("new.key");
+        let short_key = base.join("short.key");
+        let missing_key = base.join("does-not-exist.key");
+        fs::write(&old_key, [0x11u8; 32]).unwrap();
+        fs::set_permissions(&old_key, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&new_key, [0x22u8; 32]).unwrap();
+        fs::set_permissions(&new_key, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&short_key, [0x33u8; 16]).unwrap();
+        fs::set_permissions(&short_key, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let hex1 = format!("0x{:064x}", 1);
+        let valid_receipt = json_obj! {
+            "appId" => JsonValue::String(hex1.clone()),
+            "caseId" => JsonValue::String(hex1.clone()),
+            "ciphertextHash" => JsonValue::String(hex1.clone()),
+            "materialClass" => JsonValue::String(hex1.clone()),
+            "policyId" => JsonValue::int_u64(1),
+            "resourceId" => JsonValue::String(hex1.clone()),
+            "uri" => JsonValue::String(format!("ava-private:v1:{}", &hex1[2..])),
+        };
+        let empty = JsonValue::Array(Vec::new());
+
+        let cases = [
+            (&new_key, JsonValue::Null, "non-array expectedReceipts"),
+            (&new_key, JsonValue::Array(vec![JsonValue::Null]), "invalid receipt entry"),
+            (&new_key, JsonValue::Array(vec![valid_receipt.clone(), valid_receipt.clone()]), "duplicate receipt entry"),
+            (&missing_key, empty.clone(), "missing new master key"),
+            (&short_key, empty.clone(), "wrong-length new master key"),
+            (&old_key, empty, "reused master key"),
+            (&new_key, JsonValue::Array(vec![valid_receipt]), "unmatched expected receipt"),
+        ];
+        for (candidate_key, receipts, label) in cases {
+            let err = prepare_rotation(
+                &root,
+                &vault_dir,
+                candidate_key,
+                &receipts,
+                Some(CredentialSource::MasterKeyFile(&old_key)),
+            )
+            .unwrap_err();
+            assert!(err.is_vault_error(), "{label}: expected vault error");
+            assert!(
+                !vault_dir.exists(),
+                "{label}: rejected prepare_rotation must not create vault dir"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rollback_staged_portable_generation_skips_unverified_non_0700_dirs() {
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "ava-cred-rb-mode-{}-{}",
+            std::process::id(),
+            CTR.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = ProjectRoot::new(&base).unwrap();
+
+        let vault_dir = base.join("vault");
+        fs::create_dir(&vault_dir).unwrap();
+        fs::set_permissions(&vault_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let gens_dir = vault_dir.join(GENERATIONS);
+        fs::create_dir(&gens_dir).unwrap();
+        fs::set_permissions(&gens_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let gen_id = "a".repeat(32);
+        let gen_dir = gens_dir.join(&gen_id);
+        fs::create_dir(&gen_dir).unwrap();
+        // Non-0o700 generation dir must NOT be unlinked when open_private_subdir_at_raw rejects it.
+        fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (_, root_fd) = open_private_dir_fd(&root, &vault_dir).unwrap();
+        rollback_staged_portable_generation_at(root_fd.as_raw_fd(), &gen_id);
+        assert!(
+            gen_dir.exists(),
+            "unverified non-0o700 generation dir must NOT be unlinked on rollback"
+        );
+        assert!(
+            gens_dir.exists(),
+            "parent generations dir containing unverified child must remain intact"
+        );
+
+        // Non-0o700 GENERATIONS dir itself must NOT be unlinked either.
+        fs::remove_dir(&gen_dir).unwrap();
+        fs::set_permissions(&gens_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        rollback_staged_portable_generation_at(root_fd.as_raw_fd(), &gen_id);
+        assert!(
+            gens_dir.exists(),
+            "unverified non-0o700 generations dir must NOT be unlinked on rollback"
+        );
+
+        // Verified 0o700 staged generation dir is still cleaned up completely.
+        fs::set_permissions(&gens_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(&gen_dir).unwrap();
+        fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(gen_dir.join("generation.json"), b"{}").unwrap();
+        fs::set_permissions(gen_dir.join("generation.json"), fs::Permissions::from_mode(0o600))
+            .unwrap();
+        rollback_staged_portable_generation_at(root_fd.as_raw_fd(), &gen_id);
+        assert!(!gen_dir.exists(), "verified 0o700 generation dir must be removed");
+        assert!(
+            !gens_dir.exists(),
+            "empty verified 0o700 generations dir must be removed"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn portable_profile_and_authenticate_serialize_behind_exclusive_vault_lock() {
+        use crate::private_files::open_dir_path;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "ava-cred-portable-lock-{}-{}",
+            std::process::id(),
+            CTR.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = ProjectRoot::new(&base).unwrap();
+
+        let key1 = base.join("k1.bin");
+        let key2 = base.join("k2.bin");
+        fs::write(&key1, random_bytes::<32>().unwrap()).unwrap();
+        fs::set_permissions(&key1, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&key2, random_bytes::<32>().unwrap()).unwrap();
+        fs::set_permissions(&key2, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let vault_dir = base.join("vault");
+        let _v = open_vault(
+            &root,
+            &vault_dir,
+            deny_all(),
+            Some(CredentialSource::MasterKeyFile(&key1)),
+        )
+        .unwrap();
+        let prep = prepare_rotation(
+            &root,
+            &vault_dir,
+            &key2,
+            &JsonValue::Array(Vec::new()),
+            Some(CredentialSource::MasterKeyFile(&key1)),
+        )
+        .unwrap();
+        let gen_id = prep.as_object().unwrap()["generationId"].as_str().unwrap();
+        activate_rotation(&root, &vault_dir, gen_id).unwrap();
+
+        let sel = vault_dir.join(SELECTOR);
+        let vault = open_vault(
+            &root,
+            &vault_dir,
+            deny_all(),
+            Some(CredentialSource::CredentialProfileFile(&sel)),
+        )
+        .unwrap();
+        let portable = portable_profile(&vault, false).unwrap().unwrap();
+
+        // 1. portable_profile(..., false) must block on LOCK_SH while LOCK_EX is held.
+        let key2_bytes = fs::read(&key2).unwrap();
+        let ex_fd = open_dir_path(&vault_dir, true).unwrap();
+        let ex_lock = DirFlock::try_lock_exclusive(ex_fd).unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let portable_c = portable.clone();
+        let state_c = vault.credential_state().unwrap().clone();
+        let key2_c = key2_bytes.clone();
+        let vault_dir_c = vault_dir.clone();
+        let handle = std::thread::spawn(move || {
+            let v = Vault::new_internal(
+                &vault_dir_c,
+                &key2_c,
+                deny_all(),
+                Some(state_c),
+                true,
+                false,
+                None,
+            )
+            .unwrap();
+            let _ = started_tx.send(());
+            let res = portable_profile(&v, false);
+            let _ = done_tx.send(res);
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "portable_profile(..., false) must block on LOCK_SH while LOCK_EX is held"
+        );
+        drop(ex_lock);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap(),
+            Some(portable_c)
+        );
+        handle.join().unwrap();
+
+        // 2. authenticate_portable_profile(..., false) must block on LOCK_SH while LOCK_EX is held.
+        let ex_fd = open_dir_path(&vault_dir, true).unwrap();
+        let ex_lock = DirFlock::try_lock_exclusive(ex_fd).unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let state_c = vault.credential_state().unwrap().clone();
+        let vault_dir_c = vault_dir.clone();
+        let portable_c = portable;
+        let handle = std::thread::spawn(move || {
+            let v = Vault::new_internal(
+                &vault_dir_c,
+                &key2_bytes,
+                deny_all(),
+                Some(state_c),
+                true,
+                false,
+                None,
+            )
+            .unwrap();
+            let _ = started_tx.send(());
+            let res = authenticate_portable_profile(&portable_c, &v, false);
+            let _ = done_tx.send(res);
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "authenticate_portable_profile(..., false) must block on LOCK_SH while LOCK_EX is held"
+        );
+        drop(ex_lock);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        handle.join().unwrap();
 
         let _ = fs::remove_dir_all(&base);
     }

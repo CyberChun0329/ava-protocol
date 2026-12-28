@@ -36,25 +36,10 @@ interface IAVARequestPolicyWrapper {
     function INNER_REQUEST_POLICY() external view returns (address);
 }
 
-abstract contract DefaultCoreExactRequestPolicy is IAVARequestPolicy {
+library DefaultCoreExactRequestLib {
+    bytes32 private constant REQUEST_COMMITMENT_DOMAIN = keccak256("ava.request-allocation.commitment.v1");
+
     error InvalidRequestPolicyContext(uint256 requestId);
-
-    function validateResponseSupport(RequestContext calldata request, Witness[] calldata witness) external view {
-        _validateResponseSupport(request, witness);
-    }
-
-    function validateRequestAllocation(
-        RequestContext calldata request,
-        Witness[] calldata witness,
-        DecisionContext calldata decision
-    ) external view {
-        _validateResponseSupport(request, witness);
-        // Canonical role/action authority is checked by the request extension.
-        if (
-            decision.roleKey == bytes32(0) || decision.authorityId == bytes32(0) || decision.actor == address(0)
-                || decision.evaluatedAt != block.timestamp
-        ) revert InvalidRequestPolicyContext(request.requestId);
-    }
 
     function _readAddress(address target, bytes4 selector) private view returns (bool ok, address value) {
         uint256 word;
@@ -96,8 +81,8 @@ abstract contract DefaultCoreExactRequestPolicy is IAVARequestPolicy {
         }
     }
 
-    function _isRequestCaller(address extension, bytes32 appId, bytes32 workflowKey, uint256 packageId)
-        private
+    function isRequestCaller(address extension, bytes32 appId, bytes32 workflowKey, uint256 packageId)
+        internal
         view
         returns (bool)
     {
@@ -114,6 +99,82 @@ abstract contract DefaultCoreExactRequestPolicy is IAVARequestPolicy {
         return _isBoundAllocationInScope(registry, packageId, appId, workflowKey);
     }
 
+    function validateExactSupport(
+        IAVARequestPolicy.RequestContext calldata request,
+        IAVARequestPolicy.Witness[] calldata witness
+    ) internal view {
+        if (
+            request.requestAllocation == address(0) || request.requestId == 0 || request.appId == bytes32(0)
+                || request.workflowKey == bytes32(0) || request.packageId == 0
+                || !isRequestCaller(request.requestAllocation, request.appId, request.workflowKey, request.packageId)
+                || request.primaryRecognisedStateId == 0 || request.executor == address(0)
+                || request.responseClass == bytes32(0) || request.parametersHash == bytes32(0)
+                || request.burdenHash == bytes32(0) || request.validUntil <= block.timestamp || !request.exactCommitment
+                || witness.length != 1
+        ) revert InvalidRequestPolicyContext(request.requestId);
+        IAVARequestPolicy.Witness calldata source = witness[0];
+        if (
+            source.recognisedStateId != request.primaryRecognisedStateId || source.transitionId == 0
+                || source.governedObjectId == 0 || source.packageId != request.packageId
+                || source.objectTypeKey == bytes32(0) || source.subjectId == bytes32(0) || source.evidenceReceiptId == 0
+                || source.scope.claimHash != request.commitment || source.scope.useHash != request.responseClass
+                || source.scope.burdenHash != request.burdenHash || request.commitment != requestCommitment(request)
+        ) revert InvalidRequestPolicyContext(request.requestId);
+    }
+
+    function requireDecisionContext(uint256 requestId, IAVARequestPolicy.DecisionContext calldata decision)
+        internal
+        view
+    {
+        // Canonical role/action authority is checked by the request extension.
+        if (
+            decision.roleKey == bytes32(0) || decision.authorityId == bytes32(0) || decision.actor == address(0)
+                || decision.evaluatedAt != block.timestamp
+        ) revert InvalidRequestPolicyContext(requestId);
+    }
+
+    function requestCommitment(IAVARequestPolicy.RequestContext calldata request) internal view returns (bytes32 h) {
+        bytes32 domain = REQUEST_COMMITMENT_DOMAIN;
+        address requestAllocation = request.requestAllocation;
+        bytes32 appId = request.appId;
+        address executor = request.executor;
+        bytes32 responseClass = request.responseClass;
+        bytes32 parametersHash = request.parametersHash;
+        bytes32 burdenHash = request.burdenHash;
+        uint64 validUntil = request.validUntil;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, domain)
+            mstore(add(ptr, 0x20), chainid())
+            mstore(add(ptr, 0x40), and(requestAllocation, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(ptr, 0x60), appId)
+            mstore(add(ptr, 0x80), and(executor, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(ptr, 0xa0), responseClass)
+            mstore(add(ptr, 0xc0), parametersHash)
+            mstore(add(ptr, 0xe0), burdenHash)
+            mstore(add(ptr, 0x100), and(validUntil, 0xffffffffffffffff))
+            h := keccak256(ptr, 0x120)
+        }
+    }
+}
+
+/// @notice Open exact-request policy base with a virtual support hook; does not opt into combined validation.
+abstract contract DefaultCoreExactRequestPolicy is IAVARequestPolicy {
+    error InvalidRequestPolicyContext(uint256 requestId);
+
+    function validateResponseSupport(RequestContext calldata request, Witness[] calldata witness) external view {
+        _validateResponseSupport(request, witness);
+    }
+
+    function validateRequestAllocation(
+        RequestContext calldata request,
+        Witness[] calldata witness,
+        DecisionContext calldata decision
+    ) external view {
+        _validateResponseSupport(request, witness);
+        DefaultCoreExactRequestLib.requireDecisionContext(request.requestId, decision);
+    }
+
     function _validateResponseSupport(RequestContext calldata request, Witness[] calldata witness)
         internal
         view
@@ -122,8 +183,9 @@ abstract contract DefaultCoreExactRequestPolicy is IAVARequestPolicy {
         if (
             request.requestAllocation == address(0) || request.requestId == 0 || request.appId == bytes32(0)
                 || request.workflowKey == bytes32(0) || request.packageId == 0
-                || !_isRequestCaller(request.requestAllocation, request.appId, request.workflowKey, request.packageId)
-                || request.primaryRecognisedStateId == 0 || request.executor == address(0)
+                || !DefaultCoreExactRequestLib.isRequestCaller(
+                    request.requestAllocation, request.appId, request.workflowKey, request.packageId
+                ) || request.primaryRecognisedStateId == 0 || request.executor == address(0)
                 || request.responseClass == bytes32(0) || request.parametersHash == bytes32(0)
                 || request.burdenHash == bytes32(0) || request.validUntil <= block.timestamp || !request.exactCommitment
                 || witness.length != 1
@@ -135,20 +197,7 @@ abstract contract DefaultCoreExactRequestPolicy is IAVARequestPolicy {
                 || source.objectTypeKey == bytes32(0) || source.subjectId == bytes32(0) || source.evidenceReceiptId == 0
                 || source.scope.claimHash != request.commitment || source.scope.useHash != request.responseClass
                 || source.scope.burdenHash != request.burdenHash
-                || request.commitment
-                    != keccak256(
-                        abi.encode(
-                            keccak256("ava.request-allocation.commitment.v1"),
-                            block.chainid,
-                            request.requestAllocation,
-                            request.appId,
-                            request.executor,
-                            request.responseClass,
-                            request.parametersHash,
-                            request.burdenHash,
-                            request.validUntil
-                        )
-                    )
+                || request.commitment != DefaultCoreExactRequestLib.requestCommitment(request)
         ) revert InvalidRequestPolicyContext(request.requestId);
     }
 }
@@ -166,12 +215,31 @@ contract DefaultAVACorePolicyBundle is
     IAVAAuthorityPolicyModule,
     IAVAStandingPolicyModule,
     IAVAAllocationPolicyModule,
-    DefaultCoreExactRequestPolicy,
+    IAVARequestPolicy,
     IAVAConsequencePolicyModule,
     IAVAFieldPolicyModule,
     IAVAAntiAbusePolicyModule,
     RuleModuleIdentity
 {
+    /// @dev Signals AVARequestSupport that validateRequestAllocation already enforces validateResponseSupport.
+    ///      Neither external entry point is virtual, so subclasses cannot alter support validation.
+    bytes4 public constant COMBINED_DECISION_VALIDATION = IAVARequestPolicy.validateRequestAllocation.selector;
+
+    error InvalidRequestPolicyContext(uint256 requestId);
+
+    function validateResponseSupport(RequestContext calldata request, Witness[] calldata witness) external view {
+        DefaultCoreExactRequestLib.validateExactSupport(request, witness);
+    }
+
+    function validateRequestAllocation(
+        RequestContext calldata request,
+        Witness[] calldata witness,
+        DecisionContext calldata decision
+    ) external view {
+        DefaultCoreExactRequestLib.validateExactSupport(request, witness);
+        DefaultCoreExactRequestLib.requireDecisionContext(request.requestId, decision);
+    }
+
     function validateAttribution(IAVAApplicationModule.GovernedObjectContext calldata) external pure {}
 
     function validateVerification(IAVAApplicationModule.RecognisedStateFormationContext calldata) external pure {}

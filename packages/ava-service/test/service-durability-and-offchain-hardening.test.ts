@@ -20,7 +20,7 @@ import {
   type Hex,
   type PublicClient,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import {
   AvaReadError,
   AvaSdk,
@@ -46,7 +46,7 @@ import { buildAvaService } from '../src/server.ts';
 import { openWalDatabase } from '../src/sqlite.ts';
 import { AvaTransactions } from '../src/transactions.ts';
 
-const SIGNER = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+const SIGNER = privateKeyToAccount(generatePrivateKey());
 const TOKEN = 'hardening-bearer-token-32-chars-minimum';
 const ZERO_BLOOM = `0x${'00'.repeat(256)}` as Hex;
 const APP_ID = keccak256(toHex('ava.service.offchain.app'));
@@ -539,8 +539,9 @@ describe('service storage and off-chain receipt admission', { concurrency: 2 }, 
       await service.app.close();
     }
   });
+});
 
-  test('openWalDatabase sets busy_timeout before switching to WAL and closes the handle if pragma setup fails', async t => {
+test('openWalDatabase sets busy_timeout before switching to WAL and closes the handle if pragma setup fails', async t => {
     const dir = await mkdtemp(join(tmpdir(), 'ava-sqlite-wal-order-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -698,6 +699,7 @@ describe('service storage and off-chain receipt admission', { concurrency: 2 }, 
     }));
   });
 
+describe('off-chain reconciliation, post-submit revocation, and reorg recovery', { concurrency: 4 }, () => {
   test('AvaQuery.iterateSourceEvents matches sourceEvents and AvaOffchainStore.reconcileEvents consumes single-pass iterables', async t => {
     const dir = await mkdtemp(join(tmpdir(), 'ava-stream-reconcile-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
@@ -1457,6 +1459,472 @@ describe('service storage and off-chain receipt admission', { concurrency: 2 }, 
       assert.deepEqual(service.offchainStore?.getReconcileCheckpoint(), { block: 3n, hash: block3A.hash });
     } finally {
       await service.app.close();
+    }
+  });
+
+  test('POST /v1/offchain/receipts catches lower-height fork revocation when indexedBlock < verifiedAt.blockNumber and refreshes stale orphaned verified_block_hash', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-reorg-race-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const { addresses, anchorAddr, links } = makeAddresses();
+    const databasePath = join(dir, 'service.sqlite');
+    const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: anchorAddr };
+    const signed = await signOffchainReceipt(SIGNER, domain, makeReceipt('lower-height-reorg'));
+    const revokedEv = offchainAnchorAbi.find(i => i.type === 'event' && i.name === 'OffchainReceiptRevoked')!;
+
+    const block0 = { number: 0n, hash: `0x${'01'.padStart(64, '0')}` as Hex, parentHash: zeroHash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_000n };
+    const block1 = { number: 1n, hash: `0x${'02'.padStart(64, '0')}` as Hex, parentHash: block0.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_001n };
+    const block2A = { number: 2n, hash: keccak256(toHex('fork-A:2')), parentHash: block1.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_002n };
+    const block3A = { number: 3n, hash: keccak256(toHex('fork-A:3')), parentHash: block2A.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_003n };
+    const block2B = { number: 2n, hash: keccak256(toHex('fork-B:2')), parentHash: block1.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_002n };
+    const block3B = { number: 3n, hash: keccak256(toHex('fork-B:3')), parentHash: block2B.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_003n };
+
+    const revokeAt2B = {
+      address: anchorAddr,
+      topics: encodeEventTopics({
+        abi: [revokedEv],
+        eventName: 'OffchainReceiptRevoked',
+        args: { receiptDigest: signed.digest, appId: APP_ID, actor: SIGNER.address },
+      }),
+      data: encodeAbiParameters([{ type: 'bytes32' }], [zeroHash]),
+      blockNumber: 2n,
+      blockHash: block2B.hash,
+      transactionHash: `0x${'f2'.repeat(32)}` as Hex,
+      transactionIndex: 0,
+      logIndex: 0,
+      removed: false,
+    };
+
+    let activeFork: 'A' | 'B' = 'A';
+    let head = 3n;
+    let triggerConcurrentForkBSync = false;
+    let getBlockNumberCalls = 0;
+    let serviceRef: Awaited<ReturnType<typeof buildAvaService>> | undefined;
+
+    const blockFor = (n: bigint) => {
+      if (n === 0n) return block0;
+      if (n === 1n) return block1;
+      if (n === 2n) return activeFork === 'A' ? block2A : block2B;
+      return activeFork === 'A' ? block3A : block3B;
+    };
+
+    const client = {
+      getChainId: async () => 31337,
+      getBlockNumber: async () => {
+        getBlockNumberCalls += 1;
+        return head;
+      },
+      getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) => {
+        if (args.blockTag === 'latest') return blockFor(head);
+        const n = args.blockNumber ?? head;
+        const result = blockFor(n);
+        // Right as store.submit's trailing confirmCanonicalSnapshot(3, H_3A) returns on Fork A,
+        // simulate the chain reorging to Fork B (with OffchainReceiptRevoked at block 2B) and a
+        // concurrent sync() advancing liveQuery + reconcile_checkpoint to (2, H_2B) before insert.
+        if (triggerConcurrentForkBSync && n === 3n && activeFork === 'A') {
+          triggerConcurrentForkBSync = false;
+          activeFork = 'B';
+          await serviceRef!.sync();
+        }
+        return result;
+      },
+      getCode: async ({ address }: { address: Address }) =>
+        address.toLowerCase() === SIGNER.address.toLowerCase() ? '0x' : '0x6001',
+      getLogs: async (args: { blockHash?: Hex }) =>
+        args.blockHash?.toLowerCase() === block2B.hash.toLowerCase() ? [revokeAt2B] : [],
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (functionName in links) return links[functionName];
+        if (functionName === 'isAuthorisedSubject') return true;
+        if (functionName === 'isReceiptRevoked') return false;
+        if (functionName === 'materializedIdByDigest') return 0n;
+        if (functionName === 'requireActiveSubjectReference') return undefined;
+        if (functionName === 'getVerifiedPackageContext') {
+          return { packageId: 1n, appId: APP_ID, workflowKey: WORKFLOW_KEY, version: 1n, compatibilityKey: zeroHash, authorityId: AUTHORITY_ID };
+        }
+        throw new Error(`Unexpected readContract: ${functionName}`);
+      },
+      call: makeCallHandler(links, false, functionName => client.readContract({ functionName } as never)),
+    } as unknown as PublicClient;
+
+    const service = await buildAvaService({
+      sdk: new AvaSdk({ chainId: 31337, addresses }),
+      client,
+      databasePath,
+      token: TOKEN,
+      confirmations: 2,
+      enableOffchainReceipts: true,
+      offchainAnchorAddress: anchorAddr,
+      readFreshness: 'cached',
+    });
+    serviceRef = service;
+    try {
+      assert.equal(service.query.health().indexedBlock, '2');
+      assert.equal(service.query.health().indexedBlockHash, block2A.hash);
+
+      // Reproduce exact lower-height reorg race: store.submit verifies at (3, H_3A), concurrent sync reorgs liveQuery
+      // + reconcile_checkpoint to (2, H_2B) with revocation at block 2B before o_receipts insert commits.
+      triggerConcurrentForkBSync = true;
+      const res = await service.app.inject({
+        method: 'POST',
+        url: '/v1/offchain/receipts',
+        headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+        payload: toReceiptPayload(signed),
+      });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.equal((res.json() as { substrate: string }).substrate, 'revoked', 'lower-height fork revocation must not be lost');
+      assert.equal(service.offchainStore?.get(signed.digest)?.substrate, 'revoked');
+
+      // Subsequent syncs must preserve revoked status and receipt must not be batchable.
+      await service.sync();
+      assert.equal(service.offchainStore?.get(signed.digest)?.substrate, 'revoked');
+      assert.throws(
+        () => service.offchainStore!.prepareBatch({
+          appId: APP_ID,
+          workflowKey: WORKFLOW_KEY,
+          packageId: 1n,
+          roleKey: ROLE_SIGNER,
+          authorityId: AUTHORITY_ID,
+        }),
+        OffchainReceiptValidationError,
+      );
+
+      // Idempotent re-submission after verified_block_hash was orphaned: after one refresh,
+      // subsequent retries must not force unnecessary sync() calls.
+      const callsBeforeRetry = getBlockNumberCalls;
+      const retry1 = await service.app.inject({
+        method: 'POST',
+        url: '/v1/offchain/receipts',
+        headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+        payload: toReceiptPayload(signed),
+      });
+      assert.equal(retry1.statusCode, 200);
+      assert.equal((retry1.json() as { substrate: string }).substrate, 'revoked');
+      const callsAfterRetry1 = getBlockNumberCalls;
+      const retry2 = await service.app.inject({
+        method: 'POST',
+        url: '/v1/offchain/receipts',
+        headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+        payload: toReceiptPayload(signed),
+      });
+      assert.equal(retry2.statusCode, 200);
+      assert.equal((retry2.json() as { substrate: string }).substrate, 'revoked');
+      assert.equal(
+        getBlockNumberCalls,
+        callsAfterRetry1,
+        `idempotent retry must not force repeated sync() after orphaned verified_block_hash refresh (before=${callsBeforeRetry}, after1=${callsAfterRetry1}, after2=${getBlockNumberCalls})`,
+      );
+    } finally {
+      await service.app.close();
+    }
+  });
+
+  test('POST /v1/offchain/receipts respects AbortSignal during post-submit sync wait and forces full reconcile after abort', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-abort-sync-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const { addresses, anchorAddr, links } = makeAddresses();
+    const databasePath = join(dir, 'service.sqlite');
+    const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: anchorAddr };
+    const signed = await signOffchainReceipt(SIGNER, domain, makeReceipt('abort-during-sync'));
+    const revokedEv = offchainAnchorAbi.find(i => i.type === 'event' && i.name === 'OffchainReceiptRevoked')!;
+
+    const block0 = { number: 0n, hash: `0x${'01'.padStart(64, '0')}` as Hex, parentHash: zeroHash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_000n };
+    const block1A = { number: 1n, hash: keccak256(toHex('abort-sync-A:1')), parentHash: block0.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_001n };
+    const block1B = { number: 1n, hash: keccak256(toHex('abort-sync-B:1')), parentHash: block0.hash, logsBloom: ZERO_BLOOM, timestamp: 1_700_000_001n };
+    const revokeAt1B = {
+      address: anchorAddr,
+      topics: encodeEventTopics({
+        abi: [revokedEv],
+        eventName: 'OffchainReceiptRevoked',
+        args: { receiptDigest: signed.digest, appId: APP_ID, actor: SIGNER.address },
+      }),
+      data: encodeAbiParameters([{ type: 'bytes32' }], [zeroHash]),
+      blockNumber: 1n,
+      blockHash: block1B.hash,
+      transactionHash: `0x${'f3'.repeat(32)}` as Hex,
+      transactionIndex: 0,
+      logIndex: 0,
+      removed: false,
+    };
+
+    let reorged = false;
+    let stallSync = false;
+    let releaseSlowSync: (() => void) | undefined;
+    let slowSyncStarted: (() => void) | undefined;
+    const slowSyncEntered = new Promise<void>(r => { slowSyncStarted = r; });
+
+    const client = {
+      getChainId: async () => 31337,
+      getBlockNumber: async () => {
+        if (stallSync) {
+          slowSyncStarted?.();
+          await new Promise<void>(r => { releaseSlowSync = r; });
+        }
+        return 1n;
+      },
+      getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) => {
+        if (args.blockTag === 'latest') return reorged ? block1B : block1A;
+        if (args.blockNumber === 0n) return block0;
+        return reorged ? block1B : block1A;
+      },
+      getCode: async ({ address }: { address: Address }) =>
+        address.toLowerCase() === SIGNER.address.toLowerCase() ? '0x' : '0x6001',
+      getLogs: async (args: { blockHash?: Hex }) =>
+        args.blockHash?.toLowerCase() === block1B.hash.toLowerCase() ? [revokeAt1B] : [],
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (functionName in links) return links[functionName];
+        if (functionName === 'isAuthorisedSubject') return true;
+        if (functionName === 'isReceiptRevoked') return false;
+        if (functionName === 'materializedIdByDigest') return 0n;
+        if (functionName === 'requireActiveSubjectReference') return undefined;
+        if (functionName === 'getVerifiedPackageContext') {
+          return { packageId: 1n, appId: APP_ID, workflowKey: WORKFLOW_KEY, version: 1n, compatibilityKey: zeroHash, authorityId: AUTHORITY_ID };
+        }
+        throw new Error(`Unexpected readContract: ${functionName}`);
+      },
+      call: makeCallHandler(links, false, functionName => client.readContract({ functionName } as never)),
+    } as unknown as PublicClient;
+
+    const service = await buildAvaService({
+      sdk: new AvaSdk({ chainId: 31337, addresses }),
+      client,
+      databasePath,
+      token: TOKEN,
+      recordQueryConcurrency: 1,
+      recordQueryQueueLimit: 0,
+      enableOffchainReceipts: true,
+      offchainAnchorAddress: anchorAddr,
+      readFreshness: 'cached',
+    });
+    await service.app.listen({ host: '127.0.0.1', port: 0 });
+    try {
+      reorged = true;
+      stallSync = true;
+      const ac = new AbortController();
+      const firstReq = fetch(`${service.app.listeningOrigin}/v1/offchain/receipts`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${TOKEN}` },
+        body: JSON.stringify(toReceiptPayload(signed)),
+        signal: ac.signal,
+      });
+      await slowSyncEntered;
+      // Disconnect client while post-submit sync is still blocked.
+      ac.abort();
+      await assert.rejects(() => firstReq);
+      // Wait briefly for server disconnect handler to release the single recordQueryWork slot.
+      let released = false;
+      for (let i = 0; i < 40; i++) {
+        const probe = await fetch(`${service.app.listeningOrigin}/v1/objects`, {
+          headers: { authorization: `Bearer ${TOKEN}` },
+        });
+        if (probe.status !== 429) {
+          released = true;
+          break;
+        }
+        await new Promise(r => setTimeout(r, 25));
+      }
+      assert.equal(released, true, 'aborting POST /v1/offchain/receipts during sync wait must release recordQueryWork slot');
+      // Reconcile checkpoint must have been cleared on abort so that once the in-flight sync finishes,
+      // full reconciliation revokes the receipt even when the client disconnected mid-sync.
+      assert.equal(service.offchainStore?.getReconcileCheckpoint(), undefined);
+      stallSync = false;
+      releaseSlowSync?.();
+      await service.sync();
+      assert.equal(service.offchainStore?.get(signed.digest)?.substrate, 'revoked');
+    } finally {
+      stallSync = false;
+      releaseSlowSync?.();
+      await service.app.close();
+    }
+  });
+
+  test('batch prepare and release sync canonical events in sync mode while preserving cached mode', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-batch-sync-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const { addresses, anchorAddr, links } = makeAddresses();
+    const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: anchorAddr };
+    const signed1 = await signOffchainReceipt(SIGNER, domain, makeReceipt('batch-anchor-race'));
+    const signed2 = await signOffchainReceipt(SIGNER, domain, makeReceipt('batch-revoke-race'));
+    const batchAnchoredEv = offchainAnchorAbi.find(i => i.type === 'event' && i.name === 'OffchainBatchAnchored')!;
+    const revokedEv = offchainAnchorAbi.find(i => i.type === 'event' && i.name === 'OffchainReceiptRevoked')!;
+
+    const blocks = [0n, 1n, 2n, 3n].map(n => ({
+      number: n,
+      hash: keccak256(toHex(`batch-sync-block:${n}`)),
+      parentHash: n === 0n ? zeroHash : keccak256(toHex(`batch-sync-block:${n - 1n}`)),
+      logsBloom: ZERO_BLOOM,
+      timestamp: 1_700_000_000n + n,
+    }));
+
+    let head = 1n;
+    const logsByBlockHash = new Map<string, unknown[]>();
+    const makeClient = () => {
+      const client = {
+        getChainId: async () => 31337,
+        getBlockNumber: async () => head,
+        getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) =>
+          blocks[Number(args.blockTag === 'latest' ? head : (args.blockNumber ?? head))]!,
+        getCode: async ({ address }: { address: Address }) =>
+          address.toLowerCase() === SIGNER.address.toLowerCase() ? '0x' : '0x6001',
+        getLogs: async (args: { blockHash?: Hex }) =>
+          args.blockHash ? (logsByBlockHash.get(args.blockHash.toLowerCase()) ?? []) : [],
+        readContract: async ({ functionName }: { functionName: string }) => {
+          if (functionName in links) return links[functionName];
+          if (functionName === 'isAuthorisedSubject') return true;
+          if (functionName === 'isReceiptRevoked') return false;
+          if (functionName === 'materializedIdByDigest') return 0n;
+          if (functionName === 'requireActiveSubjectReference') return undefined;
+          if (functionName === 'getVerifiedPackageContext') {
+            return { packageId: 1n, appId: APP_ID, workflowKey: WORKFLOW_KEY, version: 1n, compatibilityKey: zeroHash, authorityId: AUTHORITY_ID };
+          }
+          throw new Error(`Unexpected readContract: ${functionName}`);
+        },
+        call: makeCallHandler(links, false, functionName => client.readContract({ functionName } as never)),
+      } as unknown as PublicClient;
+      return client;
+    };
+
+    // 1. Default readFreshness: 'sync' mode reconciles before release and prepare.
+    const syncService = await buildAvaService({
+      sdk: new AvaSdk({ chainId: 31337, addresses }),
+      client: makeClient(),
+      databasePath: join(dir, 'sync.sqlite'),
+      token: TOKEN,
+      enableOffchainReceipts: true,
+      offchainAnchorAddress: anchorAddr,
+      readFreshness: 'sync',
+    });
+    try {
+      await syncService.offchainStore!.submit(signed1);
+      const prepRes = await syncService.app.inject({
+        method: 'POST',
+        url: '/v1/offchain/batches/prepare',
+        headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+        payload: {
+          appId: APP_ID,
+          workflowKey: WORKFLOW_KEY,
+          packageId: '1',
+          roleKey: ROLE_SIGNER,
+          authorityId: AUTHORITY_ID,
+        },
+      });
+      assert.equal(prepRes.statusCode, 200, prepRes.body);
+      const batch = prepRes.json() as { batchId: string; merkleRoot: Hex };
+
+      // Anchor mines in block 2 BEFORE service.sync() runs.
+      logsByBlockHash.set(blocks[2]!.hash.toLowerCase(), [{
+        address: anchorAddr,
+        topics: encodeEventTopics({
+          abi: [batchAnchoredEv],
+          eventName: 'OffchainBatchAnchored',
+          args: { batchId: 1n, appId: APP_ID, workflowKey: WORKFLOW_KEY },
+        }),
+        data: encodeAbiParameters(
+          [{ type: 'uint256' }, { type: 'bytes32' }, { type: 'uint32' }, { type: 'address' }],
+          [1n, batch.merkleRoot, 1, SIGNER.address],
+        ),
+        blockNumber: 2n,
+        blockHash: blocks[2]!.hash,
+        transactionHash: `0x${'a1'.repeat(32)}` as Hex,
+        transactionIndex: 0,
+        logIndex: 0,
+        removed: false,
+      }]);
+      head = 2n;
+
+      // Releasing an already-anchored batch must sync first and reject with 409 instead of deleting it.
+      const relRes = await syncService.app.inject({
+        method: 'POST',
+        url: `/v1/offchain/batches/${batch.batchId}/release`,
+        headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+      });
+      assert.equal(relRes.statusCode, 409, relRes.body);
+      assert.deepEqual(relRes.json(), { error: 'offchain_receipt_conflict' });
+      assert.equal(syncService.offchainStore?.getBatch(batch.batchId)?.status, 'anchored');
+      assert.equal(syncService.offchainStore?.get(signed1.digest)?.substrate, 'anchored-receipt');
+
+      // Submit signed2, then mine OffchainReceiptRevoked(signed2) in block 3 BEFORE sync runs.
+      await syncService.offchainStore!.submit(signed2);
+      logsByBlockHash.set(blocks[3]!.hash.toLowerCase(), [{
+        address: anchorAddr,
+        topics: encodeEventTopics({
+          abi: [revokedEv],
+          eventName: 'OffchainReceiptRevoked',
+          args: { receiptDigest: signed2.digest, appId: APP_ID, actor: SIGNER.address },
+        }),
+        data: encodeAbiParameters([{ type: 'bytes32' }], [zeroHash]),
+        blockNumber: 3n,
+        blockHash: blocks[3]!.hash,
+        transactionHash: `0x${'a2'.repeat(32)}` as Hex,
+        transactionIndex: 0,
+        logIndex: 0,
+        removed: false,
+      }]);
+      head = 3n;
+
+      // Preparing a batch must sync first, apply the revocation, and refuse to pack the revoked receipt.
+      const prepRevokedRes = await syncService.app.inject({
+        method: 'POST',
+        url: '/v1/offchain/batches/prepare',
+        headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+        payload: {
+          appId: APP_ID,
+          workflowKey: WORKFLOW_KEY,
+          packageId: '1',
+          roleKey: ROLE_SIGNER,
+          authorityId: AUTHORITY_ID,
+        },
+      });
+      assert.equal(prepRevokedRes.statusCode, 400, prepRevokedRes.body);
+      assert.equal(syncService.offchainStore?.get(signed2.digest)?.substrate, 'revoked');
+    } finally {
+      await syncService.app.close();
+    }
+
+    // 2. readFreshness: 'cached' mode does NOT trigger sync on prepare/release.
+    head = 1n;
+    logsByBlockHash.clear();
+    let cachedBlockNumberCalls = 0;
+    const cachedClient = {
+      ...makeClient(),
+      getBlockNumber: async () => {
+        cachedBlockNumberCalls += 1;
+        return head;
+      },
+    } as unknown as PublicClient;
+    const cachedService = await buildAvaService({
+      sdk: new AvaSdk({ chainId: 31337, addresses }),
+      client: cachedClient,
+      databasePath: join(dir, 'cached.sqlite'),
+      token: TOKEN,
+      enableOffchainReceipts: true,
+      offchainAnchorAddress: anchorAddr,
+      readFreshness: 'cached',
+    });
+    try {
+      await cachedService.offchainStore!.submit(signed1);
+      const callsBefore = cachedBlockNumberCalls;
+      const prepCached = await cachedService.app.inject({
+        method: 'POST',
+        url: '/v1/offchain/batches/prepare',
+        headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+        payload: {
+          appId: APP_ID,
+          workflowKey: WORKFLOW_KEY,
+          packageId: '1',
+          roleKey: ROLE_SIGNER,
+          authorityId: AUTHORITY_ID,
+        },
+      });
+      assert.equal(prepCached.statusCode, 200);
+      const batchId = (prepCached.json() as { batchId: string }).batchId;
+      const relCached = await cachedService.app.inject({
+        method: 'POST',
+        url: `/v1/offchain/batches/${batchId}/release`,
+        headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+      });
+      assert.equal(relCached.statusCode, 200);
+      assert.equal(cachedBlockNumberCalls, callsBefore, 'cached mode must not trigger sync on prepare/release');
+    } finally {
+      await cachedService.app.close();
     }
   });
 });

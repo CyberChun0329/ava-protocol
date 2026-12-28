@@ -55,8 +55,10 @@ contract AVALivenessGuard is IAVATransitionGuard, IAVATransitionRuleModule, Rule
     AVAApplicationRegistry public immutable APPLICATION_REGISTRY;
     address public immutable INNER_TRANSITION_GUARD;
     bytes32 public immutable INNER_TRANSITION_GUARD_IDENTITY;
+    bool private immutable INNER_GUARD_IS_CHALLENGE_QUERY;
     address public immutable INNER_TRANSITION_RULE;
     bytes32 public immutable INNER_TRANSITION_RULE_IDENTITY;
+    bool private immutable INNER_RULE_IS_CHALLENGE_QUERY;
     address public immutable POINT_FEED;
     address public immutable CHALLENGE_EXTENSION;
     bytes32 private immutable MODULE_CONFIG_HASH;
@@ -102,8 +104,12 @@ contract AVALivenessGuard is IAVATransitionGuard, IAVATransitionRuleModule, Rule
         APPLICATION_REGISTRY = kernel_.AUTHORITY_MATRIX().APPLICATION_REGISTRY();
         INNER_TRANSITION_GUARD = innerTransitionGuard_;
         INNER_TRANSITION_GUARD_IDENTITY = innerGuardIdentity;
+        INNER_GUARD_IS_CHALLENGE_QUERY =
+            innerTransitionGuard_ != challengeExtension_ && _supportsOpenChallengeQuery(innerTransitionGuard_);
         INNER_TRANSITION_RULE = innerTransitionRule_;
         INNER_TRANSITION_RULE_IDENTITY = innerRuleIdentity;
+        INNER_RULE_IS_CHALLENGE_QUERY = innerTransitionRule_ != challengeExtension_
+            && innerTransitionRule_ != innerTransitionGuard_ && _supportsOpenChallengeQuery(innerTransitionRule_);
         POINT_FEED = pointFeed_;
         CHALLENGE_EXTENSION = challengeExtension_;
         MODULE_CONFIG_HASH = keccak256(
@@ -260,7 +266,7 @@ contract AVALivenessGuard is IAVATransitionGuard, IAVATransitionRuleModule, Rule
     function hasOpenChallenge(uint256 recognisedStateId) public view returns (bool) {
         if (_hasDirectOpenChallenge(recognisedStateId)) return true;
         (uint256 stateWord,,) = GOVERNANCE_KERNEL.fetchSourceStateTuple(recognisedStateId);
-        return _hasBoundOpenChallenge((stateWord >> 120) & 0xffffffffff, recognisedStateId);
+        return _hasProbedOpenChallenge((stateWord >> 120) & 0xffffffffff, recognisedStateId);
     }
 
     /// @notice Evaluates the deadline for a recognised state using current block time (and POINT_FEED if configured).
@@ -456,51 +462,76 @@ contract AVALivenessGuard is IAVATransitionGuard, IAVATransitionRuleModule, Rule
         }
     }
 
-    function _hasDirectOpenChallenge(uint256 recognisedStateId) private view returns (bool) {
-        if (CHALLENGE_EXTENSION != address(0)) {
-            if (IAVAOpenChallengeQuery(CHALLENGE_EXTENSION).openChallengeCountByRecognisedState(recognisedStateId) != 0)
-            {
-                return true;
+    function _supportsOpenChallengeQuery(address target) private view returns (bool supported) {
+        if (!AVACoreTypes.hasContractCode(target)) return false;
+        bytes4 selector = IAVAOpenChallengeQuery.openChallengeCountByRecognisedState.selector;
+        assembly ("memory-safe") {
+            mstore(0x00, selector)
+            mstore(0x04, 0)
+            let ok := staticcall(gas(), target, 0x00, 0x24, 0x00, 0x20)
+            // Treat any return or revert with data on stateId == 0 as implementing the selector
+            // (matching _probeOpenChallenge's empty-revert convention for absent selectors)
+            // so modules rejecting id == 0 or returning malformed data are queried directly at runtime.
+            supported := or(ok, iszero(iszero(returndatasize())))
+        }
+    }
+
+    function _queryDirectOpenChallenge(address target, uint256 recognisedStateId) private view returns (bool hasOpen) {
+        bytes4 selector = IAVAOpenChallengeQuery.openChallengeCountByRecognisedState.selector;
+        assembly ("memory-safe") {
+            mstore(0x00, selector)
+            mstore(0x04, recognisedStateId)
+            let ok := staticcall(gas(), target, 0x00, 0x24, 0x00, 0x20)
+            if iszero(ok) {
+                let rds := returndatasize()
+                let ptr := mload(0x40)
+                returndatacopy(ptr, 0, rds)
+                revert(ptr, rds)
             }
+            if iszero(eq(returndatasize(), 0x20)) { revert(0, 0) }
+            hasOpen := iszero(iszero(mload(0x00)))
+        }
+    }
+
+    function _hasDirectOpenChallenge(uint256 recognisedStateId) private view returns (bool) {
+        if (CHALLENGE_EXTENSION != address(0) && _queryDirectOpenChallenge(CHALLENGE_EXTENSION, recognisedStateId)) {
+            return true;
+        }
+        if (INNER_GUARD_IS_CHALLENGE_QUERY && _queryDirectOpenChallenge(INNER_TRANSITION_GUARD, recognisedStateId)) {
+            return true;
+        }
+        if (INNER_RULE_IS_CHALLENGE_QUERY && _queryDirectOpenChallenge(INNER_TRANSITION_RULE, recognisedStateId)) {
+            return true;
         }
         return false;
     }
 
     function _hasOpenChallenge(uint256 packageId, uint256 recognisedStateId) private view returns (bool) {
-        return _hasDirectOpenChallenge(recognisedStateId) || _hasBoundOpenChallenge(packageId, recognisedStateId);
+        return _hasDirectOpenChallenge(recognisedStateId) || _hasProbedOpenChallenge(packageId, recognisedStateId);
     }
 
-    function _hasBoundOpenChallenge(uint256 packageId, uint256 recognisedStateId) private view returns (bool) {
-        address requester = GOVERNANCE_KERNEL.sourceBoundTransitionRequesterByPackage(packageId);
+    function _probeCandidate(address candidate, uint256 recognisedStateId) private view returns (bool) {
         if (
-            requester != address(0) && requester != address(this) && requester != CHALLENGE_EXTENSION
-                && _probeOpenChallenge(requester, recognisedStateId)
+            candidate == address(0) || candidate == address(this) || candidate == CHALLENGE_EXTENSION
+                || (INNER_GUARD_IS_CHALLENGE_QUERY && candidate == INNER_TRANSITION_GUARD)
+                || (INNER_RULE_IS_CHALLENGE_QUERY && candidate == INNER_TRANSITION_RULE)
         ) {
-            return true;
+            return false;
         }
-        address boundGuard = address(GOVERNANCE_KERNEL.transitionGuardByPackage(packageId));
-        if (
-            boundGuard != address(0) && boundGuard != address(this) && boundGuard != CHALLENGE_EXTENSION
-                && boundGuard != requester && _probeOpenChallenge(boundGuard, recognisedStateId)
-        ) {
-            return true;
-        }
-        if (
-            INNER_TRANSITION_GUARD != address(0) && INNER_TRANSITION_GUARD != CHALLENGE_EXTENSION
-                && INNER_TRANSITION_GUARD != requester && INNER_TRANSITION_GUARD != boundGuard
-                && _probeOpenChallenge(INNER_TRANSITION_GUARD, recognisedStateId)
-        ) {
-            return true;
-        }
-        if (
-            INNER_TRANSITION_RULE != address(0) && INNER_TRANSITION_RULE != CHALLENGE_EXTENSION
-                && INNER_TRANSITION_RULE != requester && INNER_TRANSITION_RULE != boundGuard
-                && INNER_TRANSITION_RULE != INNER_TRANSITION_GUARD
-                && _probeOpenChallenge(INNER_TRANSITION_RULE, recognisedStateId)
-        ) {
-            return true;
-        }
-        return false;
+        return _probeOpenChallenge(candidate, recognisedStateId);
+    }
+
+    function _hasProbedOpenChallenge(uint256 packageId, uint256 recognisedStateId) private view returns (bool) {
+        // Constructor probes query stateId == 0, which may revert empty on modules that still serve
+        // nonzero state IDs. Probe bound modules and unclassified inner modules with real IDs once per address.
+        address c0 = GOVERNANCE_KERNEL.sourceBoundTransitionRequesterByPackage(packageId);
+        if (_probeCandidate(c0, recognisedStateId)) return true;
+        address c1 = address(GOVERNANCE_KERNEL.transitionGuardByPackage(packageId));
+        if (c1 != c0 && _probeCandidate(c1, recognisedStateId)) return true;
+        address c2 = INNER_GUARD_IS_CHALLENGE_QUERY ? address(0) : INNER_TRANSITION_GUARD;
+        if (c2 != c0 && c2 != c1 && _probeCandidate(c2, recognisedStateId)) return true;
+        address c3 = INNER_RULE_IS_CHALLENGE_QUERY ? address(0) : INNER_TRANSITION_RULE;
+        return c3 != c0 && c3 != c1 && c3 != c2 && _probeCandidate(c3, recognisedStateId);
     }
 
     function _probeOpenChallenge(address target, uint256 recognisedStateId) private view returns (bool blocked) {
@@ -509,13 +540,18 @@ contract AVALivenessGuard is IAVATransitionGuard, IAVATransitionRuleModule, Rule
         assembly ("memory-safe") {
             mstore(0x00, selector)
             mstore(0x04, recognisedStateId)
+            let gBefore := gas()
             let ok := staticcall(gas(), target, 0x00, 0x24, 0x00, 0x20)
             switch ok
             case 0 {
-                // Dynamic probes treat an empty revert as an unsupported selector. That can also occur
-                // on a failed call with no return data. A direct call to the configured challenge extension
-                // propagates any revert.
-                blocked := iszero(iszero(returndatasize()))
+                // Treat an empty revert with normal remaining gas as an unsupported selector.
+                // Propagate EIP-150 OOG failures (callee consumed ~63/64 of forwarded gas) so
+                // dynamic probes revert instead of returning false.
+                let rds := returndatasize()
+                if iszero(rds) {
+                    if lt(mul(gas(), 32), gBefore) { revert(0, 0) }
+                }
+                blocked := iszero(iszero(rds))
             }
             default {
                 blocked := or(iszero(eq(returndatasize(), 0x20)), iszero(iszero(mload(0x00))))

@@ -264,7 +264,7 @@ contract AVADispatchTrackGuard {
         if (obligationId == bytes32(0) || reasonHash == bytes32(0)) revert EmptyValue();
         if (kind == ProducedCorrectionKind.None) revert InvalidCorrectionKind(uint8(kind));
 
-        (uint8 curTrack, uint8 stage, uint64 epoch) = _loadState(obligationId);
+        (, uint8 stage, uint64 epoch) = _loadState(obligationId);
         if (stage != STAGE_PRODUCED) revert NotProduced(obligationId);
 
         uint48 nowTs = uint48(block.timestamp);
@@ -279,10 +279,10 @@ contract AVADispatchTrackGuard {
             }
             effHash = correctedEffectHash;
             effAt = correctedOccurredAt;
-            _storeState(obligationId, curTrack, STAGE_PRODUCED, nowTs, epoch);
+            dispatchStates[obligationId].updatedAt = nowTs;
         } else if (kind == ProducedCorrectionKind.DisputeProduced) {
             (,, effHash, effAt,) = _effectiveProduced(obligationId, stage, epoch, prevCorrId);
-            _storeState(obligationId, curTrack, STAGE_PRODUCED, nowTs, epoch);
+            dispatchStates[obligationId].updatedAt = nowTs;
         } else {
             // VoidAndReopen: preserve original report & correction chain, advance handoffEpoch, and reopen dispatch.
             effHash = bytes32(0);
@@ -355,11 +355,8 @@ contract AVADispatchTrackGuard {
     }
 
     function _storeState(bytes32 obligationId, uint8 track, uint8 stage, uint48 updatedAt, uint64 handoffEpoch) private {
-        DispatchState storage st = dispatchStates[obligationId];
-        st.track = track;
-        st.stage = stage;
-        st.updatedAt = updatedAt;
-        st.handoffEpoch = handoffEpoch;
+        dispatchStates[obligationId] =
+            DispatchState({track: track, stage: stage, updatedAt: updatedAt, handoffEpoch: handoffEpoch});
     }
 
     function canDispatchOnTrack(bytes32 obligationId, uint8 trackId, uint64 expectedHandoffEpoch)

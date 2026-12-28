@@ -13,8 +13,46 @@ import {RuleModuleIdentity} from "../src/interfaces/IRuleModuleIdentity.sol";
 import {AVARecognisedRuleGovernance} from "../src/extensions/governance/AVARecognisedRuleGovernance.sol";
 import {AVALocalRuleRevisionPolicy} from "../src/extensions/governance/AVALocalRuleRevisionPolicy.sol";
 import {AVAChallengeExtension} from "../src/extensions/challenge/AVAChallengeExtension.sol";
+import {AVAPrivacyRegistry} from "../src/extensions/privacy/AVAPrivacyRegistry.sol";
+import {AVAEvidenceResourceBinding} from "../src/extensions/privacy/AVAEvidenceResourceBinding.sol";
+import {AVABoundConfidentialEvidencePolicy} from "../src/extensions/privacy/AVABoundConfidentialEvidencePolicy.sol";
+import {IAVAEvidencePolicyModule} from "../src/core/interfaces/IAVACoreRuleModules.sol";
+import {IAVAApplicationModule} from "../src/interfaces/IAVAApplicationModule.sol";
 import {RequestAllocationFixture} from "./helpers/RequestAllocationFixture.sol";
 import {PermissiveApplicationModule} from "./helpers/PermissiveApplicationModule.sol";
+
+interface RuleGovernanceVm {
+    function expectRevert(bytes calldata revertData) external;
+    function expectCall(address callee, bytes calldata data, uint64 count) external;
+}
+
+contract CallerSensitiveGovernanceEvidencePolicy is IAVAEvidencePolicyModule, RuleModuleIdentity {
+    error UnexpectedEvidenceCaller(address caller);
+
+    address public immutable EVIDENCE_REGISTRY;
+    address public immutable KERNEL;
+    address public immutable POLICY_ROUTER;
+
+    constructor(address evidenceRegistry_, address kernel_, address policyRouter_) {
+        EVIDENCE_REGISTRY = evidenceRegistry_;
+        KERNEL = kernel_;
+        POLICY_ROUTER = policyRouter_;
+    }
+
+    function validateEvidence(IAVAApplicationModule.EvidenceContext calldata) external view override {
+        if (msg.sender != EVIDENCE_REGISTRY) revert UnexpectedEvidenceCaller(msg.sender);
+    }
+
+    function validateEvidenceUse(IAVAApplicationModule.EvidenceUseContext calldata) external view override {
+        if (msg.sender != EVIDENCE_REGISTRY && msg.sender != KERNEL && msg.sender != POLICY_ROUTER) {
+            revert UnexpectedEvidenceCaller(msg.sender);
+        }
+    }
+
+    function _moduleConfigurationHash() internal view override returns (bytes32) {
+        return keccak256(abi.encode(EVIDENCE_REGISTRY, KERNEL, POLICY_ROUTER));
+    }
+}
 
 /// @notice Used only with vm.etch to check the registry's sealed controller identity.
 contract DriftRuleGovernor is IAVARuleGovernance, RuleModuleIdentity {
@@ -168,7 +206,11 @@ contract RuleGovernanceTest is RequestAllocationFixture {
             AVACoreRulePackageRegistry.PackageRegistrationInput memory next,
             AVACoreRulePackageRegistry.ModuleBinding[] memory bindings
         ) = _businessProposal("test:root-denied");
-        requestVm.expectRevert();
+        RuleGovernanceVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(
+                AVACoreTypes.NotAuthorised.selector, address(this), AVACoreTypes.ACTION_REGISTER_RULE_PACKAGE
+            )
+        );
         packageRegistry.supersedeRulePackage(next, businessPackageId, bindings);
         _expectExecutionFailure(id, next, bindings, address(this), ROLE_PACKAGE, _authority(ROLE_PACKAGE));
         require(governor.getProposal(id).ratificationId == 0, "failed decision recorded");
@@ -176,7 +218,9 @@ contract RuleGovernanceTest is RequestAllocationFixture {
 
     function testSealedControllerCannotBeReplaced() public {
         AVARecognisedRuleGovernance replacement = new AVARecognisedRuleGovernance(kernel, REQUEST_WORKFLOW);
-        requestVm.expectRevert();
+        RuleGovernanceVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, businessPackageId)
+        );
         packageRegistry.sealGovernance(APP, BUSINESS, businessPackageId, replacement);
         require(packageRegistry.governanceController(APP, BUSINESS) == address(governor), "seal replaced");
     }
@@ -187,7 +231,9 @@ contract RuleGovernanceTest is RequestAllocationFixture {
         kernel.bindSourceBoundTransitionRequester(packageId, address(challenges));
         kernel.bindTransitionGuard(packageId, address(challenges));
         AVARecognisedRuleGovernance other = new AVARecognisedRuleGovernance(kernel, REQUEST_WORKFLOW);
-        requestVm.expectRevert();
+        RuleGovernanceVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, packageId)
+        );
         packageRegistry.sealGovernance(APP, workflow, packageId, other);
         AVACoreRulePackageRegistry.GovernanceBinding memory binding =
             packageRegistry.getGovernanceBinding(APP, workflow);
@@ -236,7 +282,9 @@ contract RuleGovernanceTest is RequestAllocationFixture {
         kernel.bindSourceBoundTransitionRequester(packageId, address(challenges));
         kernel.bindTransitionGuard(packageId, address(challenges));
 
-        requestVm.expectRevert();
+        RuleGovernanceVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, packageId)
+        );
         packageRegistry.sealGovernance(APP, workflow, packageId, controller);
         require(packageRegistry.governanceController(APP, workflow) == address(0), "premature seal persisted");
         require(packageRegistry.getActivePackageId(APP, workflow) == packageId, "target changed");
@@ -247,10 +295,15 @@ contract RuleGovernanceTest is RequestAllocationFixture {
     }
 
     function testCallbackCannotBeCalledOutsideAtomicAuthorisedExecution() public {
-        requestVm.expectRevert();
+        bytes32 reviseAction = governor.ACTION_REVISE_RULE();
+        RuleGovernanceVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.NotAuthorised.selector, address(this), reviseAction)
+        );
         governor.validateRuleRevision(keccak256("forged"));
+        RuleGovernanceVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.NotAuthorised.selector, address(packageRegistry), reviseAction)
+        );
         requestVm.prank(address(packageRegistry));
-        requestVm.expectRevert();
         governor.validateRuleRevision(keccak256("forged"));
     }
 
@@ -345,8 +398,12 @@ contract RuleGovernanceTest is RequestAllocationFixture {
         AVACoreRulePackageRegistry.ModuleBinding[] memory bindings = _bindingsFor(businessPackageId);
         uint256 state = _createStateForCommitment(packageRegistry.revisionCommitment(next, businessPackageId, bindings));
         AVARecognisedRuleGovernance.ProposalInput memory input = _proposalInput(state, businessPackageId, 0);
+        RuleGovernanceVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(
+                AVACoreTypes.SubjectMismatch.selector, _authority(ROLE_SOURCE), bytes32(uint256(uint160(CHALLENGER)))
+            )
+        );
         requestVm.prank(CHALLENGER);
-        requestVm.expectRevert();
         governor.registerProposal(input, next, bindings, ROLE_SOURCE, CHALLENGER_SUBJECT);
     }
 
@@ -400,8 +457,10 @@ contract RuleGovernanceTest is RequestAllocationFixture {
             AVACoreRulePackageRegistry.PackageRegistrationInput memory next,
             AVACoreRulePackageRegistry.ModuleBinding[] memory bindings
         ) = _businessProposal("test:delay");
+        RuleGovernanceVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, id)
+        );
         requestVm.prank(ALLOCATOR_ACTOR);
-        requestVm.expectRevert();
         governor.executeProposal(id, next, bindings, ROLE_ALLOCATOR, _authority(ROLE_ALLOCATOR));
         require(governor.getProposal(id).ratificationId == 0, "early ratification retained");
         _execute(id, next, bindings);
@@ -497,24 +556,27 @@ contract RuleGovernanceTest is RequestAllocationFixture {
     }
 
     function testLocalElectorateConstructorRejectsEmptyDuplicateInactiveMissingAndOversizedRosters() public {
+        RuleGovernanceVm rgVm = RuleGovernanceVm(address(requestVm));
         bytes32[] memory roster = new bytes32[](0);
-        requestVm.expectRevert();
+        rgVm.expectRevert(abi.encodeWithSelector(AVACoreTypes.EmptyValue.selector));
         new AVALocalRuleRevisionPolicy(identityRegistry, APP, REQUEST_WORKFLOW, DELAY, true, true, roster);
         roster = new bytes32[](2);
         roster[0] = BACKUP_SUBJECT;
         roster[1] = BACKUP_SUBJECT;
-        requestVm.expectRevert();
+        rgVm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(BACKUP_SUBJECT)));
         new AVALocalRuleRevisionPolicy(identityRegistry, APP, REQUEST_WORKFLOW, DELAY, true, true, roster);
         roster = new bytes32[](1);
         roster[0] = keccak256("missing.subject");
-        requestVm.expectRevert();
+        rgVm.expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.UnknownReference.selector, uint256(keccak256("missing.subject")))
+        );
         new AVALocalRuleRevisionPolicy(identityRegistry, APP, REQUEST_WORKFLOW, DELAY, true, true, roster);
         roster[0] = BACKUP_SUBJECT;
         identityRegistry.deactivateSubject(BACKUP_SUBJECT);
-        requestVm.expectRevert();
+        rgVm.expectRevert(abi.encodeWithSelector(AVACoreTypes.UnknownReference.selector, uint256(BACKUP_SUBJECT)));
         new AVALocalRuleRevisionPolicy(identityRegistry, APP, REQUEST_WORKFLOW, DELAY, true, true, roster);
         roster = new bytes32[](33);
-        requestVm.expectRevert();
+        rgVm.expectRevert(abi.encodeWithSelector(AVACoreTypes.EmptyValue.selector));
         new AVALocalRuleRevisionPolicy(identityRegistry, APP, REQUEST_WORKFLOW, DELAY, true, true, roster);
     }
 
@@ -591,8 +653,10 @@ contract RuleGovernanceTest is RequestAllocationFixture {
         uint256 nextProposalId = governor.nextProposalId();
         uint256 nextRatificationId = governor.nextRatificationId();
         uint256 nextActivationId = governor.nextActivationId();
+        RuleGovernanceVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(0))
+        );
         requestVm.prank(SOURCE_ACTOR);
-        requestVm.expectRevert();
         governor.registerProposal(input, next, missing, ROLE_SOURCE, _authority(ROLE_SOURCE));
         require(
             packageRegistry.getActivePackageId(APP, REQUEST_WORKFLOW) == requestPackageId, "missing policy activated"
@@ -613,11 +677,13 @@ contract RuleGovernanceTest is RequestAllocationFixture {
 
     function testRootCannotChangeSealedKernelWiringBeforeFirstState() public {
         require(!kernel.recognisedStateUseStartedByPackage(businessPackageId), "business already used");
-        requestVm.expectRevert();
+        RuleGovernanceVm rgVm = RuleGovernanceVm(address(requestVm));
+        bytes memory sealedErr = abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, businessPackageId);
+        rgVm.expectRevert(sealedErr);
         kernel.bindSourceBoundTransitionRequester(businessPackageId, address(challenges));
-        requestVm.expectRevert();
+        rgVm.expectRevert(sealedErr);
         kernel.bindTransitionGuard(businessPackageId, address(challenges));
-        requestVm.expectRevert();
+        rgVm.expectRevert(sealedErr);
         kernel.bindPostTransitionHook(businessPackageId, address(transitionHook));
         require(
             kernel.sourceBoundTransitionRequesterByPackage(businessPackageId) == address(challenges),
@@ -633,11 +699,12 @@ contract RuleGovernanceTest is RequestAllocationFixture {
         bytes32 workflow = keccak256("rule.governance.unwired-business");
         uint256 packageId = _registerUnsealedBusiness(workflow);
         uint256 nextPackageId = packageRegistry.nextPackageId();
-        requestVm.expectRevert();
+        bytes memory sealErr = abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, packageId);
+        RuleGovernanceVm(address(requestVm)).expectRevert(sealErr);
         packageRegistry.sealGovernance(APP, workflow, packageId, governor);
         require(packageRegistry.governanceController(APP, workflow) == address(0), "unbound business sealed");
         kernel.bindSourceBoundTransitionRequester(packageId, address(challenges));
-        requestVm.expectRevert();
+        RuleGovernanceVm(address(requestVm)).expectRevert(sealErr);
         packageRegistry.sealGovernance(APP, workflow, packageId, governor);
         require(packageRegistry.governanceController(APP, workflow) == address(0), "partial business sealed");
         require(
@@ -653,7 +720,7 @@ contract RuleGovernanceTest is RequestAllocationFixture {
         kernel.bindTransitionGuard(packageId, address(challenges));
         packageRegistry.sealGovernance(APP, workflow, packageId, governor);
         require(packageRegistry.governanceController(APP, workflow) == address(governor), "complete business rejected");
-        requestVm.expectRevert();
+        RuleGovernanceVm(address(requestVm)).expectRevert(sealErr);
         kernel.bindPostTransitionHook(packageId, address(transitionHook));
     }
 
@@ -664,7 +731,9 @@ contract RuleGovernanceTest is RequestAllocationFixture {
             new AVAChallengeExtension(kernel, authorityMatrix, identityRegistry, packageRegistry, evidenceRegistry);
         kernel.bindSourceBoundTransitionRequester(packageId, address(challenges));
         kernel.bindTransitionGuard(packageId, address(other));
-        requestVm.expectRevert();
+        RuleGovernanceVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, packageId)
+        );
         packageRegistry.sealGovernance(APP, workflow, packageId, governor);
         require(packageRegistry.governanceController(APP, workflow) == address(0), "mismatched business sealed");
     }
@@ -677,7 +746,7 @@ contract RuleGovernanceTest is RequestAllocationFixture {
         kernel.bindSourceBoundTransitionRequester(packageId, address(other));
         kernel.bindTransitionGuard(packageId, address(other));
         requestVm.etch(address(other), hex"60006000f3");
-        requestVm.expectRevert();
+        RuleGovernanceVm(address(requestVm)).expectRevert(bytes(""));
         packageRegistry.sealGovernance(APP, workflow, packageId, governor);
         require(packageRegistry.governanceController(APP, workflow) == address(0), "drifted business sealed");
     }
@@ -752,11 +821,12 @@ contract RuleGovernanceTest is RequestAllocationFixture {
             bindings
         );
         AVARecognisedRuleGovernance controller = new AVARecognisedRuleGovernance(kernel, workflow);
-        requestVm.expectRevert();
+        bytes memory sealErr = abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, packageId);
+        RuleGovernanceVm(address(requestVm)).expectRevert(sealErr);
         packageRegistry.sealGovernance(APP, workflow, packageId, controller);
         require(packageRegistry.governanceController(APP, workflow) == address(0), "unwired bootstrap sealed");
         kernel.bindSourceBoundTransitionRequester(packageId, address(challenges));
-        requestVm.expectRevert();
+        RuleGovernanceVm(address(requestVm)).expectRevert(sealErr);
         packageRegistry.sealGovernance(APP, workflow, packageId, controller);
         kernel.bindTransitionGuard(packageId, address(challenges));
         packageRegistry.sealGovernance(APP, workflow, packageId, controller);
@@ -831,7 +901,11 @@ contract RuleGovernanceTest is RequestAllocationFixture {
         AVACoreRulePackageRegistry.ModuleBinding[] memory bindings = _bindingsFor(businessPackageId);
         DriftRuleGovernor drift = new DriftRuleGovernor(address(packageRegistry));
         requestVm.etch(address(governor), address(drift).code);
-        requestVm.expectRevert();
+        RuleGovernanceVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(
+                AVACoreTypes.NotAuthorised.selector, address(governor), AVACoreTypes.ACTION_REGISTER_RULE_PACKAGE
+            )
+        );
         DriftRuleGovernor(address(governor)).forceSupersede(next, businessPackageId, bindings);
         require(packageRegistry.getActivePackageId(APP, BUSINESS) == businessPackageId, "drift bypassed seal");
     }
@@ -1037,12 +1111,18 @@ contract RuleGovernanceTest is RequestAllocationFixture {
         bytes32 revision = packageRegistry.revisionCommitment(next, businessPackageId, bindings);
         uint256 state = _createStateForCommitment(governor.proposalCommitmentFor(revision, first));
         AVARecognisedRuleGovernance.ProposalInput memory input = _proposalInput(state, businessPackageId, first);
+        RuleGovernanceVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, first)
+        );
         requestVm.prank(SOURCE_ACTOR);
-        requestVm.expectRevert();
         governor.registerProposal(input, next, bindings, ROLE_SOURCE, _authority(ROLE_SOURCE));
         input.correctionOfAppliedProposal = 0;
+        RuleGovernanceVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(
+                AVACoreTypes.InvalidState.selector, kernel.getRecognisedStateReference(state).governedObjectId
+            )
+        );
         requestVm.prank(SOURCE_ACTOR);
-        requestVm.expectRevert();
         governor.registerProposal(input, next, bindings, ROLE_SOURCE, _authority(ROLE_SOURCE));
     }
 
@@ -1422,7 +1502,234 @@ contract RuleGovernanceTest is RequestAllocationFixture {
         localPolicy.validateRuleRevision(ctx);
 
         identityRegistry.deactivateSubject(BACKUP_SUBJECT);
-        requestVm.expectRevert();
+        RuleGovernanceVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(42))
+        );
         localPolicy.validateRuleRevision(ctx);
+    }
+
+    function testCallerSensitiveEvidencePolicySupportsProposalAndExecution() public {
+        RuleGovernanceVm rgVm = RuleGovernanceVm(address(requestVm));
+        bytes32 govWf = keccak256("rule.governance.caller-sensitive.gov");
+        bytes32 targetWf = keccak256("rule.governance.caller-sensitive.target");
+        CallerSensitiveGovernanceEvidencePolicy strictPolicy = new CallerSensitiveGovernanceEvidencePolicy(
+            address(evidenceRegistry), address(kernel), address(kernel.POLICY_ROUTER())
+        );
+        AVALocalRuleRevisionPolicy revPolicy =
+            new AVALocalRuleRevisionPolicy(identityRegistry, APP, govWf, DELAY, true, true, _bootstrapElectorate());
+        AVACoreRulePackageRegistry.ModuleBinding[] memory govBindings =
+            _withRevision(_bindingsFor(requestPackageId), address(revPolicy));
+        govBindings[4] = _coreBinding(AVACapabilityKeys.EVIDENCE_POLICY, address(strictPolicy));
+        uint256 govPkg = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP, govWf, ROLE_PACKAGE, _authority(ROLE_PACKAGE), 1, keccak256("cs.gov.compat"), "test:cs-gov"
+            ),
+            govBindings
+        );
+        uint256 targetPkg = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                targetWf,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256("cs.target.compat"),
+                "test:cs-target"
+            ),
+            _bindingsFor(businessPackageId)
+        );
+        AVARecognisedRuleGovernance csGovernor = new AVARecognisedRuleGovernance(kernel, govWf);
+        kernel.bindSourceBoundTransitionRequester(govPkg, address(challenges));
+        kernel.bindTransitionGuard(govPkg, address(challenges));
+        kernel.bindSourceBoundTransitionRequester(targetPkg, address(challenges));
+        kernel.bindTransitionGuard(targetPkg, address(challenges));
+        packageRegistry.sealGovernance(APP, govWf, govPkg, csGovernor);
+        packageRegistry.sealGovernance(APP, targetWf, targetPkg, csGovernor);
+        authorityMatrix.setPermission(APP, ROLE_SOURCE, csGovernor.ACTION_PROPOSE_RULE_REVISION(), true);
+        authorityMatrix.setPermission(APP, ROLE_ALLOCATOR, csGovernor.ACTION_REVISE_RULE(), true);
+
+        AVACoreRulePackageRegistry.PackageRegistrationInput memory next =
+            _nextInput(targetWf, targetPkg, "test:cs-target-v2");
+        AVACoreRulePackageRegistry.ModuleBinding[] memory nextBindings = _bindingsFor(targetPkg);
+        bytes32 commitment = packageRegistry.revisionCommitment(next, targetPkg, nextBindings);
+        uint256 state = _customSource(
+            commitment,
+            commitment,
+            csGovernor.RULE_REVISION_OBJECT(),
+            govWf,
+            govPkg,
+            AVACoreTypes.Stage.Verification,
+            true
+        );
+
+        // Direct call from governor address is rejected by caller-sensitive policy.
+        IAVAApplicationModule.EvidenceUseContext memory evCtx = IAVAApplicationModule.EvidenceUseContext({
+            appId: APP,
+            workflowKey: govWf,
+            packageId: govPkg,
+            actionKey: AVACoreTypes.ACTION_REQUIRE_USABLE_EVIDENCE,
+            roleKey: bytes32(0),
+            stage: AVACoreTypes.Stage.None,
+            targetId: 0,
+            objectTypeKey: bytes32(0),
+            subjectId: _authority(ROLE_SOURCE),
+            evidenceId: kernel.getRecognisedStateReference(state).evidenceReceiptId,
+            evidenceTypeHash: keccak256("rule.governance.support"),
+            disclosurePolicyId: requestPolicyId,
+            evidenceStatus: AVACoreTypes.EvidenceStatus.Active,
+            authorityId: bytes32(0),
+            actor: address(0)
+        });
+        rgVm.expectRevert(
+            abi.encodeWithSelector(
+                CallerSensitiveGovernanceEvidencePolicy.UnexpectedEvidenceCaller.selector, address(csGovernor)
+            )
+        );
+        requestVm.prank(address(csGovernor));
+        strictPolicy.validateEvidenceUse(evCtx);
+
+        AVARecognisedRuleGovernance.ProposalInput memory input = _proposalInput(state, targetPkg, 0);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 proposalId = csGovernor.registerProposal(input, next, nextBindings, ROLE_SOURCE, _authority(ROLE_SOURCE));
+        requestVm.warp(uint256(csGovernor.getProposal(proposalId).submittedAt) + DELAY);
+        requestVm.prank(ALLOCATOR_ACTOR);
+        uint256 replacement =
+            csGovernor.executeProposal(proposalId, next, nextBindings, ROLE_ALLOCATOR, _authority(ROLE_ALLOCATOR));
+        require(packageRegistry.getActivePackageId(APP, targetWf) == replacement, "cs governance activation failed");
+    }
+
+    function testBoundConfidentialEvidencePolicyUsesRegistryFastPath() public {
+        RuleGovernanceVm rgVm = RuleGovernanceVm(address(requestVm));
+        bytes32 govWf = keccak256("rule.governance.bound-conf.gov");
+        bytes32 targetWf = keccak256("rule.governance.bound-conf.target");
+
+        AVAPrivacyRegistry privacy = new AVAPrivacyRegistry(authorityMatrix);
+        AVAEvidenceResourceBinding bindings = new AVAEvidenceResourceBinding(privacy, evidenceRegistry);
+        bytes32 privRole = keccak256("rule.governance.priv.role");
+        bytes32 privAuth = keccak256("rule.governance.priv.auth");
+        identityRegistry.assignSubject(SOURCE_ACTOR, APP, privRole, privAuth, "test:priv-mgr");
+        authorityMatrix.setPermission(APP, privRole, privacy.MANAGE_POLICY(), true);
+        authorityMatrix.setPermission(APP, privRole, privacy.MANAGE_CASE(), true);
+        authorityMatrix.setPermission(APP, privRole, privacy.REGISTER_RESOURCE(), true);
+        authorityMatrix.setPermission(APP, privRole, bindings.BIND_EVIDENCE(), true);
+
+        AVAPrivacyRegistry.Rule[] memory rules = new AVAPrivacyRegistry.Rule[](1);
+        rules[0] = AVAPrivacyRegistry.Rule(
+            keccak256("rule.gov.material"), keccak256("rule.gov.reader"), keccak256("rule.gov.purpose"), 1, 1000, address(0)
+        );
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 privPolicyId = privacy.publishPolicy(APP, privRole, privAuth, rules);
+        bytes32 caseId = keccak256("rule.gov.priv.case");
+        bytes32 resourceId = keccak256("rule.gov.priv.resource");
+        bytes32 ciphertextHash = keccak256("rule.gov.priv.ciphertext");
+        requestVm.prank(SOURCE_ACTOR);
+        privacy.openCase(caseId, APP, privPolicyId, privRole, privAuth);
+        requestVm.prank(SOURCE_ACTOR);
+        privacy.registerResource(resourceId, caseId, keccak256("rule.gov.material"), ciphertextHash, privRole, privAuth);
+
+        AVABoundConfidentialEvidencePolicy boundPolicy =
+            new AVABoundConfidentialEvidencePolicy(APP, govWf, requestPolicyId, bindings, privPolicyId);
+        AVALocalRuleRevisionPolicy revPolicy =
+            new AVALocalRuleRevisionPolicy(identityRegistry, APP, govWf, DELAY, true, true, _bootstrapElectorate());
+        AVACoreRulePackageRegistry.ModuleBinding[] memory govBindings =
+            _withRevision(_bindingsFor(requestPackageId), address(revPolicy));
+        govBindings[4] = _coreBinding(AVACapabilityKeys.EVIDENCE_POLICY, address(boundPolicy));
+        govBindings[5] = _coreBinding(AVACapabilityKeys.DISCLOSURE_POLICY, address(boundPolicy));
+        uint256 govPkg = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP, govWf, ROLE_PACKAGE, _authority(ROLE_PACKAGE), 1, keccak256("bc.gov.compat"), "test:bc-gov"
+            ),
+            govBindings
+        );
+        uint256 targetPkg = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                targetWf,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256("bc.target.compat"),
+                "test:bc-target"
+            ),
+            _bindingsFor(businessPackageId)
+        );
+        AVARecognisedRuleGovernance bcGovernor = new AVARecognisedRuleGovernance(kernel, govWf);
+        kernel.bindSourceBoundTransitionRequester(govPkg, address(challenges));
+        kernel.bindTransitionGuard(govPkg, address(challenges));
+        kernel.bindSourceBoundTransitionRequester(targetPkg, address(challenges));
+        kernel.bindTransitionGuard(targetPkg, address(challenges));
+        packageRegistry.sealGovernance(APP, govWf, govPkg, bcGovernor);
+        packageRegistry.sealGovernance(APP, targetWf, targetPkg, bcGovernor);
+        authorityMatrix.setPermission(APP, ROLE_SOURCE, bcGovernor.ACTION_PROPOSE_RULE_REVISION(), true);
+        authorityMatrix.setPermission(APP, ROLE_ALLOCATOR, bcGovernor.ACTION_REVISE_RULE(), true);
+
+        AVACoreRulePackageRegistry.PackageRegistrationInput memory next =
+            _nextInput(targetWf, targetPkg, "test:bc-target-v2");
+        AVACoreRulePackageRegistry.ModuleBinding[] memory nextBindings = _bindingsFor(targetPkg);
+        bytes32 commitment = packageRegistry.revisionCommitment(next, targetPkg, nextBindings);
+
+        string memory boundUri = bindings.uriFor(resourceId);
+        bytes32 encType = boundPolicy.SHA256_ENCRYPTED_ENVELOPE();
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 sourceEv = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: govWf,
+                packageId: govPkg,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: ciphertextHash,
+                evidenceTypeHash: encType,
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: boundUri
+            })
+        );
+        requestVm.prank(SOURCE_ACTOR);
+        bindings.bindEvidence(sourceEv, resourceId, privRole, privAuth);
+        bytes32 revObjType = bcGovernor.RULE_REVISION_OBJECT();
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 obj = kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP,
+                workflowKey: govWf,
+                packageId: govPkg,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: revObjType,
+                objectCommitment: commitment,
+                parentObjectId: 0,
+                subjectId: _authority(ROLE_SOURCE),
+                evidenceReceiptId: sourceEv,
+                disclosurePolicyId: requestPolicyId,
+                metadataHash: commitment,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:bc-obj"
+            })
+        );
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 state = kernel.formRecognisedState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: obj,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _authority(ROLE_VERIFIER),
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Provisional,
+                reasonHash: commitment,
+                reasonURI: "test:bc-recognise"
+            })
+        );
+        requestVm.prank(VERIFIER_ACTOR);
+        kernel.vestRecognisedState(_transitionInput(state, AVACoreTypes.RecognisedStateStatus.Vested));
+
+        // Both registerProposal and executeProposal must route through EVIDENCE_REGISTRY fast path (never bindingStatus).
+        rgVm.expectCall(address(bindings), abi.encodeCall(bindings.bindingStatus, (sourceEv)), 0);
+        AVARecognisedRuleGovernance.ProposalInput memory input = _proposalInput(state, targetPkg, 0);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 proposalId = bcGovernor.registerProposal(input, next, nextBindings, ROLE_SOURCE, _authority(ROLE_SOURCE));
+        requestVm.warp(uint256(bcGovernor.getProposal(proposalId).submittedAt) + DELAY);
+        requestVm.prank(ALLOCATOR_ACTOR);
+        uint256 replacement =
+            bcGovernor.executeProposal(proposalId, next, nextBindings, ROLE_ALLOCATOR, _authority(ROLE_ALLOCATOR));
+        require(packageRegistry.getActivePackageId(APP, targetWf) == replacement, "bc governance activation failed");
     }
 }

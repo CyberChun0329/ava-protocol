@@ -142,7 +142,7 @@ reportAttempt(requestId, attemptId, kind, receiptHash)
 | Enum Member | Integer Value | On-chain consequence |
 | --- | --- | --- |
 | `ReportKind.None` | `0` | Rejected with `InvalidState`. |
-| `ReportKind.FailedNoEffect` | `1` | Retires a live target attempt without freezing an unfrozen declaration, unless the target is already completed. A report on a completed target freezes the declaration. Only a current eligible report of this kind can support ordinary recovery. |
+| `ReportKind.FailedNoEffect` | `1` | Retires a live target attempt without freezing an unfrozen declaration, unless the declaration is already completed. A report submitted once the declaration is completed freezes the declaration. Before completion, a stale report against an earlier retired attempt is rejected with `InvalidState`. Only a current eligible report of this kind can support ordinary recovery. |
 | `ReportKind.PartialEffect` | `2` | Freezes the declaration and retires any live attempt. |
 | `ReportKind.OutcomeUnknown` | `3` | Freezes the declaration and retires any live attempt. |
 | `ReportKind.ContradictoryEffect` | `4` | Freezes the declaration and retires any live attempt. |
@@ -150,13 +150,13 @@ reportAttempt(requestId, attemptId, kind, receiptHash)
 - **`EFF-5`** (`Contract-Enforced`). Successful `consume` or `consumeSplit` calls permanently set `FLAG_CONSUMED` and `consumedRequestIdByMeaning[meaning]`. At most one attempt can be live.
   - `declareSplitMode` pins the executor’s code hash, nonzero configuration hash and parameters hash. It requires `IAVAFencedSplitExecutor.fencedSplitInterfaceVersion() == 1`.
   - `completeAttempt` checks the exact parameters and the pinned executor identity before and after the adapter call. A transient execution lock covers the call.
-- **`EFF-6`** (`Contract-Enforced`) keeps reporting available to the pinned executor after attempt retirement, completion, or loss of live support or permission. `reportAttempt` requires an attempt belonging to the request, a non-`None` kind, and a non-zero receipt hash. It appends a report and advances the declaration's latest report.
+- **`EFF-6`** (`Contract-Enforced`) keeps reporting available to the pinned executor after attempt retirement, completion, or loss of live support or permission. `reportAttempt` requires an attempt belonging to the request, a non-`None` kind, and a non-zero receipt hash, and rejects with `InvalidState` a stale `FailedNoEffect` report targeting an earlier retired attempt (`attempt.retired && attemptId < declaration.latestAttemptId`) while the declaration is not yet completed. It appends a report and advances the declaration's latest report.
   - `authoriseRecovery` requires an unfrozen, uncompleted declaration with no live attempt. The exact expected report must be the latest report, target the request's latest attempt, have kind `FailedNoEffect`, and have no recovery already attached. The authorised reviewer must be distinct from the allocator and executor and must supply a non-zero reason hash and decision evidence ID.
   - [`AVARequestSupport.validateRecovery`](../../src/extensions/requests/AVARequestSupport.sol) checks active decision evidence in the request's application, workflow, and rule-package scope. The evidence subject must match the reviewer's authority ID. The helper validates live recovery authority, the application and challenge policies, and the Restoration extension policy for the request's primary state and transition. The recovery decision digest binds the input and the request's correction context.
   - `consumeRecovery` requires the pinned executor, a still-active consumed request with current support, and the latest unused recovery tied to the latest report. It revalidates the recovery and executor identity, marks the authorisation used, and creates a fresh attempt. `completeAttempt` revalidates recovery again for a recovered attempt.
-- **`EFF-7`** (`Contract-Enforced`). A report of `PartialEffect`, `OutcomeUnknown` or `ContradictoryEffect` permanently freezes the declaration. Any report on an already completed attempt does the same.
+- **`EFF-7`** (`Contract-Enforced`). A report of `PartialEffect`, `OutcomeUnknown` or `ContradictoryEffect` permanently freezes the declaration. Any report submitted once the declaration is completed does the same.
   - The freeze retires the live attempt even when the report concerns an older attempt. Later calls to `authoriseRecovery`, `consumeRecovery` and `completeAttempt` revert.
-  - Any further remedy MUST follow the applicable independent Challenge or Correction route. Compensation requires separate authority and funding where the [protocol’s correction rules](protocol-spec.md#37-axiom-6--corrigible-persistence--non-rewriting-history) permit it.
+  - Any further remedy MUST follow the applicable independent Challenge or Correction route. Compensation requires separate authority and funding where the [protocol’s correction rules](protocol-spec.md#37-axiom-6--append-only-corrections--immutable-history) permit it.
 
 ### 3.2 Classify the outcome and recover after a crash (`EFF-8`, `EFF-9`, `EFF-10`)
 

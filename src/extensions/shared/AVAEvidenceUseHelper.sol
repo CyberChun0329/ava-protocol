@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.26;
 
+import {AVACoreCallHelpers} from "../../core/AVACoreCallHelpers.sol";
 import {AVACoreTypes} from "../../core/AVACoreTypes.sol";
 import {AVAEvidenceRegistry} from "../../core/AVAEvidenceRegistry.sol";
 import {IAVAEvidencePolicyModule} from "../../core/interfaces/IAVACoreRuleModules.sol";
 
 /// @notice Shared internal helper for active evidence reference lookup and policy-use validation.
 library AVAEvidenceUseHelper {
-    bytes32 private constant ACTION_REQUIRE_USABLE_EVIDENCE = keccak256("ava.core.require-usable-evidence.v1");
+    bytes32 internal constant ACTION_REQUIRE_USABLE_EVIDENCE = AVACoreTypes.ACTION_REQUIRE_USABLE_EVIDENCE;
 
     function fetchAndValidateActiveEvidence(
         AVAEvidenceRegistry evidenceRegistry,
@@ -57,26 +58,20 @@ library AVAEvidenceUseHelper {
                 mstore(add(ptr, 0x04), packageId)
                 revert(ptr, 0x24)
             }
-            if iszero(extcodesize(evidencePolicy)) { revert(0, 0) }
             let evTypeHash := mload(add(ptr, 0x60))
             evSubjectId := mload(add(ptr, 0x80))
             evDisclosureId := mload(add(ptr, 0xa0))
+            calldatacopy(ptr, calldatasize(), 0x1e4)
             mstore(ptr, evUseSel)
             mstore(add(ptr, 0x04), appId)
             mstore(add(ptr, 0x24), workflowKey)
             mstore(add(ptr, 0x44), packageId)
             mstore(add(ptr, 0x64), reqAction)
-            mstore(add(ptr, 0x84), 0)
-            mstore(add(ptr, 0xa4), 0)
-            mstore(add(ptr, 0xc4), 0)
-            mstore(add(ptr, 0xe4), 0)
             mstore(add(ptr, 0x104), evSubjectId)
             mstore(add(ptr, 0x124), evidenceId)
             mstore(add(ptr, 0x144), evTypeHash)
             mstore(add(ptr, 0x164), evDisclosureId)
             mstore(add(ptr, 0x184), activeStatus)
-            mstore(add(ptr, 0x1a4), 0)
-            mstore(add(ptr, 0x1c4), 0)
             if iszero(staticcall(gas(), evidencePolicy, ptr, 0x1e4, 0, 0)) {
                 let rsize := returndatasize()
                 returndatacopy(ptr, 0, rsize)
@@ -126,16 +121,7 @@ library AVAEvidenceUseHelper {
     }
 
     function initEvidenceUseCallBuf() internal pure returns (bytes memory callBuf) {
-        callBuf = new bytes(0x1e4);
-        bytes4 sel = IAVAEvidencePolicyModule.validateEvidenceUse.selector;
-        bytes32 actionKey = ACTION_REQUIRE_USABLE_EVIDENCE;
-        uint256 activeStatus = uint256(AVACoreTypes.EvidenceStatus.Active);
-        assembly ("memory-safe") {
-            let data := add(callBuf, 0x20)
-            mstore(data, sel)
-            mstore(add(data, 0x64), actionKey)
-            mstore(add(data, 0x184), activeStatus)
-        }
+        return AVACoreCallHelpers.initEvidenceUseCallBuf();
     }
 
     function isEvidencePolicyAvailable(
@@ -149,9 +135,13 @@ library AVAEvidenceUseHelper {
         bytes32 evidenceTypeHash,
         uint256 disclosurePolicyId
     ) internal view returns (bool available) {
-        bytes4 unavailSel = AVACoreTypes.EvidenceUnavailable.selector;
+        bytes4 unknownSel = AVACoreTypes.UnknownReference.selector;
         assembly ("memory-safe") {
-            if iszero(extcodesize(policy)) { revert(0, 0) }
+            if iszero(policy) {
+                mstore(0x00, unknownSel)
+                mstore(0x04, packageId)
+                revert(0x00, 0x24)
+            }
             let data := add(callBuf, 0x20)
             mstore(add(data, 0x04), appId)
             mstore(add(data, 0x24), workflowKey)
@@ -160,28 +150,10 @@ library AVAEvidenceUseHelper {
             mstore(add(data, 0x124), evidenceId)
             mstore(add(data, 0x144), evidenceTypeHash)
             mstore(add(data, 0x164), disclosurePolicyId)
-            let ok := staticcall(gas(), policy, data, 0x1e4, 0, 0)
-            if ok {
-                available := 1
-            }
-            if iszero(ok) {
-                let rsize := returndatasize()
-                let matched := 0
-                if eq(rsize, 0x24) {
-                    returndatacopy(0x00, 0, 0x24)
-                    if and(
-                        eq(and(mload(0x00), shl(224, 0xffffffff)), unavailSel),
-                        eq(mload(0x04), evidenceId)
-                    ) {
-                        matched := 1
-                    }
-                }
-                if iszero(matched) {
-                    let ptr := mload(0x40)
-                    returndatacopy(ptr, 0, rsize)
-                    revert(ptr, rsize)
-                }
-            }
+            available := staticcall(gas(), policy, data, 0x1e4, 0, 0)
+        }
+        if (!available) {
+            AVACoreCallHelpers.revertUnlessUnavailable(evidenceId, true);
         }
     }
 }

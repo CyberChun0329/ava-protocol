@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createPublicClient, custom, decodeFunctionData, encodeErrorResult, hashMessage, parseAbi, toHex, type Hex } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import * as sdk from '../src/index.ts';
 
 const saved = { blockNumber: 41n, blockHash: `0x${'ab'.repeat(32)}` as Hex, timestamp: 100n };
 const review = { blockNumber: 42n, blockHash: `0x${'cd'.repeat(32)}` as Hex, timestamp: 102n };
 const point = { blockHash: saved.blockHash, requireCanonical: true };
-const wallet = privateKeyToAccount(`0x${'42'.repeat(32)}`);
+const wallet = privateKeyToAccount(generatePrivateKey());
 const message = 'I confirm this archived record.';
 const contract = '0x0000000000000000000000000000000000001122';
 const contractSignature = '0xab00cd';
@@ -57,7 +57,7 @@ test('an EOA signature verifies only the exact message and signer at its histori
   const input = { account: wallet.address, message, signature, checkpoint: saved };
   assert.equal(await sdk.verifyHistoricalMessageSignature(client, input), true);
   assert.equal(await sdk.verifyHistoricalMessageSignature(client, { ...input, message: `${message} Edited` }), false);
-  const otherSigner = privateKeyToAccount(`0x${'43'.repeat(32)}`);
+  const otherSigner = privateKeyToAccount(generatePrivateKey());
   assert.equal(await sdk.verifyHistoricalMessageSignature(client, {
     ...input, signature: await otherSigner.signMessage({ message }),
   }), false);
@@ -541,4 +541,128 @@ test('verifyHistoricalDigestSignature inside withCanonicalSnapshot skips redunda
   );
   assert.equal(clonedOk, true);
   assert.equal(getBlockByNumberCalls, 4, 'cloned snapshot must still perform leading and trailing checkpoint checks');
+});
+
+test('counterfactual ERC-6492 accepts only 0x01/0x00 and rejects malformed output and non-revert RPC errors', async () => {
+  const erc6492Sig = `0x${'12'.repeat(64)}${'6492'.repeat(16)}` as Hex;
+  const digest = hashMessage(message);
+  let respond!: () => unknown;
+  const client = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method }) => {
+        if (method === 'eth_getBlockByNumber') {
+          return { hash: saved.blockHash, number: toHex(saved.blockNumber), timestamp: toHex(saved.timestamp), transactions: [] };
+        }
+        if (method === 'eth_getCode') return '0x';
+        assert.equal(method, 'eth_call');
+        return respond();
+      },
+    }, { retryCount: 0 }),
+  });
+  const input = {
+    account: contract,
+    digest,
+    signature: erc6492Sig,
+    checkpoint: saved,
+    allowCounterfactualErc6492: true,
+  } as const;
+
+  respond = () => '0x01';
+  assert.equal(await sdk.verifyHistoricalDigestSignature(client, input), true);
+  respond = () => '0x00';
+  assert.equal(await sdk.verifyHistoricalDigestSignature(client, input), false);
+  respond = () => { throw Object.assign(new Error('execution reverted: bad sig'), { code: -32000 }); };
+  assert.equal(await sdk.verifyHistoricalDigestSignature(client, input), false);
+
+  for (const badResult of ['0x', '0x02', '0x0001', '0X01', null, 1]) {
+    respond = () => badResult;
+    await assert.rejects(
+      sdk.verifyHistoricalDigestSignature(client, input),
+      { name: 'AvaHistoricalVerificationError', code: 'read_unavailable' },
+    );
+  }
+  for (const nonRevert of [
+    Object.assign(new Error('execution reverted'), { code: -32603 }),
+    Object.assign(new Error('header not found: execution reverted'), { code: -32000 }),
+  ]) {
+    respond = () => { throw nonRevert; };
+    await assert.rejects(
+      sdk.verifyHistoricalDigestSignature(client, input),
+      { name: 'AvaHistoricalVerificationError', code: 'read_unavailable' },
+    );
+  }
+});
+
+test('verifyHistoricalDigestSignature returns read_unavailable on non-2xx revert payloads for ERC-1271 and ERC-6492', async () => {
+  const { BaseError, ContractFunctionRevertedError, RpcRequestError } = await import('viem');
+  const erc6492Sig = `0x${'12'.repeat(64)}${'6492'.repeat(16)}` as Hex;
+  const digest = hashMessage(message);
+  let codeValue: Hex = '0x6000';
+  let callError!: unknown;
+
+  const client = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method }) => {
+        if (method === 'eth_getBlockByNumber') {
+          return { hash: saved.blockHash, number: toHex(saved.blockNumber), timestamp: toHex(saved.timestamp), transactions: [] };
+        }
+        if (method === 'eth_getCode') return codeValue;
+        assert.equal(method, 'eth_call');
+        throw callError;
+      },
+    }, { retryCount: 0 }),
+  });
+
+  const revertData = encodeErrorResult({ abi: parseAbi(['error Error(string)']), errorName: 'Error', args: ['bad sig'] });
+  const makeNon2xxRpc = (status: 502 | 503, code: 3 | -32603) => {
+    const rpcErr = new RpcRequestError({
+      body: {},
+      error: { code, message: 'execution reverted', data: revertData },
+      url: 'https://rpc.invalid',
+    });
+    Object.defineProperty(rpcErr, 'status', { value: status, configurable: true });
+    return rpcErr;
+  };
+
+  for (const status of [502, 503] as const) {
+    for (const code of [3, -32603] as const) {
+      const rpcErr = makeNon2xxRpc(status, code);
+      const wrapped = new ContractFunctionRevertedError({
+        abi: contractWallet,
+        data: revertData,
+        functionName: 'isValidSignature',
+      });
+      Object.defineProperty(wrapped, 'cause', { value: rpcErr, configurable: true });
+
+      // ERC-1271 path
+      codeValue = '0x6000';
+      for (const err of [rpcErr, new BaseError('proxy fault', { cause: wrapped })]) {
+        callError = err;
+        await assert.rejects(
+          sdk.verifyHistoricalDigestSignature(client, {
+            account: contract, digest, signature: contractSignature, checkpoint: saved,
+          }),
+          { name: 'AvaHistoricalVerificationError', code: 'read_unavailable' },
+        );
+      }
+
+      // Counterfactual ERC-6492 path (both BaseError and raw non-BaseError object)
+      codeValue = '0x';
+      for (const err of [
+        rpcErr,
+        new BaseError('proxy fault', { cause: wrapped }),
+        Object.assign(new Error('execution reverted'), { code: 3, status }),
+      ]) {
+        callError = err;
+        await assert.rejects(
+          sdk.verifyHistoricalDigestSignature(client, {
+            account: contract, digest, signature: erc6492Sig, checkpoint: saved, allowCounterfactualErc6492: true,
+          }),
+          { name: 'AvaHistoricalVerificationError', code: 'read_unavailable' },
+        );
+      }
+    }
+  }
 });

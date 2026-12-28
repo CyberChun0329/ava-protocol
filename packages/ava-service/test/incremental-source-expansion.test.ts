@@ -6,7 +6,7 @@ import {
   createPublicClient, custom, decodeFunctionData, encodeEventTopics, encodeFunctionResult, keccak256,
   parseAbi, stringToHex, toHex, zeroHash, type Abi, type Address, type Hex,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { AvaSdk, avaAbis, correctionsAbi, executionAbi, type CoreAddresses } from '@ava-protocol/sdk';
 import { AvaQuery } from '../src/query.ts';
 import { buildAvaService } from '../src/server.ts';
@@ -19,7 +19,7 @@ const correctionAddress = address(90), executionAddress = address(91);
 const addrA = address(50), addrB = address(51);
 const appIdA = keccak256(stringToHex('source.evo.a'));
 const appIdB = keccak256(stringToHex('source.evo.b'));
-const account = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+const account = privateKeyToAccount(generatePrivateKey());
 const token = 'source-expansion-token-at-least-32-chars';
 const blockHash = (h: bigint) => toHex(h + 1n, { size: 32 });
 

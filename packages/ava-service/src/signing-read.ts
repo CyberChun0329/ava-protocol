@@ -1,5 +1,5 @@
 import type { Address, Hex, PublicClient } from 'viem';
-import { ADDRESS_HEX, BYTES32_HEX } from './chain-policy.ts';
+import { ADDRESS_HEX, BYTES32_HEX, isObjectRecord, isPlainObject, isPositiveUint256BigInt } from './chain-policy.ts';
 
 type Reply = { result: unknown } | { error: { code: number; message: string; data?: Hex } };
 const invalid = { error: { code: -32602, message: 'Invalid parameters' } } as const;
@@ -10,12 +10,6 @@ const EXECUTION_REVERTED_RE = /^execution reverted(?:\b|$)/i;
 const address = (value: unknown): value is Address => typeof value === 'string' && ADDRESS_HEX.test(value);
 const quantity = (value: unknown): value is Hex =>
   typeof value === 'string' && value.length <= 66 && QUANTITY_HEX_RE.test(value);
-const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
-const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
-  if (!record(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-};
 const BLOCK_TAGS = new Set(['latest', 'earliest', 'pending', 'safe', 'finalized']);
 const ALLOWED_METHODS = new Set([
   'eth_chainId', 'eth_getBlockByNumber', 'eth_getTransactionCount', 'eth_gasPrice',
@@ -27,7 +21,7 @@ const TX_KEYS = new Set(['from', 'to', 'data', 'value', 'gas', 'gasPrice', 'maxF
 const TX_QUANTITY_KEYS = ['value', 'gas', 'gasPrice', 'maxFeePerGas', 'maxPriorityFeePerGas', 'nonce'] as const;
 const snapshotPlain = (value: unknown, allowed: ReadonlySet<string>): Record<string, unknown> | undefined => {
   try {
-    if (!isPlainRecord(value)) return undefined;
+    if (!isPlainObject(value)) return undefined;
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(value)) {
       if (!allowed.has(key)) return undefined;
@@ -52,7 +46,7 @@ const sanitizeCallBlock = (value: unknown): unknown => {
 export function createSigningReadDispatcher({ client, allowedTargets, maxGas = 30_000_000n }: {
   client: Pick<PublicClient, 'request'>; allowedTargets: readonly Address[]; maxGas?: bigint;
 }): (actor: Address, input: unknown) => Promise<Reply> {
-  if (maxGas <= 0n || maxGas >= 2n ** 256n || !allowedTargets.every(address)) throw new Error('Invalid signing read configuration');
+  if (!isPositiveUint256BigInt(maxGas) || !Array.isArray(allowedTargets) || !allowedTargets.every(address)) throw new Error('Invalid signing read configuration');
   const targets = new Set(allowedTargets.map(value => value.toLowerCase()));
   const defaultGasHex = `0x${maxGas.toString(16)}`;
   const target = (value: unknown) => address(value) && targets.has(value.toLowerCase());
@@ -96,8 +90,10 @@ export function createSigningReadDispatcher({ client, allowedTargets, maxGas = 3
         if (!tx ||
           !address(tx.from) || tx.from.toLowerCase() !== actor.toLowerCase() || !target(tx.to) ||
           (tx.data !== undefined && (typeof tx.data !== 'string' || tx.data.length > 262146 || !OPTIONAL_HEX_BYTES_RE.test(tx.data))) ||
-          TX_QUANTITY_KEYS.some(key => tx[key] !== undefined && !quantity(tx[key])) ||
-          (tx.gas !== undefined && BigInt(tx.gas as string) > maxGas)) return invalid;
+          TX_QUANTITY_KEYS.some(key => tx[key] !== undefined && !quantity(tx[key]))) return invalid;
+        const gas = tx.gas !== undefined ? BigInt(tx.gas as string) : undefined;
+        const effectiveGas = gas ?? maxGas;
+        if ((gas !== undefined && (gas === 0n || gas > maxGas)) || (method === 'eth_estimateGas' && effectiveGas < 21_000n)) return invalid;
         if (params.length === 2) {
           const second = method === 'eth_call' ? sanitizeCallBlock(params[1]) : (blockTag(params[1]) ? params[1] : undefined);
           if (second === undefined) return invalid;
@@ -118,7 +114,7 @@ export function createSigningReadDispatcher({ client, allowedTargets, maxGas = 3
     } catch (error) {
       if (method === 'eth_call' || method === 'eth_estimateGas') {
         let cause: unknown = error;
-        for (let i = 0; i < 8 && record(cause); i++, cause = cause.cause) {
+        for (let i = 0; i < 8 && isObjectRecord(cause); i++, cause = cause.cause) {
           if ((cause.code === 3 || (cause.code === -32000 && typeof cause.message === 'string' && EXECUTION_REVERTED_RE.test(cause.message))) &&
             typeof cause.data === 'string' && cause.data.length <= 262146 && OPTIONAL_HEX_BYTES_RE.test(cause.data)) {
             return { error: { code: 3, message: 'Execution reverted', data: cause.data as Hex } };

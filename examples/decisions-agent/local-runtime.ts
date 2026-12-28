@@ -115,16 +115,26 @@ export async function withLocalService<T>(
   ));
   const cleanups = activeServiceCleanups.get(ctx);
   cleanups?.add(closeService);
+  let hasPrimaryError = false;
   try {
     const service = await servicePromise;
     if (closePromise) return await new Promise<never>(() => {});
     await service.app.listen({ host: '127.0.0.1', port: 0 });
     return await run({ service, httpClient: new AvaServiceClient(service.app.listeningOrigin, options.token) });
+  } catch (error) {
+    hasPrimaryError = true;
+    throw error;
   } finally {
+    let closeError: unknown;
+    let hasCloseError = false;
     try {
       await closeService();
+    } catch (error) {
+      closeError = error;
+      hasCloseError = true;
     } finally {
       cleanups?.delete(closeService);
     }
+    if (!hasPrimaryError && hasCloseError) throw closeError;
   }
 }

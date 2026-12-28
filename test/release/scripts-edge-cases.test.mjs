@@ -17,6 +17,7 @@ import {
   collectTsImportSpecifiers,
   inspectConsumerDirectory,
   isSafeContractsSpecifier,
+  parseConsumerArgs,
   runManagedCommand,
   runParallelFailFast,
   signalProcessGroup,
@@ -31,6 +32,7 @@ import {
   runParallelFailFast as sharedRunParallelFailFast,
   sleepAbortable,
   stopProcessGroupWithEscalation,
+  throwIfAborted,
 } from '../../scripts/script-helpers.mjs';
 import {
   assertIndependentSdkImports,
@@ -39,6 +41,7 @@ import {
 import * as localCoreHarness from '../../scripts/local-core-harness.mjs';
 import * as runSolShard from '../../scripts/run_sol_shard.mjs';
 import { stopChild } from '../../scripts/local-core-harness.mjs';
+import { runCommandCapture } from '../../deploy/trust-tiers/trust-tier-helpers.mjs';
 
 const execFileAsync = promisify(execFile);
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -205,7 +208,8 @@ test('package gas scripts align with run_sol_shard filter, fuzz-only guard, and 
   assert.equal(pkg.scripts['test:sol:gas'], 'node scripts/run_sol_shard.mjs --check-gas');
   assert.equal(pkg.scripts['gas:snapshot'], 'node scripts/run_sol_shard.mjs --snap');
   assert.equal(pkg.scripts['test:smoke:tiers'], 'node deploy/trust-tiers/smoke-trust-tiers.mjs');
-  assert.equal(pkg.scripts['pretest:smoke:tiers'], 'npm run build:runtime');
+  assert.equal(pkg.scripts['pretypecheck'], 'npm run build:runtime -- --ts-only');
+  assert.equal(pkg.scripts['pretest:smoke:tiers'], 'npm run build:runtime -- --ts-only');
   const commands = pkg.scripts['test:all'].split('&&').map(command => command.trim());
   for (const required of [
     'npm run test:sol',
@@ -537,13 +541,19 @@ test('check_contract_app aborts sibling commands on first failure and respects A
       ['-e', `const fs = require("node:fs"); process.on("SIGINT", () => { fs.writeFileSync(${JSON.stringify(liveStopped)}, "sigint"); process.exit(0); }); fs.writeFileSync(${JSON.stringify(liveReady)}, "ready"); setInterval(() => {}, 1000);`],
       { cwd: dir, signal: liveAbort.signal, getSignalName: () => 'SIGINT' },
     );
-    for (let i = 0; i < 200 && !existsSync(liveReady); i += 1) {
-      await new Promise(done => setTimeout(done, 10));
+    running.catch(() => {});
+    try {
+      for (let i = 0; i < 200 && !existsSync(liveReady); i += 1) {
+        await new Promise(done => setTimeout(done, 10));
+      }
+      assert.equal(existsSync(liveReady), true, 'child must install SIGINT handler before abort');
+      liveAbort.abort(new Error('Contract app check interrupted (SIGINT)'));
+      await assert.rejects(running, /Contract app check interrupted \(SIGINT\)/);
+      assert.equal(await readFile(liveStopped, 'utf8'), 'sigint');
+    } finally {
+      if (!liveAbort.signal.aborted) liveAbort.abort(new Error('test cleanup'));
+      await running.catch(() => {});
     }
-    assert.equal(existsSync(liveReady), true, 'child must start before abort');
-    liveAbort.abort(new Error('Contract app check interrupted (SIGINT)'));
-    await assert.rejects(running, /Contract app check interrupted \(SIGINT\)/);
-    assert.equal(await readFile(liveStopped, 'utf8'), 'sigint');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -598,6 +608,249 @@ test('withTempScope signal shutdown invokes process.exit before returning or ret
     }
   } finally {
     process.exit = origExit;
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test('rustc_remap_wrapper.sh prepends remap prefixes for both --crate-name and --crate-name=<name>', async () => {
+  const dir = await mkdtemp(resolve(tmpdir(), 'ava-remap-wrapper-'));
+  const echoRustc = resolve(dir, 'echo-rustc.sh');
+  const wrapper = resolve(root, 'scripts/rustc_remap_wrapper.sh');
+  try {
+    const { chmod } = await import('node:fs/promises');
+    await writeFile(echoRustc, '#!/bin/sh\nprintf "%s\\n" "$@"\n');
+    await chmod(echoRustc, 0o755);
+    const env = {
+      ...process.env,
+      AVA_REAL_RUSTC: echoRustc,
+      AVA_RUST_REMAP_ARGS: '--remap-path-prefix=/a=/b\x1f--remap-path-prefix=/c=/d',
+    };
+    const split = await execFileAsync('sh', [wrapper, '--crate-name', 'ava_custody', '--edition', '2021'], { env });
+    assert.deepEqual(split.stdout.trim().split('\n'), [
+      '--remap-path-prefix=/a=/b',
+      '--remap-path-prefix=/c=/d',
+      '--crate-name',
+      'ava_custody',
+      '--edition',
+      '2021',
+    ]);
+    const equalsForm = await execFileAsync('sh', [wrapper, '--crate-name=ava_custody', '--edition', '2021'], { env });
+    assert.deepEqual(equalsForm.stdout.trim().split('\n'), [
+      '--remap-path-prefix=/a=/b',
+      '--remap-path-prefix=/c=/d',
+      '--crate-name=ava_custody',
+      '--edition',
+      '2021',
+    ]);
+    const probe = await execFileAsync('sh', [wrapper, '--crate-name=ava_custody', '--print', 'cfg'], { env });
+    assert.deepEqual(probe.stdout.trim().split('\n'), ['--crate-name=ava_custody', '--print', 'cfg']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('runCommandCapture rejects on abort even when child exits with code 0', async () => {
+  const dir = await mkdtemp(resolve(tmpdir(), 'ava-run-capture-abort-'));
+  const readyFile = resolve(dir, 'ready');
+  const controller = new AbortController();
+  const spawned = [];
+  const abortReason = new Error('aborted command capture');
+  try {
+    const running = runCommandCapture(
+      process.execPath,
+      [
+        '-e',
+        `const fs = require('node:fs');
+         process.on('SIGTERM', () => process.exit(0));
+         fs.writeFileSync(${JSON.stringify(readyFile)}, 'ready');
+         setInterval(() => {}, 1000);`,
+      ],
+      { cwd: dir, signal: controller.signal, spawned },
+    );
+    running.catch(() => {});
+    try {
+      for (let i = 0; i < 200 && !existsSync(readyFile); i += 1) {
+        await new Promise(done => setTimeout(done, 10));
+      }
+      assert.equal(existsSync(readyFile), true, 'child must install SIGTERM handler before abort');
+      controller.abort(abortReason);
+      await assert.rejects(running, err => err === abortReason);
+      assert.equal(spawned.length, 0);
+    } finally {
+      if (!controller.signal.aborted) controller.abort(new Error('test cleanup'));
+      await running.catch(() => {});
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('throwIfAborted and runParallelFailFast([], { signal }) reject pre-aborted signals', async () => {
+  assert.doesNotThrow(() => throwIfAborted(undefined, 'fallback'));
+  assert.doesNotThrow(() => throwIfAborted(new AbortController().signal, 'fallback'));
+
+  const errReason = new Error('explicit reason');
+  const errAc = new AbortController();
+  errAc.abort(errReason);
+  assert.throws(() => throwIfAborted(errAc.signal, 'fallback'), err => err === errReason);
+
+  const strAc = new AbortController();
+  strAc.abort('non-error reason');
+  assert.throws(() => throwIfAborted(strAc.signal, 'fallback message'), err => err instanceof Error && err.message === 'fallback message');
+
+  await assert.rejects(() => sharedRunParallelFailFast([], { signal: errAc.signal }), err => err === errReason);
+  await assert.rejects(
+    () => sharedRunParallelFailFast([], { signal: strAc.signal }),
+    err => err instanceof Error && err.message === 'Parallel execution aborted',
+  );
+  assert.deepEqual(await sharedRunParallelFailFast([]), []);
+});
+
+test('parseConsumerArgs handles default, lifecycle, profiles, --all-modes, both, and conflicts', () => {
+  assert.deepEqual(parseConsumerArgs([], {}), {
+    allModes: false,
+    profileMode: false,
+    ruleLifecycleMode: false,
+    includeRuleLifecycle: false,
+  });
+  assert.deepEqual(parseConsumerArgs([], { AVA_WORK_ORDER_RULE_LIFECYCLE: '1' }), {
+    allModes: false,
+    profileMode: false,
+    ruleLifecycleMode: true,
+    includeRuleLifecycle: true,
+  });
+  assert.deepEqual(parseConsumerArgs([], { AVA_WORK_ORDER_PROFILES: '1' }), {
+    allModes: false,
+    profileMode: true,
+    ruleLifecycleMode: false,
+    includeRuleLifecycle: false,
+  });
+  assert.deepEqual(parseConsumerArgs(['--all-modes'], {}), {
+    allModes: true,
+    profileMode: false,
+    ruleLifecycleMode: false,
+    includeRuleLifecycle: true,
+  });
+  assert.deepEqual(parseConsumerArgs(['--all-modes'], { AVA_WORK_ORDER_RULE_LIFECYCLE: 'both' }), {
+    allModes: true,
+    profileMode: false,
+    ruleLifecycleMode: false,
+    includeRuleLifecycle: true,
+  });
+  assert.deepEqual(parseConsumerArgs([], { AVA_WORK_ORDER_RULE_LIFECYCLE: 'both' }), {
+    allModes: true,
+    profileMode: false,
+    ruleLifecycleMode: false,
+    includeRuleLifecycle: true,
+  });
+  assert.throws(
+    () => parseConsumerArgs(['--all-modes'], { AVA_WORK_ORDER_RULE_LIFECYCLE: '1' }),
+    /--all-modes cannot be combined with AVA_WORK_ORDER_RULE_LIFECYCLE=1/,
+  );
+  assert.throws(
+    () => parseConsumerArgs(['--all-modes'], { AVA_WORK_ORDER_RULE_LIFECYCLE: '0' }),
+    /--all-modes cannot be combined with AVA_WORK_ORDER_RULE_LIFECYCLE=0/,
+  );
+  assert.throws(
+    () => parseConsumerArgs(['--all-modes'], { AVA_WORK_ORDER_PROFILES: '1' }),
+    /AVA_WORK_ORDER_PROFILES=1/,
+  );
+  assert.throws(
+    () => parseConsumerArgs([], { AVA_WORK_ORDER_RULE_LIFECYCLE: 'both', AVA_WORK_ORDER_PROFILES: '1' }),
+    /AVA_WORK_ORDER_PROFILES=1/,
+  );
+  assert.throws(
+    () => parseConsumerArgs([], { AVA_WORK_ORDER_RULE_LIFECYCLE: '1', AVA_WORK_ORDER_PROFILES: '1' }),
+    /AVA_WORK_ORDER_PROFILES=1/,
+  );
+  assert.throws(() => parseConsumerArgs(['--unknown'], {}), /Unknown option/);
+  for (const badLifecycle of ['2', 'true', 'yes', ' 1', '0 ']) {
+    assert.throws(
+      () => parseConsumerArgs([], { AVA_WORK_ORDER_RULE_LIFECYCLE: badLifecycle }),
+      /AVA_WORK_ORDER_RULE_LIFECYCLE/,
+      `Expected invalid lifecycle env "${badLifecycle}" to fail closed`,
+    );
+  }
+  for (const badProfiles of ['2', 'true', 'yes', ' 1', '0 ']) {
+    assert.throws(
+      () => parseConsumerArgs([], { AVA_WORK_ORDER_PROFILES: badProfiles }),
+      /AVA_WORK_ORDER_PROFILES/,
+      `Expected invalid profiles env "${badProfiles}" to fail closed`,
+    );
+  }
+  assert.deepEqual(parseConsumerArgs([], { AVA_WORK_ORDER_RULE_LIFECYCLE: '0', AVA_WORK_ORDER_PROFILES: '0' }), {
+    allModes: false,
+    profileMode: false,
+    ruleLifecycleMode: false,
+    includeRuleLifecycle: false,
+  });
+});
+
+test('runManagedCommand streams large output to logPath and supports omitted logPath', async () => {
+  const dir = await mkdtemp(resolve(tmpdir(), 'ava-managed-stream-'));
+  try {
+    const logPath = resolve(dir, 'stream.log');
+    await runManagedCommand(
+      process.execPath,
+      ['-e', 'process.stdout.write("A".repeat(200000)); process.stderr.write("B".repeat(50000));'],
+      { cwd: dir, logPath },
+    );
+    const written = await readFile(logPath, 'utf8');
+    assert.equal(written.length, 250_000);
+    assert.equal(written.includes('A'.repeat(100)), true);
+    assert.equal(written.includes('B'.repeat(100)), true);
+
+    // Omitted logPath drains stdio cleanly without throwing.
+    await runManagedCommand(
+      process.execPath,
+      ['-e', 'process.stdout.write("C".repeat(200000)); process.stderr.write("D".repeat(50000));'],
+      { cwd: dir },
+    );
+
+    // Failing command with logPath flushes stream before rejecting and reports logPath.
+    const failLog = resolve(dir, 'fail-stream.log');
+    await assert.rejects(
+      runManagedCommand(
+        process.execPath,
+        ['-e', 'process.stderr.write("fatal-marker"); process.exit(3);'],
+        { cwd: dir, logPath: failLog },
+      ),
+      err => String(err).includes(failLog),
+    );
+    assert.equal(await readFile(failLog, 'utf8'), 'fatal-marker');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('withTempScope merges processGroup=false before calling stopChild on duplicate child entries', async () => {
+  const parent = await mkdtemp(resolve(tmpdir(), 'ava-harness-pg-merge-'));
+  const origKill = process.kill;
+  const killedPids = [];
+  process.kill = (pid, sig) => {
+    killedPids.push([pid, sig]);
+    return true;
+  };
+  try {
+    const fakeChild = Object.assign(new EventEmitter(), {
+      pid: 424242,
+      exitCode: null,
+      signalCode: null,
+      kill(sig) {
+        killedPids.push([this.pid, sig]);
+        this.exitCode = 0;
+        queueMicrotask(() => this.emit('close', 0, null));
+        return true;
+      },
+    });
+    await localCoreHarness.withTempScope(resolve(parent, 'dup'), async spawned => {
+      spawned.push({ child: fakeChild, processGroup: true });
+      spawned.push({ child: fakeChild, processGroup: false });
+    });
+    assert.equal(killedPids.some(([pid]) => pid === -424242), false, 'must not signal negative pgid when merged processGroup is false');
+    assert.equal(killedPids.some(([pid, sig]) => pid === 424242 && sig === 'SIGTERM'), true);
+  } finally {
+    process.kill = origKill;
     await rm(parent, { recursive: true, force: true });
   }
 });

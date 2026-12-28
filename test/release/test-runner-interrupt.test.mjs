@@ -15,11 +15,14 @@ test('interrupted runner stops its child group and retains the current diagnosti
  let child,directory,output='';
  try{
   await writeFile(file,`import {test} from 'node:test';
-import {writeFileSync} from 'node:fs';
+import {renameSync,writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 test('running check',async()=>{
  process.on('SIGTERM',()=>{writeFileSync(resolve(process.env.AVA_TEST_OUTPUT_ROOT,'stopped.txt'),'stopped');process.exit(0);});
- writeFileSync(resolve(process.env.AVA_TEST_OUTPUT_ROOT,'ready.txt'),String(process.pid));
+ const readyTmp=resolve(process.env.AVA_TEST_OUTPUT_ROOT,'ready.tmp');
+ const readyFile=resolve(process.env.AVA_TEST_OUTPUT_ROOT,'ready.txt');
+ writeFileSync(readyTmp,String(process.pid));
+ renameSync(readyTmp,readyFile);
  await new Promise(()=>setInterval(()=>{},1000));
 });\n`);
   child=spawn(process.execPath,[launcher,file],{cwd:fixture,env,stdio:['ignore','pipe','pipe']});
@@ -27,7 +30,12 @@ test('running check',async()=>{
   let pid;
   for(let i=0;i<500;i++){
    directory=output.match(/Disposable test deployments: (.+)/)?.[1];
-   if(directory){try{pid=Number(await readFile(resolve(directory,'ready.txt'),'utf8'));break;}catch(error){if(error.code!=='ENOENT')throw error;}}
+   if(directory){
+    try{
+     const parsed=Number((await readFile(resolve(directory,'ready.txt'),'utf8')).trim());
+     if(Number.isInteger(parsed)&&parsed>0){pid=parsed;break;}
+    }catch(error){if(error.code!=='ENOENT')throw error;}
+   }
    if(child.exitCode!==null)throw new Error(output);
    await new Promise(done=>setTimeout(done,20));
   }

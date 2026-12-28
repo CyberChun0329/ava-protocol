@@ -1,20 +1,24 @@
 # AVA Protocol performance and deployment costs
 
-On local Anvil (Cancun), deploying Core and the standard extensions uses **51,009,751 gas** across 16 transactions. Application and rule-package setup uses **1,881,423 gas** across 9 transactions. Each full workflow uses **7 transactions** and **2,204 bytes of calldata**, costing **2,207,120 gas** on the first run and a median of **1,910,218 gas** across subsequent runs on consecutive recognised states with stable package terms.
+One workflow used **7 transactions** and **2,204 bytes of calldata** on local Anvil. The first cost **2,192,303 gas**. The median for workflows 2–100 was **1,895,772 gas** with consecutive recognised states and stable terms. [WorkOrder](#workorder) uses an application-specific executor and measures role changes and correction separately.
 
 ## Benchmark the current build
 
 Build the production contracts, `PackingExecutorFixture` (`test/RuntimeSizeAndStoragePacking.t.sol`), and SDK runtime from the same checkout with the [default compiler profile](../foundry.toml).
 
 ```sh
-forge build src script test/helpers/PermissiveApplicationModule.sol test/RequestAllocation.t.sol test/RuntimeSizeAndStoragePacking.t.sol
+forge build src script test/helpers/PermissiveApplicationModule.sol test/RuntimeSizeAndStoragePacking.t.sol
 npm run build:runtime
 node scripts/benchmark_trust_tiers.mjs --json --iterations 100 --crypto-iterations 100
 ```
 
 The [benchmark](../scripts/benchmark_trust_tiers.mjs) runs on local Anvil. Check `evm.executorMode` and `evm.firstLoop` before comparing runs. `PackingExecutorFixture` consumes and completes in one call; without it, the workflow takes eight writes and 2,240 bytes of calldata.
 
-The deployment, workflow-stage, and [Rust custody](#rust-custody) tables below come from one 100-iteration `benchmark_trust_tiers.mjs` run against the `0.2.0` sources (2026-12-24, git tree `src` `e8138856bd7f8c3feaca514704f204240ab564ca`, `rust/ava-custody` `e693e551c9122e8335c9a6d08a1065f3f012ff15`, Apple M4 Pro, macOS arm64, Node v24.12.0, solc 0.8.26, default Foundry profile, Cancun on chain `313379`, `PackingExecutorFixture`, 7 transactions / 2,204 bytes calldata on `firstLoop`), using the default deadline offset (latest block timestamp plus one day). Zero bytes in the encoded timestamp or deadline can slightly change calldata gas (for example, ±12 gas per zero byte). Later sections note their own fixtures and measurement runs.
+The deployment, workflow and [custody](#rust-custody) tables use one 100-iteration run of the 0.3.0 preview on 2026-12-28. The host was an Apple M4 Pro running macOS arm64 and Node.js 24.12.0. Solidity used 0.8.26 with the default profile on Anvil Cancun (chain `313379`).
+
+To match the measured code to a checkout, run `git rev-parse HEAD:src HEAD:rust/ava-custody`. The Git tree IDs for this build are `e4bd7600e09ef20dd677ee0d8101acc996fbcbf9` and `1e3cd4b9f247c437d56d34eab61cb1f5f956747b`, respectively.
+
+The deadline defaults to the latest block timestamp plus one day. Each calldata byte that changes from nonzero to zero reduces the intrinsic cost by 12 gas. Small differences between runs can come from timestamps alone.
 
 ## Deployment and daily use
 
@@ -22,26 +26,26 @@ The [request contract](../src/extensions/requests/AVARequestAllocation.sol) pack
 
 | Operation | Transactions | Gas |
 | --- | ---: | ---: |
-| Core and standard extensions | 16 | 51,009,751 |
-| Application and rule setup | 9 | 1,881,423 |
-| First workflow | 7 | 2,207,120 |
-| Workflows 2–100, median | 7 each | 1,910,218 |
+| Core and standard extensions | 16 | 48,810,184 |
+| Application and rule setup | 10 | 2,032,774 |
+| First workflow | 7 | 2,192,303 |
+| Workflows 2–100, median | 7 each | 1,895,772 |
 
-The deployment figures exclude the example policies, executor and optional commitment extensions. Each median describes one workflow. The benchmark reports distributions rather than a sum across all 100 runs. Setup registers the application, assigns four subjects, grants permissions in one batch, registers the rule package, binds the request origin, and registers a disclosure policy.
+The deployment figures exclude the example policies, executor and optional commitment extensions. Each median describes one workflow. The benchmark reports distributions rather than a sum across all 100 runs. Setup deploys `PermissiveApplicationModule`, registers the application, assigns four subjects, grants permissions in one batch, registers the rule package, binds the request origin, and registers a disclosure policy.
 
 The benchmark uses `DefaultAVACorePolicyBundle`, `DefaultAVAExtensionPolicyModule`, and `PermissiveApplicationModule`. The creator and allocator keep separate, stable authority IDs. Each workflow uses distinct parameters and ends with a [canonical explanation](../packages/ava-sdk/src/explain.ts) verifying consumption and completion.
 
 | Stage | First gas | Later median gas | Local p50 ms | Local p95 ms |
 | --- | ---: | ---: | ---: | ---: |
-| Register evidence | 269,937 | 187,882 | 13.76 | 15.19 |
-| Register governed object | 315,886 | 253,777 | 13.81 | 15.13 |
-| Form Challengeable state | 433,420 | 418,252 | 15.81 | 17.94 |
-| Vest recognised state | 245,977 | 245,989 | 14.30 | 16.64 |
-| Create request | 414,751 | 297,215 | 15.13 | 17.39 |
-| Approve Allocation | 254,426 | 234,368 | 15.35 | 17.22 |
-| Consume and complete | 272,723 | 272,735 | 15.77 | 17.20 |
-| Explain request | — | — | 3.33 | 7.30 |
-| Full workflow | 2,207,120 | 1,910,218 | 106.03 | 117.78 |
+| Register evidence | 267,467 | 185,412 | 13.21 | 14.48 |
+| Register governed object | 315,196 | 253,087 | 13.44 | 14.23 |
+| Form Challengeable state | 429,728 | 414,931 | 15.56 | 16.81 |
+| Vest recognised state | 244,695 | 244,707 | 14.16 | 14.85 |
+| Create request | 417,244 | 299,708 | 14.72 | 16.13 |
+| Approve Allocation | 249,871 | 229,813 | 14.79 | 15.85 |
+| Consume and complete | 268,102 | 268,114 | 15.01 | 16.04 |
+| Explain request | — | — | 2.75 | 4.93 |
+| Full workflow | 2,192,303 | 1,895,772 | 104.33 | 109.68 |
 
 Latency includes RPC and receipt observation across all 100 workflows with a 10 ms polling interval. Local Anvil timings reflect single-host execution and do not predict network inclusion or finality.
 
@@ -54,21 +58,23 @@ Two storage choices govern per-request gas in `AVARequestAllocation`:
 
 ### WorkOrder
 
-The [WorkOrder consumer](../examples/independent-app/check.ts) installed the 0.2.0 archives and ran on local Anvil on 2026-12-24 (chain `31337`, default automining). The table excludes deployment, installation and the admin handover. The encoded deadline can slightly change calldata gas between runs.
+The [WorkOrder consumer](../examples/independent-app/check.ts) installed the 0.3.0 archives and ran on local Anvil on 2026-12-28 (chain `31337`, default automining). These figures exclude deployment, installation and the admin handover.
 
 | Default run | Transactions | Calldata B | Gas |
 | --- | ---: | ---: | ---: |
-| Register inspection, recognise completion, approve and close | 7 | 2,140 | 2,405,051 |
+| Register inspection, recognise completion, approve and close | 7 | 2,140 | 2,389,131 |
 | Revoke and restore manager role Allocation permission | 2 | 264 | 76,975 |
-| Register correction evidence, challenge effect and record limited finding | 3 | 1,100 | 1,295,735 |
+| Register correction evidence, challenge effect and record limited finding | 3 | 1,100 | 1,283,105 |
 
-Together these 12 transactions used **3,777,761 gas** and **3,504 bytes** of calldata. In a separate run (`AVA_WORK_ORDER_RULE_LIFECYCLE=1`), the manager approved a second order under the original package. The executor closed it after the successor took effect. The `rule-lifecycle` phase alone used **6,726,503 gas** and **11,340 bytes** across 19 transactions.
+Together these 12 transactions used **3,749,211 gas** and **3,504 bytes** of calldata. In the separate rule change run, the manager approved a second order under the original package. The executor closed it after the successor took effect. The `rule-lifecycle` phase alone used **6,692,331 gas** and **11,340 bytes** across 19 transactions.
 
 ### Optional batch costs
 
-A [commitment batch](commitment-fulfillment.md) encodes an 8-byte `AVAB` v1 header (`0x415641420101` + `itemCount`) and 312 bytes per slot (3,128 bytes for ten slots before signature, authorisation fields, handoff epochs and ABI framing). The 256-slot wire format limit is **not** a measured safe settlement size for a 30M-gas block, and `MAX_AUTO_NOTICE_ORIGINS` (16 distinct origins) neither caps total notices at 16 (shared origins fan out across all matching slots) nor sets a fixed gas ceiling (per-state chain length up to 64 hops and per-origin fan-out both add gas).
+The [batch format](commitment-fulfillment.md) allows up to 256 slots. Its 8-byte `AVAB` v1 header (`0x415641420101` plus the item count) and 312 bytes per slot take 3,128 bytes for ten slots, before signatures, authorisation fields, handoff epochs and ABI encoding.
 
-Measured standalone `settleBatch` transaction receipt gas (completely isolated from setup; prior `0.2.0` measurement; Apple M4 Pro, macOS arm64, Node v24.12.0, solc 0.8.26 via-IR optimizer 200, local Anvil Cancun with block gas limit raised to 60M so oversize batches complete; `S_at_selection_default`, downgraded origins with inline notice materialization enabled):
+Choose the batch size by gas budget. Automatic processing covers up to 16 distinct origins, and each can trigger notices for many items. Longer histories cost more to check, up to 64 transitions per origin. A valid 256-slot batch can exceed a 30M-gas block.
+
+These historical `settleBatch` receipts exclude setup. The 2026-12-24 run used downgraded origins, inline notices and `S_at_selection_default` on local Anvil Cancun. The block limit was raised to 60M to measure oversized transactions. The host used an Apple M4 Pro, macOS arm64, Node.js 24.12.0 and solc 0.8.26 with via-IR and 200 optimiser runs.
 
 | Scenario | Slots | Distinct origins | Hops/origin | Tx calldata B | `settleBatch` gas | Fits 30M block | Inline notices | Deferred / recovery |
 | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |
@@ -86,49 +92,59 @@ Budget separately for any later item review (`materializeLeaf`), deferred notice
 
 ### Recovery and correction
 
-`npm run test:sol:gas` verifies the [Foundry gas snapshot](../.gas-snapshot) covering **800** deterministic tests across 64 suites. Whole-test figures include test setup and assertions; use transaction receipts above for fee estimates.
+`npm run test:sol:gas` verifies the [Foundry gas snapshot](../.gas-snapshot) covering **882** deterministic tests across 65 suites. Whole-test figures include test setup and assertions; use transaction receipts above for fee estimates.
 
 | Whole-test gas | Gas |
 | --- | ---: |
-| `testRestoredSourceRequiresFreshAllocationAndPreservesOldDecision` | 2,292,326 |
-| `testNoEffectFailureRecoversOnceAndAppliesOneRealEffect` | 2,612,096 |
-| `testIndependentWithdrawalSurvivesOrdinaryVetoAndHistoricalInputLoss` | 1,569,984 |
+| `testRestoredSourceRequiresFreshAllocationAndPreservesOldDecision` | 2,272,176 |
+| `testNoEffectFailureRecoversOnceAndAppliesOneRealEffect` | 2,567,362 |
+| `testIndependentWithdrawalSurvivesOrdinaryVetoAndHistoricalInputLoss` | 1,559,856 |
 
 ## Contract sizes
 
-Runtime headroom is relative to the 24,576-byte EIP-170 limit. Creation size excludes constructor arguments. Measured with `forge build --sizes --skip test --skip script --offline` against the same `src` tree (`e8138856bd7f8c3feaca514704f204240ab564ca`). See [release checks](versioning-and-stability.md#2-release-checks) for required margins.
+The table uses `forge build --sizes --offline src` for the 0.3.0 preview. Runtime headroom is the space left under the 24,576-byte EIP-170 limit. Creation size excludes constructor arguments. See [release checks](versioning-and-stability.md#2-release-checks) for required margins.
 
 | Contract | Runtime B | Headroom B | Creation B |
 | --- | ---: | ---: | ---: |
-| `AVABatchCommitmentExtension` | 22,193 | 2,383 | 25,142 |
-| `AVAEvidenceRegistry` | 21,702 | 2,874 | 22,877 |
-| `AVAGovernanceKernel` | 21,031 | 3,545 | 35,774 |
-| `AVARequestAllocation` | 20,972 | 3,604 | 29,110 |
-| `AVADecisionRegistry` | 20,582 | 3,994 | 22,677 |
-| `AVAHierarchicalDelegation` | 20,487 | 4,089 | 21,928 |
-| `AVADecisionWitnessValidation` | 20,223 | 4,353 | 20,256 |
-| `AVACoreRulePackageRegistry` | 19,030 | 5,546 | 19,516 |
-| `AVAChallengeExtension` | 18,081 | 6,495 | 19,623 |
-| `AVARequestSupport` | 17,874 | 6,702 | 18,675 |
-| `AVACorrectionRegistry` | 17,849 | 6,727 | 18,082 |
-| `AVACrossKernelEvidencePolicy` | 15,581 | 8,995 | 17,045 |
-| `AVACrossKernelAnchor` | 14,326 | 10,250 | 14,908 |
-| `AVANoticeObligationExtension` | 13,734 | 10,842 | 14,735 |
-| `AVARecognitionDependencies` | 12,021 | 12,555 | 12,298 |
-| `AVAOffchainAnchorExtension` | 9,305 | 15,271 | 9,957 |
-| `AVALivenessGuard` | 8,564 | 16,012 | 9,691 |
-| `AVAWorkflowPolicyRouter` | 8,475 | 16,101 | 9,164 |
-| `AVALeasePolicy` | 8,238 | 16,338 | 9,175 |
-| `AVAKeeperGateway` | 7,253 | 17,323 | 8,156 |
-| `AVAExecutionLifecycle` | 6,572 | 18,004 | 6,647 |
-| `AVADispatchTrackGuard` | 6,561 | 18,015 | 7,141 |
-| `AVAChallengePolicyValidation` | 4,968 | 19,608 | 4,998 |
+| `AVABatchCommitmentExtension` | 20,961 | 3,615 | 23,868 |
+| `AVARequestAllocation` | 20,461 | 4,115 | 28,899 |
+| `AVAEvidenceRegistry` | 20,350 | 4,226 | 21,553 |
+| `AVADecisionRegistry` | 20,343 | 4,233 | 22,452 |
+| `AVAHierarchicalDelegation` | 20,123 | 4,453 | 21,543 |
+| `AVAGovernanceKernel` | 19,574 | 5,002 | 33,567 |
+| `AVADecisionWitnessValidation` | 19,147 | 5,429 | 19,180 |
+| `AVARequestSupport` | 17,985 | 6,591 | 18,758 |
+| `AVAChallengeExtension` | 17,736 | 6,840 | 19,271 |
+| `AVACorrectionRegistry` | 17,057 | 7,519 | 17,290 |
+| `AVACoreRulePackageRegistry` | 15,190 | 9,386 | 15,662 |
+| `AVACrossKernelEvidencePolicy` | 14,821 | 9,755 | 16,336 |
+| `AVACrossKernelAnchor` | 14,115 | 10,461 | 14,697 |
+| `AVANoticeObligationExtension` | 13,992 | 10,584 | 15,450 |
+| `AVARecognitionDependencies` | 12,001 | 12,575 | 12,278 |
+| `AVAOffchainAnchorExtension` | 9,010 | 15,566 | 9,662 |
+| `AVALivenessGuard` | 8,793 | 15,783 | 10,115 |
+| `AVALeasePolicy` | 8,178 | 16,398 | 9,115 |
+| `AVAWorkflowPolicyRouter` | 7,736 | 16,840 | 8,534 |
+| `AVAKeeperGateway` | 7,070 | 17,506 | 7,973 |
+| `AVADispatchTrackGuard` | 6,957 | 17,619 | 7,537 |
+| `AVAExecutionLifecycle` | 6,872 | 17,704 | 6,947 |
+| `AVAChallengePolicyValidation` | 4,824 | 19,752 | 4,854 |
 | `AVAApplicationRegistry` | 3,350 | 21,226 | 3,561 |
-| `AVADisclosurePolicyRegistry` | 3,085 | 21,491 | 3,556 |
-| `AVAIdentityRegistry` | 2,873 | 21,703 | 3,105 |
+| `AVAIdentityRegistry` | 2,864 | 21,712 | 3,096 |
+| `AVADisclosurePolicyRegistry` | 2,843 | 21,733 | 3,307 |
 | `AVAAuthorityMatrix` | 2,399 | 22,177 | 2,886 |
 
-`AVAAuthorityMatrix` packs each `(appId, roleKey, actionKey)` permission flag and monotonic `uint64 revocationEpoch` in one storage slot. On local Anvil (Cancun, `rootAdmin` path; `appAdmin` adds `2,212` gas and calldata varies by `±12` gas per zero byte), standalone `setPermission` receipts measure **55,563 gas** for an initial `false -> true` grant, **38,512 gas** for a `true -> false` revocation, **38,463 gas** for a subsequent `false -> true` restore (**76,975 gas** for a revoke-and-restore cycle), and **35,433** / **35,445 gas** for `false -> false` / `true -> true` no-op writes that skip redundant `SSTORE`s (132 B calldata with 32 zero bytes for `false` and 31 for `true`).
+`AVAAuthorityMatrix` stores the permission flag and its `uint64 revocationEpoch` together for each application, role and action. On Anvil Cancun the root admin paid **76,975 gas** to revoke and restore one permission. Only revocation advances the epoch.
+
+| `setPermission` call | Gas |
+| --- | ---: |
+| First grant | 55,563 |
+| Revoke | 38,512 |
+| Restore | 38,463 |
+| Leave denied | 35,433 |
+| Leave allowed | 35,445 |
+
+The application admin path adds 2,212 gas in this fixture. Each call carries 132 bytes of calldata. The two unchanged cases skip the storage write.
 
 ## SDK and service reads
 
@@ -137,20 +153,20 @@ Runtime headroom is relative to the 24,576-byte EIP-170 limit. Creation size exc
 - The [300-request impact case](../packages/ava-service/test/batch-and-impact-concurrency.test.ts) issues **345 support subcalls** (85 exact-only, 85 scoped-only, 130 both); batching determines RPC call count.
 - The [one-hop explanation](../packages/ava-sdk/test/explain.test.ts) reuses state and evidence reads at one pinned block across three sequential batches and checks each transition ID separately.
 
-Minified ES2022 browser bundle sizes below are measured with `esbuild` (`viem` external; prior `0.2.0` build). [Browser bundle tests](../packages/ava-sdk/test/browser-bundle.test.ts) enforce upper size caps on the main entry points and narrow `evaluateNoticeLifecycle` (while `Request and effect explanations` is checked for non-emptiness and tree-shaking without an upper cap), and [portable-rules tests](../packages/ava-sdk/test/portable-rules.test.ts) enforce the full and evaluator-only `portable-rules` caps; the standalone `readPermissionState`, standalone `evaluatePortableRuleV1`, and combined `AvaServiceClient` + `AvaTransactionFlow` rows are direct `esbuild` measurements (the combined row counts shared code once).
+These are minified ES2022 bundles built with `esbuild` on 2026-12-28, with `viem` supplied separately. The combined client and transaction flow share code. See the [browser tests](../packages/ava-sdk/test/browser-bundle.test.ts) and [portable rules tests](../packages/ava-sdk/test/portable-rules.test.ts) for the imports with enforced [size limits](versioning-and-stability.md#typescript-sdk-and-local-service-packages).
 
 | Import | Minified B |
 | --- | ---: |
-| `AvaSdk` | 56,197 |
-| `readPermissionState` (standalone narrow import) | 3,794 |
-| Request and effect explanations | 29,069 |
-| Optional extension verifier and names | 7,702 |
-| `evaluatePortableRuleV1` (portable rules) | 6,371 |
-| `evaluateNoticeLifecycle` (portable rules, narrow import) | 3,822 |
-| `AvaServiceClient` | 13,847 |
-| `AvaTransactionFlow` | 9,826 |
-| Service client and transaction flow together | 22,345 |
-| External effect helpers and adapter | 7,951 |
+| `AvaSdk` | 59,344 |
+| `readPermissionState` (standalone narrow import) | 5,108 |
+| Request and effect explanations | 30,789 |
+| Optional extension verifier and names | 9,823 |
+| `evaluatePortableRuleV1` (portable rules) | 6,402 |
+| `evaluateNoticeLifecycle` (portable rules, narrow import) | 3,856 |
+| `AvaServiceClient` | 16,931 |
+| `AvaTransactionFlow` | 11,491 |
+| Service client and transaction flow together | 26,980 |
+| External effect helpers and adapter | 9,449 |
 
 ## Rust custody
 
@@ -162,19 +178,49 @@ The [benchmark](../scripts/benchmark_trust_tiers.mjs) mirrors [`LocalMaterialCus
 | `firstPutMs` | First `put` request to response, including encryption, file sync, exclusive publication, and directory sync. Also included in `operations.vaultPutAes256Gcm`. |
 | `timeToFirstPutMs` | End-to-end time from launch through the first write receipt, including both intervals and caller overhead. |
 
-Measured with a release build (700,528 bytes, `x25519-mlkem768`) over 100 iterations (4,096-byte plaintext payload, 10,522-byte sealed bundle) on a persistent `--worker` process (`startupAndCheckMs`: 8.97 ms, `firstPutMs`: 0.54 ms, `timeToFirstPutMs`: 9.54 ms):
+The 700,544-byte release binary used `x25519-mlkem768` and a persistent worker for 100 iterations. Each 4,096-byte payload produced a 10,522-byte sealed bundle. Startup and credential checks took 1,275.42 ms. The first write took 2.26 ms, bringing the time from launch to the first receipt to 1,277.87 ms.
 
 | Operation | Local p50 ms | Local p95 ms | Local max ms |
 | --- | ---: | ---: | ---: |
-| Vault write (AES-256-GCM) | 0.32 | 0.47 | 0.54 |
-| Generate transfer key | 0.18 | 0.24 | 0.32 |
-| Seal transfer | 0.30 | 0.40 | 0.46 |
-| Open transfer | 0.14 | 0.18 | 0.20 |
+| Vault write (AES-256-GCM) | 0.36 | 0.70 | 2.26 |
+| Generate transfer key | 0.25 | 0.52 | 1.05 |
+| Seal transfer | 0.27 | 0.50 | 0.75 |
+| Open transfer | 0.21 | 0.37 | 0.53 |
 
 The first launch of a newly installed binary can include OS executable verification (observed up to ~2.25 s on macOS arm64 before Rust `main`, while the first `put` itself remained 1–2 ms). For latency-sensitive uploads, [verify the configuration before admitting writes](../packages/ava-service/README.md#custody-startup). For backup capacity, see the [encrypted archive limit](versioning-and-stability.md#rust-custody-and-stored-formats).
 
 ## Estimating network fees
 
-Multiply receipt gas by the effective gas price in wei and divide by `10^18` for the execution fee in ETH. At an assumed 0.01 gwei, a 1,910,218-gas workflow costs `0.00001910218 ETH` in execution gas. Add any network-specific data and operator fees; permissioned chains may charge zero fees while still enforcing gas limits.
+Multiply receipt gas by the effective gas price in wei and divide by `10^18` for the execution fee in ETH. At an assumed 0.01 gwei, a 1,895,772-gas workflow costs `0.00001895772 ETH` in execution gas. Add any network-specific data and operator fees; permissioned chains may charge zero fees while still enforcing gas limits.
 
 The benchmark report includes fee projections across deployment tiers. See [Trust tiers](trust-tiers.md) for finality assumptions and [Off-chain receipts](offchain-substrate.md) for anchoring costs.
+
+The two network checks below used an earlier source tree. They document those deployments only. Repeat them on the intended build before relying on network-specific results.
+
+### Public testnet validation (Base Sepolia)
+
+Measured once on live Base Sepolia (`chainId 84532`, 2026-12-25, `src` tree `e8138856bd7f8c3feaca514704f204240ab564ca`, solc 0.8.26, default Foundry profile) using [`verify-public-testnet.mjs`](../deploy/trust-tiers/verify-public-testnet.mjs) with disposable synthetic accounts, broadcasting through `https://sepolia.base.org` and verifying independently through `https://base-sepolia-rpc.publicnode.com`:
+
+| Phase | Txs | L2 gas | L1 data gas | Effective L2 gas price | L2 fee (ETH) | L1 fee (wei) | Total (ETH) |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| `DeployAVACore.runDeterministic` (5 libraries, 10 Core, off-chain anchor, 2 default policies, `proposeAdmin`) | 19 | 51,762,930 | 1,915,474 | 0.006000000–0.006001626 gwei | 0.000310584165247968 | 1,872,632 | 0.000310584167120600 |
+| `acceptAdmin` handover + 19-module synthetic app setup | 9 | 1,821,962 | 42,761 | 0.006000000 gwei | 0.000010931772000000 | 44,571 | 0.000010931772044571 |
+
+The independent observer checked `ADMIN()` and `pendingAdmin()` at the end of deployment (block `76,424,087`). After `acceptAdmin` at `76,424,116`, the observer waited for 14 confirmations (12 required), then checked both fields again along with `exportPublicDeployment` and `AvaExtensions.verify`.
+
+Eight setup transactions installed a synthetic application with 19 modules in blocks `76,424,171`–`76,424,296`. At the final block (`0x3edaec35e80c9bd4ea432bd163e7e8c9aedc1b1233d0855cf1f0b02febfa3133`), `verifyInstallation` reported ready with no findings. The executor failed the admin check as expected.
+
+A local Tier 1 mirror (chain `313371`, starting nonce `123`) matched all 14 addresses and runtime code hashes. The largest runtime used 21,702 bytes, leaving 2,874 bytes. EIP-712 domains and allocation commitments differed by chain.
+
+### Private QBFT validation (Hyperledger Besu)
+
+Measured once on live `hyperledger/besu:26.11.3` Docker containers (2026-12-25, `src` tree `e8138856bd7f8c3feaca514704f204240ab564ca`, solc 0.8.26, default Foundry profile, zero base fee) using [`live-besu-verify.mjs`](../deploy/trust-tiers/live-besu-verify.mjs) against the committed Tier 1 and Tier 2 Compose templates:
+
+| Tier | Chain ID | Topology | Write / Observer peers | `DeployAVACore.runOnChain` txs | Deploy gas | Deploy time (s) | Observer sync block |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |
+| Tier 1 (`local-org`) | `313371` | 1 QBFT validator + 1 independent observer | `1` / `1` | 15 | 48,885,992 | 35.30 | 16 |
+| Tier 2 (`consortium`) | `313372` | 3 QBFT validators + 1 observer + `consortium-tx-relay` | `3` / `3` | 15 | 48,885,992 | 34.68 | 18 |
+
+On each network, an independent observer checked the exported deployment and verified the extensions and the 19-module application. Both installations reported ready and rejected the executor as an administrator.
+
+All 14 Core and off-chain anchor contracts had identical addresses and runtime code hashes across the two networks. The largest runtime used 21,702 bytes, leaving 2,874 bytes. EIP-712 domains and allocation commitments differed by chain.

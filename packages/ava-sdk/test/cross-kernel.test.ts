@@ -1,17 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
-import { dirname, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import {
   concatHex,
-  createPublicClient,
-  createWalletClient,
   encodeAbiParameters,
-  http,
   keccak256,
   recoverAddress,
   stringToHex,
@@ -19,10 +10,9 @@ import {
   zeroHash,
   type Abi,
   type Address,
-  type Chain,
   type Hex,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { createEphemeralAccount, loadForgeArtifact, startAnvil } from './_anvil-helper.ts';
 import {
   CROSS_KERNEL_ANCHOR_EIP712_NAME,
   CROSS_KERNEL_ANCHOR_EIP712_VERSION,
@@ -51,7 +41,7 @@ import {
   type ForeignRecognitionLeaf,
 } from '../src/index.ts';
 
-const ANCHORER_ACCOUNT = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
+const ANCHORER_ACCOUNT = createEphemeralAccount();
 const ANCHOR_CONTRACT = '0x000000000000000000000000000000000000c001' as Address;
 const SOURCE_KERNEL = '0x000000000000000000000000000000000000b001' as Address;
 const LOCAL_CHAIN_ID = 31337;
@@ -399,6 +389,23 @@ test('cross-kernel Merkle proofs match the TypeScript port of the Solidity verif
   }
 });
 
+test('Merkle batch digests and leaves are frozen so callers cannot corrupt getProof', async () => {
+  const { buildReceiptMerkleBatch } = await import('../src/merkle-batch.ts');
+  const d1 = keccak256(stringToHex('receipt.1'));
+  const d2 = keccak256(stringToHex('receipt.2'));
+  const batch = buildReceiptMerkleBatch([d1, d2]);
+  const initialProof = batch.getProof(0);
+  assert.equal(Object.isFrozen(batch.digests), true);
+  assert.equal(Object.isFrozen(batch.leaves), true);
+  assert.throws(() => { (batch.leaves as Hex[])[1] = zeroHash; }, TypeError);
+  assert.throws(() => { (batch.digests as Hex[])[0] = zeroHash; }, TypeError);
+  assert.deepEqual(batch.getProof(0), initialProof);
+
+  const tree = buildCrossKernelStateTree([makeLeaf(1n), makeLeaf(2n)]);
+  assert.equal(Object.isFrozen(tree.leafHashes), true);
+  assert.equal(Object.isFrozen(tree.merkleLeaves), true);
+});
+
 test('invalid signing domains and out-of-range fields reject the signing request', async () => {
   const domain = crossKernelAnchorDomain(LOCAL_CHAIN_ID, ANCHOR_CONTRACT);
   const validLeaf = makeLeaf(1n);
@@ -467,116 +474,29 @@ test('invalid signing domains and out-of-range fields reject the signing request
   assert.throws(() => computeForeignRecognitionLeafHash({ ...validLeaf, sourceObjectId: 0n }), /sourceObjectId/);
   assert.throws(() => computeForeignEvidenceCommitment(LOCAL_APP_ID, validLeaf, zeroHash), /finalityRuleHash/);
   assert.throws(() => buildCrossKernelStateTree([]), /At least one/);
+  const sparse1: ForeignRecognitionLeaf[] = [];
+  sparse1.length = 1;
+  assert.throws(() => buildCrossKernelStateTree(sparse1), /Invalid leaves\[0\]/);
+  const sparse2: ForeignRecognitionLeaf[] = [];
+  sparse2.length = 2;
+  sparse2[1] = validLeaf;
+  assert.throws(() => buildCrossKernelStateTree(sparse2), /Invalid leaves\[0\]/);
+
+  // verifyCrossKernelMerkleProof fails closed with false on malformed leaf objects instead of throwing
+  const tree = buildCrossKernelStateTree([validLeaf]);
+  const proof = tree.getProof(0);
+  assert.equal(verifyCrossKernelMerkleProof(validLeaf, proof, tree.root), true);
+  assert.equal(verifyCrossKernelMerkleProof({ ...validLeaf, sourceStatus: 10 }, proof, tree.root), false);
+  assert.equal(verifyCrossKernelMerkleProof({ ...validLeaf, sourceObjectId: 0n }, proof, tree.root), false);
+  assert.equal(verifyCrossKernelMerkleProof({ ...validLeaf, sourceAppId: zeroHash }, proof, tree.root), false);
+  assert.equal(verifyCrossKernelMerkleProof(null as never, proof, tree.root), false);
 });
 
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-const BUILD_OUT = resolve(REPO_ROOT, '.build/out');
-const ROOT_ADMIN = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
-
-interface ForgeArtifact {
-  readonly abi: Abi;
-  readonly bytecode: Hex;
-  readonly linkReferences: Record<string, Record<string, readonly { readonly start: number; readonly length: number }[]>>;
-}
-
-async function loadForgeArtifact(solFile: string, contractName: string): Promise<ForgeArtifact> {
-  const artifactPath = resolve(BUILD_OUT, solFile, `${contractName}.json`);
-  assert.ok(existsSync(artifactPath), `Missing compiled artifact ${artifactPath}`);
-  const parsed = JSON.parse(await readFile(artifactPath, 'utf8')) as {
-    abi: Abi;
-    bytecode: { object: Hex; linkReferences?: ForgeArtifact['linkReferences'] };
-  };
-  return {
-    abi: parsed.abi,
-    bytecode: parsed.bytecode.object,
-    linkReferences: parsed.bytecode.linkReferences ?? {},
-  };
-}
-
-function linkArtifactBytecode(artifact: ForgeArtifact, linked: Record<string, Address>): Hex {
-  let hex = artifact.bytecode.startsWith('0x') ? artifact.bytecode.slice(2) : artifact.bytecode;
-  for (const [srcPath, libs] of Object.entries(artifact.linkReferences)) {
-    for (const [libName, refs] of Object.entries(libs)) {
-      const addr = linked[`${srcPath}:${libName}`];
-      assert.ok(addr, `Missing linked library ${srcPath}:${libName}`);
-      const cleanAddr = addr.slice(2).toLowerCase();
-      for (const { start, length } of refs) {
-        assert.equal(length, 20);
-        hex = hex.slice(0, start * 2) + cleanAddr + hex.slice(start * 2 + 40);
-      }
-    }
-  }
-  assert.equal(hex.includes('__$'), false, 'Unresolved link placeholder');
-  return `0x${hex}` as Hex;
-}
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const srv = createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr === 'string') return reject(new Error('Failed to bind ephemeral port'));
-      srv.close(err => (err ? reject(err) : resolvePort(addr.port)));
-    });
-  });
-}
-
-async function waitForAnvil(rpcUrl: string, expectedChainId: number): Promise<void> {
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(rpcUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }),
-      });
-      if (res.ok) {
-        const body = (await res.json()) as { result?: Hex };
-        if (body.result && Number(BigInt(body.result)) === expectedChainId) return;
-      }
-    } catch {}
-    await new Promise(r => setTimeout(r, 50));
-  }
-  throw new Error(`Timed out waiting for Anvil at ${rpcUrl}`);
-}
-
 test('SDK signatures and Merkle proofs work with anchor submission and revocation on Anvil', async () => {
-  const port = await getFreePort();
-  const rpcUrl = `http://127.0.0.1:${port}`;
-  const anvil = spawn(
-    'anvil',
-    ['--host', '127.0.0.1', '--port', String(port), '--chain-id', String(LOCAL_CHAIN_ID), '--hardfork', 'cancun', '--silent'],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
-  );
-  let stderr = '';
-  anvil.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
-
-  const stopAnvil = async () => {
-    if (anvil.exitCode !== null) return;
-    await new Promise<void>(resolveExit => {
-      const timer = setTimeout(() => {
-        try { anvil.kill('SIGKILL'); } catch {}
-        resolveExit();
-      }, 3_000);
-      anvil.once('exit', () => { clearTimeout(timer); resolveExit(); });
-      try { anvil.kill('SIGTERM'); } catch { clearTimeout(timer); resolveExit(); }
-    });
-  };
+  const anvil = await startAnvil({ chainId: LOCAL_CHAIN_ID, name: 'anvil-cross-kernel' });
+  const { publicClient, walletClient, deploy, rootAccount: ROOT_ADMIN } = anvil;
 
   try {
-    await waitForAnvil(rpcUrl, LOCAL_CHAIN_ID);
-
-    const chain: Chain = {
-      id: LOCAL_CHAIN_ID,
-      name: 'anvil-cross-kernel',
-      nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
-      rpcUrls: { default: { http: [rpcUrl] } },
-    };
-    const publicClient = createPublicClient({ chain, transport: http(rpcUrl) });
-    const walletClient = createWalletClient({ account: ROOT_ADMIN, chain, transport: http(rpcUrl) });
-
     const [
       correctionLibArt,
       objValidationLibArt,
@@ -604,18 +524,6 @@ test('SDK signatures and Merkle proofs work with anchor submission and revocatio
       loadForgeArtifact('AVACrossKernelAnchor.sol', 'AVACrossKernelAnchor'),
       loadForgeArtifact('AVACrossKernelEvidencePolicy.sol', 'AVACrossKernelEvidencePolicy'),
     ]);
-
-    const deploy = async (artifact: ForgeArtifact, args: readonly unknown[] = [], linked: Record<string, Address> = {}): Promise<Address> => {
-      const hash = await walletClient.deployContract({
-        abi: artifact.abi,
-        bytecode: linkArtifactBytecode(artifact, linked),
-        args: args as never,
-      });
-      const receipt = await publicClient.waitForTransactionReceipt({ hash });
-      assert.equal(receipt.status, 'success');
-      assert.ok(receipt.contractAddress);
-      return receipt.contractAddress;
-    };
 
     const write = async (address: Address, abi: Abi, functionName: string, args: readonly unknown[]) => {
       const hash = await walletClient.writeContract({ address, abi, functionName, args: args as never });
@@ -784,9 +692,10 @@ test('SDK signatures and Merkle proofs work with anchor submission and revocatio
     assert.equal(liveAfter, false);
     assert.equal(reasonAfter, CrossKernelProofFailureReason.UpstreamRevoked);
   } catch (err) {
+    const stderr = anvil.getStderr();
     if (stderr) throw new Error(`${err instanceof Error ? err.message : String(err)}\nAnvil stderr: ${stderr}`);
     throw err;
   } finally {
-    await stopAnvil();
+    await anvil.stop();
   }
 });

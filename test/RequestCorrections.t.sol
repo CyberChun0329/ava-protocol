@@ -629,6 +629,115 @@ contract RequestCorrectionsTest is RequestAllocationFixture {
         );
     }
 
+    function testFindingReuseRejectsDeactivatedVerifierAuthorityWithActiveThirdPartyEvidence() public {
+        uint256 id = _approved();
+        executor.consume(requestAllocation, id, RESPONSE, PARAMETERS);
+        executor.complete(requestAllocation, id, EFFECT);
+        uint256 first = _file(id, AVARequestAllocation.ChallengeTarget.Effect);
+
+        // Register decision evidence under an active third-party subject distinct from verifierAuthorityId.
+        address thirdParty = address(0xC9);
+        bytes32 thirdPartySubject = keccak256("correction.third.party.subject");
+        identityRegistry.assignSubject(thirdParty, APP, ROLE_SOURCE, thirdPartySubject, "test:third-party");
+        requestVm.prank(thirdParty);
+        uint256 thirdPartyEvidenceId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: thirdPartySubject,
+                commitment: keccak256("third.party.decision.evidence"),
+                evidenceTypeHash: keccak256("correction.decision"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: thirdPartySubject,
+                uri: "test:third-party-evidence"
+            })
+        );
+
+        AVARequestAllocation.ResolutionInput memory firstInput =
+            _resolutionInput(first, AVARequestAllocation.ResolutionOutcome.Residual, 0);
+        firstInput.decisionEvidenceId = thirdPartyEvidenceId;
+        requestVm.prank(VERIFIER_ACTOR);
+        requestAllocation.resolveRequestChallenge(firstInput);
+
+        IAVACorrectionReview corrections = kernel.CORRECTIONS();
+        uint256 findingId = corrections.findingIdByCase(requestAllocation.correctionReviewCaseIdByChallenge(first));
+        require(findingId != 0, "third-party finding missing");
+        require(corrections.getFinding(findingId).evidenceId == thirdPartyEvidenceId, "wrong finding evidence");
+        require(corrections.getFinding(findingId).verifierAuthorityId == _authority(ROLE_VERIFIER), "wrong verifier");
+        require(corrections.requireUsableFindingReference(findingId).id == findingId, "active finding unusable");
+
+        // Deactivate verifierAuthorityId while leaving thirdPartySubject and thirdPartyEvidenceId active.
+        bytes32 deactivatedVerifier = _authority(ROLE_VERIFIER);
+        identityRegistry.deactivateSubject(deactivatedVerifier);
+        require(
+            evidenceRegistry.isEvidenceAvailableForPackage(thirdPartyEvidenceId, requestPackageId),
+            "third-party evidence unexpectedly unavailable"
+        );
+
+        // Direct usability check must fail closed because verifierAuthorityId is no longer active.
+        RequestCorrectionExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.UnknownReference.selector, uint256(deactivatedVerifier)));
+        corrections.requireUsableFindingReference(findingId);
+
+        // A fresh active verifier must not be able to reuse the finding via existingFindingId.
+        uint256 second = _fileFreshEffect(id);
+        address freshVerifier = address(0xCA);
+        bytes32 freshAuthority = keccak256("correction.fresh.verifier.third.party");
+        identityRegistry.assignSubject(freshVerifier, APP, ROLE_VERIFIER, freshAuthority, "test:fresh-verifier-2");
+        requestVm.prank(freshVerifier);
+        uint256 freshEvidenceId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_VERIFIER,
+                subjectId: freshAuthority,
+                commitment: keccak256("fresh.verifier.third.party.decision"),
+                evidenceTypeHash: keccak256("correction.decision"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: freshAuthority,
+                uri: "test:fresh-verifier-2-evidence"
+            })
+        );
+        AVARequestAllocation.ResolutionInput memory reuseInput = AVARequestAllocation.ResolutionInput({
+            challengeId: second,
+            expectedPreviousResolutionId: first,
+            roleKey: ROLE_VERIFIER,
+            authorityId: freshAuthority,
+            decisionEvidenceId: freshEvidenceId,
+            outcome: AVARequestAllocation.ResolutionOutcome.Residual,
+            reasonHash: keccak256("independent.decision"),
+            remedy: AVARequestAllocation.RemedyTerms(address(0), address(0), 0),
+            finding: _findingInput(true)
+        });
+        reuseInput.finding.existingFindingId = findingId;
+
+        requestVm.prank(freshVerifier);
+        RequestCorrectionExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.UnknownReference.selector, uint256(deactivatedVerifier)));
+        requestAllocation.resolveRequestChallenge(reuseInput);
+
+        uint256 secondCase = requestAllocation.correctionReviewCaseIdByChallenge(second);
+        require(
+            corrections.findingIdByCase(secondCase) == 0
+                && requestAllocation.getRequestChallenge(second).outcome == AVARequestAllocation.ResolutionOutcome.None,
+            "deactivated verifier finding reuse committed"
+        );
+
+        // Superseding the old finding with a fresh finding under active verifier authority still succeeds.
+        reuseInput.finding.existingFindingId = 0;
+        reuseInput.finding.supersedesFindingId = findingId;
+        requestVm.prank(freshVerifier);
+        requestAllocation.resolveRequestChallenge(reuseInput);
+        uint256 freshFindingId = corrections.findingIdByCase(secondCase);
+        require(
+            freshFindingId == findingId + 1 && corrections.getFinding(freshFindingId).supersedesFindingId == findingId,
+            "superseding old finding failed"
+        );
+    }
+
     function testCompensationNeedsFreshFundsAndPaysOnlyFixedRecipientOnce() public {
         CorrectionToken asset = new CorrectionToken();
         (uint256 id, uint256 challenge) = _compensate(asset);
@@ -789,6 +898,88 @@ contract RequestCorrectionsTest is RequestAllocationFixture {
         requestVm.expectRevert();
         requestAllocation.resolveRequestChallenge(input);
         require(requestAllocation.lastResolutionIdByRequest(id) == 0, "unauthorised decision written");
+    }
+
+    function testConflictedExecutorCannotResolveOwnChallenge() public {
+        uint256 id = _approved();
+        executor.consume(requestAllocation, id, RESPONSE, PARAMETERS);
+        executor.complete(requestAllocation, id, EFFECT);
+
+        uint256 allocChallenge = _file(id, AVARequestAllocation.ChallengeTarget.Allocation);
+        uint256 effectChallenge = _fileFreshEffect(id);
+
+        bytes32 executorVerifier = keccak256("executor.verifier");
+        identityRegistry.assignSubject(address(executor), APP, ROLE_VERIFIER, executorVerifier, "test:executor-verifier");
+        requestVm.prank(address(executor));
+        uint256 executorEvidence = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_VERIFIER,
+                subjectId: executorVerifier,
+                commitment: keccak256("executor.self.decision"),
+                evidenceTypeHash: keccak256("correction.decision"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: executorVerifier,
+                uri: "test:executor-decision"
+            })
+        );
+
+        AVARequestAllocation.ResolutionInput memory allocInput = AVARequestAllocation.ResolutionInput({
+            challengeId: allocChallenge,
+            expectedPreviousResolutionId: 0,
+            roleKey: ROLE_VERIFIER,
+            authorityId: executorVerifier,
+            decisionEvidenceId: executorEvidence,
+            outcome: AVARequestAllocation.ResolutionOutcome.Rejected,
+            reasonHash: keccak256("executor.self.reject.allocation"),
+            remedy: AVARequestAllocation.RemedyTerms(address(0), address(0), 0),
+            finding: _findingInput(true)
+        });
+        requestVm.prank(address(executor));
+        RequestCorrectionExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, allocChallenge));
+        requestAllocation.resolveRequestChallenge(allocInput);
+
+        AVARequestAllocation.ResolutionInput memory effectInput = AVARequestAllocation.ResolutionInput({
+            challengeId: effectChallenge,
+            expectedPreviousResolutionId: 0,
+            roleKey: ROLE_VERIFIER,
+            authorityId: executorVerifier,
+            decisionEvidenceId: executorEvidence,
+            outcome: AVARequestAllocation.ResolutionOutcome.Rejected,
+            reasonHash: keccak256("executor.self.reject.effect"),
+            remedy: AVARequestAllocation.RemedyTerms(address(0), address(0), 0),
+            finding: _findingInput(true)
+        });
+        requestVm.prank(address(executor));
+        RequestCorrectionExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, effectChallenge));
+        requestAllocation.resolveRequestChallenge(effectInput);
+
+        effectInput.outcome = AVARequestAllocation.ResolutionOutcome.Residual;
+        requestVm.prank(address(executor));
+        RequestCorrectionExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, effectChallenge));
+        requestAllocation.resolveRequestChallenge(effectInput);
+
+        require(
+            requestAllocation.lastResolutionIdByRequest(id) == 0
+                && requestAllocation.getRequestChallenge(allocChallenge).outcome
+                    == AVARequestAllocation.ResolutionOutcome.None
+                && requestAllocation.getRequestChallenge(effectChallenge).outcome
+                    == AVARequestAllocation.ResolutionOutcome.None,
+            "conflicted executor resolved own challenge"
+        );
+
+        _resolve(effectChallenge, AVARequestAllocation.ResolutionOutcome.Residual, 0);
+        require(
+            requestAllocation.lastResolutionIdByRequest(id) == effectChallenge
+                && requestAllocation.getRequestChallenge(effectChallenge).outcome
+                    == AVARequestAllocation.ResolutionOutcome.Residual,
+            "independent verifier failed after conflicted executor rejection"
+        );
     }
 
     function testOtherAppAuthorityCannotFileOrResolve() public {
@@ -1471,6 +1662,174 @@ contract RequestCorrectionsTest is RequestAllocationFixture {
                 && requestAllocation.lastResolutionIdByRequest(id) == second
                 && requestAllocation.withdrawalResolutionIdByRequest(id) == first,
             "Core TargetChanged did not close post-withdrawal allocation neutrally"
+        );
+    }
+
+    function testSiblingRejectedChallengeDoesNotBrickCoreAllocationReviewOrAllowTargetChanged() public {
+        authorityMatrix.setPermission(APP, ROLE_VERIFIER, AVACoreTypes.ACTION_REVIEW_CORRECTION, true);
+        IAVACorrectionReview corrections = IAVACorrectionReview(address(kernel.CORRECTIONS()));
+
+        // Allocation 1: decoy Rejected challenge must block TargetChanged and still permit Core Withdrawn.
+        uint256 id = _approved();
+        uint256 honest = _file(id, AVARequestAllocation.ChallengeTarget.Allocation);
+        uint256 honestCase = requestAllocation.correctionReviewCaseIdByChallenge(honest);
+        uint256 decoyEvidence = _freshEvidence(SOURCE_ACTOR, ROLE_SOURCE);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 decoy = requestAllocation.fileRequestChallenge(
+            id,
+            AVARequestAllocation.ChallengeTarget.Allocation,
+            decoyEvidence,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            REASON
+        );
+        _resolve(decoy, AVARequestAllocation.ResolutionOutcome.Rejected, 0);
+        require(
+            requestAllocation.lastResolutionIdByRequest(id) == decoy
+                && requestAllocation.withdrawalResolutionIdByRequest(id) == 0
+                && !requestAllocation.getRequest(id).consumed,
+            "decoy rejection fixture state mismatch"
+        );
+
+        IAVACorrectionReview.ReviewInput memory targetChanged = IAVACorrectionReview.ReviewInput({
+            caseId: honestCase,
+            expectedTargetVersion: decoy,
+            outcome: IAVACorrectionReview.Outcome.TargetChanged,
+            evidenceId: 0,
+            roleKey: ROLE_VERIFIER,
+            authorityId: _authority(ROLE_VERIFIER),
+            reasonHash: REASON,
+            asset: address(0),
+            recipient: address(0),
+            amount: 0,
+            finding: _findingInput(false)
+        });
+        requestVm.prank(VERIFIER_ACTOR);
+        RequestCorrectionExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, honestCase));
+        corrections.review(targetChanged);
+        require(corrections.getCase(honestCase).reviewId == 0, "decoy rejection closed active challenge as TargetChanged");
+
+        IAVACorrectionReview.ReviewInput memory withdrawInput =
+            _coreReview(honest, IAVACorrectionReview.Outcome.Withdrawn);
+        withdrawInput.expectedTargetVersion = decoy;
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 withdrawReviewId = corrections.review(withdrawInput);
+        require(
+            withdrawReviewId != 0 && requestAllocation.withdrawalResolutionIdByRequest(id) == honest
+                && requestAllocation.getRequestChallenge(honest).outcome
+                    == AVARequestAllocation.ResolutionOutcome.Withdrawn
+                && requestAllocation.lastResolutionIdByRequest(id) == honest,
+            "sibling rejection bricked Core Withdrawn"
+        );
+
+        // Allocation 2: decoy Rejected challenge must still permit Core Affirmed on concurrent pending challenge.
+        requestVm.warp(block.timestamp + 1);
+        uint256 id2 = _approved();
+        uint256 honest2 = _file(id2, AVARequestAllocation.ChallengeTarget.Allocation);
+        uint256 decoyEvidence2 = _freshEvidence(SOURCE_ACTOR, ROLE_SOURCE);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 decoy2 = requestAllocation.fileRequestChallenge(
+            id2,
+            AVARequestAllocation.ChallengeTarget.Allocation,
+            decoyEvidence2,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            REASON
+        );
+        _resolve(decoy2, AVARequestAllocation.ResolutionOutcome.Rejected, 0);
+
+        IAVACorrectionReview.ReviewInput memory affirmInput =
+            _coreReview(honest2, IAVACorrectionReview.Outcome.Affirmed);
+        affirmInput.expectedTargetVersion = decoy2;
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 affirmReviewId = corrections.review(affirmInput);
+        require(
+            affirmReviewId != 0 && requestAllocation.withdrawalResolutionIdByRequest(id2) == 0
+                && requestAllocation.getRequestChallenge(honest2).outcome
+                    == AVARequestAllocation.ResolutionOutcome.Rejected
+                && requestAllocation.lastResolutionIdByRequest(id2) == honest2,
+            "sibling rejection bricked Core Affirmed"
+        );
+
+        // Consumed, unwithdrawn Allocation after sibling Rejected resolution:
+        // TargetChanged reverts InvalidState(caseId), Withdrawn reverts InvalidState(challengeId), Affirmed succeeds.
+        bytes32 params3 = keccak256("request.correction.parameters.consumed");
+        uint64 expiry3 = uint64(block.timestamp + 1 days);
+        uint256 state3 = _createRequestState(address(executor), RESPONSE, params3, BURDEN, expiry3);
+        uint256 id3 = _createRequest(
+            AVARequestAllocation.RequestInput(state3, address(executor), RESPONSE, params3, BURDEN, expiry3)
+        );
+        _approveRequest(id3);
+        uint256 honest3 = _file(id3, AVARequestAllocation.ChallengeTarget.Allocation);
+        uint256 honest3Case = requestAllocation.correctionReviewCaseIdByChallenge(honest3);
+        uint256 decoyEvidence3 = _freshEvidence(SOURCE_ACTOR, ROLE_SOURCE);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 decoy3 = requestAllocation.fileRequestChallenge(
+            id3,
+            AVARequestAllocation.ChallengeTarget.Allocation,
+            decoyEvidence3,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            REASON
+        );
+        _resolve(decoy3, AVARequestAllocation.ResolutionOutcome.Rejected, 0);
+        executor.consume(requestAllocation, id3, RESPONSE, params3);
+
+        targetChanged.caseId = honest3Case;
+        targetChanged.expectedTargetVersion = decoy3;
+        requestVm.prank(VERIFIER_ACTOR);
+        RequestCorrectionExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, honest3Case));
+        corrections.review(targetChanged);
+
+        IAVACorrectionReview.ReviewInput memory consumedWithdraw =
+            _coreReview(honest3, IAVACorrectionReview.Outcome.Withdrawn);
+        consumedWithdraw.expectedTargetVersion = decoy3;
+        requestVm.prank(VERIFIER_ACTOR);
+        RequestCorrectionExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, honest3));
+        corrections.review(consumedWithdraw);
+
+        IAVACorrectionReview.ReviewInput memory consumedAffirm =
+            _coreReview(honest3, IAVACorrectionReview.Outcome.Affirmed);
+        consumedAffirm.expectedTargetVersion = decoy3;
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 consumedAffirmReviewId = corrections.review(consumedAffirm);
+        require(
+            consumedAffirmReviewId != 0 && requestAllocation.withdrawalResolutionIdByRequest(id3) == 0
+                && requestAllocation.getRequestChallenge(honest3).outcome
+                    == AVARequestAllocation.ResolutionOutcome.Rejected
+                && requestAllocation.lastResolutionIdByRequest(id3) == honest3,
+            "consumed unwithdrawn allocation Affirmed failed"
+        );
+
+        // Completed Effect after sibling Rejected resolution:
+        // TargetChanged reverts InvalidState(caseId) and Affirmed succeeds.
+        executor.complete(requestAllocation, id3, EFFECT);
+        uint256 honest4 = _fileFreshEffect(id3);
+        uint256 honest4Case = requestAllocation.correctionReviewCaseIdByChallenge(honest4);
+        uint256 decoy4 = _fileFreshEffect(id3);
+        _resolve(decoy4, AVARequestAllocation.ResolutionOutcome.Rejected, honest3);
+
+        targetChanged.caseId = honest4Case;
+        targetChanged.expectedTargetVersion = decoy4;
+        requestVm.prank(VERIFIER_ACTOR);
+        RequestCorrectionExactRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, honest4Case));
+        corrections.review(targetChanged);
+
+        IAVACorrectionReview.ReviewInput memory effectAffirm =
+            _coreReview(honest4, IAVACorrectionReview.Outcome.Affirmed);
+        effectAffirm.expectedTargetVersion = decoy4;
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 effectAffirmReviewId = corrections.review(effectAffirm);
+        require(
+            effectAffirmReviewId != 0
+                && requestAllocation.getRequestChallenge(honest4).outcome
+                    == AVARequestAllocation.ResolutionOutcome.Rejected
+                && requestAllocation.lastResolutionIdByRequest(id3) == honest4,
+            "completed effect Affirmed failed"
         );
     }
 

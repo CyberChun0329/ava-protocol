@@ -1,5 +1,6 @@
 import type { Address, Hex } from 'viem';
 import type { Authority, OffchainReceiptKindValue } from '@ava-protocol/sdk';
+import type { AgentErrorCode } from './errors.js';
 
 export interface AgentActor extends Authority { account: Address }
 export interface ChoiceQuestion {
@@ -39,7 +40,7 @@ export interface AgentTelemetryEvent {
   readonly servedModel?: string;
   readonly configurationId: string;
   readonly durationMs: number;
-  readonly errorCode?: 'cancelled' | 'timeout' | 'transport_error' | 'invalid_response' | 'invalid_configuration' | 'invalid_advice';
+  readonly errorCode?: AgentErrorCode;
   readonly abstentionReason?: AbstentionReason;
   readonly usage?: DecisionUsage;
   readonly assessmentStatus?: 'assessed' | 'partial' | 'abstained';

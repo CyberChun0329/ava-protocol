@@ -1,0 +1,952 @@
+[
+  {
+    "id": "00074291f9adab9c0a160e4a6f4bec1840f59064bfce98132626498ce2da49d1",
+    "check": "unused-return",
+    "description": "AVALeasePolicy.validateAuthority(IAVAAuthorityPolicyModule.AuthorityContext) (src/extensions/liveness/AVALeasePolicy.sol#372-383) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(context.actor,context.appId,context.roleKey,context.actionKey,context.authorityId) (src/extensions/liveness/AVALeasePolicy.sol#373-375)\n"
+  },
+  {
+    "id": "067de4239c119470032ce66c6ebfc13ade1bc5eb457aaa2ae322c66ad938c8f2",
+    "check": "unused-return",
+    "description": "AVACrossKernelEvidencePolicy.validateAllocation(IAVAAllocationPolicyModule.AllocationPolicyContext) (src/extensions/crosskernel/AVACrossKernelEvidencePolicy.sol#543-558) ignores return value by (stateWord,stateAppId,None) = GOVERNANCE_KERNEL.fetchSourceStateTuple(context.record.recognisedStateId) (src/extensions/crosskernel/AVACrossKernelEvidencePolicy.sol#544-545)\n"
+  },
+  {
+    "id": "07d826ae0b2d6e1120a802f491d2b9d7817f1c07d8fc715089c5fc7ad6d996a0",
+    "check": "unused-return",
+    "description": "AVAOffchainAnchorExtension.anchorBatch(AVAOffchainAnchorExtension.AnchorBatchInput) (src/extensions/offchain/AVAOffchainAnchorExtension.sol#256-312) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,input.appId,input.roleKey,ACTION_ANCHOR_OFFCHAIN_BATCH,input.authorityId) (src/extensions/offchain/AVAOffchainAnchorExtension.sol#264-266)\n"
+  },
+  {
+    "id": "085956d195612cce78c00632233dcfe94f6f30b109b45903e7e25a8f928eb3df",
+    "check": "reentrancy-no-eth",
+    "description": "Reentrancy in AVAChallengeExtension.fileChallenge(AVAChallengeExtension.ChallengeFilingInput) (src/extensions/challenge/AVAChallengeExtension.sol#306-396):\n\tExternal calls:\n\t- challengeStateTransitionId = _requestChallengeFilingTransition(challengeId,challengeState,target,input) (src/extensions/challenge/AVAChallengeExtension.sol#359-360)\n\t\t- GOVERNANCE_KERNEL.requestSourceBoundTransition(transitionInput) (src/extensions/challenge/AVAChallengeExtension.sol#1145)\n\tState variables written after the call(s):\n\t- _recordTransition(challengeId,stored,TransitionWriteInput({kind:ChallengeTransitionKind.Filing,fromStatus:ChallengeStatus.None,toStatus:ChallengeStatus.ConcernFiled,outcome:ChallengeOutcome.None,challengeStateTransitionIdBefore:challengeState.lastTransitionId,challengeStateTransitionIdAfter:challengeStateTransitionId,targetTransitionIdBefore:target.lastTransitionId,targetTransitionIdAfter:target.lastTransitionId,authorityId:challengeState.subjectId,reasonHash:input.reasonHash,reasonURI:input.reasonURI,actor:msg.sender})) (src/extensions/challenge/AVAChallengeExtension.sol#367-384)\n\t\t- challenge.lastTransitionId = uint48(transitionId) (src/extensions/challenge/AVAChallengeExtension.sol#1264)\n\tAVAChallengeExtension.challenges (src/extensions/challenge/AVAChallengeExtension.sol#205) can be used in cross function reentrancies:\n\t- AVAChallengeExtension._challengeStorage(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#1350-1353)\n\t- AVAChallengeExtension.applyCorrectionReview(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#807-866)\n\t- AVAChallengeExtension.correctionReviewCaseIdByChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#893-899)\n\t- AVAChallengeExtension.correctionTargetVersion(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#801-805)\n\t- AVAChallengeExtension.fileChallenge(AVAChallengeExtension.ChallengeFilingInput) (src/extensions/challenge/AVAChallengeExtension.sol#306-396)\n\t- AVAChallengeExtension.getChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#901-948)\n\t- AVAChallengeExtension.getChallengeTransition(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#950-1052)\n"
+  },
+  {
+    "id": "08af9d80d15ec83bc7c2d0d12008deb21eac85340d49f1ec1266e2415367e83f",
+    "check": "unused-return",
+    "description": "AVARequestAllocation._createRequest(bytes32,bytes32) (src/extensions/requests/AVARequestAllocation.sol#405-445) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,source.appId,roleKey,ACTION_CREATE_REQUEST,authorityId) (src/extensions/requests/AVARequestAllocation.sol#411)\n"
+  },
+  {
+    "id": "0a37a710b073335d99ab290ec05273511c2f52c6128db2c02df8fb58d874569b",
+    "check": "uninitialized-local",
+    "description": "AVAProcedureAdjudication._registerCorrectionCase(uint256,uint256,bytes32,AVADecisionRegistry.DecisionRecord,AVADecisionRegistry.AtomicRequest).input (src/extensions/decisions/AVAProcedureAdjudication.sol#393) is a local variable never initialized\n"
+  },
+  {
+    "id": "0b1e9e2c4f7042ff27c0df051915c009967a347e0071c25d5608b8c1bea0d971",
+    "check": "reentrancy-no-eth",
+    "description": "Reentrancy in AVAGovernanceKernel._formRecognisedState(AVAGovernanceKernel.RecognisedStateFormationInput,bytes32,string) (src/core/AVAGovernanceKernel.sol#788-930):\n\tExternal calls:\n\t- transitionId = _writeTransition(id,stateRecord,obj,TransitionWriteInput({fromStatus:AVACoreTypes.RecognisedStateStatus.None,toStatus:input.status,kind:AVACoreTypes.TransitionKind.InitialFormation,decisionPackageId:packageId,sourceRecordId:0,decisionEvidenceReceiptId:evidenceReceiptId,authorityId:input.authorityId,actor:msg.sender,reasonHash:input.reasonHash,reasonURI:input.reasonURI})) (src/core/AVAGovernanceKernel.sol#885-901)\n\t\t- IAVAPostTransitionHook(hook).onRecognisedStateTransition(IAVAPostTransitionHook.TransitionContext({appId:scope.appId,workflowKey:scope.workflowKey,packageId:packageId,governedObjectId:state.governedObjectId,recognisedStateId:stateId,transitionId:transitionId,subjectId:obj.subjectId,fromStatus:input.fromStatus,toStatus:input.toStatus,kind:input.kind})) (src/core/AVAGovernanceKernel.sol#1734-1747)\n\t- _applyTransition(id,stateRecord,obj,TransitionExecution({roleKey:input.roleKey,toStatus:AVACoreTypes.RecognisedStateStatus.Challengeable,kind:AVACoreTypes.TransitionKind.Generic,actionKey:AVACoreTypes.ACTION_TRANSITION_RECOGNISED_STATE,targetVersionId:transitionId,decisionPackageId:packageId,decisionEvidenceId:evidenceReceiptId,sourceRecordId:0,disclosureTargetId:0,authorityId:input.authorityId,actor:msg.sender,reasonHash:challengeableReasonHash,decisionHash:bytes32(0),allowInactiveEvidence:false,reasonURI:challengeableReasonURI})) (src/core/AVAGovernanceKernel.sol#906-927)\n\t\t- IAVAPostTransitionHook(hook).onRecognisedStateTransition(IAVAPostTransitionHook.TransitionContext({appId:scope.appId,workflowKey:scope.workflowKey,packageId:packageId,governedObjectId:state.governedObjectId,recognisedStateId:stateId,transitionId:transitionId,subjectId:obj.subjectId,fromStatus:input.fromStatus,toStatus:input.toStatus,kind:input.kind})) (src/core/AVAGovernanceKernel.sol#1734-1747)\n\tState variables written after the call(s):\n\t- _applyTransition(id,stateRecord,obj,TransitionExecution({roleKey:input.roleKey,toStatus:AVACoreTypes.RecognisedStateStatus.Challengeable,kind:AVACoreTypes.TransitionKind.Generic,actionKey:AVACoreTypes.ACTION_TRANSITION_RECOGNISED_STATE,targetVersionId:transitionId,decisionPackageId:packageId,decisionEvidenceId:evidenceReceiptId,sourceRecordId:0,disclosureTargetId:0,authorityId:input.authorityId,actor:msg.sender,reasonHash:challengeableReasonHash,decisionHash:bytes32(0),allowInactiveEvidence:false,reasonURI:challengeableReasonURI})) (src/core/AVAGovernanceKernel.sol#906-927)\n\t\t- transitionId = nextTransitionId ++ (src/core/AVAGovernanceKernel.sol#1621)\n\tAVAGovernanceKernel.nextTransitionId (src/core/AVAGovernanceKernel.sol#263) can be used in cross function reentrancies:\n\t- AVAGovernanceKernel._writeTransition(uint256,AVAGovernanceKernel.StoredRecognisedState,AVAGovernanceKernel.StoredGovernedObject,AVAGovernanceKernel.TransitionWriteInput) (src/core/AVAGovernanceKernel.sol#1615-1719)\n\t- AVAGovernanceKernel.nextTransitionId (src/core/AVAGovernanceKernel.sol#263)\n\t- _applyTransition(id,stateRecord,obj,TransitionExecution({roleKey:input.roleKey,toStatus:AVACoreTypes.RecognisedStateStatus.Challengeable,kind:AVACoreTypes.TransitionKind.Generic,actionKey:AVACoreTypes.ACTION_TRANSITION_RECOGNISED_STATE,targetVersionId:transitionId,decisionPackageId:packageId,decisionEvidenceId:evidenceReceiptId,sourceRecordId:0,disclosureTargetId:0,authorityId:input.authorityId,actor:msg.sender,reasonHash:challengeableReasonHash,decisionHash:bytes32(0),allowInactiveEvidence:false,reasonURI:challengeableReasonURI})) (src/core/AVAGovernanceKernel.sol#906-927)\n\t\t- b = packageBindings[packageId] (src/core/AVAGovernanceKernel.sol#425)\n\t\t- b = packageBindings[root] (src/core/AVAGovernanceKernel.sol#427)\n\tAVAGovernanceKernel.packageBindings (src/core/AVAGovernanceKernel.sol#182) can be used in cross function reentrancies:\n\t- AVAGovernanceKernel._formRecognisedState(AVAGovernanceKernel.RecognisedStateFormationInput,bytes32,string) (src/core/AVAGovernanceKernel.sol#788-930)\n\t- AVAGovernanceKernel._resolvedBindingSlotFromCalldata() (src/core/AVAGovernanceKernel.sol#381-395)\n\t- AVAGovernanceKernel._resolvedBindings(uint256) (src/core/AVAGovernanceKernel.sol#424-428)\n\t- AVAGovernanceKernel.bindPostTransitionHook(uint256,address) (src/core/AVAGovernanceKernel.sol#450-455)\n\t- AVAGovernanceKernel.bindSourceBoundTransitionRequester(uint256,address) (src/core/AVAGovernanceKernel.sol#430-435)\n\t- AVAGovernanceKernel.bindTransitionGuard(uint256,address) (src/core/AVAGovernanceKernel.sol#437-448)\n\t- AVAGovernanceKernel.governedBindingsInheritedFrom(uint256) (src/core/AVAGovernanceKernel.sol#349-353)\n\t- AVAGovernanceKernel.inheritGovernedPackageBindings(uint256,uint256) (src/core/AVAGovernanceKernel.sol#470-556)\n\t- AVAGovernanceKernel.recognisedStateUseStartedByPackage(uint256) (src/core/AVAGovernanceKernel.sol#375-379)\n\t- _applyTransition(id,stateRecord,obj,TransitionExecution({roleKey:input.roleKey,toStatus:AVACoreTypes.RecognisedStateStatus.Challengeable,kind:AVACoreTypes.TransitionKind.Generic,actionKey:AVACoreTypes.ACTION_TRANSITION_RECOGNISED_STATE,targetVersionId:transitionId,decisionPackageId:packageId,decisionEvidenceId:evidenceReceiptId,sourceRecordId:0,disclosureTargetId:0,authorityId:input.authorityId,actor:msg.sender,reasonHash:challengeableReasonHash,decisionHash:bytes32(0),allowInactiveEvidence:false,reasonURI:challengeableReasonURI})) (src/core/AVAGovernanceKernel.sol#906-927)\n\t\t- scope.defaultReasonURI0 = packedURI (src/core/AVAGovernanceKernel.sol#1668)\n\t\t- scope.defaultReasonURI1 = packedURI (src/core/AVAGovernanceKernel.sol#1675)\n\tAVAGovernanceKernel.packageScopes (src/core/AVAGovernanceKernel.sol#234) can be used in cross function reentrancies:\n\t- AVAGovernanceKernel._applyTransition(uint256,AVAGovernanceKernel.StoredRecognisedState,AVAGovernanceKernel.StoredGovernedObject,AVAGovernanceKernel.TransitionExecution) (src/core/AVAGovernanceKernel.sol#1539-1613)\n\t- AVAGovernanceKernel._formRecognisedState(AVAGovernanceKernel.RecognisedStateFormationInput,bytes32,string) (src/core/AVAGovernanceKernel.sol#788-930)\n\t- AVAGovernanceKernel._parentObjectContext(uint256,bytes32,AVACoreRulePackageRegistry.VerifiedPackageContext) (src/core/AVAGovernanceKernel.sol#1853-1879)\n\t- AVAGovernanceKernel._registerGovernedObject(AVAGovernanceKernel.GovernedObjectInput) (src/core/AVAGovernanceKernel.sol#626-722)\n\t- AVAGovernanceKernel._returnGovernedObject(uint256) (src/core/AVAGovernanceKernel.sol#1080-1167)\n\t- AVAGovernanceKernel._returnRecognisedState(uint256) (src/core/AVAGovernanceKernel.sol#1188-1248)\n\t- AVAGovernanceKernel._returnRecognisedStateTransition(uint256) (src/core/AVAGovernanceKernel.sol#1358-1435)\n\t- AVAGovernanceKernel._transition(uint256,AVAGovernanceKernel.StoredRecognisedState,bytes32,bytes32,AVACoreTypes.RecognisedStateStatus,bytes32,string) (src/core/AVAGovernanceKernel.sol#1486-1537)\n\t- AVAGovernanceKernel._writeTransition(uint256,AVAGovernanceKernel.StoredRecognisedState,AVAGovernanceKernel.StoredGovernedObject,AVAGovernanceKernel.TransitionWriteInput) (src/core/AVAGovernanceKernel.sol#1615-1719)\n\t- AVAGovernanceKernel.fetchSourceStateTuple(uint256) (src/core/AVAGovernanceKernel.sol#1251-1272)\n\t- AVAGovernanceKernel.requestSourceBoundTransition(AVAGovernanceKernel.SourceBoundTransitionInput) (src/core/AVAGovernanceKernel.sol#985-1050)\n\t- AVAGovernanceKernel.stateDependencyTupleBatch(uint256[]) (src/core/AVAGovernanceKernel.sol#1276-1314)\n\t- _applyTransition(id,stateRecord,obj,TransitionExecution({roleKey:input.roleKey,toStatus:AVACoreTypes.RecognisedStateStatus.Challengeable,kind:AVACoreTypes.TransitionKind.Generic,actionKey:AVACoreTypes.ACTION_TRANSITION_RECOGNISED_STATE,targetVersionId:transitionId,decisionPackageId:packageId,decisionEvidenceId:evidenceReceiptId,sourceRecordId:0,disclosureTargetId:0,authorityId:input.authorityId,actor:msg.sender,reasonHash:challengeableReasonHash,decisionHash:bytes32(0),allowInactiveEvidence:false,reasonURI:challengeableReasonURI})) (src/core/AVAGovernanceKernel.sol#906-927)\n\t\t- transitionRecord.authorityId = input.authorityId (src/core/AVAGovernanceKernel.sol#1699)\n\t\t- transitionRecord.sourceRecordId = input.sourceRecordId (src/core/AVAGovernanceKernel.sol#1700)\n\t\t- transitionRecord.reasonHash = input.reasonHash (src/core/AVAGovernanceKernel.sol#1701)\n\t\t- transitionRecord.reasonURI = input.reasonURI (src/core/AVAGovernanceKernel.sol#1702)\n\tAVAGovernanceKernel.transitions (src/core/AVAGovernanceKernel.sol#259) can be used in cross function reentrancies:\n\t- AVAGovernanceKernel._returnRecognisedState(uint256) (src/core/AVAGovernanceKernel.sol#1188-1248)\n\t- AVAGovernanceKernel._returnRecognisedStateTransition(uint256) (src/core/AVAGovernanceKernel.sol#1358-1435)\n\t- AVAGovernanceKernel._writeTransition(uint256,AVAGovernanceKernel.StoredRecognisedState,AVAGovernanceKernel.StoredGovernedObject,AVAGovernanceKernel.TransitionWriteInput) (src/core/AVAGovernanceKernel.sol#1615-1719)\n\t- AVAGovernanceKernel.getRecognisedStateTransitionLink(uint256) (src/core/AVAGovernanceKernel.sol#1338-1356)\n"
+  },
+  {
+    "id": "0c60bffab2ca15843852fde85e878c090ffc13643b3dccf3dc429520a757cdcc",
+    "check": "unused-return",
+    "description": "AVARequestSupport._validateAllocation(IAVARequestPolicy.RequestContext,IAVARequestPolicy.Witness,IAVARequestPolicy.DecisionContext,address[],bool) (src/extensions/requests/AVARequestSupport.sol#871-957) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(decision.actor,context.appId,decision.roleKey,AVACoreTypes.ACTION_RECORD_ALLOCATION,decision.authorityId) (src/extensions/requests/AVARequestSupport.sol#884-890)\n"
+  },
+  {
+    "id": "0e3c314dd310bc6771796f3457b55e9268da329ca2f4e18b530735f8683fc30e",
+    "check": "unused-return",
+    "description": "AVAEvidenceResourceBinding._bindEvidence(uint256,bytes32,bytes32,bytes32,AVAEvidenceResourceBinding.BindingCache) (src/extensions/privacy/AVAEvidenceResourceBinding.sol#94-144) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,evidence.appId,roleKey,BIND_EVIDENCE,authorityId) (src/extensions/privacy/AVAEvidenceResourceBinding.sol#109)\n"
+  },
+  {
+    "id": "0f6a78c0f4279348995f9a0970d76f053e5c5202b91b3ba72b8051e1c42bd5b7",
+    "check": "uninitialized-local",
+    "description": "AVAKeeperGateway.getTimeoutExecution(uint256).escalationPolicyHash (src/extensions/liveness/AVAKeeperGateway.sol#182) is a local variable never initialized\n"
+  },
+  {
+    "id": "1014e4e321e94b26404ce97fae33d6afad740ba2d7d38228cd77622a1670ad8e",
+    "check": "reentrancy-no-eth",
+    "description": "Reentrancy in AVAProcedureAdjudication.resolve(AVAProcedureAdjudication.ResolutionInput) (src/extensions/decisions/AVAProcedureAdjudication.sol#167-283):\n\tExternal calls:\n\t- CORRECTIONS.recordFinding(IAVACorrectionReview.FindingFormation({caseId:challenge.reviewCaseId,targetVersion:input.expectedCurrentDecisionId,evidenceId:input.decisionEvidenceId,roleKey:input.roleKey,authorityId:input.authorityId,verifier:msg.sender,substantive:true,finding:input.finding})) (src/extensions/decisions/AVAProcedureAdjudication.sol#237-248)\n\t- replacementId = DECISION_REGISTRY.applyProcedureReview(AVADecisionRegistry.ProcedureApplication({decisionId:target.id,expectedCurrentDecisionId:lastDecisionId,resolutionId:id,outcome:outcome,replacementKey:input.replacementKey,resolver:msg.sender,roleKey:input.roleKey,authorityId:input.authorityId,reasonHash:input.reasonHash})) (src/extensions/decisions/AVAProcedureAdjudication.sol#266-278)\n\tState variables written after the call(s):\n\t- resolutions[id].replacementDecisionId = uint48(replacementId) (src/extensions/decisions/AVAProcedureAdjudication.sol#280)\n\tAVAProcedureAdjudication.resolutions (src/extensions/decisions/AVAProcedureAdjudication.sol#96) can be used in cross function reentrancies:\n\t- AVAProcedureAdjudication._storeResolution(AVAProcedureAdjudication.StoredChallenge,uint256,uint256,address,IAVAProcedurePolicy.Outcome,bytes32,uint256,bytes32,bytes32,uint256,uint256) (src/extensions/decisions/AVAProcedureAdjudication.sol#353-384)\n\t- AVAProcedureAdjudication.constitutionalReviewIdByResolution(uint256) (src/extensions/decisions/AVAProcedureAdjudication.sol#419-425)\n\t- AVAProcedureAdjudication.getResolution(uint256) (src/extensions/decisions/AVAProcedureAdjudication.sol#443-459)\n\t- AVAProcedureAdjudication.resolve(AVAProcedureAdjudication.ResolutionInput) (src/extensions/decisions/AVAProcedureAdjudication.sol#167-283)\n"
+  },
+  {
+    "id": "1089ca8d97a2c48b35df760d28eaac457dd5e5c999bda24d61f11b34dc544642",
+    "check": "uninitialized-local",
+    "description": "AVANoticeObligationExtension._discoverFirstTrigger(uint256,uint256).earliestNarrowingTs (src/extensions/commitment/AVANoticeObligationExtension.sol#1021) is a local variable never initialized\n"
+  },
+  {
+    "id": "11065c62861d1d6f2ab87df60e75c9f9f627ba531ef9ab5ef59dd9be246a52c1",
+    "check": "unused-return",
+    "description": "AVAProcedureAdjudication._decisionEvidence(uint256,uint256,bytes32) (src/extensions/decisions/AVAProcedureAdjudication.sol#470-476) ignores return value by (None,None,None,subjectId,None) = EVIDENCE_REGISTRY.requireUsableCorrectionEvidenceReferenceForPackage(evidenceId,packageId) (src/extensions/decisions/AVAProcedureAdjudication.sol#471-472)\n"
+  },
+  {
+    "id": "127bdd1cab0a3521b1926c8f061be872d8cca3f184d8a10ea7183e2857ae352f",
+    "check": "unused-return",
+    "description": "AVAWorkflowPolicyRouter._validateChallengeDisclosure(IAVADisclosurePolicyModule,AVAWorkflowPolicyRouter.ChallengePolicyInput) (src/core/AVAWorkflowPolicyRouter.sol#469-507) ignores return value by (evAppId,evWorkflowKey,evPackageId,evTypeHash,evSubjectId,evDisclosurePolicyId,evStatus,None,isReview) = AVACoreCallHelpers.getEvidenceValidationContext(EVIDENCE_REGISTRY,input.evidenceId,false) (src/core/AVAWorkflowPolicyRouter.sol#473-483)\n"
+  },
+  {
+    "id": "1299a2e9026d8a9b38dfd897fbf3ebafd4b015c9b5dfe087c2e8fdc78a10abdc",
+    "check": "reentrancy-no-eth",
+    "description": "Reentrancy in AVAChallengeExtension.applyRestoration(uint256,bytes32,bytes32,bytes32,string) (src/extensions/challenge/AVAChallengeExtension.sol#708-750):\n\tExternal calls:\n\t- restorationTransitionId = _requestRestorationTransition(challengeId,challenge,target,roleKey,authorityId,decisionHash,restorationStatus,reasonHash,reasonURI) (src/extensions/challenge/AVAChallengeExtension.sol#725-727)\n\t\t- GOVERNANCE_KERNEL.requestSourceBoundTransition(transitionInput) (src/extensions/challenge/AVAChallengeExtension.sol#1145)\n\tState variables written after the call(s):\n\t- transitionId = _recordTransition(challengeId,challenge,TransitionWriteInput({kind:ChallengeTransitionKind.Restoration,fromStatus:ChallengeStatus.RestorationAvailable,toStatus:ChallengeStatus.Closed,outcome:outcome,challengeStateTransitionIdBefore:challengeTr,challengeStateTransitionIdAfter:challengeTr,targetTransitionIdBefore:target.lastTransitionId,targetTransitionIdAfter:restorationTransitionId,authorityId:authorityId,reasonHash:reasonHash,reasonURI:reasonURI,actor:authorityActor})) (src/extensions/challenge/AVAChallengeExtension.sol#731-748)\n\t\t- challenge.lastTransitionId = uint48(transitionId) (src/extensions/challenge/AVAChallengeExtension.sol#1264)\n\tAVAChallengeExtension.challenges (src/extensions/challenge/AVAChallengeExtension.sol#205) can be used in cross function reentrancies:\n\t- AVAChallengeExtension._challengeStorage(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#1350-1353)\n\t- AVAChallengeExtension.applyCorrectionReview(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#807-866)\n\t- AVAChallengeExtension.correctionReviewCaseIdByChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#893-899)\n\t- AVAChallengeExtension.correctionTargetVersion(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#801-805)\n\t- AVAChallengeExtension.fileChallenge(AVAChallengeExtension.ChallengeFilingInput) (src/extensions/challenge/AVAChallengeExtension.sol#306-396)\n\t- AVAChallengeExtension.getChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#901-948)\n\t- AVAChallengeExtension.getChallengeTransition(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#950-1052)\n"
+  },
+  {
+    "id": "144d3fe73c0b2709b9708763bbc885fc989aeab54003526b9cd4d16957263050",
+    "check": "uninitialized-local",
+    "description": "AVAPrivacyRegistry.grantAccessMany(AVAPrivacyRegistry.GrantInput[],bytes32,bytes32).authorisedAppId (src/extensions/privacy/AVAPrivacyRegistry.sol#290) is a local variable never initialized\n"
+  },
+  {
+    "id": "14846ec51c2bafabf889b17324e9fbdb80c3c412c59b5a1e764345a57c5b687a",
+    "check": "unused-return",
+    "description": "AVABoundConfidentialEvidencePolicy.constructor(bytes32,bytes32,uint256,AVAEvidenceResourceBinding,uint256) (src/extensions/privacy/AVABoundConfidentialEvidencePolicy.sol#20-38) ignores return value by (policyApp,None) = privacyRegistry.policyContext(privacyPolicyId_) (src/extensions/privacy/AVABoundConfidentialEvidencePolicy.sol#31)\n"
+  },
+  {
+    "id": "15e4f7444151f7e93a51cb0d7ff348ab53fadc32a8f7216143bbd426bbd0ea3e",
+    "check": "reentrancy-no-eth",
+    "description": "Reentrancy in AVAProcedureAdjudication.resolve(AVAProcedureAdjudication.ResolutionInput) (src/extensions/decisions/AVAProcedureAdjudication.sol#167-283):\n\tExternal calls:\n\t- CORRECTIONS.recordFinding(IAVACorrectionReview.FindingFormation({caseId:challenge.reviewCaseId,targetVersion:input.expectedCurrentDecisionId,evidenceId:input.decisionEvidenceId,roleKey:input.roleKey,authorityId:input.authorityId,verifier:msg.sender,substantive:true,finding:input.finding})) (src/extensions/decisions/AVAProcedureAdjudication.sol#237-248)\n\tState variables written after the call(s):\n\t- id = _storeResolution(challenge,challengeId,lastDecisionId,msg.sender,outcome,input.authorityId,input.decisionEvidenceId,input.replacementKey,input.reasonHash,0,challengeId) (src/extensions/decisions/AVAProcedureAdjudication.sol#252-264)\n\t\t- challenge.resolutionId = uint48(id) (src/extensions/decisions/AVAProcedureAdjudication.sol#370)\n\tAVAProcedureAdjudication.challenges (src/extensions/decisions/AVAProcedureAdjudication.sol#95) can be used in cross function reentrancies:\n\t- AVAProcedureAdjudication._openChallenge(uint256,uint256) (src/extensions/decisions/AVAProcedureAdjudication.sol#344-351)\n\t- AVAProcedureAdjudication.correctionReviewCaseIdByChallenge(uint256) (src/extensions/decisions/AVAProcedureAdjudication.sol#411-417)\n\t- AVAProcedureAdjudication.file(uint256,uint256,bytes32,bytes32,bytes32) (src/extensions/decisions/AVAProcedureAdjudication.sol#123-165)\n\t- AVAProcedureAdjudication.getChallenge(uint256) (src/extensions/decisions/AVAProcedureAdjudication.sol#427-441)\n\t- AVAProcedureAdjudication.resolve(AVAProcedureAdjudication.ResolutionInput) (src/extensions/decisions/AVAProcedureAdjudication.sol#167-283)\n"
+  },
+  {
+    "id": "17322711e9ddf434d847a951c896244bceac05f2e3df7fbd9798951325c2c3b2",
+    "check": "incorrect-equality",
+    "description": "AVALeasePolicy._isWithinStrictWindow(uint64,uint64) (src/extensions/liveness/AVALeasePolicy.sol#417-420) uses a dangerous strict equality:\n\t- AVAEventTime.compareSeconds(block.timestamp,leasedAfter) == AVAEventTime.Relation.After && AVAEventTime.compareSeconds(block.timestamp,leasedUntil) == AVAEventTime.Relation.Before (src/extensions/liveness/AVALeasePolicy.sol#418-419)\n"
+  },
+  {
+    "id": "17d4e9a71a17354d29be18127c5815a0c45cbf0a10e6afd5a2ab020749d4701a",
+    "check": "incorrect-return",
+    "description": "AVAEvidenceRegistry.areEvidenceAvailableForPackages(uint256[],uint256[]) (src/core/AVAEvidenceRegistry.sol#1297-1306) calls AVAEvidenceRegistry._returnEvidenceAvailability(uint256[],uint256[]) (src/core/AVAEvidenceRegistry.sol#1317-1350) which halt the execution return(uint256,uint256)(outPtr,outSize) (src/core/AVAEvidenceRegistry.sol#1348)\n"
+  },
+  {
+    "id": "17dd8d7734e280fe9821d0d590a65ab789597c16bcef4ec54d8be52f2adde2e2",
+    "check": "incorrect-shift",
+    "description": "AVAEvidenceRegistry._fillEvidenceAvailability(uint256,bool,uint256,uint256,uint256) (src/core/AVAEvidenceRegistry.sol#1352-1519) contains an incorrect shift operation: curWord__fillEvidenceAvailability_asm_1 = curWord__fillEvidenceAvailability_asm_1 | 1 << i & 255 (src/core/AVAEvidenceRegistry.sol#1408)\n"
+  },
+  {
+    "id": "1851f3370ac4c4de523cf613574f950ea532cdfd2389c978d9e4bc00324a302a",
+    "check": "unused-return",
+    "description": "AVADelegationRegistry.grantMandate(AVADelegationRegistry.MandateInput) (src/extensions/delegation/AVADelegationRegistry.sol#336-430) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,input.appId,input.roleKey,input.actionKey,input.principalSubjectId) (src/extensions/delegation/AVADelegationRegistry.sol#358-360)\n"
+  },
+  {
+    "id": "189e5cd8963007a83dae4fa11099ecfc492a2305c005853b651ad4bb79a3b93b",
+    "check": "unused-return",
+    "description": "AVABatchCommitmentExtension.materializeLeaf(uint256,uint256,AVABatchCommitmentExtension.SettledCommitmentLeaf,bytes32[]) (src/extensions/commitment/AVABatchCommitmentExtension.sol#632-761) ignores return value by (None,disputed,effectiveEffectHash,None,None) = TRACK_GUARD.effectiveProducedRecord(leaf.obligationId) (src/extensions/commitment/AVABatchCommitmentExtension.sol#665)\n"
+  },
+  {
+    "id": "19c7145161ecc0fe3eb2c17416877e3576ddd2a3c81d61514f3841aa45ff20c3",
+    "check": "uninitialized-local",
+    "description": "AVANoticeObligationExtension._deliverNotice(bytes32,uint48,bytes32).eff (src/extensions/commitment/AVANoticeObligationExtension.sol#1271) is a local variable never initialized\n"
+  },
+  {
+    "id": "1bf18f8032c2f6ad018cc86ddb700cd9afcf3266e48f3f714d350df41fcb7afe",
+    "check": "unused-return",
+    "description": "AVADelegationLib.validateBuiltinL2Calldata(uint256,address,address,bytes4,bytes,AVADelegationLib.ScopeExpectation,address,address) (src/extensions/delegation/AVADelegationLib.sol#397-454) ignores return value by (None,appId_scope_4,workflowKey) = AVAGovernanceKernel(governanceKernel).fetchSourceStateTuple(stateId) (src/extensions/delegation/AVADelegationLib.sol#448)\n"
+  },
+  {
+    "id": "1cd088647e062d2e9fb0a3134f8cc5fe2f791f9fd6d231aabaecc48f4deb5f19",
+    "check": "incorrect-equality",
+    "description": "AVADecisionRegistry.choose(uint256,bytes32,uint256,uint256,bytes32,bytes32,bytes32) (src/extensions/decisions/AVADecisionRegistry.sol#457-519) uses a dangerous strict equality:\n\t- admissible.length == 0 (src/extensions/decisions/AVADecisionRegistry.sol#474)\n"
+  },
+  {
+    "id": "1d31a1a4d59f4c262945dcd4d0b4d0ede9832d9e5612b615e0999a8a68c06dac",
+    "check": "reentrancy-no-eth",
+    "description": "Reentrancy in AVAChallengeExtension._resolveChallenge(AVAChallengeExtension.ChallengeResolutionInput,uint256) (src/extensions/challenge/AVAChallengeExtension.sol#474-612):\n\tExternal calls:\n\t- CORRECTIONS.recordFinding(IAVACorrectionReview.FindingFormation({caseId:challenge.reviewCaseId,targetVersion:target.lastTransitionId,evidenceId:decisionEvidenceReceiptId,roleKey:input.roleKey,authorityId:input.authorityId,verifier:authorityActor,substantive:true,finding:input.finding})) (src/extensions/challenge/AVAChallengeExtension.sol#537-548)\n\t- transitionIdAfter = _requestSourceBoundTransition(AVAGovernanceKernel.SourceBoundTransitionInput({recognisedStateId:targetStateId,expectedTransitionId:transitionIdBefore,decisionPackageId:challenge.packageId,sourceRecordId:input.challengeId,decisionEvidenceReceiptId:decisionEvidenceReceiptId,disclosureTargetId:targetStateId,roleKey:input.roleKey,authorityId:input.authorityId,actionKey:AVACoreTypes.ACTION_RESOLVE_CHALLENGE,decisionHash:decisionHash,toStatus:input.correctionStatus,kind:AVACoreTypes.TransitionKind.ChallengeCorrection,reasonHash:input.reasonHash,reasonURI:input.reasonURI})) (src/extensions/challenge/AVAChallengeExtension.sol#562-579)\n\t\t- GOVERNANCE_KERNEL.requestSourceBoundTransition(transitionInput) (src/extensions/challenge/AVAChallengeExtension.sol#1145)\n\tState variables written after the call(s):\n\t- transitionId = _recordTransition(input.challengeId,challenge,TransitionWriteInput({kind:ChallengeTransitionKind.Resolution,fromStatus:fromStatus,toStatus:ChallengeStatus.Resolved,outcome:input.outcome,challengeStateTransitionIdBefore:challengeLastTr,challengeStateTransitionIdAfter:challengeLastTr,targetTransitionIdBefore:transitionIdBefore,targetTransitionIdAfter:transitionIdAfter,authorityId:input.authorityId,reasonHash:input.reasonHash,reasonURI:input.reasonURI,actor:authorityActor})) (src/extensions/challenge/AVAChallengeExtension.sol#594-611)\n\t\t- challenge.lastTransitionId = uint48(transitionId) (src/extensions/challenge/AVAChallengeExtension.sol#1264)\n\tAVAChallengeExtension.challenges (src/extensions/challenge/AVAChallengeExtension.sol#205) can be used in cross function reentrancies:\n\t- AVAChallengeExtension._challengeStorage(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#1350-1353)\n\t- AVAChallengeExtension.applyCorrectionReview(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#807-866)\n\t- AVAChallengeExtension.correctionReviewCaseIdByChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#893-899)\n\t- AVAChallengeExtension.correctionTargetVersion(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#801-805)\n\t- AVAChallengeExtension.fileChallenge(AVAChallengeExtension.ChallengeFilingInput) (src/extensions/challenge/AVAChallengeExtension.sol#306-396)\n\t- AVAChallengeExtension.getChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#901-948)\n\t- AVAChallengeExtension.getChallengeTransition(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#950-1052)\n"
+  },
+  {
+    "id": "238f059ca719769a9a7973632a0933359e9b4bbbff684f4521a8a70057f90e9f",
+    "check": "unused-return",
+    "description": "AVAGovernedDisclosure._requireRequestScope(AVARequestAllocation.RequestRecord,bytes32) (src/extensions/privacy/AVAGovernedDisclosure.sol#415-425) ignores return value by (stateWord,None,None) = GOVERNANCE_KERNEL.fetchSourceStateTuple(request.input.recognisedStateId) (src/extensions/privacy/AVAGovernedDisclosure.sol#421)\n"
+  },
+  {
+    "id": "2503205cda8bdcad2d3b28cdcc569bae720e6b1251abccb4b90fa8c9c835f7c0",
+    "check": "incorrect-return",
+    "description": "AVAEvidenceRegistry.getEvidenceReference(uint256) (src/core/AVAEvidenceRegistry.sol#981-986) calls AVAEvidenceRegistry._returnEvidenceContext(uint256) (src/core/AVAEvidenceRegistry.sol#1020-1088) which halt the execution return(uint256,uint256)(out__returnEvidenceContext_asm_0,retSize__returnEvidenceContext_asm_0) (src/core/AVAEvidenceRegistry.sol#1086)\n"
+  },
+  {
+    "id": "252cba339506bbe2a7e04c79440c5a12b958f2579760344bc3df7f2f2a121c53",
+    "check": "unused-return",
+    "description": "AVAChallengeExtension._requireUsableEvidenceScope(uint256,bytes32,bytes32,uint256,bytes32,uint256) (src/extensions/challenge/AVAChallengeExtension.sol#1173-1189) ignores return value by (evidenceAppId,evidenceWorkflowKey,None,evidenceSubjectId,evidenceDisclosurePolicyId) = EVIDENCE_REGISTRY.requireUsableEvidenceReferenceForPackage(evidenceReceiptId,packageId) (src/extensions/challenge/AVAChallengeExtension.sol#1181-1182)\n"
+  },
+  {
+    "id": "25f9201e2aede1da5c2ff5a5c00eb1d18d2172a000a3aeefaa0e5a8065166411",
+    "check": "incorrect-return",
+    "description": "AVAGovernanceKernel.getGovernedObjectReference(uint256) (src/core/AVAGovernanceKernel.sol#1056-1061) calls AVAGovernanceKernel._returnGovernedObject(uint256) (src/core/AVAGovernanceKernel.sol#1080-1167) which halt the execution return(uint256,uint256)(out,retSize) (src/core/AVAGovernanceKernel.sol#1165)\n"
+  },
+  {
+    "id": "26d4856c89b5e9e9706e6c27e6882db8b0f07118211d701d7cad3449c620113f",
+    "check": "uninitialized-local",
+    "description": "AVAProcedureAdjudication.applyCorrectionReview(uint256).outcome (src/extensions/decisions/AVAProcedureAdjudication.sol#310) is a local variable never initialized\n"
+  },
+  {
+    "id": "27e6299c4f5def1c22566528080358000ac08ab8869f6fca8942dd229315b28d",
+    "check": "uninitialized-local",
+    "description": "AVAEvidenceRegistry.registerSignedEvidenceBatch(AVAEvidenceRegistry.SignedEvidenceRegistrationItem[]).cache (src/core/AVAEvidenceRegistry.sol#379) is a local variable never initialized\n"
+  },
+  {
+    "id": "282708d6a71fb7d2f43eeaafa1fdf904f415d30e7d055e98cad44bd979951f86",
+    "check": "unused-return",
+    "description": "AVADecisionRegistry.openRequest(IAVADecisionPolicy.Request,IAVARequestPolicy.WitnessInput[],bytes32,bytes32) (src/extensions/decisions/AVADecisionRegistry.sol#230-272) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,input.appId,roleKey,ACTION_OPEN_REQUEST,authorityId) (src/extensions/decisions/AVADecisionRegistry.sol#242)\n"
+  },
+  {
+    "id": "2a9fcf77bfe402a0d5e524fa5381d01574edca216dbf8415cafe1ea3804110ab",
+    "check": "unused-return",
+    "description": "AVADownstreamRecordBase._requireEvidencePair(uint256,uint256,AVAGovernanceKernel.RecognisedStateReference) (src/extensions/downstream/AVADownstreamRecordExtensions.sol#292-321) ignores return value by (evAppIds,evWorkflowKeys,None,evSubjectIds,evDisclosureIds) = EVIDENCE_REGISTRY.requireUsableEvidenceReferencesForPackages(evidenceIds,packageIds) (src/extensions/downstream/AVADownstreamRecordExtensions.sol#303-309)\n"
+  },
+  {
+    "id": "2de3d7d2a5b205599c45d4bdba7d53506ef125cafb4dec0028e3c05859bfae16",
+    "check": "unused-return",
+    "description": "AVAChallengeExtension.validateTransition(uint256,uint256,AVACoreTypes.RecognisedStateStatus,AVACoreTypes.RecognisedStateStatus,AVACoreTypes.TransitionKind) (src/extensions/challenge/AVAChallengeExtension.sol#1054-1072) ignores return value by (stateWord,None,None) = GOVERNANCE_KERNEL.fetchSourceStateTuple(recognisedStateId) (src/extensions/challenge/AVAChallengeExtension.sol#1062)\n"
+  },
+  {
+    "id": "2e36bb51039c8809610309b4159a5a5480bc2bbf8c6a2a8f73f368f4f9fee396",
+    "check": "uninitialized-local",
+    "description": "AVACrossKernelEvidencePolicy._validateForeignWitnesses(IAVARequestPolicy.RequestContext,IAVARequestPolicy.Witness[]).seen (src/extensions/crosskernel/AVACrossKernelEvidencePolicy.sol#573) is a local variable never initialized\n"
+  },
+  {
+    "id": "2ed366ed73e31acf2aa5864e9314560db7a595166f068f0ce79c85b7331d78a8",
+    "check": "uninitialized-state",
+    "description": "AVARequestSupport.witnesses (src/extensions/requests/AVARequestSupport.sol#80) is never initialized. It is used in:\n\t- AVARequestSupport._requireBindGuards(IAVARequestPolicy.RequestContext) (src/extensions/requests/AVARequestSupport.sol#334-341)\n\t- AVARequestSupport._storeScopedWitnesses(IAVARequestPolicy.RequestContext,IAVARequestPolicy.WitnessInput[]) (src/extensions/requests/AVARequestSupport.sol#343-431)\n\t- AVARequestSupport.getWitness(uint256) (src/extensions/requests/AVARequestSupport.sol#433-459)\n\t- AVARequestSupport.occurrenceChanged(uint256) (src/extensions/requests/AVARequestSupport.sol#498-549)\n\t- AVARequestSupport._resolveWitnesses(uint256,IAVARequestPolicy.RequestContext,uint256,address) (src/extensions/requests/AVARequestSupport.sol#563-707)\n\t- AVARequestSupport._primaryTransition(IAVARequestPolicy.RequestContext,uint256) (src/extensions/requests/AVARequestSupport.sol#1209-1226)\n\t- AVARequestSupport._contextWithTransition(uint256) (src/extensions/requests/AVARequestSupport.sol#1232-1288)\n"
+  },
+  {
+    "id": "2f089ab9ef2ca39b538e9e59efe49cf8d5eaa130a94f35ac773ea1dc44fc2840",
+    "check": "unused-return",
+    "description": "AVAEvidenceRegistry.recordEvidenceLifecycle(uint256,bytes32,bytes32,AVACoreTypes.EvidenceLifecycleKind,uint256,bytes32,string) (src/core/AVAEvidenceRegistry.sol#859-956) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,appId,roleKey,AVACoreTypes.ACTION_REVIEW_CORRECTION,authorityId) (src/core/AVAEvidenceRegistry.sol#878-884)\n"
+  },
+  {
+    "id": "30478a476a8dabe068cbc13c852a809904e2935be8fd52cabbae96b4f4e5507d",
+    "check": "incorrect-equality",
+    "description": "AVALeasePolicy._isLeaseUnexpiredAndUnrevoked(AVALeasePolicy.StoredLeaseRecord,uint64) (src/extensions/liveness/AVALeasePolicy.sol#436-445) uses a dangerous strict equality:\n\t- AVAEventTime.compareSeconds(block.timestamp,lease.leasedUntil) == AVAEventTime.Relation.Before (src/extensions/liveness/AVALeasePolicy.sol#444)\n"
+  },
+  {
+    "id": "334b2621582f668051e2b1df27702cc02f1e9beb8584ffc218d819519b0ba649",
+    "check": "unused-return",
+    "description": "AVAWorkflowPolicyRouter._requireEvidence(address,bytes32,bytes32,uint256,bytes32,uint256,uint256,bool) (src/core/AVAWorkflowPolicyRouter.sol#551-579) ignores return value by (evAppId,evWorkflowKey,evPackageId,evidenceTypeHash,evSubjectId,evDisclosureId,evidenceStatus,isCorrection,None) = AVACoreCallHelpers.getEvidenceValidationContext(EVIDENCE_REGISTRY,evidenceId,false) (src/core/AVAWorkflowPolicyRouter.sol#567-568)\n"
+  },
+  {
+    "id": "344129c23ca566296c2b8c6e5d8c4a7fa10dcaaa11b141409f78fe5c8c79e4e0",
+    "check": "unused-return",
+    "description": "AVARequestSupport._validateCorrection(AVARequestSupport.CorrectionScope,AVARequestSupport.CorrectionInput) (src/extensions/requests/AVARequestSupport.sol#1101-1207) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(input.actor,context.appId,input.roleKey,input.actionKey,input.authorityId) (src/extensions/requests/AVARequestSupport.sol#1103-1105)\n"
+  },
+  {
+    "id": "3629dd4b16efca2ef58f3502b315cce9cb16f0cebbea87b1db2d5a4ae888404f",
+    "check": "incorrect-return",
+    "description": "AVAGovernanceKernel.getRecognisedStateReference(uint256) (src/core/AVAGovernanceKernel.sol#1181-1186) calls AVAGovernanceKernel._returnRecognisedState(uint256) (src/core/AVAGovernanceKernel.sol#1188-1248) which halt the execution return(uint256,uint256)(out__returnRecognisedState_asm_0,retSize__returnRecognisedState_asm_0) (src/core/AVAGovernanceKernel.sol#1246)\n"
+  },
+  {
+    "id": "36b3006ebb185cd0dbb6f15255d1ae468ef934083970b85782dfa425d2694bcd",
+    "check": "unused-return",
+    "description": "AVAGovernanceKernel.requireStablePackageBindings(uint256) (src/core/AVAGovernanceKernel.sol#558-561) ignores return value by RULE_PACKAGE_REGISTRY.getVerifiedPackageContext(packageId) (src/core/AVAGovernanceKernel.sol#559)\n"
+  },
+  {
+    "id": "37c405977338180af4752e24116a1a33db0eec4ff769cbf23ee5645438dfcfe4",
+    "check": "uninitialized-local",
+    "description": "AVAChallengeExtension.applyCorrectionReview(uint256).outcome (src/extensions/challenge/AVAChallengeExtension.sol#816) is a local variable never initialized\n"
+  },
+  {
+    "id": "37f83d2cc8045ecdfb9182c1142003ca5b1d131c5543441b37f07d4c91c98686",
+    "check": "incorrect-equality",
+    "description": "AVALivenessGuard._finalizeEvaluation(uint256,AVALivenessGuard.TimeoutOutcome,AVAEventTime.Relation) (src/extensions/liveness/AVALivenessGuard.sol#302-312) uses a dangerous strict equality:\n\t- canTriggerTimeout = (relation == AVAEventTime.Relation.After) && (outcome == TimeoutOutcome.DefaultFreezeOnExpiry || outcome == TimeoutOutcome.EscalateOnExpiry) && ! hasOpenChallenge(recognisedStateId) (src/extensions/liveness/AVALivenessGuard.sol#308-310)\n"
+  },
+  {
+    "id": "380f55b339530c0f3558534c3681eb11d4ebe4956f72c84dfae365bc4d275675",
+    "check": "unused-return",
+    "description": "AVAKeeperGateway._assertLeastPrivilege(bytes32,bytes32,bytes32) (src/extensions/liveness/AVAKeeperGateway.sol#394-420) ignores return value by (allowed,None) = AUTHORITY_MATRIX.permissionState(appId,roleKey,actionKey) (src/extensions/liveness/AVAKeeperGateway.sol#412)\n"
+  },
+  {
+    "id": "38f73cef35ff29ddba00a2533287633cf04c5fa72ec8bb79a9dcb30668133978",
+    "check": "unused-return",
+    "description": "AVACorrectionRegistry._recordFinding(uint256,AVACorrectionRegistry.StoredCaseRecord,IAVACorrectionReview.FindingFormation,AVAEvidenceRegistry) (src/core/AVACorrectionRegistry.sol#225-303) ignores return value by GOVERNANCE_KERNEL.AUTHORITY_MATRIX().requireAuthorisedSubject(input.verifier,packageScopes[item.packageId].appId,input.roleKey,_formationAction(item.kind),input.authorityId) (src/core/AVACorrectionRegistry.sol#243-246)\n"
+  },
+  {
+    "id": "3924936eab0a808a49c485f0fc4af2f10f25a68d4f17a3353be4c28a73bda291",
+    "check": "incorrect-equality",
+    "description": "AVADecisionRegistry.choose(uint256,bytes32,uint256,uint256,bytes32,bytes32,bytes32) (src/extensions/decisions/AVADecisionRegistry.sol#457-519) uses a dangerous strict equality:\n\t- option.kind == IAVADecisionPolicy.Kind.Substantive (src/extensions/decisions/AVADecisionRegistry.sol#499)\n"
+  },
+  {
+    "id": "3cbc3e156826f25625900b2176576167d4efac15c58e8d24d4348c8a2fa2c7c9",
+    "check": "reentrancy-no-eth",
+    "description": "Reentrancy in AVAGovernanceKernel.formChallengeableState(AVAGovernanceKernel.RecognisedStateFormationInput,bytes32,string) (src/core/AVAGovernanceKernel.sol#766-786):\n\tExternal calls:\n\t- (id,combined) = _formRecognisedState(input,challengeableReasonHash,challengeableReasonURI) (src/core/AVAGovernanceKernel.sol#775)\n\t\t- IAVAPostTransitionHook(hook).onRecognisedStateTransition(IAVAPostTransitionHook.TransitionContext({appId:scope.appId,workflowKey:scope.workflowKey,packageId:packageId,governedObjectId:state.governedObjectId,recognisedStateId:stateId,transitionId:transitionId,subjectId:obj.subjectId,fromStatus:input.fromStatus,toStatus:input.toStatus,kind:input.kind})) (src/core/AVAGovernanceKernel.sol#1734-1747)\n\t- _genericTransition(id,input.roleKey,input.authorityId,AVACoreTypes.RecognisedStateStatus.Challengeable,challengeableReasonHash,challengeableReasonURI) (src/core/AVAGovernanceKernel.sol#777-784)\n\t\t- IAVAPostTransitionHook(hook).onRecognisedStateTransition(IAVAPostTransitionHook.TransitionContext({appId:scope.appId,workflowKey:scope.workflowKey,packageId:packageId,governedObjectId:state.governedObjectId,recognisedStateId:stateId,transitionId:transitionId,subjectId:obj.subjectId,fromStatus:input.fromStatus,toStatus:input.toStatus,kind:input.kind})) (src/core/AVAGovernanceKernel.sol#1734-1747)\n\tState variables written after the call(s):\n\t- _genericTransition(id,input.roleKey,input.authorityId,AVACoreTypes.RecognisedStateStatus.Challengeable,challengeableReasonHash,challengeableReasonURI) (src/core/AVAGovernanceKernel.sol#777-784)\n\t\t- transitionId = nextTransitionId ++ (src/core/AVAGovernanceKernel.sol#1621)\n\tAVAGovernanceKernel.nextTransitionId (src/core/AVAGovernanceKernel.sol#263) can be used in cross function reentrancies:\n\t- AVAGovernanceKernel._writeTransition(uint256,AVAGovernanceKernel.StoredRecognisedState,AVAGovernanceKernel.StoredGovernedObject,AVAGovernanceKernel.TransitionWriteInput) (src/core/AVAGovernanceKernel.sol#1615-1719)\n\t- AVAGovernanceKernel.nextTransitionId (src/core/AVAGovernanceKernel.sol#263)\n\t- _genericTransition(id,input.roleKey,input.authorityId,AVACoreTypes.RecognisedStateStatus.Challengeable,challengeableReasonHash,challengeableReasonURI) (src/core/AVAGovernanceKernel.sol#777-784)\n\t\t- b = packageBindings[packageId] (src/core/AVAGovernanceKernel.sol#425)\n\t\t- b = packageBindings[root] (src/core/AVAGovernanceKernel.sol#427)\n\tAVAGovernanceKernel.packageBindings (src/core/AVAGovernanceKernel.sol#182) can be used in cross function reentrancies:\n\t- AVAGovernanceKernel._formRecognisedState(AVAGovernanceKernel.RecognisedStateFormationInput,bytes32,string) (src/core/AVAGovernanceKernel.sol#788-930)\n\t- AVAGovernanceKernel._resolvedBindingSlotFromCalldata() (src/core/AVAGovernanceKernel.sol#381-395)\n\t- AVAGovernanceKernel._resolvedBindings(uint256) (src/core/AVAGovernanceKernel.sol#424-428)\n\t- AVAGovernanceKernel.bindPostTransitionHook(uint256,address) (src/core/AVAGovernanceKernel.sol#450-455)\n\t- AVAGovernanceKernel.bindSourceBoundTransitionRequester(uint256,address) (src/core/AVAGovernanceKernel.sol#430-435)\n\t- AVAGovernanceKernel.bindTransitionGuard(uint256,address) (src/core/AVAGovernanceKernel.sol#437-448)\n\t- AVAGovernanceKernel.governedBindingsInheritedFrom(uint256) (src/core/AVAGovernanceKernel.sol#349-353)\n\t- AVAGovernanceKernel.inheritGovernedPackageBindings(uint256,uint256) (src/core/AVAGovernanceKernel.sol#470-556)\n\t- AVAGovernanceKernel.recognisedStateUseStartedByPackage(uint256) (src/core/AVAGovernanceKernel.sol#375-379)\n\t- _genericTransition(id,input.roleKey,input.authorityId,AVACoreTypes.RecognisedStateStatus.Challengeable,challengeableReasonHash,challengeableReasonURI) (src/core/AVAGovernanceKernel.sol#777-784)\n\t\t- scope.defaultReasonURI0 = packedURI (src/core/AVAGovernanceKernel.sol#1668)\n\t\t- scope.defaultReasonURI1 = packedURI (src/core/AVAGovernanceKernel.sol#1675)\n\tAVAGovernanceKernel.packageScopes (src/core/AVAGovernanceKernel.sol#234) can be used in cross function reentrancies:\n\t- AVAGovernanceKernel._applyTransition(uint256,AVAGovernanceKernel.StoredRecognisedState,AVAGovernanceKernel.StoredGovernedObject,AVAGovernanceKernel.TransitionExecution) (src/core/AVAGovernanceKernel.sol#1539-1613)\n\t- AVAGovernanceKernel._formRecognisedState(AVAGovernanceKernel.RecognisedStateFormationInput,bytes32,string) (src/core/AVAGovernanceKernel.sol#788-930)\n\t- AVAGovernanceKernel._parentObjectContext(uint256,bytes32,AVACoreRulePackageRegistry.VerifiedPackageContext) (src/core/AVAGovernanceKernel.sol#1853-1879)\n\t- AVAGovernanceKernel._registerGovernedObject(AVAGovernanceKernel.GovernedObjectInput) (src/core/AVAGovernanceKernel.sol#626-722)\n\t- AVAGovernanceKernel._returnGovernedObject(uint256) (src/core/AVAGovernanceKernel.sol#1080-1167)\n\t- AVAGovernanceKernel._returnRecognisedState(uint256) (src/core/AVAGovernanceKernel.sol#1188-1248)\n\t- AVAGovernanceKernel._returnRecognisedStateTransition(uint256) (src/core/AVAGovernanceKernel.sol#1358-1435)\n\t- AVAGovernanceKernel._transition(uint256,AVAGovernanceKernel.StoredRecognisedState,bytes32,bytes32,AVACoreTypes.RecognisedStateStatus,bytes32,string) (src/core/AVAGovernanceKernel.sol#1486-1537)\n\t- AVAGovernanceKernel._writeTransition(uint256,AVAGovernanceKernel.StoredRecognisedState,AVAGovernanceKernel.StoredGovernedObject,AVAGovernanceKernel.TransitionWriteInput) (src/core/AVAGovernanceKernel.sol#1615-1719)\n\t- AVAGovernanceKernel.fetchSourceStateTuple(uint256) (src/core/AVAGovernanceKernel.sol#1251-1272)\n\t- AVAGovernanceKernel.requestSourceBoundTransition(AVAGovernanceKernel.SourceBoundTransitionInput) (src/core/AVAGovernanceKernel.sol#985-1050)\n\t- AVAGovernanceKernel.stateDependencyTupleBatch(uint256[]) (src/core/AVAGovernanceKernel.sol#1276-1314)\n\t- _genericTransition(id,input.roleKey,input.authorityId,AVACoreTypes.RecognisedStateStatus.Challengeable,challengeableReasonHash,challengeableReasonURI) (src/core/AVAGovernanceKernel.sol#777-784)\n\t\t- state = recognisedStates[id] (src/core/AVAGovernanceKernel.sol#1841)\n\tAVAGovernanceKernel.recognisedStates (src/core/AVAGovernanceKernel.sol#236) can be used in cross function reentrancies:\n\t- AVAGovernanceKernel._formRecognisedState(AVAGovernanceKernel.RecognisedStateFormationInput,bytes32,string) (src/core/AVAGovernanceKernel.sol#788-930)\n\t- AVAGovernanceKernel._recognisedStateStorage(uint256) (src/core/AVAGovernanceKernel.sol#1840-1843)\n\t- AVAGovernanceKernel._returnRecognisedState(uint256) (src/core/AVAGovernanceKernel.sol#1188-1248)\n\t- AVAGovernanceKernel._returnRecognisedStateTransition(uint256) (src/core/AVAGovernanceKernel.sol#1358-1435)\n\t- AVAGovernanceKernel.applyAuthorisedCorrection(uint256) (src/core/AVAGovernanceKernel.sol#727-754)\n\t- AVAGovernanceKernel.fetchSourceStateTuple(uint256) (src/core/AVAGovernanceKernel.sol#1251-1272)\n\t- AVAGovernanceKernel.stateDependencyTupleBatch(uint256[]) (src/core/AVAGovernanceKernel.sol#1276-1314)\n\t- _genericTransition(id,input.roleKey,input.authorityId,AVACoreTypes.RecognisedStateStatus.Challengeable,challengeableReasonHash,challengeableReasonURI) (src/core/AVAGovernanceKernel.sol#777-784)\n\t\t- transitionRecord.authorityId = input.authorityId (src/core/AVAGovernanceKernel.sol#1699)\n\t\t- transitionRecord.sourceRecordId = input.sourceRecordId (src/core/AVAGovernanceKernel.sol#1700)\n\t\t- transitionRecord.reasonHash = input.reasonHash (src/core/AVAGovernanceKernel.sol#1701)\n\t\t- transitionRecord.reasonURI = input.reasonURI (src/core/AVAGovernanceKernel.sol#1702)\n\tAVAGovernanceKernel.transitions (src/core/AVAGovernanceKernel.sol#259) can be used in cross function reentrancies:\n\t- AVAGovernanceKernel._returnRecognisedState(uint256) (src/core/AVAGovernanceKernel.sol#1188-1248)\n\t- AVAGovernanceKernel._returnRecognisedStateTransition(uint256) (src/core/AVAGovernanceKernel.sol#1358-1435)\n\t- AVAGovernanceKernel._writeTransition(uint256,AVAGovernanceKernel.StoredRecognisedState,AVAGovernanceKernel.StoredGovernedObject,AVAGovernanceKernel.TransitionWriteInput) (src/core/AVAGovernanceKernel.sol#1615-1719)\n\t- AVAGovernanceKernel.getRecognisedStateTransitionLink(uint256) (src/core/AVAGovernanceKernel.sol#1338-1356)\n"
+  },
+  {
+    "id": "3e56be9d81b0344af320ab0955464b5a26d1015b7659a8edca6979bde4201e3b",
+    "check": "uninitialized-local",
+    "description": "AVARequestSupport.getWitness(uint256).w0Claim (src/extensions/requests/AVARequestSupport.sol#443) is a local variable never initialized\n"
+  },
+  {
+    "id": "3e6c4d9dad1f41b16b8be28abca4ab88e12c984f6631f52939fe77311245f384",
+    "check": "unused-return",
+    "description": "AVAProcedureAdjudication.resolve(AVAProcedureAdjudication.ResolutionInput) (src/extensions/decisions/AVAProcedureAdjudication.sol#167-283) ignores return value by CORRECTIONS.recordFinding(IAVACorrectionReview.FindingFormation({caseId:challenge.reviewCaseId,targetVersion:input.expectedCurrentDecisionId,evidenceId:input.decisionEvidenceId,roleKey:input.roleKey,authorityId:input.authorityId,verifier:msg.sender,substantive:true,finding:input.finding})) (src/extensions/decisions/AVAProcedureAdjudication.sol#237-248)\n"
+  },
+  {
+    "id": "3f8be1e2a69ba3d9069cb98a90aad34bce84c7e5d77860a5dc1e2cfb12ce42be",
+    "check": "unused-return",
+    "description": "AVALivenessGuard._setDeadline(uint256,uint64,uint64,bytes32,AVALivenessGuard.TimeoutOutcome,bytes32,bytes32) (src/extensions/liveness/AVALivenessGuard.sol#194-259) ignores return value by (stateWord,stateAppId,None) = GOVERNANCE_KERNEL.fetchSourceStateTuple(recognisedStateId) (src/extensions/liveness/AVALivenessGuard.sol#204)\n"
+  },
+  {
+    "id": "4037512d87f421400f426b0891c0a95bd56852374f138d67939f329a389419a2",
+    "check": "uninitialized-state",
+    "description": "AVAGovernanceKernel.transitionEntered (src/core/AVAGovernanceKernel.sol#187) is never initialized. It is used in:\n\t- AVAGovernanceKernel._enterTransition() (src/core/AVAGovernanceKernel.sol#597-606)\n\t- AVAGovernanceKernel._exitTransition() (src/core/AVAGovernanceKernel.sol#608-612)\n"
+  },
+  {
+    "id": "4144ec542b7231b0809c68395589d41466604a3661ab02f3dad49108ea2f8183",
+    "check": "unused-return",
+    "description": "AVARequestAllocation._createSupportedRequest(IAVARequestPolicy.WitnessInput[],bytes32,bytes32) (src/extensions/requests/AVARequestAllocation.sol#522-563) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,source.appId,roleKey,ACTION_CREATE_REQUEST,authorityId) (src/extensions/requests/AVARequestAllocation.sol#542)\n"
+  },
+  {
+    "id": "422e990992659c9b7548f2d8765fb3156b3d14791a59a40ed96b96dbfd0e0946",
+    "check": "unused-return",
+    "description": "AVACorrectionRegistry.review(IAVACorrectionReview.ReviewInput) (src/core/AVACorrectionRegistry.sol#466-589) ignores return value by (allowed,None) = authority.permissionState(packageScopes[item.packageId].appId,input.roleKey,AVACoreTypes.ACTION_AUTHORISE_REQUEST_REMEDY) (src/core/AVACorrectionRegistry.sol#521-523)\n"
+  },
+  {
+    "id": "427619c85137f1881f7000858c0edb753a0bc73de2af4017e635d3284079ac34",
+    "check": "unused-return",
+    "description": "AVABaseDelegatedAccount.executeDelegatedWithSignature(uint256,address,bytes,uint64,bytes32,bytes) (src/extensions/delegation/AVABaseDelegatedAccount.sol#93-105) ignores return value by IAVADelegatedAccountRegistry(_registry()).consumeSignedExecution(mandateId,target,data,deadline,nonce,delegateSignature) (src/extensions/delegation/AVABaseDelegatedAccount.sol#102-103)\n"
+  },
+  {
+    "id": "45c1bba6ae3527a2e00794b540680f0c18a0980fef06cc6be81307fbc944c18e",
+    "check": "unused-return",
+    "description": "AVAGovernedObjectValidation._validateEvidence(AVAEvidenceRegistry,IAVAEvidencePolicyModule,IAVAApplicationModule.GovernedObjectContext) (src/core/AVAGovernedObjectValidation.sol#66-97) ignores return value by (evAppId,evWorkflowKey,evPackageId,evTypeHash,evSubjectId,evDisclosurePolicyId,evStatus,isCorrection,None) = AVACoreCallHelpers.getEvidenceValidationContext(evidenceRegistry,evidenceReceiptId,true) (src/core/AVAGovernedObjectValidation.sol#72-81)\n"
+  },
+  {
+    "id": "46c2757687b311aac21d33ca24bb23fef553d661befabfc753d9c6618d5167d8",
+    "check": "unused-return",
+    "description": "AVAEvidenceRegistry.registerCorrectionEvidence(AVAEvidenceRegistry.EvidenceRegistrationInput,uint256,bytes32) (src/core/AVAEvidenceRegistry.sol#547-606) ignores return value by (allowed,None) = AUTHORITY_MATRIX.permissionState(input.appId,input.roleKey,ACTION_REGISTER_CORRECTION_EVIDENCE) (src/core/AVAEvidenceRegistry.sol#553-554)\n"
+  },
+  {
+    "id": "48dd72262804fd66f375acd05f0b1e05751971ea338fa8a8a914258f82eaa0f1",
+    "check": "uninitialized-local",
+    "description": "AVAKeeperGateway.getTimeoutExecution(uint256).empty (src/extensions/liveness/AVAKeeperGateway.sol#176) is a local variable never initialized\n"
+  },
+  {
+    "id": "49c7f5d286095e6997f56e57aea844f85bf19dd8aaf60f7c4c0c580e182c13c2",
+    "check": "reentrancy-no-eth",
+    "description": "Reentrancy in AVABatchCommitmentExtension.settleBatch(uint256,bytes,uint64[],AVABatchCommitmentExtension.BatchAuth,bytes) (src/extensions/commitment/AVABatchCommitmentExtension.sol#519-614):\n\tExternal calls:\n\t- (batchEffectRoot,noticeMask,minDueTick,activeCount,depth) = _evaluateCommitAndFold(batchId,cfg,itemCount,daPayload,expectedHandoffEpochs) (src/extensions/commitment/AVABatchCommitmentExtension.sol#576-577)\n\t\t- TRACK_GUARD.consumeForTrack(obligationId,expectedHandoffEpoch) (src/extensions/commitment/AVABatchCommitmentExtension.sol#1410)\n\tState variables written after the call(s):\n\t- batch.ruleConfigHash = cfgHash (src/extensions/commitment/AVABatchCommitmentExtension.sol#581)\n\tAVABatchCommitmentExtension.batches (src/extensions/commitment/AVABatchCommitmentExtension.sol#156) can be used in cross function reentrancies:\n\t- AVABatchCommitmentExtension.batchRuleConfig(uint256) (src/extensions/commitment/AVABatchCommitmentExtension.sol#453-466)\n\t- AVABatchCommitmentExtension.batches (src/extensions/commitment/AVABatchCommitmentExtension.sol#156)\n\t- AVABatchCommitmentExtension.materializeLeaf(uint256,uint256,AVABatchCommitmentExtension.SettledCommitmentLeaf,bytes32[]) (src/extensions/commitment/AVABatchCommitmentExtension.sol#632-761)\n\t- AVABatchCommitmentExtension.settleBatch(uint256,bytes,uint64[],AVABatchCommitmentExtension.BatchAuth,bytes) (src/extensions/commitment/AVABatchCommitmentExtension.sol#519-614)\n\t- AVABatchCommitmentExtension.verifyLeafProof(uint256,uint256,AVABatchCommitmentExtension.SettledCommitmentLeaf,bytes32[]) (src/extensions/commitment/AVABatchCommitmentExtension.sol#617-627)\n\t- batch.batchFormationRoot = batchFormationRoot (src/extensions/commitment/AVABatchCommitmentExtension.sol#582)\n\tAVABatchCommitmentExtension.batches (src/extensions/commitment/AVABatchCommitmentExtension.sol#156) can be used in cross function reentrancies:\n\t- AVABatchCommitmentExtension.batchRuleConfig(uint256) (src/extensions/commitment/AVABatchCommitmentExtension.sol#453-466)\n\t- AVABatchCommitmentExtension.batches (src/extensions/commitment/AVABatchCommitmentExtension.sol#156)\n\t- AVABatchCommitmentExtension.materializeLeaf(uint256,uint256,AVABatchCommitmentExtension.SettledCommitmentLeaf,bytes32[]) (src/extensions/commitment/AVABatchCommitmentExtension.sol#632-761)\n\t- AVABatchCommitmentExtension.settleBatch(uint256,bytes,uint64[],AVABatchCommitmentExtension.BatchAuth,bytes) (src/extensions/commitment/AVABatchCommitmentExtension.sol#519-614)\n\t- AVABatchCommitmentExtension.verifyLeafProof(uint256,uint256,AVABatchCommitmentExtension.SettledCommitmentLeaf,bytes32[]) (src/extensions/commitment/AVABatchCommitmentExtension.sol#617-627)\n\t- batch.batchEffectRoot = batchEffectRoot (src/extensions/commitment/AVABatchCommitmentExtension.sol#583)\n\tAVABatchCommitmentExtension.batches (src/extensions/commitment/AVABatchCommitmentExtension.sol#156) can be used in cross function reentrancies:\n\t- AVABatchCommitmentExtension.batchRuleConfig(uint256) (src/extensions/commitment/AVABatchCommitmentExtension.sol#453-466)\n\t- AVABatchCommitmentExtension.batches (src/extensions/commitment/AVABatchCommitmentExtension.sol#156)\n\t- AVABatchCommitmentExtension.materializeLeaf(uint256,uint256,AVABatchCommitmentExtension.SettledCommitmentLeaf,bytes32[]) (src/extensions/commitment/AVABatchCommitmentExtension.sol#632-761)\n\t- AVABatchCommitmentExtension.settleBatch(uint256,bytes,uint64[],AVABatchCommitmentExtension.BatchAuth,bytes) (src/extensions/commitment/AVABatchCommitmentExtension.sol#519-614)\n\t- AVABatchCommitmentExtension.verifyLeafProof(uint256,uint256,AVABatchCommitmentExtension.SettledCommitmentLeaf,bytes32[]) (src/extensions/commitment/AVABatchCommitmentExtension.sol#617-627)\n\t- batch.daHash = daHash (src/extensions/commitment/AVABatchCommitmentExtension.sol#584)\n\tAVABatchCommitmentExtension.batches (src/extensions/commitment/AVABatchCommitmentExtension.sol#156) can be used in cross function reentrancies:\n\t- AVABatchCommitmentExtension.batchRuleConfig(uint256) (src/extensions/commitment/AVABatchCommitmentExtension.sol#453-466)\n\t- AVABatchCommitmentExtension.batches (src/extensions/commitment/AVABatchCommitmentExtension.sol#156)\n\t- AVABatchCommitmentExtension.materializeLeaf(uint256,uint256,AVABatchCommitmentExtension.SettledCommitmentLeaf,bytes32[]) (src/extensions/commitment/AVABatchCommitmentExtension.sol#632-761)\n\t- AVABatchCommitmentExtension.settleBatch(uint256,bytes,uint64[],AVABatchCommitmentExtension.BatchAuth,bytes) (src/extensions/commitment/AVABatchCommitmentExtension.sol#519-614)\n\t- AVABatchCommitmentExtension.verifyLeafProof(uint256,uint256,AVABatchCommitmentExtension.SettledCommitmentLeaf,bytes32[]) (src/extensions/commitment/AVABatchCommitmentExtension.sol#617-627)\n\t- batch.noticeMask = noticeMask (src/extensions/commitment/AVABatchCommitmentExtension.sol#585)\n\tAVABatchCommitmentExtension.batches (src/extensions/commitment/AVABatchCommitmentExtension.sol#156) can be used in cross function reentrancies:\n\t- AVABatchCommitmentExtension.batchRuleConfig(uint256) (src/extensions/commitment/AVABatchCommitmentExtension.sol#453-466)\n\t- AVABatchCommitmentExtension.batches (src/extensions/commitment/AVABatchCommitmentExtension.sol#156)\n\t- AVABatchCommitmentExtension.materializeLeaf(uint256,uint256,AVABatchCommitmentExtension.SettledCommitmentLeaf,bytes32[]) (src/extensions/commitment/AVABatchCommitmentExtension.sol#632-761)\n\t- AVABatchCommitmentExtension.settleBatch(uint256,bytes,uint64[],AVABatchCommitmentExtension.BatchAuth,bytes) (src/extensions/commitment/AVABatchCommitmentExtension.sol#519-614)\n\t- AVABatchCommitmentExtension.verifyLeafProof(uint256,uint256,AVABatchCommitmentExtension.SettledCommitmentLeaf,bytes32[]) (src/extensions/commitment/AVABatchCommitmentExtension.sol#617-627)\n"
+  },
+  {
+    "id": "4cffd8d5425be7fabd24ea4a2d9aeeea2bc64cc513b022d097b3fdd3bd0973b3",
+    "check": "unused-return",
+    "description": "AVAOffchainAnchorExtension.verifyAnchoredReceipt(uint256,AVAOffchainAnchorExtension.OffchainReceiptData,bytes32[],bytes) (src/extensions/offchain/AVAOffchainAnchorExtension.sol#315-360) ignores return value by RULE_PACKAGE_REGISTRY.getVerifiedPackageContext(packageId) (src/extensions/offchain/AVAOffchainAnchorExtension.sol#339)\n"
+  },
+  {
+    "id": "4d40ec7b0888b3c2147b465edf19d25273ef1049f8155adb4ef202288a16a188",
+    "check": "reentrancy-no-eth",
+    "description": "Reentrancy in AVAGovernedDisclosure.executeDisclosure(uint256,AVAGovernedDisclosure.DisclosureParameters) (src/extensions/privacy/AVAGovernedDisclosure.sol#179-259):\n\tExternal calls:\n\t- REQUEST_ALLOCATION.consume(requestId,RESPONSE_CLASS,hash,msg.sender) (src/extensions/privacy/AVAGovernedDisclosure.sol#203)\n\t- PRIVACY_REGISTRY.grantAllocatedAccess(requestId,parameters.resourceId,parameters.persona,parameters.readerRole,parameters.purpose,parameters.expiresAt,parameters.membershipGeneration,parameters.grantRevision) (src/extensions/privacy/AVAGovernedDisclosure.sol#208-217)\n\tState variables written after the call(s):\n\t- stored.paramResourceId = parameters.resourceId (src/extensions/privacy/AVAGovernedDisclosure.sol#252)\n\tAVAGovernedDisclosure.receipts (src/extensions/privacy/AVAGovernedDisclosure.sol#73) can be used in cross function reentrancies:\n\t- AVAGovernedDisclosure.executeDisclosure(uint256,AVAGovernedDisclosure.DisclosureParameters) (src/extensions/privacy/AVAGovernedDisclosure.sol#179-259)\n\t- AVAGovernedDisclosure.getReceipt(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#261-304)\n\t- AVAGovernedDisclosure.grantEffectHash(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#306-308)\n\t- AVAGovernedDisclosure.isGrantCurrent(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#312-377)\n\t- stored.paramPersona = parameters.persona (src/extensions/privacy/AVAGovernedDisclosure.sol#253)\n\tAVAGovernedDisclosure.receipts (src/extensions/privacy/AVAGovernedDisclosure.sol#73) can be used in cross function reentrancies:\n\t- AVAGovernedDisclosure.executeDisclosure(uint256,AVAGovernedDisclosure.DisclosureParameters) (src/extensions/privacy/AVAGovernedDisclosure.sol#179-259)\n\t- AVAGovernedDisclosure.getReceipt(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#261-304)\n\t- AVAGovernedDisclosure.grantEffectHash(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#306-308)\n\t- AVAGovernedDisclosure.isGrantCurrent(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#312-377)\n\t- stored.paramReaderRole = parameters.readerRole (src/extensions/privacy/AVAGovernedDisclosure.sol#254)\n\tAVAGovernedDisclosure.receipts (src/extensions/privacy/AVAGovernedDisclosure.sol#73) can be used in cross function reentrancies:\n\t- AVAGovernedDisclosure.executeDisclosure(uint256,AVAGovernedDisclosure.DisclosureParameters) (src/extensions/privacy/AVAGovernedDisclosure.sol#179-259)\n\t- AVAGovernedDisclosure.getReceipt(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#261-304)\n\t- AVAGovernedDisclosure.grantEffectHash(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#306-308)\n\t- AVAGovernedDisclosure.isGrantCurrent(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#312-377)\n\t- stored.paramPurpose = parameters.purpose (src/extensions/privacy/AVAGovernedDisclosure.sol#255)\n\tAVAGovernedDisclosure.receipts (src/extensions/privacy/AVAGovernedDisclosure.sol#73) can be used in cross function reentrancies:\n\t- AVAGovernedDisclosure.executeDisclosure(uint256,AVAGovernedDisclosure.DisclosureParameters) (src/extensions/privacy/AVAGovernedDisclosure.sol#179-259)\n\t- AVAGovernedDisclosure.getReceipt(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#261-304)\n\t- AVAGovernedDisclosure.grantEffectHash(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#306-308)\n\t- AVAGovernedDisclosure.isGrantCurrent(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#312-377)\n\t- stored.effectHash = effectHash (src/extensions/privacy/AVAGovernedDisclosure.sol#256)\n\tAVAGovernedDisclosure.receipts (src/extensions/privacy/AVAGovernedDisclosure.sol#73) can be used in cross function reentrancies:\n\t- AVAGovernedDisclosure.executeDisclosure(uint256,AVAGovernedDisclosure.DisclosureParameters) (src/extensions/privacy/AVAGovernedDisclosure.sol#179-259)\n\t- AVAGovernedDisclosure.getReceipt(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#261-304)\n\t- AVAGovernedDisclosure.grantEffectHash(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#306-308)\n\t- AVAGovernedDisclosure.isGrantCurrent(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#312-377)\n"
+  },
+  {
+    "id": "4de560bd3f840b563d1f265868a2b61c86ae4aa629b71da96dd5128720e45ca8",
+    "check": "incorrect-return",
+    "description": "AVAGovernanceKernel.getGovernedObjectCommitmentReference(uint256) (src/core/AVAGovernanceKernel.sol#1065-1078) calls AVAGovernanceKernel._returnGovernedObject(uint256) (src/core/AVAGovernanceKernel.sol#1080-1167) which halt the execution return(uint256,uint256)(out,retSize) (src/core/AVAGovernanceKernel.sol#1165)\n"
+  },
+  {
+    "id": "4df41db4b62a5b938d84e0e7b40133dd0fc490dac98a3dacd27c104413004938",
+    "check": "incorrect-return",
+    "description": "AVACoreRulePackageRegistry.getVerifiedModulesCompact(uint256,bytes32[]) (src/core/AVACoreRulePackageRegistry.sol#498-517) calls AVACoreRulePackageRegistry._returnCompactModules(uint256,AVACoreRulePackageRegistry.StoredRulePackage,uint256,bytes32,uint256,uint256,bytes32[]) (src/core/AVACoreRulePackageRegistry.sol#1111-1141) which halt the execution return(uint256,uint256)(out,0x100 + capLen << 5) (src/core/AVACoreRulePackageRegistry.sol#1139)\n"
+  },
+  {
+    "id": "50850eaca9090dd0930f255fa29006e4f6c401489a51dc78acc05b5cc94134b0",
+    "check": "uninitialized-local",
+    "description": "AVAKeeperGateway.getTimeoutExecution(uint256).escalationWorkflowKey (src/extensions/liveness/AVAKeeperGateway.sol#181) is a local variable never initialized\n"
+  },
+  {
+    "id": "50b63482362525d9456466161d1bc882be5525eecb4714bffad6e5bc06c2701f",
+    "check": "unused-return",
+    "description": "AVARecognisedRuleGovernance._requireSource(AVAGovernanceKernel.RecognisedStateReference,uint256,uint256) (src/extensions/governance/AVARecognisedRuleGovernance.sol#596-625) ignores return value by (evAppId,evWorkflowKey,None,None,None) = EVIDENCE_REGISTRY.requireUsableEvidenceReferenceForPackage(source.evidenceReceiptId,source.packageId) (src/extensions/governance/AVARecognisedRuleGovernance.sol#620-621)\n"
+  },
+  {
+    "id": "53a8468e5f11319a126ea2a1108a2025ad282aa4c6fdbecda3bbbd2d0c7e033d",
+    "check": "unused-return",
+    "description": "AVAGovernanceKernel._requireAuthority(bytes32,bytes32,bytes32,bytes32) (src/core/AVAGovernanceKernel.sol#1761-1763) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,appId,roleKey,actionKey,authorityId) (src/core/AVAGovernanceKernel.sol#1762)\n"
+  },
+  {
+    "id": "59672acc4726b7a0ee1924531c24a9c64d71958df3cefd1e6c29cd7f61197fa0",
+    "check": "uninitialized-local",
+    "description": "AVAPrivacyRegistry.publishPolicy(bytes32,bytes32,bytes32,AVAPrivacyRegistry.Rule[]).lastExecutor (src/extensions/privacy/AVAPrivacyRegistry.sol#137) is a local variable never initialized\n"
+  },
+  {
+    "id": "59cb651d9c8cfbd889617fd4a4ff5ad8a90132d77272a837b356476b81a00a8d",
+    "check": "unused-return",
+    "description": "AVAEvidenceContinuation.resolve(AVAEvidenceRegistry,uint256,AVAEvidenceContinuation.Scope,AVAEvidenceContinuation.Options) (src/core/AVAEvidenceContinuation.sol#43-88) ignores return value by registry.requireUsableEvidenceReferenceForPackage(candidate.id,expected.packageId) (src/core/AVAEvidenceContinuation.sol#82)\n"
+  },
+  {
+    "id": "5d1bd91387bd3ded0b11ff905ed3d778b8813106632768570778bf84f2ee8cac",
+    "check": "unused-return",
+    "description": "AVAEvidenceResourceBinding._bindEvidence(uint256,bytes32,bytes32,bytes32,AVAEvidenceResourceBinding.BindingCache) (src/extensions/privacy/AVAEvidenceResourceBinding.sol#94-144) ignores return value by (appId,boundCaseId,privacyPolicyId,None,ciphertextHash,active) = PRIVACY_REGISTRY.resourceContext(resourceId) (src/extensions/privacy/AVAEvidenceResourceBinding.sol#112-119)\n"
+  },
+  {
+    "id": "603c8b4a5b3c7b632bb5b0d3819db5df93606f2b7f45179ab6956e16d3248a28",
+    "check": "uninitialized-local",
+    "description": "AVAKeeperGateway.triggerTimeoutTransition(uint256,bytes32,bytes32).memo (src/extensions/liveness/AVAKeeperGateway.sol#244) is a local variable never initialized\n"
+  },
+  {
+    "id": "60823c53bab8a26419611224e8c3c4427ad183105ed77c26e913fa180922719c",
+    "check": "incorrect-equality",
+    "description": "AVANoticeObligationExtension._deliverNotice(bytes32,uint48,bytes32) (src/extensions/commitment/AVANoticeObligationExtension.sol#1247-1292) uses a dangerous strict equality:\n\t- latestCorrectionId == 0 (src/extensions/commitment/AVANoticeObligationExtension.sol#1263)\n"
+  },
+  {
+    "id": "6239a7c917cf326a55675688354ee43c7cad99adc81f45abc3cbb204b7ecb073",
+    "check": "unused-return",
+    "description": "AVACoreRulePackageRegistry._requireRegistrar(bytes32,bytes32,bytes32) (src/core/AVACoreRulePackageRegistry.sol#1319-1323) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,appId,roleKey,AVACoreTypes.ACTION_REGISTER_RULE_PACKAGE,authorityId) (src/core/AVACoreRulePackageRegistry.sol#1320-1322)\n"
+  },
+  {
+    "id": "649b310ed6b3d5f2cd4cb700ccbea3758610e81f4755d2b53ef31735c04bc33c",
+    "check": "incorrect-return",
+    "description": "AVADelegatedAccount.grantMandate(AVADelegationRegistry.MandateInput) (src/extensions/delegation/AVADelegatedAccount.sol#17-25) calls AVABaseDelegatedAccount._forwardRegistry() (src/extensions/delegation/AVABaseDelegatedAccount.sol#124-136) which halt the execution return(uint256,uint256)(ptr__forwardRegistry_asm_0,rsize__forwardRegistry_asm_0) (src/extensions/delegation/AVABaseDelegatedAccount.sol#134)\n"
+  },
+  {
+    "id": "6503c88ac4117f61ce3825474829ac5b8997f33bdbc2dadb2acf99395da6e2dd",
+    "check": "incorrect-equality",
+    "description": "AVADecisionRegistry._applyProcedure(AVADecisionRegistry.StoredAtomicRequest,IAVADecisionPolicy.Kind) (src/extensions/decisions/AVADecisionRegistry.sol#677-681) uses a dangerous strict equality:\n\t- kind == IAVADecisionPolicy.Kind.Resume (src/extensions/decisions/AVADecisionRegistry.sol#679)\n"
+  },
+  {
+    "id": "6557f8eff46f1744ad3d091a7b91a3674812dca0893b707220b30bb2de30d54c",
+    "check": "incorrect-equality",
+    "description": "AVANoticeObligationExtension._effectiveNoticeCore(bytes32) (src/extensions/commitment/AVANoticeObligationExtension.sol#588-630) uses a dangerous strict equality:\n\t- (rec.flags & FLAG_EXISTS) == 0 (src/extensions/commitment/AVANoticeObligationExtension.sol#603)\n"
+  },
+  {
+    "id": "685746dd661da5357e714fc2111b3b1c70dc1b2e4a62a5862458eddafb049ca3",
+    "check": "reentrancy-no-eth",
+    "description": "Reentrancy in AVAChallengeExtension.applyCorrectionReview(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#807-866):\n\tExternal calls:\n\t- afterId = GOVERNANCE_KERNEL.applyAuthorisedCorrection(reviewId) (src/extensions/challenge/AVAChallengeExtension.sol#818)\n\tState variables written after the call(s):\n\t- challenge.outcome = outcome (src/extensions/challenge/AVAChallengeExtension.sol#831)\n\tAVAChallengeExtension.challenges (src/extensions/challenge/AVAChallengeExtension.sol#205) can be used in cross function reentrancies:\n\t- AVAChallengeExtension._challengeStorage(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#1350-1353)\n\t- AVAChallengeExtension.applyCorrectionReview(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#807-866)\n\t- AVAChallengeExtension.correctionReviewCaseIdByChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#893-899)\n\t- AVAChallengeExtension.correctionTargetVersion(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#801-805)\n\t- AVAChallengeExtension.fileChallenge(AVAChallengeExtension.ChallengeFilingInput) (src/extensions/challenge/AVAChallengeExtension.sol#306-396)\n\t- AVAChallengeExtension.getChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#901-948)\n\t- AVAChallengeExtension.getChallengeTransition(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#950-1052)\n\t- challenge.decisionEvidenceReceiptId = _toU48(review.evidenceId) (src/extensions/challenge/AVAChallengeExtension.sol#832)\n\tAVAChallengeExtension.challenges (src/extensions/challenge/AVAChallengeExtension.sol#205) can be used in cross function reentrancies:\n\t- AVAChallengeExtension._challengeStorage(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#1350-1353)\n\t- AVAChallengeExtension.applyCorrectionReview(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#807-866)\n\t- AVAChallengeExtension.correctionReviewCaseIdByChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#893-899)\n\t- AVAChallengeExtension.correctionTargetVersion(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#801-805)\n\t- AVAChallengeExtension.fileChallenge(AVAChallengeExtension.ChallengeFilingInput) (src/extensions/challenge/AVAChallengeExtension.sol#306-396)\n\t- AVAChallengeExtension.getChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#901-948)\n\t- AVAChallengeExtension.getChallengeTransition(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#950-1052)\n\t- challenge.targetTransitionIdAfterResolution = _toU48(afterId) (src/extensions/challenge/AVAChallengeExtension.sol#833)\n\tAVAChallengeExtension.challenges (src/extensions/challenge/AVAChallengeExtension.sol#205) can be used in cross function reentrancies:\n\t- AVAChallengeExtension._challengeStorage(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#1350-1353)\n\t- AVAChallengeExtension.applyCorrectionReview(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#807-866)\n\t- AVAChallengeExtension.correctionReviewCaseIdByChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#893-899)\n\t- AVAChallengeExtension.correctionTargetVersion(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#801-805)\n\t- AVAChallengeExtension.fileChallenge(AVAChallengeExtension.ChallengeFilingInput) (src/extensions/challenge/AVAChallengeExtension.sol#306-396)\n\t- AVAChallengeExtension.getChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#901-948)\n\t- AVAChallengeExtension.getChallengeTransition(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#950-1052)\n\t- challenge.challengeStateTransitionIdAfterResolution = _toU48(challengeHead) (src/extensions/challenge/AVAChallengeExtension.sol#835)\n\tAVAChallengeExtension.challenges (src/extensions/challenge/AVAChallengeExtension.sol#205) can be used in cross function reentrancies:\n\t- AVAChallengeExtension._challengeStorage(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#1350-1353)\n\t- AVAChallengeExtension.applyCorrectionReview(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#807-866)\n\t- AVAChallengeExtension.correctionReviewCaseIdByChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#893-899)\n\t- AVAChallengeExtension.correctionTargetVersion(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#801-805)\n\t- AVAChallengeExtension.fileChallenge(AVAChallengeExtension.ChallengeFilingInput) (src/extensions/challenge/AVAChallengeExtension.sol#306-396)\n\t- AVAChallengeExtension.getChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#901-948)\n\t- AVAChallengeExtension.getChallengeTransition(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#950-1052)\n\t- _recordTransition(review.originCaseId,challenge,TransitionWriteInput(ChallengeTransitionKind.Resolution,ChallengeStatus.AdmissibilityScreening,ChallengeStatus.Resolved,outcome,challengeHead,challengeHead,beforeId,afterId,review.authorityId,review.reasonHash,,review.actor)) (src/extensions/challenge/AVAChallengeExtension.sol#836-853)\n\t\t- challenge.lastTransitionId = uint48(transitionId) (src/extensions/challenge/AVAChallengeExtension.sol#1264)\n\tAVAChallengeExtension.challenges (src/extensions/challenge/AVAChallengeExtension.sol#205) can be used in cross function reentrancies:\n\t- AVAChallengeExtension._challengeStorage(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#1350-1353)\n\t- AVAChallengeExtension.applyCorrectionReview(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#807-866)\n\t- AVAChallengeExtension.correctionReviewCaseIdByChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#893-899)\n\t- AVAChallengeExtension.correctionTargetVersion(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#801-805)\n\t- AVAChallengeExtension.fileChallenge(AVAChallengeExtension.ChallengeFilingInput) (src/extensions/challenge/AVAChallengeExtension.sol#306-396)\n\t- AVAChallengeExtension.getChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#901-948)\n\t- AVAChallengeExtension.getChallengeTransition(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#950-1052)\n\t- _recordClosure(review.originCaseId,challenge,ChallengeStatus.Resolved,afterId,review.authorityId,review.reasonHash,,review.actor) (src/extensions/challenge/AVAChallengeExtension.sol#855-864)\n\t\t- challenge.status = ChallengeStatus.Closed (src/extensions/challenge/AVAChallengeExtension.sol#1288)\n\t\t- challenge.lastTransitionId = uint48(transitionId) (src/extensions/challenge/AVAChallengeExtension.sol#1264)\n\tAVAChallengeExtension.challenges (src/extensions/challenge/AVAChallengeExtension.sol#205) can be used in cross function reentrancies:\n\t- AVAChallengeExtension._challengeStorage(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#1350-1353)\n\t- AVAChallengeExtension.applyCorrectionReview(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#807-866)\n\t- AVAChallengeExtension.correctionReviewCaseIdByChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#893-899)\n\t- AVAChallengeExtension.correctionTargetVersion(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#801-805)\n\t- AVAChallengeExtension.fileChallenge(AVAChallengeExtension.ChallengeFilingInput) (src/extensions/challenge/AVAChallengeExtension.sol#306-396)\n\t- AVAChallengeExtension.getChallenge(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#901-948)\n\t- AVAChallengeExtension.getChallengeTransition(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#950-1052)\n"
+  },
+  {
+    "id": "6b3ce1cc02839df62bc5b0aec1798e314aff411509cf2867aa4378856b204537",
+    "check": "unused-return",
+    "description": "AVADecisionWitnessValidation._resolveBase(AVAGovernanceKernel,AVAEvidenceRegistry,IAVADecisionPolicy.Request,IAVARequestPolicy.WitnessInput,AVAGovernanceKernel.RecognisedStateReference,AVAIdentityRegistry.SubjectContext) (src/extensions/decisions/AVADecisionWitnessValidation.sol#1105-1151) ignores return value by (objectRecord,None,metadataHash) = kernel.getGovernedObjectCommitmentReference(state.governedObjectId) (src/extensions/decisions/AVADecisionWitnessValidation.sol#1122-1123)\n"
+  },
+  {
+    "id": "6be3731c0ac52a454eec2ffa0fcecca7e85a2381f31ceccb270e58afe329112b",
+    "check": "unused-return",
+    "description": "AVALivenessGuard.hasOpenChallenge(uint256) (src/extensions/liveness/AVALivenessGuard.sol#266-270) ignores return value by (stateWord,None,None) = GOVERNANCE_KERNEL.fetchSourceStateTuple(recognisedStateId) (src/extensions/liveness/AVALivenessGuard.sol#268)\n"
+  },
+  {
+    "id": "6c866b1cfeb10aa2763f39bff3266d431954ba7d959f2c65d72f11a1cad54c7c",
+    "check": "unused-return",
+    "description": "AVADownstreamRecordBase._validateRecord(AVADownstreamRecordBase.ValidationInput) (src/extensions/downstream/AVADownstreamRecordExtensions.sol#108-179) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,state.appId,input.roleKey,input.actionKey,input.authorityId) (src/extensions/downstream/AVADownstreamRecordExtensions.sol#124-126)\n"
+  },
+  {
+    "id": "6ff747fe17fde1f19082b9d9478c2977e373843297e5a8b6aa15b8935a4959a7",
+    "check": "unused-return",
+    "description": "AVARecognisedRuleGovernance.registerProposal(AVARecognisedRuleGovernance.ProposalInput,AVACoreRulePackageRegistry.PackageRegistrationInput,AVACoreRulePackageRegistry.ModuleBinding[],bytes32,bytes32) (src/extensions/governance/AVARecognisedRuleGovernance.sol#207-305) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,source.appId,proposerRoleKey,ACTION_PROPOSE_RULE_REVISION,proposerAuthorityId) (src/extensions/governance/AVARecognisedRuleGovernance.sol#249-251)\n"
+  },
+  {
+    "id": "74e91f6a23c514affe187543048032b25f8dfbec67dc41fe7f8fec5bb57cbceb",
+    "check": "unused-return",
+    "description": "AVAGovernedDisclosure.isGrantCurrent(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#312-377) ignores return value by (policyActive) = PRIVACY_REGISTRY.policyContext(targetPolicyId) (src/extensions/privacy/AVAGovernedDisclosure.sol#331-335)\n"
+  },
+  {
+    "id": "754f514606b4f11d1788216c6ab618494b9bc38165ea77dc03e3156325e0fa99",
+    "check": "uninitialized-local",
+    "description": "AVARequestSupport.getWitness(uint256).w0Use (src/extensions/requests/AVARequestSupport.sol#444) is a local variable never initialized\n"
+  },
+  {
+    "id": "765f438914966c42e71250ecadda1116bbac8cca068b4b1afcc631a7386285aa",
+    "check": "incorrect-return",
+    "description": "AVACoreRulePackageRegistry.getVerifiedPackageContextWithRegistrar(uint256) (src/core/AVACoreRulePackageRegistry.sol#532-544) calls AVACoreRulePackageRegistry._returnVerifiedPackageContext(uint256) (src/core/AVACoreRulePackageRegistry.sol#546-559) which halt the execution return(uint256,uint256)(out,retSize__returnVerifiedPackageContext_asm_0) (src/core/AVACoreRulePackageRegistry.sol#557)\n"
+  },
+  {
+    "id": "79dc47aba699b7cb86e14b902e5aa62333da085d5693695be623992315a87832",
+    "check": "unused-return",
+    "description": "AVAProcedureAdjudication.file(uint256,uint256,bytes32,bytes32,bytes32) (src/extensions/decisions/AVAProcedureAdjudication.sol#123-165) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,request.input.appId,roleKey,AVACoreTypes.ACTION_FILE_PROCEDURE_CHALLENGE,authorityId) (src/extensions/decisions/AVAProcedureAdjudication.sol#133-135)\n"
+  },
+  {
+    "id": "7ac6ec6ba5d75d7e88cc98530f88232c787ccfa094c9b85f5e48c1ef39434fd7",
+    "check": "uninitialized-local",
+    "description": "AVACoreRulePackageRegistry._storePackage(AVACoreRulePackageRegistry.PackageRegistrationInput,AVACoreRulePackageRegistry.ModuleBinding[],uint256,AVACoreRulePackageRegistry.BindingCommitmentBuffer).sameAuthority (src/core/AVACoreRulePackageRegistry.sol#794) is a local variable never initialized\n"
+  },
+  {
+    "id": "7af0f5e052604ba5a683c37f303b1f31e06c1162092c76a501849be6559f1f01",
+    "check": "unused-return",
+    "description": "AVAChallengeExtension._stateLastTransitionId(uint256) (src/extensions/challenge/AVAChallengeExtension.sol#1168-1171) ignores return value by (stateWord,None,None) = GOVERNANCE_KERNEL.fetchSourceStateTuple(stateId) (src/extensions/challenge/AVAChallengeExtension.sol#1169)\n"
+  },
+  {
+    "id": "7dccefe37ab57088eaedce88a271aba6e478a06cc9e957109fd9be0caa411705",
+    "check": "unused-return",
+    "description": "AVAEvidenceRegistry.recordEvidenceLifecycle(uint256,bytes32,bytes32,AVACoreTypes.EvidenceLifecycleKind,uint256,bytes32,string) (src/core/AVAEvidenceRegistry.sol#859-956) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,appId,roleKey,AVACoreTypes.ACTION_RECORD_EVIDENCE_LIFECYCLE,authorityId) (src/core/AVAEvidenceRegistry.sol#878-884)\n"
+  },
+  {
+    "id": "7e87599005aff69f32ea6855aac61dd7535ae9746e72a097c20a2953e6d3dd25",
+    "check": "unused-return",
+    "description": "AVAEvidenceResourceBinding._isUsable(AVAEvidenceResourceBinding.Binding,bool) (src/extensions/privacy/AVAEvidenceResourceBinding.sol#236-239) ignores return value by RULE_PACKAGE_REGISTRY.getVerifiedPackageContext(binding.packageId) (src/extensions/privacy/AVAEvidenceResourceBinding.sol#237)\n"
+  },
+  {
+    "id": "7e9beffa64dc4e0d57005383c5f5473f78dcacf7c72e0019ee32c07d33442d85",
+    "check": "unused-return",
+    "description": "AVARequestAllocation._requireCreatorAuthority(AVARequestAllocation.StoredRequestRecord,uint8) (src/extensions/requests/AVARequestAllocation.sol#836-846) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,packageScopes[record.packageId].appId,roleByAuthority[creatorAuth],ACTION_CREATE_REQUEST,creatorAuth) (src/extensions/requests/AVARequestAllocation.sol#839-845)\n"
+  },
+  {
+    "id": "8254cadaab586fd1bc6077c237cc79bd977ac5da245b33686ab91bf91e91f8df",
+    "check": "incorrect-shift",
+    "description": "AVARecognitionDependencies._callAndCheckEvidenceBitmask(uint256,uint256) (src/core/AVARecognitionDependencies.sol#1132-1173) contains an incorrect shift operation: ! mload(uint256)(maskData + fullWords__callAndCheckEvidenceBitmask_asm_0 << 5) == 1 << rem__callAndCheckEvidenceBitmask_asm_0 - 1 (src/core/AVARecognitionDependencies.sol#1167-1169)\n"
+  },
+  {
+    "id": "834d236e1244d2bc91a36cc358f875a1e1aa463f7f5f3fa1d7e670c399be3247",
+    "check": "uninitialized-local",
+    "description": "AVARequestSupport.getWitness(uint256).w0Burd (src/extensions/requests/AVARequestSupport.sol#445) is a local variable never initialized\n"
+  },
+  {
+    "id": "839a1f7653121b53d9ae7dc9f28b39ef8dae245c13cbc8f223ccd6cb92a3c1ef",
+    "check": "incorrect-shift",
+    "description": "AVAEvidenceRegistry._fillEvidenceAvailability(uint256,bool,uint256,uint256,uint256) (src/core/AVAEvidenceRegistry.sol#1352-1519) contains an incorrect shift operation: mstore(uint256,uint256)(wPtr__fillEvidenceAvailability_asm_8,mload(uint256)(wPtr__fillEvidenceAvailability_asm_8) | 1 << i & 255) (src/core/AVAEvidenceRegistry.sol#1508)\n"
+  },
+  {
+    "id": "8429c7574cb0f54c32298db60870acde66614682c4afe6e504d9de66d2418bf2",
+    "check": "unused-return",
+    "description": "AVAProcedureAdjudication.resolve(AVAProcedureAdjudication.ResolutionInput) (src/extensions/decisions/AVAProcedureAdjudication.sol#167-283) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,request.input.appId,input.roleKey,AVACoreTypes.ACTION_RESOLVE_PROCEDURE_CHALLENGE,input.authorityId) (src/extensions/decisions/AVAProcedureAdjudication.sol#184-190)\n"
+  },
+  {
+    "id": "84747db2cb5eb7125b414e84cfa34da99600c635d9dd0ee46b2773ec99594570",
+    "check": "unused-return",
+    "description": "AVALeasePolicy.validateDelegation(IAVADelegationPolicy.DelegationExecutionContext) (src/extensions/liveness/AVALeasePolicy.sol#386-397) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(context.principalAccount,context.appId,context.roleKey,context.actionKey,context.principalSubjectId) (src/extensions/liveness/AVALeasePolicy.sol#387-389)\n"
+  },
+  {
+    "id": "86c5d6b5c01fde1d7aefcca6c11574a0a0d84fe8f8054a74ca1d2641b1d86116",
+    "check": "unused-return",
+    "description": "AVARequestAllocation.applyCorrectionReview(uint256) (src/extensions/requests/AVARequestAllocation.sol#1117-1147) ignores return value by (stateWord,None,None) = GOVERNANCE_KERNEL.fetchSourceStateTuple(record.recognisedStateId) (src/extensions/requests/AVARequestAllocation.sol#1129)\n"
+  },
+  {
+    "id": "86e9ce00cc5e518dd93d9a89ef9f56b44df0bacb76d660044581559be342e0aa",
+    "check": "uninitialized-local",
+    "description": "AVARecognitionDependencies._bind(uint256,AVACoreTypes.SourceOccurrence[]).previous (src/core/AVARecognitionDependencies.sol#121) is a local variable never initialized\n"
+  },
+  {
+    "id": "87bf25e46a0e3f3366300db8767d3eec3233bdc73cf4ef17868d478c03f04442",
+    "check": "unused-return",
+    "description": "AVAChallengeExtension._requireAuthority(bytes32,bytes32,bytes32,bytes32) (src/extensions/challenge/AVAChallengeExtension.sol#1208-1210) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,appId,roleKey,actionKey,authorityId) (src/extensions/challenge/AVAChallengeExtension.sol#1209)\n"
+  },
+  {
+    "id": "88215efa690dcbd6059389b6c2dca05abf762e2e701ddae1509dff4215fd205d",
+    "check": "unused-return",
+    "description": "AVACorrectionRegistry._requireReviewer(AVAAuthorityMatrix,AVACorrectionRegistry.StoredCaseRecord,address,bytes32,bytes32) (src/core/AVACorrectionRegistry.sol#866-879) ignores return value by authority.requireAuthorisedSubject(actor,packageScopes[item.packageId].appId,roleKey,AVACoreTypes.ACTION_REVIEW_CORRECTION,authorityId) (src/core/AVACorrectionRegistry.sol#873-875)\n"
+  },
+  {
+    "id": "8cbcdf102a06177f96a3ca483429f6e54164a0f7406a93576959fa900632aa88",
+    "check": "incorrect-return",
+    "description": "AVABaseDelegatedAccount.bumpPrincipalEpoch() (src/extensions/delegation/AVABaseDelegatedAccount.sol#76-79) calls AVABaseDelegatedAccount._forwardRegistry() (src/extensions/delegation/AVABaseDelegatedAccount.sol#124-136) which halt the execution return(uint256,uint256)(ptr__forwardRegistry_asm_0,rsize__forwardRegistry_asm_0) (src/extensions/delegation/AVABaseDelegatedAccount.sol#134)\n"
+  },
+  {
+    "id": "8daa618f570bfc070055710dbae12ecc50b72e5e39b92c03e325380c73aa2ae6",
+    "check": "incorrect-shift",
+    "description": "AVAGovernanceKernel._writeTransition(uint256,AVAGovernanceKernel.StoredRecognisedState,AVAGovernanceKernel.StoredGovernedObject,AVAGovernanceKernel.TransitionWriteInput) (src/core/AVAGovernanceKernel.sol#1615-1719) contains an incorrect shift operation: mask__writeTransition_asm_2 = ~ 1 << 32 - reasonURILen * 8 - 1 (src/core/AVAGovernanceKernel.sol#1663)\n"
+  },
+  {
+    "id": "8e2b13694e4b0d79d28524a5432bbac6ea7f5da4f128751e3f8d78fa8d3a48b4",
+    "check": "uninitialized-state",
+    "description": "AVACoreRulePackageRegistry.uniqueModulesByPackage (src/core/AVACoreRulePackageRegistry.sol#183) is never initialized. It is used in:\n\t- AVACoreRulePackageRegistry._storeUniqueModules(uint256,address[],uint256) (src/core/AVACoreRulePackageRegistry.sol#917-954)\n\t- AVACoreRulePackageRegistry._verifyPackage(uint256) (src/core/AVACoreRulePackageRegistry.sol#970-1092)\n"
+  },
+  {
+    "id": "90726dbde5fbb74bdc99e8ae1c443f763e569d6af79be6a73266a8c8860b6905",
+    "check": "unused-return",
+    "description": "AVAHierarchicalDelegation._grantMandate() (src/extensions/delegation/AVAHierarchicalDelegation.sol#401-575) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,input.appId,input.roleKey,input.actionKey,input.principalSubjectId) (src/extensions/delegation/AVAHierarchicalDelegation.sol#435-437)\n"
+  },
+  {
+    "id": "917a47fec70cad12dc4ad10ab7d655b6d935f0c8d53da028fc881e7aaf377efa",
+    "check": "unused-return",
+    "description": "AVAChallengeExtension._requireDecisionEvidence(uint256,bytes32,bytes32,uint256) (src/extensions/challenge/AVAChallengeExtension.sol#1161-1166) ignores return value by EVIDENCE_REGISTRY.requireCorrectionSupport(evidenceId,packageId,appId,workflowKey) (src/extensions/challenge/AVAChallengeExtension.sol#1165)\n"
+  },
+  {
+    "id": "9271ae4c2e5b97700234d319d9a89d0fb520fc4028c8f9ce5448a772d44301ed",
+    "check": "unused-return",
+    "description": "AVACrossKernelEvidencePolicy.validateTransition(uint256,uint256,AVACoreTypes.RecognisedStateStatus,AVACoreTypes.RecognisedStateStatus,AVACoreTypes.TransitionKind) (src/extensions/crosskernel/AVACrossKernelEvidencePolicy.sol#486-504) ignores return value by (stateWord,appId,None) = GOVERNANCE_KERNEL.fetchSourceStateTuple(recognisedStateId) (src/extensions/crosskernel/AVACrossKernelEvidencePolicy.sol#498)\n"
+  },
+  {
+    "id": "97a34b61edd047798796afc76ea856f3d9d5ffbbd1a3e4c6b1ddb1e345f799c5",
+    "check": "unused-return",
+    "description": "AVAEvidenceRegistry._validateCachedRegistration(AVAEvidenceRegistry.RegistrationCache,AVAEvidenceRegistry.EvidenceRegistrationInput,address) (src/core/AVAEvidenceRegistry.sol#403-441) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(actor,input.appId,input.roleKey,AVACoreTypes.ACTION_REGISTER_EVIDENCE,input.authorityId) (src/core/AVAEvidenceRegistry.sol#418-420)\n"
+  },
+  {
+    "id": "9b8d1ee243522afb09e737c12b9bc49267bb40860df8639bdd89af1f8f829e9b",
+    "check": "uninitialized-local",
+    "description": "AVACoreRulePackageRegistry._storeBindings(uint256,AVACoreRulePackageRegistry.ModuleBinding[],AVACoreRulePackageRegistry.BindingCommitmentBuffer).packedModules (src/core/AVACoreRulePackageRegistry.sol#850) is a local variable never initialized\n"
+  },
+  {
+    "id": "9c8685b436f51aef5cc0412c9c971deea299d1e31bf8e026ace3a6606e5806a3",
+    "check": "incorrect-return",
+    "description": "AVACoreRulePackageRegistry.getActiveVerifiedModulesCompact(bytes32,bytes32,uint256,bytes32[]) (src/core/AVACoreRulePackageRegistry.sol#657-680) calls AVACoreRulePackageRegistry._returnCompactModules(uint256,AVACoreRulePackageRegistry.StoredRulePackage,uint256,bytes32,uint256,uint256,bytes32[]) (src/core/AVACoreRulePackageRegistry.sol#1111-1141) which halt the execution return(uint256,uint256)(out,0x100 + capLen << 5) (src/core/AVACoreRulePackageRegistry.sol#1139)\n"
+  },
+  {
+    "id": "a019c7f6b505cd1d50225cd1dac3ae7982df16716c6bbc9dcababe597503868d",
+    "check": "unused-return",
+    "description": "AVAGovernedDisclosure._revertUnavailable(uint256,uint256,uint256,uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#477-488) ignores return value by EVIDENCE_REGISTRY.isEvidenceAvailableForPackage(requestEvidenceId,requestPackageId) (src/extensions/privacy/AVAGovernedDisclosure.sol#483)\n"
+  },
+  {
+    "id": "a0705f96c7202736d2b291606447d91b4a59b3d85242e53f78912c86bccedd93",
+    "check": "unused-return",
+    "description": "AVADownstreamRecordBase._requireEvidence(uint256,AVAGovernanceKernel.RecognisedStateReference,bool) (src/extensions/downstream/AVADownstreamRecordExtensions.sol#276-290) ignores return value by (evAppId,evWorkflowKey,None,evSubjectId,evDisclosureId) = EVIDENCE_REGISTRY.requireUsableEvidenceReferenceForPackage(evidenceId,state.packageId) (src/extensions/downstream/AVADownstreamRecordExtensions.sol#281-283)\n"
+  },
+  {
+    "id": "a42a133d608ccc438d94925471c60331cb84552bd15950a2e67fdb946243bc17",
+    "check": "unused-return",
+    "description": "AVARequestAllocation.resolveRequestChallenge(AVARequestAllocation.ResolutionInput) (src/extensions/requests/AVARequestAllocation.sol#1149-1234) ignores return value by (stateWord,None,None) = GOVERNANCE_KERNEL.fetchSourceStateTuple(record.recognisedStateId) (src/extensions/requests/AVARequestAllocation.sol#1154)\n"
+  },
+  {
+    "id": "a53c70f8cfe6eb88f0a02758f69529aad20f7b128c2ef2dd8736ef54831eda66",
+    "check": "unused-return",
+    "description": "AVAOffchainAnchorExtension.revokeOffchainReceipt(bytes32,bytes32,bytes32,bytes32,bytes32) (src/extensions/offchain/AVAOffchainAnchorExtension.sol#416-437) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,appId,roleKey,ACTION_REVOKE_OFFCHAIN_RECEIPT,authorityId) (src/extensions/offchain/AVAOffchainAnchorExtension.sol#427-429)\n"
+  },
+  {
+    "id": "a5a2bead4ade6cecbd54556808466611a0f67cba2ea44ba1a70382d50434f198",
+    "check": "unused-return",
+    "description": "AVABaseDelegatedAccount.executeDelegated(uint256,address,bytes) (src/extensions/delegation/AVABaseDelegatedAccount.sol#82-90) ignores return value by IAVADelegatedAccountRegistry(_registry()).consumeExecution(mandateId,msg.sender,target,data) (src/extensions/delegation/AVABaseDelegatedAccount.sol#88)\n"
+  },
+  {
+    "id": "a7b33d3d5c383d71c7a6668880c05f09c475b3030bb566b69d6ff4d4a3013dfe",
+    "check": "reentrancy-no-eth",
+    "description": "Reentrancy in AVARequestAllocation.createSupportedAndApproveRequest(AVARequestAllocation.RequestInput,IAVARequestPolicy.WitnessInput[],AVARequestAllocation.ScopedRequestAuthorities) (src/extensions/requests/AVARequestAllocation.sol#471-479):\n\tExternal calls:\n\t- id = _createSupportedRequest(witness,authorities.creatorRole,authorities.creatorAuthority) (src/extensions/requests/AVARequestAllocation.sol#477)\n\t\t- witnessHash = SUPPORT.bind(context,0,witness) (src/extensions/requests/AVARequestAllocation.sol#1586-1588)\n\t\t- witnessHash = SUPPORT.bindAndValidate(context,witness) (src/extensions/requests/AVARequestAllocation.sol#1586-1588)\n\tState variables written after the call(s):\n\t- _approveFor(id,authorities.allocatorRole,authorities.allocatorAuthority,msg.sender) (src/extensions/requests/AVARequestAllocation.sol#478)\n\t\t- record = requests[requestId] (src/extensions/requests/AVARequestAllocation.sol#1459)\n\tAVARequestAllocation.requests (src/extensions/requests/AVARequestAllocation.sol#246) can be used in cross function reentrancies:\n\t- AVARequestAllocation._createRequest(bytes32,bytes32) (src/extensions/requests/AVARequestAllocation.sol#405-445)\n\t- AVARequestAllocation._createSupportedRequest(IAVARequestPolicy.WitnessInput[],bytes32,bytes32) (src/extensions/requests/AVARequestAllocation.sol#522-563)\n\t- AVARequestAllocation._request(uint256) (src/extensions/requests/AVARequestAllocation.sol#1458-1461)\n\t- AVARequestAllocation._storeRequest(AVARequestAllocation.RequestInput,AVAGovernanceKernel.RecognisedStateReference,uint256,uint256,bytes32,bytes32) (src/extensions/requests/AVARequestAllocation.sol#565-620)\n\t- AVARequestAllocation._supportWitnessHash(uint256) (src/extensions/requests/AVARequestAllocation.sol#1544-1558)\n\t- AVARequestAllocation.applyCorrectionReview(uint256) (src/extensions/requests/AVARequestAllocation.sol#1117-1147)\n\t- AVARequestAllocation.claimCompensation(uint256) (src/extensions/requests/AVARequestAllocation.sol#1447-1451)\n\t- AVARequestAllocation.correctionTargetVersion(uint256) (src/extensions/requests/AVARequestAllocation.sol#1074-1078)\n\t- AVARequestAllocation.decisionRequestIdByExecution(uint256) (src/extensions/requests/AVARequestAllocation.sol#333-335)\n\t- AVARequestAllocation.getRequest(uint256) (src/extensions/requests/AVARequestAllocation.sol#848-944)\n\t- AVARequestAllocation.getRequestChallenge(uint256) (src/extensions/requests/AVARequestAllocation.sol#1333-1406)\n\t- AVARequestAllocation.lastResolutionIdByRequest(uint256) (src/extensions/requests/AVARequestAllocation.sol#341-343)\n\t- AVARequestAllocation.openChallengeCountByRequest(uint256) (src/extensions/requests/AVARequestAllocation.sol#325-327)\n\t- AVARequestAllocation.resolveRequestChallenge(AVARequestAllocation.ResolutionInput) (src/extensions/requests/AVARequestAllocation.sol#1149-1234)\n\t- AVARequestAllocation.scopedSupportByRequest(uint256) (src/extensions/requests/AVARequestAllocation.sol#329-331)\n\t- AVARequestAllocation.supersededByRequest(uint256) (src/extensions/requests/AVARequestAllocation.sol#337-339)\n\t- AVARequestAllocation.withdrawalResolutionIdByRequest(uint256) (src/extensions/requests/AVARequestAllocation.sol#345-347)\n\t- _approveFor(id,authorities.allocatorRole,authorities.allocatorAuthority,msg.sender) (src/extensions/requests/AVARequestAllocation.sol#478)\n\t\t- roleByAuthority[authorityId] = roleKey (src/extensions/requests/AVARequestAllocation.sol#631)\n\tAVARequestAllocation.roleByAuthority (src/extensions/requests/AVARequestAllocation.sol#263) can be used in cross function reentrancies:\n\t- AVARequestAllocation._recordRole(bytes32,bytes32) (src/extensions/requests/AVARequestAllocation.sol#630-632)\n\t- AVARequestAllocation._requireCreatorAuthority(AVARequestAllocation.StoredRequestRecord,uint8) (src/extensions/requests/AVARequestAllocation.sol#836-846)\n\t- AVARequestAllocation._validateSupportExecution(uint256,AVARequestAllocation.StoredRequestRecord) (src/extensions/requests/AVARequestAllocation.sol#1593-1601)\n\t- AVARequestAllocation.getRequest(uint256) (src/extensions/requests/AVARequestAllocation.sol#848-944)\n"
+  },
+  {
+    "id": "a8832ea64ca347ce306a5a1852d2fb8125629d69252ac266079211d356833300",
+    "check": "unused-return",
+    "description": "AVACrossKernelEvidencePolicy._evaluateStoredProof(AVACrossKernelEvidencePolicy.StoredForeignEvidenceProof,bytes32,bytes32,uint256,uint64) (src/extensions/crosskernel/AVACrossKernelEvidencePolicy.sol#705-716) ignores return value by (live,reason,None,None) = CROSS_KERNEL_ANCHOR.evaluateForeignProof(localAppId,anchorId,srcStateId,srcTransitionId,expiresAt) (src/extensions/crosskernel/AVACrossKernelEvidencePolicy.sol#714-715)\n"
+  },
+  {
+    "id": "aab75a2e0fd38812afaef7f9305043b9ca48dcce26efa0355c7e3ab0dc269efc",
+    "check": "incorrect-equality",
+    "description": "AVADispatchTrackGuard.isObligationProduced(bytes32) (src/extensions/commitment/AVADispatchTrackGuard.sol#376-378) uses a dangerous strict equality:\n\t- obligationId != bytes32(0) && dispatchStates[obligationId].stage == STAGE_PRODUCED (src/extensions/commitment/AVADispatchTrackGuard.sol#377)\n"
+  },
+  {
+    "id": "ab0cc077b3d73e182844792796a3e368a49753dcf53019977e97b3121863c994",
+    "check": "incorrect-equality",
+    "description": "AVADecisionRegistry.choose(uint256,bytes32,uint256,uint256,bytes32,bytes32,bytes32) (src/extensions/decisions/AVADecisionRegistry.sol#457-519) uses a dangerous strict equality:\n\t- witnessPoolMask == 0 (src/extensions/decisions/AVADecisionRegistry.sol#484)\n"
+  },
+  {
+    "id": "ae5e45e402db43dffd4bf447c83b3e7e07b8b54ad74c7560dd807124fc59488d",
+    "check": "unused-return",
+    "description": "AVABatchCommitmentExtension.constructor(AVAGovernanceKernel,AVADispatchTrackGuard,AVANoticeObligationExtension,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32) (src/extensions/commitment/AVABatchCommitmentExtension.sol#247-322) ignores return value by (allowed) = authority_.permissionState(appId_,bytes32(0),bytes32(0)) (src/extensions/commitment/AVABatchCommitmentExtension.sol#284-288)\n"
+  },
+  {
+    "id": "b0721b2ce119a85ad6d6c73e0536824b0cd5b425d8dc8f5badf96f7b6fcea46f",
+    "check": "unused-return",
+    "description": "AVAGovernedDisclosure._requireBoundEvidence(AVARequestAllocation.RequestRecord,bytes32) (src/extensions/privacy/AVAGovernedDisclosure.sol#427-475) ignores return value by (None,policyActive) = PRIVACY_REGISTRY.policyContext(targetPolicyId) (src/extensions/privacy/AVAGovernedDisclosure.sol#456)\n"
+  },
+  {
+    "id": "b16bde28d32d8a17bc55aca01e1a0c0c9e2d7f102deaba1d58ae071d70a9cede",
+    "check": "incorrect-shift",
+    "description": "AVARecognitionDependencies._advanceWaveChains(AVARecognitionDependencies.WaveContext,uint256,uint256,uint256,AVARecognitionDependencies.SourcePackageCache) (src/core/AVARecognitionDependencies.sol#723-811) contains an incorrect shift operation: dagMask = dagMask | 1 << c__advanceWaveChains_asm_0 (src/core/AVARecognitionDependencies.sol#769)\n"
+  },
+  {
+    "id": "b17605b58d3e51a5f16b99883e9b631164c93bcc34f667c0a93a41e482ef0121",
+    "check": "unused-return",
+    "description": "AVADelegationRegistry._validateBuiltinL2Calldata(uint256,AVADelegationRegistry.StoredMandate,address,bytes4,bytes) (src/extensions/delegation/AVADelegationRegistry.sol#750-767) ignores return value by AVADelegationLib.validateBuiltinL2Calldata(mandateId,address(GOVERNANCE_KERNEL),target,selector,callData,_scopeExpectation(mandate),mandate.principalAccount,mandate.delegate) (src/extensions/delegation/AVADelegationRegistry.sol#757-766)\n"
+  },
+  {
+    "id": "b1b5e9d0ed4de20343957b144ee1a7b7571c394fa423a39952439b14636cdb82",
+    "check": "unused-return",
+    "description": "AVAChallengeExtension._resolveChallenge(AVAChallengeExtension.ChallengeResolutionInput,uint256) (src/extensions/challenge/AVAChallengeExtension.sol#474-612) ignores return value by CORRECTIONS.recordFinding(IAVACorrectionReview.FindingFormation({caseId:challenge.reviewCaseId,targetVersion:target.lastTransitionId,evidenceId:decisionEvidenceReceiptId,roleKey:input.roleKey,authorityId:input.authorityId,verifier:authorityActor,substantive:true,finding:input.finding})) (src/extensions/challenge/AVAChallengeExtension.sol#537-548)\n"
+  },
+  {
+    "id": "b2b65b1c2408486bc16b054d0085b382deb53589d5dbe73256038e5d24d87b22",
+    "check": "unused-return",
+    "description": "AVAGovernedDisclosure.isGrantCurrent(uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#312-377) ignores return value by REQUEST_ALLOCATION.validateCurrentSupport(requestId) (src/extensions/privacy/AVAGovernedDisclosure.sol#322-325)\n"
+  },
+  {
+    "id": "b3dc267be6f715ffac8c87845c5f5d9007d3ebc66d85c55624af63c20577a2df",
+    "check": "uninitialized-local",
+    "description": "AVAKeeperGateway.triggerTimeoutTransitionsBatch(uint256[],bytes32[],bytes32).memo (src/extensions/liveness/AVAKeeperGateway.sol#262) is a local variable never initialized\n"
+  },
+  {
+    "id": "b4798e30eff593a01bba36517eee5d8f365164f13bb170be67146ae48fe9703b",
+    "check": "unused-return",
+    "description": "AVALeasePolicy.renewLease(uint256,uint64) (src/extensions/liveness/AVALeasePolicy.sol#233-277) ignores return value by IDENTITY_REGISTRY.requireActiveSubjectContext(subjectId,appId) (src/extensions/liveness/AVALeasePolicy.sol#268)\n"
+  },
+  {
+    "id": "b504f0c3dbd51b8f40ce48aab08da41f8d92b2bcab3309b41386a34138c1aae8",
+    "check": "unused-return",
+    "description": "AVAKeeperGateway._triggerTimeout(uint256,bytes32,bytes32,AVAKeeperGateway.BatchMemo) (src/extensions/liveness/AVAKeeperGateway.sol#273-392) ignores return value by (relation,None,canTriggerTimeout,outcome) = LIVENESS_GUARD.evaluateDeadline(recognisedStateId) (src/extensions/liveness/AVAKeeperGateway.sol#312-313)\n"
+  },
+  {
+    "id": "b59e59d91b499230deb1398ddf7f730f9660073425e868e3dc3b23e7354bc9c6",
+    "check": "uninitialized-local",
+    "description": "AVAEvidenceResourceBinding.bindEvidencePair(bytes32,AVAEvidenceResourceBinding.BindingInput[2],bytes32,bytes32).cache (src/extensions/privacy/AVAEvidenceResourceBinding.sol#82) is a local variable never initialized\n"
+  },
+  {
+    "id": "b613cc8b1f80847293ed278db11240537f48eef60bfb34e2a485557ff8d3c5e9",
+    "check": "unused-return",
+    "description": "AVAChallengePolicyValidation.validateFiling(AVAGovernanceKernel,AVAAuthorityMatrix,AVAIdentityRegistry,AVACoreRulePackageRegistry,AVAWorkflowPolicyRouter,AVAChallengeExtension.ChallengeFilingInput) (src/extensions/challenge/AVAChallengePolicyValidation.sol#43-132) ignores return value by authorityMatrix.requireAuthorisedSubject(msg.sender,input.appId,input.roleKey,AVACoreTypes.ACTION_FILE_CHALLENGE,challengeState.subjectId) (src/extensions/challenge/AVAChallengePolicyValidation.sol#73-75)\n"
+  },
+  {
+    "id": "b860e45d4f34259d35245d045b53c6bdb81c9c325ec51835d2eb7f516252ea73",
+    "check": "unused-return",
+    "description": "AVADelegationRegistry._verifyL1Preimage(AVADelegationRegistry.StoredMandate,address,address,AVADelegationRegistry.L1PreimageKind,bytes,bytes32) (src/extensions/delegation/AVADelegationRegistry.sol#769-790) ignores return value by (ok,None) = AVADelegationLib.verifyL1Preimage(uint8(kind),verifyingContract,mandate.selector,address(GOVERNANCE_KERNEL),address(EVIDENCE_REGISTRY),_scopeExpectation(mandate),principalAccount,mandate.validAfter,mandate.validUntil,encodedPreimage,digest) (src/extensions/delegation/AVADelegationRegistry.sol#777-789)\n"
+  },
+  {
+    "id": "bbd40a45fe17ba21e9fdc95734886a7accd17c2dea2b403f36bc39b33058fe1e",
+    "check": "incorrect-equality",
+    "description": "AVADecisionRegistry.choose(uint256,bytes32,uint256,uint256,bytes32,bytes32,bytes32) (src/extensions/decisions/AVADecisionRegistry.sol#457-519) uses a dangerous strict equality:\n\t- option.kind == IAVADecisionPolicy.Kind.Substantive (src/extensions/decisions/AVADecisionRegistry.sol#477)\n"
+  },
+  {
+    "id": "bc9a5dd13fecdd15be7b3cf18b8c3acaf6c20c24d3ae9c59b363726cf3917425",
+    "check": "uninitialized-local",
+    "description": "AVACoreRulePackageRegistry._collectModuleIdentities(AVACoreRulePackageRegistry.ModuleBinding[]).uniqueCount (src/core/AVACoreRulePackageRegistry.sol#375) is a local variable never initialized\n"
+  },
+  {
+    "id": "bf496ef252b8ee58012d3a18f5e9e27e8f6699900365491812e058e743444017",
+    "check": "incorrect-return",
+    "description": "AVAEvidenceRegistry.getEvidenceValidationContext(uint256) (src/core/AVAEvidenceRegistry.sol#989-1018) calls AVAEvidenceRegistry._returnEvidenceContext(uint256) (src/core/AVAEvidenceRegistry.sol#1020-1088) which halt the execution return(uint256,uint256)(out__returnEvidenceContext_asm_0,retSize__returnEvidenceContext_asm_0) (src/core/AVAEvidenceRegistry.sol#1086)\n"
+  },
+  {
+    "id": "c09d079608c3953d65b8939762c492d50eb59c4209a1adb8b329ae09939dc736",
+    "check": "incorrect-equality",
+    "description": "AVANoticeObligationExtension._hasPotentialNoticeWindow(uint256) (src/extensions/commitment/AVANoticeObligationExtension.sol#736-744) uses a dangerous strict equality:\n\t- len == 0 (src/extensions/commitment/AVANoticeObligationExtension.sol#738)\n"
+  },
+  {
+    "id": "c167d3c0e08cb787e8e48dae04dd7e6ea8b4ef9b6a250dd886c9ba7feb3e7ce9",
+    "check": "unused-return",
+    "description": "AVAChallengeExtension.recordRestorationAvailability(uint256,bytes32,bytes32,bytes32,string) (src/extensions/challenge/AVAChallengeExtension.sol#666-706) ignores return value by EVIDENCE_REGISTRY.requireUsableEvidenceReferenceForPackage(target.evidenceReceiptId,target.packageId) (src/extensions/challenge/AVAChallengeExtension.sol#683)\n"
+  },
+  {
+    "id": "c2e06df20a6fd9fbc187e9bc1ffbcf29343bc568e539aa410406753bbf78495c",
+    "check": "unused-return",
+    "description": "AVAPrivacyRegistry._authorise(bytes32,bytes32,bytes32,bytes32) (src/extensions/privacy/AVAPrivacyRegistry.sol#616-621) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,appId,roleKey,action,authorityId) (src/extensions/privacy/AVAPrivacyRegistry.sol#620)\n"
+  },
+  {
+    "id": "c577e70d022b48514f5ca30312833b9300d8668a120d746ab97ca4a2e1990b54",
+    "check": "unused-return",
+    "description": "AVAStandingRecordExtension.recordStandingUpdate(AVAStandingRecordExtension.StandingInput) (src/extensions/downstream/AVADownstreamRecordExtensions.sol#394-447) ignores return value by REVISION_REGISTRY.advanceRevision(state.appId,pkgId,state.subjectId,STANDING_UPDATE_SOURCE,id) (src/extensions/downstream/AVADownstreamRecordExtensions.sol#444)\n"
+  },
+  {
+    "id": "c5e643e0a99367f8640162704fdc45f405feb0aa5e015bc574689eb57138f11a",
+    "check": "uninitialized-local",
+    "description": "AVANoticeObligationExtension._discoverFirstTrigger(uint256,uint256).earliestNarrowingTx (src/extensions/commitment/AVANoticeObligationExtension.sol#1020) is a local variable never initialized\n"
+  },
+  {
+    "id": "c6ad247751733e337c8f98b66152e4b39396390e6f43550267f4f476cfe9f2bb",
+    "check": "uninitialized-local",
+    "description": "AVAChallengeExtension._registerCorrectionCase(uint256,uint256,bytes32,bytes32,AVAChallengeExtension.StoredChallengeRecord).input (src/extensions/challenge/AVAChallengeExtension.sol#875) is a local variable never initialized\n"
+  },
+  {
+    "id": "cd8921fa3316e18bcda1f3c1661eda9a6ff28c9b0c01b09c5ad8dcf377fbabcb",
+    "check": "incorrect-equality",
+    "description": "AVARequestAllocation._complete(uint256,AVARequestAllocation.StoredRequestRecord,uint8,bytes32) (src/extensions/requests/AVARequestAllocation.sol#812-822) uses a dangerous strict equality:\n\t- nowTs == record.consumedAt (src/extensions/requests/AVARequestAllocation.sol#814)\n"
+  },
+  {
+    "id": "d3167e8de9b9d09cf56c494e32cf698e5da2db68767c4172e8c97b9a0f357f3f",
+    "check": "unused-return",
+    "description": "AVAKeeperGateway.computeTransitionCommitment(uint256) (src/extensions/liveness/AVAKeeperGateway.sol#201-211) ignores return value by (stateWord,None,None) = GOVERNANCE_KERNEL.fetchSourceStateTuple(recognisedStateId) (src/extensions/liveness/AVAKeeperGateway.sol#202)\n"
+  },
+  {
+    "id": "d5901624d3886166a4fbc4bd66649543e41e445454e481e179ddaa8983ec69ff",
+    "check": "uninitialized-local",
+    "description": "AVACoreRulePackageRegistry._storeBindings(uint256,AVACoreRulePackageRegistry.ModuleBinding[],AVACoreRulePackageRegistry.BindingCommitmentBuffer).packedKeys1 (src/core/AVACoreRulePackageRegistry.sol#852) is a local variable never initialized\n"
+  },
+  {
+    "id": "d6be98daf98f1c5a309b4d47996eecfdd41d6d2e46616dc3094302b0684a551b",
+    "check": "unused-return",
+    "description": "AVADecisionRegistry._activePolicy(IAVADecisionPolicy.Request) (src/extensions/decisions/AVADecisionRegistry.sol#1026-1037) ignores return value by (None,modules) = RULE_PACKAGE_REGISTRY.getActiveVerifiedModulesCompact(request.appId,request.workflowKey,request.packageId,keys) (src/extensions/decisions/AVADecisionRegistry.sol#1030-1032)\n"
+  },
+  {
+    "id": "d70d306b8e16c6fde41e3e2554668dedbf4402c787c96a4b0196f5de19eea815",
+    "check": "uninitialized-local",
+    "description": "AVACrossKernelEvidencePolicy.getForeignEvidenceProof(bytes32,bytes32).empty (src/extensions/crosskernel/AVACrossKernelEvidencePolicy.sol#330) is a local variable never initialized\n"
+  },
+  {
+    "id": "d788fb970b2f8c00dd487c83f4dcef47eac224a4eeccf45633bf22987e917be2",
+    "check": "unused-return",
+    "description": "AVACrossKernelEvidencePolicy._verifyAndComputeCommitment(bytes32,uint256,AVACrossKernelAnchor.ForeignRecognitionLeaf,bytes32[],uint64) (src/extensions/crosskernel/AVACrossKernelEvidencePolicy.sol#606-618) ignores return value by (expiresAt,finalityRuleHash,None) = CROSS_KERNEL_ANCHOR.verifyForeignLeafInclusion(localAppId,anchorId,leaf,proof,freshnessWindowSeconds) (src/extensions/crosskernel/AVACrossKernelEvidencePolicy.sol#614-616)\n"
+  },
+  {
+    "id": "d84fc0621003654838c5ade40efd04ef4d83d0266e4fa8c3c726022b8c31d2e7",
+    "check": "uninitialized-local",
+    "description": "AVARecognitionDependencies._dependenciesCurrentBatch(uint256[],bytes32,bool).sourcePackage (src/core/AVARecognitionDependencies.sol#253) is a local variable never initialized\n"
+  },
+  {
+    "id": "d901e5068b60a49edf3a3f17394d18d6ce30e0301cba2313ea9a7aa3c41a9f95",
+    "check": "unused-return",
+    "description": "AVAKeeperGateway._triggerTimeout(uint256,bytes32,bytes32,AVAKeeperGateway.BatchMemo) (src/extensions/liveness/AVAKeeperGateway.sol#273-392) ignores return value by (stateWord,stateAppId,None) = GOVERNANCE_KERNEL.fetchSourceStateTuple(recognisedStateId) (src/extensions/liveness/AVAKeeperGateway.sol#283)\n"
+  },
+  {
+    "id": "d943f8ab79858f25a6075e1b71c31dfaff4f89673a7f98e0f755aa671c30aec7",
+    "check": "unused-return",
+    "description": "AVABatchCommitmentExtension._readDispatchState(bytes32) (src/extensions/commitment/AVABatchCommitmentExtension.sol#1792-1798) ignores return value by (track,stage,None,handoffEpoch) = TRACK_GUARD.dispatchStates(obligationId) (src/extensions/commitment/AVABatchCommitmentExtension.sol#1797)\n"
+  },
+  {
+    "id": "d974a2a8c3b7748f02cc02dfe10563044f54f2b2869e82eaaf1e373b9536bc51",
+    "check": "incorrect-equality",
+    "description": "AVADecisionRegistry._matchesSelected(AVADecisionRegistry.StoredAtomicRequest,AVADecisionRegistry.StoredDecisionRecord,IAVARequestPolicy.RequestContext,IAVARequestPolicy.DecisionContext,bytes32) (src/extensions/decisions/AVADecisionRegistry.sol#882-899) uses a dangerous strict equality:\n\t- selected.actor != address(0) && selected.executionRequestId == context.requestId && ! record.paused && ! record.closed && selected.actor == actor.actor && selectedRoleKey == actor.roleKey && selectedAuthorityId == actor.authorityId && actor.evaluatedAt == block.timestamp && selected.optionParametersHash == context.parametersHash && selectedWitnessHash == witnessHash (src/extensions/decisions/AVADecisionRegistry.sol#895-898)\n"
+  },
+  {
+    "id": "daf315c358355a6f9770f09adadab955f6fc208893dcefa5b1d4346369d6206c",
+    "check": "reentrancy-no-eth",
+    "description": "Reentrancy in AVABatchCommitmentExtension.materializeLeaf(uint256,uint256,AVABatchCommitmentExtension.SettledCommitmentLeaf,bytes32[]) (src/extensions/commitment/AVABatchCommitmentExtension.sol#632-761):\n\tExternal calls:\n\t- evidenceId = EVIDENCE.registerEvidence(AVAEvidenceRegistry.EvidenceRegistrationInput({appId:APP_ID,workflowKey:WORKFLOW_KEY,packageId:pkgId,roleKey:BRIDGE_ROLE_KEY,subjectId:bridgeSubj,commitment:evidenceCommitment,evidenceTypeHash:LEAF_EVIDENCE_TYPE,disclosurePolicyId:discId,authorityId:bridgeSubj,uri:local:ava-batch-commitment/settled-leaf})) (src/extensions/commitment/AVABatchCommitmentExtension.sol#702-715)\n\t- (objectId,dependencyPinned) = _registerLeafObject(objInput,leaf.originStateId,leaf.originTransitionId) (src/extensions/commitment/AVABatchCommitmentExtension.sol#733-734)\n\t\t- id = KERNEL.registerGovernedObjectWithDependencies(objInput,deps) (src/extensions/commitment/AVABatchCommitmentExtension.sol#1047-1054)\n\t\t- objectId = KERNEL.registerGovernedObject(objInput) (src/extensions/commitment/AVABatchCommitmentExtension.sol#1056)\n\t- recognisedStateId = KERNEL.formChallengeableState(AVAGovernanceKernel.RecognisedStateFormationInput({governedObjectId:objectId,roleKey:BRIDGE_ROLE_KEY,authorityId:bridgeSubj,stage:AVACoreTypes.Stage.Verification,status:AVACoreTypes.RecognisedStateStatus.Provisional,reasonHash:REASON_MATERIALIZE,reasonURI:}),REASON_MATERIALIZE_CHALLENGEABLE,) (src/extensions/commitment/AVABatchCommitmentExtension.sol#736-748)\n\tState variables written after the call(s):\n\t- materializedStateId[leafKey] = recognisedStateId (src/extensions/commitment/AVABatchCommitmentExtension.sol#750)\n\tAVABatchCommitmentExtension.materializedStateId (src/extensions/commitment/AVABatchCommitmentExtension.sol#160) can be used in cross function reentrancies:\n\t- AVABatchCommitmentExtension.materializeLeaf(uint256,uint256,AVABatchCommitmentExtension.SettledCommitmentLeaf,bytes32[]) (src/extensions/commitment/AVABatchCommitmentExtension.sol#632-761)\n\t- AVABatchCommitmentExtension.materializedStateId (src/extensions/commitment/AVABatchCommitmentExtension.sol#160)\n"
+  },
+  {
+    "id": "dbeaa66b48c5cd517bcd04553640fff019da06cb99e6accb9cd52cdbd0caf281",
+    "check": "incorrect-equality",
+    "description": "AVANoticeObligationExtension._lookupNoticeWindow(uint64,bool) (src/extensions/commitment/AVANoticeObligationExtension.sol#696-734) uses a dangerous strict equality:\n\t- len == 0 (src/extensions/commitment/AVANoticeObligationExtension.sol#702)\n"
+  },
+  {
+    "id": "dc35488f467995a9b586d1df7dc76daf619cd08dcb44303197637903d25938db",
+    "check": "unused-return",
+    "description": "AVAEvidenceRegistry.registerReviewEvidence(AVAEvidenceRegistry.EvidenceRegistrationInput,IAVACorrectionReview,uint256) (src/core/AVAEvidenceRegistry.sol#614-640) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,input.appId,input.roleKey,AVACoreTypes.ACTION_REVIEW_CORRECTION,input.authorityId) (src/core/AVAEvidenceRegistry.sol#623-625)\n"
+  },
+  {
+    "id": "dea11feb2648b3fdd5c38e443c01cebbbe21d613de6ddf7ffa58981958352c3a",
+    "check": "unused-return",
+    "description": "AVAGovernanceKernel._requirePermission(bytes32,bytes32,bytes32,address) (src/core/AVAGovernanceKernel.sol#1765-1768) ignores return value by (allowed,None) = AUTHORITY_MATRIX.permissionState(appId,roleKey,actionKey) (src/core/AVAGovernanceKernel.sol#1766)\n"
+  },
+  {
+    "id": "e1977bae0bf8a4d821f3bc0145287bfac977281ff35bcdb9731aa93d67593b9e",
+    "check": "uninitialized-local",
+    "description": "AVACoreRulePackageRegistry._decodeCapabilityKeys(uint256).customIdx (src/core/AVACoreRulePackageRegistry.sol#759) is a local variable never initialized\n"
+  },
+  {
+    "id": "e29189f91fc01fe2a0f7c25aeae408be072e490465f0ee16e961f80879ac5119",
+    "check": "unused-return",
+    "description": "AVAGovernedDisclosure._revertUnavailable(uint256,uint256,uint256,uint256) (src/extensions/privacy/AVAGovernedDisclosure.sol#477-488) ignores return value by EVIDENCE_REGISTRY.isEvidenceAvailableForPackage(targetEvidenceId,targetPackageId) (src/extensions/privacy/AVAGovernedDisclosure.sol#485)\n"
+  },
+  {
+    "id": "e2c2b49c48c165404db8a12dbfbd956d8d790edf632deb874ad6146fbe390b8b",
+    "check": "uninitialized-local",
+    "description": "AVADecisionWitnessValidation.reconstructWitness(AVAGovernanceKernel,AVADecisionWitnessValidation.PackedPool,bytes32,bytes32,bytes32,uint16).count (src/extensions/decisions/AVADecisionWitnessValidation.sol#529) is a local variable never initialized\n"
+  },
+  {
+    "id": "e3c4b6d9623537f284607fb01a4bbeb80662134ffde6c05c16263885b904924b",
+    "check": "incorrect-return",
+    "description": "AVAGovernanceKernel.getRecognisedStateTransitionReference(uint256) (src/core/AVAGovernanceKernel.sol#1326-1335) calls AVAGovernanceKernel._returnRecognisedStateTransition(uint256) (src/core/AVAGovernanceKernel.sol#1358-1435) which halt the execution return(uint256,uint256)(out,retSize) (src/core/AVAGovernanceKernel.sol#1433)\n"
+  },
+  {
+    "id": "e3f262d83cc7b411cb25128308c67bd299b5fd2913f069e64b2a921382653311",
+    "check": "incorrect-equality",
+    "description": "AVADecisionRegistry._recordDecision(AVADecisionRegistry.StoredAtomicRequest,AVADecisionRegistry.RecordDecisionArgs) (src/extensions/decisions/AVADecisionRegistry.sol#613-659) uses a dangerous strict equality:\n\t- authEqCreator = args.authorityId == record.creatorAuthorityId (src/extensions/decisions/AVADecisionRegistry.sol#628)\n"
+  },
+  {
+    "id": "e69843e44e1462338dfced8ac81859ca756664e03aadc69a447c42585335321f",
+    "check": "uninitialized-local",
+    "description": "AVADecisionWitnessValidation.reconstructWitness(AVAGovernanceKernel,AVADecisionWitnessValidation.PackedPool,bytes32,bytes32,bytes32,uint16).out (src/extensions/decisions/AVADecisionWitnessValidation.sol#537) is a local variable never initialized\n"
+  },
+  {
+    "id": "e96748ce4e1ffec34f06ee775eec0c1019de088015ece68dc3a99c625d0921a2",
+    "check": "uninitialized-state",
+    "description": "AVARequestAllocation.latestRequests (src/extensions/requests/AVARequestAllocation.sol#249) is never initialized. It is used in:\n\t- AVARequestAllocation.requestIdByRecognisedState(uint256) (src/extensions/requests/AVARequestAllocation.sol#319-322)\n\t- AVARequestAllocation._createRequest(bytes32,bytes32) (src/extensions/requests/AVARequestAllocation.sol#405-445)\n"
+  },
+  {
+    "id": "e9975faaf2aa6bb3e752401a517b8d541344d8d13ef33d46afe41816fa7e832a",
+    "check": "unused-return",
+    "description": "AVAEvidenceRegistry._requireRegistrationAuthority(AVAEvidenceRegistry.EvidenceRegistrationInput,address) (src/core/AVAEvidenceRegistry.sol#653-662) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(actor,input.appId,input.roleKey,AVACoreTypes.ACTION_REGISTER_EVIDENCE,input.authorityId) (src/core/AVAEvidenceRegistry.sol#655-657)\n"
+  },
+  {
+    "id": "ead8198810528be17a91889e118d0f8e792325b0566a1f8f7e5f203afcbfbe6c",
+    "check": "unused-return",
+    "description": "AVARecognisedRuleGovernance.executeProposal(uint256,AVACoreRulePackageRegistry.PackageRegistrationInput,AVACoreRulePackageRegistry.ModuleBinding[],bytes32,bytes32) (src/extensions/governance/AVARecognisedRuleGovernance.sol#308-403) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(proposer,appId,proposal.proposerRoleKey,ACTION_PROPOSE_RULE_REVISION,proposal.proposerAuthorityId) (src/extensions/governance/AVARecognisedRuleGovernance.sol#344-346)\n"
+  },
+  {
+    "id": "eade257d073c2d7136d38779987a85543250671e11fffcc1320b440a709b80a5",
+    "check": "reentrancy-no-eth",
+    "description": "Reentrancy in AVABatchCommitmentExtension._enforceAndConsumeSlot(uint16,AVACommitmentRuleLib.RuleConfig,uint64,uint256,AVABatchCommitmentExtension.BatchEvalCache) (src/extensions/commitment/AVABatchCommitmentExtension.sol#1276-1430):\n\tExternal calls:\n\t- TRACK_GUARD.consumeForTrack(obligationId,expectedHandoffEpoch) (src/extensions/commitment/AVABatchCommitmentExtension.sol#1410)\n\tState variables written after the call(s):\n\t- attemptConsumed[obligationId][expectedHandoffEpoch] = true (src/extensions/commitment/AVABatchCommitmentExtension.sol#1411)\n\tAVABatchCommitmentExtension.attemptConsumed (src/extensions/commitment/AVABatchCommitmentExtension.sol#157) can be used in cross function reentrancies:\n\t- AVABatchCommitmentExtension._enforceAndConsumeSlot(uint16,AVACommitmentRuleLib.RuleConfig,uint64,uint256,AVABatchCommitmentExtension.BatchEvalCache) (src/extensions/commitment/AVABatchCommitmentExtension.sol#1276-1430)\n\t- AVABatchCommitmentExtension.attemptConsumed (src/extensions/commitment/AVABatchCommitmentExtension.sol#157)\n"
+  },
+  {
+    "id": "eb7b450b780e2a0832880df77557836b8d61bfd99078afd0f88acd715535ba3a",
+    "check": "unused-return",
+    "description": "AVADecisionRegistry.updateSupport(uint256,IAVARequestPolicy.WitnessInput[],uint256,bytes32,bytes32) (src/extensions/decisions/AVADecisionRegistry.sol#274-287) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,req.appId,roleKey,ACTION_UPDATE_SUPPORT,authorityId) (src/extensions/decisions/AVADecisionRegistry.sol#284)\n"
+  },
+  {
+    "id": "ebbc2dea8fb4f63aad4ca3b3d98465036e926bfc7e3b342f424cbed338e560ae",
+    "check": "uninitialized-local",
+    "description": "AVACrossKernelAnchor.getSourceConfig(bytes32,uint256,address).empty (src/extensions/crosskernel/AVACrossKernelAnchor.sol#845) is a local variable never initialized\n"
+  },
+  {
+    "id": "eec96fa902debbbd4c8eac77227951bfa0619ec03f46f63b296bf6ece710704a",
+    "check": "unused-return",
+    "description": "AVARequestAllocation.authoriseRecovery(AVAExecutionLifecycle.RecoveryInput) (src/extensions/requests/AVARequestAllocation.sol#769-793) ignores return value by (stateWord,None,None) = GOVERNANCE_KERNEL.fetchSourceStateTuple(record.recognisedStateId) (src/extensions/requests/AVARequestAllocation.sol#774)\n"
+  },
+  {
+    "id": "ef0ccb6354acc4fadb657f341f34ba1d80d175728845528920c7fbc728d0604f",
+    "check": "incorrect-equality",
+    "description": "AVALivenessGuard._finalizeEvaluation(uint256,AVALivenessGuard.TimeoutOutcome,AVAEventTime.Relation) (src/extensions/liveness/AVALivenessGuard.sol#302-312) uses a dangerous strict equality:\n\t- canProgress = (relation == AVAEventTime.Relation.Before) (src/extensions/liveness/AVALivenessGuard.sol#307)\n"
+  },
+  {
+    "id": "f03e4b9cfee71d5557a4fa42bada5e6666ecbd44eb6180293538b20f43990013",
+    "check": "uninitialized-state",
+    "description": "AVARecognitionDependencies.multiDeps (src/core/AVARecognitionDependencies.sol#74) is never initialized. It is used in:\n\t- AVARecognitionDependencies._bind(uint256,AVACoreTypes.SourceOccurrence[]) (src/core/AVARecognitionDependencies.sol#100-141)\n\t- AVARecognitionDependencies.getDependencies(uint256) (src/core/AVARecognitionDependencies.sol#143-162)\n\t- AVARecognitionDependencies._traverseDag(AVARecognitionDependencies.DagTraversal,AVARecognitionDependencies.SourcePackageCache) (src/core/AVARecognitionDependencies.sol#986-1106)\n"
+  },
+  {
+    "id": "f059be58f9919d366a0709bf236bfdd524c26831cd11d13fae5bc8b7f912b178",
+    "check": "incorrect-equality",
+    "description": "AVADecisionRegistry._recordDecision(AVADecisionRegistry.StoredAtomicRequest,AVADecisionRegistry.RecordDecisionArgs) (src/extensions/decisions/AVADecisionRegistry.sol#613-659) uses a dangerous strict equality:\n\t- roleEqCreator = args.roleKey == record.creatorRoleKey (src/extensions/decisions/AVADecisionRegistry.sol#627)\n"
+  },
+  {
+    "id": "f06f707e5d02f9972cad26f45099472a20a4edefcf84aaca57d7d12bb8b6c904",
+    "check": "unused-return",
+    "description": "AVARequestSupport.occurrenceChanged(uint256) (src/extensions/requests/AVARequestSupport.sol#498-549) ignores return value by (stateWord,singleAppId,None) = GOVERNANCE_KERNEL.fetchSourceStateTuple(stateId) (src/extensions/requests/AVARequestSupport.sol#513)\n"
+  },
+  {
+    "id": "f13fcf482c7470f6e9dd4cce24ea2c9a92b8a35f6ecb0fd169caf6abb36d298b",
+    "check": "unused-return",
+    "description": "AVADisclosurePolicyRegistry.registerPolicy(bytes32,bytes32,bytes32,bytes32,string,string) (src/core/AVADisclosurePolicyRegistry.sol#59-100) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,appId,roleKey,AVACoreTypes.ACTION_REGISTER_DISCLOSURE_POLICY,authorityId) (src/core/AVADisclosurePolicyRegistry.sol#73-75)\n"
+  },
+  {
+    "id": "f4a9bb821ad55ab94a25381f361c64cba58c7349b83048836dac3d0ad436529d",
+    "check": "unused-return",
+    "description": "AVAEvidenceResourceBinding._bindingContext(uint256) (src/extensions/privacy/AVAEvidenceResourceBinding.sol#180-185) ignores return value by (None,active) = PRIVACY_REGISTRY.policyContext(binding.privacyPolicyId) (src/extensions/privacy/AVAEvidenceResourceBinding.sol#184)\n"
+  },
+  {
+    "id": "f550a483325ebedf9bfb734c7b9601f379b4466b6ac1037eb7ac1cb09df470f1",
+    "check": "unused-return",
+    "description": "AVARecognisedRuleGovernance.executeProposal(uint256,AVACoreRulePackageRegistry.PackageRegistrationInput,AVACoreRulePackageRegistry.ModuleBinding[],bytes32,bytes32) (src/extensions/governance/AVARecognisedRuleGovernance.sol#308-403) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(msg.sender,appId,reviserRoleKey,ACTION_REVISE_RULE,reviserAuthorityId) (src/extensions/governance/AVARecognisedRuleGovernance.sol#350-352)\n"
+  },
+  {
+    "id": "f554a68a3a76dbf1309fcb5c85a333d8f40a15c331467e2541c49fd72e7e1ca9",
+    "check": "unused-return",
+    "description": "AVARequestSupport._resolveWitnesses(uint256,IAVARequestPolicy.RequestContext,uint256,address) (src/extensions/requests/AVARequestSupport.sol#563-707) ignores return value by (evAppIds,evWorkflowKeys,None,None,None) = EVIDENCE_REGISTRY.requireUsableEvidenceReferencesForPackages(evidenceIds,evidencePackageIds) (src/extensions/requests/AVARequestSupport.sol#696-697)\n"
+  },
+  {
+    "id": "f5e17d67e42c21b70e76dcfaf1bbbe9c520ec4210ea131374ff0f1098877ff59",
+    "check": "unused-return",
+    "description": "AVARequestSupport._resolveWitnesses(uint256,IAVARequestPolicy.RequestContext,uint256,address) (src/extensions/requests/AVARequestSupport.sol#563-707) ignores return value by (evAppId,evWorkflowKey,None,None,None) = EVIDENCE_REGISTRY.requireUsableEvidenceReferenceForPackage(resolved[0].evidenceReceiptId,resolved[0].packageId) (src/extensions/requests/AVARequestSupport.sol#680-682)\n"
+  },
+  {
+    "id": "f635ee1aa2d9ce9a25dc245a4b0152c047f994b87c185800abeec68114616614",
+    "check": "unused-return",
+    "description": "AVADelegationRegistry._validateL2Preconditions(uint256,AVADelegationRegistry.StoredMandate,address,bytes,bytes32) (src/extensions/delegation/AVADelegationRegistry.sol#640-670) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(mandate.principalAccount,mandate.appId,mandate.roleKey,mandate.actionKey,mandate.principalSubjectId) (src/extensions/delegation/AVADelegationRegistry.sol#659-661)\n"
+  },
+  {
+    "id": "f670942ead7e1a3cfd5ecb8785c0503b66eae8b06ac9017c1a45b09d27722d69",
+    "check": "incorrect-equality",
+    "description": "AVADecisionRegistry._applyProcedure(AVADecisionRegistry.StoredAtomicRequest,IAVADecisionPolicy.Kind) (src/extensions/decisions/AVADecisionRegistry.sol#677-681) uses a dangerous strict equality:\n\t- kind == IAVADecisionPolicy.Kind.Close (src/extensions/decisions/AVADecisionRegistry.sol#678)\n"
+  },
+  {
+    "id": "f68cb90dfcd956e147e45cc35faebc2ac483ef7073bbd1456918f8bd35367c07",
+    "check": "uninitialized-state",
+    "description": "AVAPrivacyRegistry.memberships (src/extensions/privacy/AVAPrivacyRegistry.sol#89) is never initialized. It is used in:\n\t- AVAPrivacyRegistry.setMember(bytes32,bytes32,bytes32,uint64,bool,bytes32,bytes32) (src/extensions/privacy/AVAPrivacyRegistry.sol#185-212)\n\t- AVAPrivacyRegistry._grantAccess(bytes32,bytes32,bytes32,bytes32,uint64,bytes32,bytes32,bytes32) (src/extensions/privacy/AVAPrivacyRegistry.sol#309-347)\n\t- AVAPrivacyRegistry.grantAllocatedAccess(uint256,bytes32,bytes32,bytes32,bytes32,uint64,uint256,uint256) (src/extensions/privacy/AVAPrivacyRegistry.sol#350-390)\n\t- AVAPrivacyRegistry._applyGrant(AVAPrivacyRegistry.Resource,AVAPrivacyRegistry.CaseRecord,AVAPrivacyRegistry.StoredRuleConfig,AVAPrivacyRegistry.Membership,bytes32,bytes32,bytes32,bytes32,bytes32,uint64,uint256,bytes32,uint256) (src/extensions/privacy/AVAPrivacyRegistry.sol#392-431)\n\t- AVAPrivacyRegistry.canAccess(bytes32,bytes32,bytes32,bytes32) (src/extensions/privacy/AVAPrivacyRegistry.sol#470-498)\n\t- AVAPrivacyRegistry.isMember(bytes32,bytes32,bytes32) (src/extensions/privacy/AVAPrivacyRegistry.sol#500-502)\n\t- AVAPrivacyRegistry.membershipDeadline(bytes32,bytes32,bytes32) (src/extensions/privacy/AVAPrivacyRegistry.sol#504-506)\n\t- AVAPrivacyRegistry.membershipGeneration(bytes32,bytes32,bytes32) (src/extensions/privacy/AVAPrivacyRegistry.sol#508-510)\n\t- AVAPrivacyRegistry.accessDeadline(bytes32,bytes32,bytes32,bytes32) (src/extensions/privacy/AVAPrivacyRegistry.sol#541-553)\n"
+  },
+  {
+    "id": "f695a35723e37427a5607c15a15e9108bea4726733dfceac6b5b38c0f26cbf61",
+    "check": "unused-return",
+    "description": "AVARecognisedRuleGovernance.validateGovernanceEnrollment(bytes32,bytes32,uint256) (src/extensions/governance/AVARecognisedRuleGovernance.sol#406-418) ignores return value by registry.getVerifiedPackageContext(packageId) (src/extensions/governance/AVARecognisedRuleGovernance.sol#412)\n"
+  },
+  {
+    "id": "f8ba5130f827ff22396679b6fd11d6d5075d68e0257b77fb62fe35fa9c5f1b1a",
+    "check": "unused-return",
+    "description": "AVARecognisedRuleGovernance._requireGoverningBindings(bytes32,uint256,address) (src/extensions/governance/AVARecognisedRuleGovernance.sol#438-451) ignores return value by registry.getModule(packageId,AVACapabilityKeys.RULE_REVISION) (src/extensions/governance/AVARecognisedRuleGovernance.sol#448)\n"
+  },
+  {
+    "id": "f8c84df27aef82bf2b5d61cbfd638f508ad18979f2f96127a3d0074c0c2ed635",
+    "check": "uninitialized-local",
+    "description": "AVARecognisedRuleGovernance.registerProposal(AVARecognisedRuleGovernance.ProposalInput,AVACoreRulePackageRegistry.PackageRegistrationInput,AVACoreRulePackageRegistry.ModuleBinding[],bytes32,bytes32).flags (src/extensions/governance/AVARecognisedRuleGovernance.sol#276) is a local variable never initialized\n"
+  },
+  {
+    "id": "f9c5ddb109f2d370c231ea768abc56699db17ab5af054a82b8c6238654b12dd6",
+    "check": "unused-return",
+    "description": "AVADecisionRegistry.applyProcedureReview(AVADecisionRegistry.ProcedureApplication) (src/extensions/decisions/AVADecisionRegistry.sol#541-611) ignores return value by AUTHORITY_MATRIX.requireAuthorisedSubject(input.resolver,appId,input.roleKey,ACTION_RESOLVE_PROCEDURE_CHALLENGE,input.authorityId) (src/extensions/decisions/AVADecisionRegistry.sol#569-571)\n"
+  },
+  {
+    "id": "fa02d272045a3795bf07ef9c86d0d205e368a8e5ba24c92027c021f690231846",
+    "check": "incorrect-return",
+    "description": "AVACoreRulePackageRegistry.getVerifiedPackageContext(uint256) (src/core/AVACoreRulePackageRegistry.sol#520-529) calls AVACoreRulePackageRegistry._returnVerifiedPackageContext(uint256) (src/core/AVACoreRulePackageRegistry.sol#546-559) which halt the execution return(uint256,uint256)(out,retSize__returnVerifiedPackageContext_asm_0) (src/core/AVACoreRulePackageRegistry.sol#557)\n"
+  },
+  {
+    "id": "fad0c700a3b0c2be5161d82cec6ff85dbab09ec9d38c189b9a3ce57aca99cec0",
+    "check": "uninitialized-local",
+    "description": "AVAEvidenceContinuation.resolve(AVAEvidenceRegistry,uint256,AVAEvidenceContinuation.Scope,AVAEvidenceContinuation.Options).originalRegistrar (src/core/AVAEvidenceContinuation.sol#58) is a local variable never initialized\n"
+  },
+  {
+    "id": "fad95bc78ba3c6a023493525c427087145f0915fa94bc01298b401d841e38bcb",
+    "check": "unused-return",
+    "description": "AVARecognitionDependencies.getDependencies(uint256) (src/core/AVARecognitionDependencies.sol#143-162) ignores return value by GOVERNANCE_KERNEL.getGovernedObjectReference(objectId) (src/core/AVARecognitionDependencies.sol#144)\n"
+  },
+  {
+    "id": "faef245a0b4c063c021adf515793dedcd7ee5e5addf61432504a3c42f8d86cd9",
+    "check": "unused-return",
+    "description": "AVACorrectionRegistry._fetchEvidenceContext(AVAEvidenceRegistry,uint256) (src/core/AVACorrectionRegistry.sol#885-899) ignores return value by (evAppId,evWorkflowKey,evPackageId,None,evSubjectId,None,evStatus,None,isReview) = AVACoreCallHelpers.getEvidenceValidationContext(registry,id,false) (src/core/AVACorrectionRegistry.sol#897-898)\n"
+  },
+  {
+    "id": "fbeb2cbd9d9d7795122c4550e488886a52405bc2e0460ed67c6a182e9afdbe8e",
+    "check": "unused-return",
+    "description": "AVADownstreamRecordBase._requireEvidence(uint256,AVAGovernanceKernel.RecognisedStateReference,bool) (src/extensions/downstream/AVADownstreamRecordExtensions.sol#276-290) ignores return value by (evAppId,evWorkflowKey,None,evSubjectId,evDisclosureId) = EVIDENCE_REGISTRY.requireUsableCorrectionEvidenceReferenceForPackage(evidenceId,state.packageId) (src/extensions/downstream/AVADownstreamRecordExtensions.sol#281-283)\n"
+  },
+  {
+    "id": "fcc324a30ed21271072cf27ea9ed2a6f57d1f2230169678f297c7f0482723edd",
+    "check": "incorrect-return",
+    "description": "AVAHierarchicalDelegatedAccount.grantRootMandate(AVAHierarchicalDelegation.MandateInput) (src/extensions/delegation/AVAHierarchicalDelegatedAccount.sol#19-27) calls AVABaseDelegatedAccount._forwardRegistry() (src/extensions/delegation/AVABaseDelegatedAccount.sol#124-136) which halt the execution return(uint256,uint256)(ptr__forwardRegistry_asm_0,rsize__forwardRegistry_asm_0) (src/extensions/delegation/AVABaseDelegatedAccount.sol#134)\n"
+  },
+  {
+    "id": "fdc155fc525d6f7452b8dde3681cfd78419dc70b2dba1244289565b3018a83db",
+    "check": "uninitialized-local",
+    "description": "AVAEvidenceRegistry.registerEvidencePair(AVAEvidenceRegistry.EvidenceRegistrationInput,AVAEvidenceRegistry.EvidenceRegistrationInput).cache (src/core/AVAEvidenceRegistry.sol#240) is a local variable never initialized\n"
+  },
+  {
+    "id": "fed2e32a775e501ace64191f3853cc8849536134bfaf3939a9c3c5ad36dca637",
+    "check": "uninitialized-local",
+    "description": "AVAEvidenceResourceBinding.bindEvidence(uint256,bytes32,bytes32,bytes32).cache (src/extensions/privacy/AVAEvidenceResourceBinding.sol#69) is a local variable never initialized\n"
+  }
+]

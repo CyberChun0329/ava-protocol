@@ -1,6 +1,6 @@
 [package]
 name = "ava-custody"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 publish = false
 description = "Pure-Rust local custody kernel and content-addressed evidence store for AVA Protocol"
@@ -29,6 +29,14 @@ sha2 = "0.10"
 subtle = "2.6"
 x25519-dalek = { version = "3.0", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
 zeroize = "1.8"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.test]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
 
 [profile.release]
 opt-level = 3

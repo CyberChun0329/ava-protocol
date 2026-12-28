@@ -16,10 +16,25 @@ test('loads named contracts from independent Foundry output and rejects ambiguou
     await writeFile(join(dir, 'Bindings.sol', 'Policy.json'), JSON.stringify({ abi: [], bytecode: '0x01' }));
     const load = foundryArtifactLoader(dir);
     assert.deepEqual(await load('Policy'), { abi: [], bytecode: '0x01' });
+    // Newly created artifacts after caching are discovered via miss-triggered rescan.
+    await writeFile(join(dir, 'Bindings.sol', 'Late.json'), JSON.stringify({ abi: [], bytecode: '0x02' }));
+    assert.deepEqual(await load('Late'), { abi: [], bytecode: '0x02' });
+    // Moved artifacts invalidate the stale cached path on ENOENT instead of failing permanently.
+    await mkdir(join(dir, 'Moved.sol'));
+    await rm(join(dir, 'Bindings.sol', 'Late.json'));
+    await writeFile(join(dir, 'Moved.sol', 'Late.json'), JSON.stringify({ abi: [], bytecode: '0x03' }));
+    assert.deepEqual(await load('Late'), { abi: [], bytecode: '0x03' });
+    // Deleted artifacts surface the contract-missing error rather than raw ENOENT.
+    await rm(join(dir, 'Moved.sol', 'Late.json'));
+    await assert.rejects(load('Late'), /Missing contract artifact: Late/);
     await assert.rejects(load('../Policy'), /Invalid contract name/);
     await mkdir(join(dir, 'Other.sol'));
     await writeFile(join(dir, 'Other.sol', 'Policy.json'), JSON.stringify({ abi: [] }));
-    await assert.rejects(foundryArtifactLoader(dir)('Policy'), /Ambiguous/);
+    const ambiguousLoad = foundryArtifactLoader(dir);
+    await assert.rejects(ambiguousLoad('Policy'), /Ambiguous/);
+    // Deleting the duplicate recovers on the same loader instance rather than caching the ambiguity forever.
+    await rm(join(dir, 'Other.sol', 'Policy.json'));
+    assert.deepEqual(await ambiguousLoad('Policy'), { abi: [], bytecode: '0x01' });
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -515,4 +530,29 @@ test('verified deployment export classifies malformed RPC tx.nonce as receipt_mi
       `bad tx.nonce=${badNonce} must fail with receipt_mismatch`,
     );
   }
+});
+
+test('exportPublicDeployment rejects duplicate receipt transactionHash entries', async () => {
+  const from = hex(1, 20);
+  const transactions = names.map((contractName, index) => ({
+    hash: hex(index + 1, 32),
+    transactionType: 'CREATE',
+    contractName,
+    contractAddress: hex(index + 30, 20),
+    transaction: { from, input: hex(index + 10, 1), nonce: hex(index, 1), chainId: '0x7a69' },
+  }));
+  const receipts = transactions.map(tx => ({ transactionHash: tx.hash, status: '0x1', logs: [] }));
+  receipts.push({
+    transactionHash: transactions[0]!.hash.toUpperCase().replace('0X', '0x') as Hex,
+    status: '0x1',
+    logs: [],
+  });
+  await assert.rejects(
+    exportPublicDeployment({
+      broadcasts: { chain: 31337, transactions, receipts },
+      artifact: async () => ({ abi: [] }),
+      allowCoreOnly: true,
+    }),
+    /Duplicate deployment receipt/,
+  );
 });

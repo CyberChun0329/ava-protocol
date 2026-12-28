@@ -2,12 +2,14 @@ import AVAFormal.Axiom4Dependencies
 import AVAFormal.Axiom5ExecutionSeparation
 import AVAFormal.Axiom6CorrectionPersistence
 import AVAFormal.HierarchicalDelegation
+import AVAFormal.CommitmentFulfillment
 
 /-!
 # Axiom Dependency Audit
 
 Dual-layer kernel axiom verification for every public theorem and concrete non-vacuity witness
-across AVA Protocol Axioms 4, 5, and 6 plus Hierarchical Delegation (57/57 exported theorems):
+across AVA Protocol Axioms 4, 5, and 6, Hierarchical Delegation, and Commitment Fulfillment
+(78/78 exported theorems):
 
 1. **Build-Time Hard Lock (`#guard_msgs`)**: Every exported theorem is locked with an exact
    `#guard_msgs in #print axioms` assertion so `lake build` fails closed immediately if any
@@ -20,7 +22,7 @@ Expected axioms: ONLY standard Lean 4 kernel axioms (`propext`, `Classical.choic
 or no axioms at all. No unfinished proof holes or custom declarations are permitted.
 -/
 
-/-! ## Section 1: Build-Time Hard `#guard_msgs` Axiom Locks (57/57 Theorems) -/
+/-! ## Section 1: Build-Time Hard `#guard_msgs` Axiom Locks (78/78 Theorems) -/
 
 -- Axiom 4: Recognised-State & Causal Dependency DAG (15 theorems)
 
@@ -272,7 +274,113 @@ info: 'AVAFormal.HierarchicalDelegation.witness_revoke_freeze_and_epoch_bump_blo
 -/
 #guard_msgs in #print axioms AVAFormal.HierarchicalDelegation.witness_revoke_freeze_and_epoch_bump_block_descendant
 
-/-! ## Section 2: Machine-Readable `#print axioms` Output for CI Verification (57/57 Theorems) -/
+-- Commitment Fulfillment: Revocation Epochs, Dispatch Track Guard, Notice Derivation & Portable Rule v1 (21 theorems)
+
+/-- info: 'AVAFormal.CommitmentFulfillment.permStep_epoch_semantics' depends on axioms: [propext] -/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.permStep_epoch_semantics
+
+/-- info: 'AVAFormal.CommitmentFulfillment.permTrace_epoch_monotone' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.permTrace_epoch_monotone
+
+/-- info: 'AVAFormal.CommitmentFulfillment.revocation_break_permanently_blocks_rule_u' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.revocation_break_permanently_blocks_rule_u
+
+/--
+info: 'AVAFormal.CommitmentFulfillment.dispatchStep_preserves_wellFormed' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.dispatchStep_preserves_wellFormed
+
+/--
+info: 'AVAFormal.CommitmentFulfillment.dispatchTrace_preserves_wellFormed' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.dispatchTrace_preserves_wellFormed
+
+/--
+info: 'AVAFormal.CommitmentFulfillment.dispatch_epoch_monotone_and_exclusion_blocks_stale_replay' depends on axioms: [propext,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.dispatch_epoch_monotone_and_exclusion_blocks_stale_replay
+
+/--
+info: 'AVAFormal.CommitmentFulfillment.cross_track_single_dispatch_and_production_exclusion' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.cross_track_single_dispatch_and_production_exclusion
+
+/--
+info: 'AVAFormal.CommitmentFulfillment.produced_corrections_preserve_original_record_and_history' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.produced_corrections_preserve_original_record_and_history
+
+/-- info: 'AVAFormal.CommitmentFulfillment.derivation_three_state_exclusive_and_exhaustive' depends on axioms: [propext] -/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.derivation_three_state_exclusive_and_exhaustive
+
+/--
+info: 'AVAFormal.CommitmentFulfillment.notice_derivation_exceeding_64_hops_fails_closed_unknown' depends on axioms: [propext,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.notice_derivation_exceeding_64_hops_fails_closed_unknown
+
+/--
+info: 'AVAFormal.CommitmentFulfillment.notice_derivation_non_narrowing_from_vested_fails_closed_unknown' depends on axioms: [propext,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.notice_derivation_non_narrowing_from_vested_fails_closed_unknown
+
+/--
+info: 'AVAFormal.CommitmentFulfillment.causal_transition_window_resolves_equal_timestamps_deterministically' depends on axioms: [propext,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.causal_transition_window_resolves_equal_timestamps_deterministically
+
+/--
+info: 'AVAFormal.CommitmentFulfillment.noticeTrace_preserves_original_records_and_corrections' depends on axioms: [propext,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.noticeTrace_preserves_original_records_and_corrections
+
+/--
+info: 'AVAFormal.CommitmentFulfillment.voidNotice_preserves_original_record_and_stops_delivery' depends on axioms: [propext,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.voidNotice_preserves_original_record_and_stops_delivery
+
+/-- info: 'AVAFormal.CommitmentFulfillment.evaluateRule_strict_priority_1_to_15' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.evaluateRule_strict_priority_1_to_15
+
+/-- info: 'AVAFormal.CommitmentFulfillment.evaluateRule_emptyFacts_fails_closed' depends on axioms: [propext] -/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.evaluateRule_emptyFacts_fails_closed
+
+/-- info: 'AVAFormal.CommitmentFulfillment.evaluateRule_monotone_approval_and_assessment' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.evaluateRule_monotone_approval_and_assessment
+
+/-- info: 'AVAFormal.CommitmentFulfillment.witness_revocation_epoch_blocks_rule_u_after_restore' does not depend on any axioms -/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.witness_revocation_epoch_blocks_rule_u_after_restore
+
+/--
+info: 'AVAFormal.CommitmentFulfillment.witness_dispatch_guard_exclusion_epoch_and_append_only_correction' depends on axioms: [propext,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.witness_dispatch_guard_exclusion_epoch_and_append_only_correction
+
+/--
+info: 'AVAFormal.CommitmentFulfillment.witness_notice_three_state_causal_window_and_voiding' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.witness_notice_three_state_causal_window_and_voiding
+
+/-- info: 'AVAFormal.CommitmentFulfillment.witness_portable_rule_priority_fail_closed_and_monotonicity' does not depend on any axioms -/
+#guard_msgs in #print axioms AVAFormal.CommitmentFulfillment.witness_portable_rule_priority_fail_closed_and_monotonicity
+
+/-! ## Section 2: Machine-Readable `#print axioms` Output for CI Verification (78/78 Theorems) -/
 
 -- Axiom 4: Recognised-State & Causal Dependency DAG (15 theorems)
 #print axioms AVAFormal.Axiom4.checkWorklist_mem_valid
@@ -338,3 +446,26 @@ info: 'AVAFormal.HierarchicalDelegation.witness_revoke_freeze_and_epoch_bump_blo
 #print axioms AVAFormal.HierarchicalDelegation.epoch_bump_permanently_blocks_subtree
 #print axioms AVAFormal.HierarchicalDelegation.witness_multi_hop_narrowing_and_quota_conservation
 #print axioms AVAFormal.HierarchicalDelegation.witness_revoke_freeze_and_epoch_bump_block_descendant
+
+-- Commitment Fulfillment: Revocation Epochs, Dispatch Track Guard, Notice Derivation & Portable Rule v1 (21 theorems)
+#print axioms AVAFormal.CommitmentFulfillment.permStep_epoch_semantics
+#print axioms AVAFormal.CommitmentFulfillment.permTrace_epoch_monotone
+#print axioms AVAFormal.CommitmentFulfillment.revocation_break_permanently_blocks_rule_u
+#print axioms AVAFormal.CommitmentFulfillment.dispatchStep_preserves_wellFormed
+#print axioms AVAFormal.CommitmentFulfillment.dispatchTrace_preserves_wellFormed
+#print axioms AVAFormal.CommitmentFulfillment.dispatch_epoch_monotone_and_exclusion_blocks_stale_replay
+#print axioms AVAFormal.CommitmentFulfillment.cross_track_single_dispatch_and_production_exclusion
+#print axioms AVAFormal.CommitmentFulfillment.produced_corrections_preserve_original_record_and_history
+#print axioms AVAFormal.CommitmentFulfillment.derivation_three_state_exclusive_and_exhaustive
+#print axioms AVAFormal.CommitmentFulfillment.notice_derivation_exceeding_64_hops_fails_closed_unknown
+#print axioms AVAFormal.CommitmentFulfillment.notice_derivation_non_narrowing_from_vested_fails_closed_unknown
+#print axioms AVAFormal.CommitmentFulfillment.causal_transition_window_resolves_equal_timestamps_deterministically
+#print axioms AVAFormal.CommitmentFulfillment.noticeTrace_preserves_original_records_and_corrections
+#print axioms AVAFormal.CommitmentFulfillment.voidNotice_preserves_original_record_and_stops_delivery
+#print axioms AVAFormal.CommitmentFulfillment.evaluateRule_strict_priority_1_to_15
+#print axioms AVAFormal.CommitmentFulfillment.evaluateRule_emptyFacts_fails_closed
+#print axioms AVAFormal.CommitmentFulfillment.evaluateRule_monotone_approval_and_assessment
+#print axioms AVAFormal.CommitmentFulfillment.witness_revocation_epoch_blocks_rule_u_after_restore
+#print axioms AVAFormal.CommitmentFulfillment.witness_dispatch_guard_exclusion_epoch_and_append_only_correction
+#print axioms AVAFormal.CommitmentFulfillment.witness_notice_three_state_causal_window_and_voiding
+#print axioms AVAFormal.CommitmentFulfillment.witness_portable_rule_priority_fail_closed_and_monotonicity

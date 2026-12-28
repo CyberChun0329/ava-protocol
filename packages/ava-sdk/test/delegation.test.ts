@@ -16,7 +16,7 @@ import {
   type Address,
   type Hex,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import {
   AvaExtensions,
   AvaSdk,
@@ -58,7 +58,7 @@ import {
   type SignedEvidenceRegistration,
 } from '../src/index.ts';
 
-const AGENT_ACCOUNT = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
+const AGENT_ACCOUNT = privateKeyToAccount(generatePrivateKey());
 const PRINCIPAL_ACCOUNT = '0x0000000000000000000000000000000000007701' as Address;
 const DELEGATION_ADDR = '0x000000000000000000000000000000000000d001' as Address;
 const ANCHOR_ADDR = '0x000000000000000000000000000000000000a001' as Address;
@@ -99,7 +99,10 @@ test('delegation selectors and scope hash helpers match exact canonical encoding
   for (const selector of Object.values(DELEGATION_SELECTORS)) {
     assert.match(selector, /^0x[0-9a-f]{8}$/);
   }
-  assert.match(DELEGATED_L1_SIGNATURE_MAGIC, /^0x[0-9a-f]{16}$/);
+  assert.equal(
+    DELEGATED_L1_SIGNATURE_MAGIC,
+    keccak256(toHex('ava.delegated-l1-signature.v1')).slice(0, 18),
+  );
   const h1 = decisionRequestScopeHash(1n);
   const h2 = decisionRequestScopeHash(2n);
   assert.match(h1, /^0x[0-9a-f]{64}$/);
@@ -294,6 +297,12 @@ test('delegated L2 calls and signed relays use the configured delegation extensi
     () => buildGrantMandateCall(PRINCIPAL_ACCOUNT, { ...mandateInput, maxUses: 0 }),
     /positive maxUses/,
   );
+  for (const badFlag of [undefined, null, 1, 'true'] as const) {
+    assert.throws(
+      () => buildGrantMandateCall(PRINCIPAL_ACCOUNT, { ...mandateInput, allowOffchainReceipts: badFlag as never }),
+      /Invalid allowOffchainReceipts/,
+    );
+  }
 
   const signedExec = await signDelegatedExecution(AGENT_ACCOUNT, delegationDomain, {
     principalAccount: PRINCIPAL_ACCOUNT,

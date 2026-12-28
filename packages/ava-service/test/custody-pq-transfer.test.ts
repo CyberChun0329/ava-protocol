@@ -810,4 +810,55 @@ process.stdin.on('end', () => {
       (Buffer as unknown as { from: typeof Buffer.from }).from = origBufferFrom;
     }
   });
+
+  test('openSealedTransfer keeps strict JS envelopeBase64 validation for overrides and rejects invalid bundled envelopes', async t => {
+    const sender = await createSenderFixture();
+    const recipientRoot = await createHostRoot('pq-transfer-b64-bounds-');
+    t.after(() => Promise.all([
+      rm(sender.rootDirectory, { recursive: true, force: true }),
+      rm(recipientRoot, { recursive: true, force: true }),
+    ]));
+
+    const recipientHost = {
+      rootDirectory: recipientRoot,
+      recipientKeyFile: join(recipientRoot, 'recipient.pq.key'),
+    };
+    const recipientPublicKey = await generateTransferRecipientKey(recipientHost);
+    const store = new LocalMaterialCustody({
+      appId: sender.appId,
+      vaultPath: sender.vaultPath,
+      masterKeyFile: sender.masterKeyFile,
+      rootDirectory: sender.rootDirectory,
+    });
+    const receipt = await store.stage(id(62), id(63), Buffer.from('envelope validation'), {});
+    const bundle = await store.sealTransfer(receipt, recipientPublicKey);
+
+    const spyLog = join(recipientRoot, 'override-spy.log');
+    const spyBin = join(recipientRoot, 'override-spy.mjs');
+    await writeFile(
+      spyBin,
+      `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(spyLog)}, 'spawned\\n', 'utf8');
+process.exitCode = 1;
+`,
+      { mode: 0o700 },
+    );
+
+    const forbidden = [sender.vaultPath, recipientHost.recipientKeyFile, spyBin];
+    for (const badEnv of ['YR==', 'AA==AA==']) {
+      await assert.rejects(
+        openSealedTransfer({ ...recipientHost, custodyBin: spyBin }, { ...bundle, envelopeBase64: badEnv }),
+        error => assertSanitizedCustodyError(error, forbidden),
+      );
+    }
+    await assert.rejects(stat(spyLog), { code: 'ENOENT' });
+
+    for (const badBundledEnv of ['====', 'A'.repeat(3_733_764)]) {
+      await assert.rejects(
+        openSealedTransfer(recipientHost, { ...bundle, envelopeBase64: badBundledEnv }),
+        error => assertSanitizedCustodyError(error, forbidden),
+      );
+    }
+  });
 });

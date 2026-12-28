@@ -651,7 +651,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
         uint256[] memory chain = hierarchical.getMandateChain(mGamma);
         require(chain.length == 3 && chain[0] == mGamma && chain[1] == mBeta && chain[2] == mAlpha, "chain lineage");
 
-        // Gamma’s L2 execution increments the counters on the leaf and both ancestors.
+        // Gamma's L2 execution increments the counters on the leaf and both ancestors.
         bytes memory call1 = abi.encodeCall(
             AVAEvidenceRegistry.registerEvidence, (_evidenceInput(keccak256("ev.hop.1"), EVIDENCE_TYPE_ALLOWED))
         );
@@ -662,7 +662,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
         require(hierarchical.getMandate(mBeta).usedCount == 1, "beta usedCount");
         require(hierarchical.getMandate(mAlpha).usedCount == 1, "alpha usedCount");
 
-        // The evidence type must satisfy Gamma’s scope.
+        // The evidence type must satisfy Gamma's scope.
         bytes memory badCall = abi.encodeCall(
             AVAEvidenceRegistry.registerEvidence, (_evidenceInput(keccak256("ev.hop.bad"), EVIDENCE_TYPE_OTHER))
         );
@@ -871,7 +871,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
         requestVm.prank(delegateBeta);
         uint256 l1Gamma = hierarchical.grantSubMandate(l1Beta, l1In);
 
-        // The ancestor’s L1 policy applies to Gamma’s receipt even when Gamma has no policy of its own.
+        // The ancestor's L1 policy applies to Gamma's receipt even when Gamma has no policy of its own.
         AVAOffchainAnchorExtension.OffchainReceiptData memory badReceipt = AVAOffchainAnchorExtension.OffchainReceiptData({
             kind: AVAOffchainAnchorExtension.ReceiptKind.Attestation,
             appId: APP,
@@ -986,7 +986,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
             )
         );
 
-        // All three children have a local cap of three and share Alpha’s root quota.
+        // All three children have a local cap of three and share Alpha's root quota.
         requestVm.prank(delegateAlpha);
         uint256 mSibOne = hierarchical.grantSubMandate(
             mRoot,
@@ -1018,7 +1018,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
             principalAccount.executeDelegated(mSibOne, address(evidenceRegistry), c);
         }
 
-        // A new child’s requested quota must fit within the parent’s current remainder.
+        // A new child's requested quota must fit within the parent's current remainder.
         requestVm.prank(delegateAlpha);
         hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, mRoot));
         hierarchical.grantSubMandate(
@@ -1106,21 +1106,21 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
         requestVm.prank(delegateBeta);
         uint256 mDeltaNoOwnPolicy = hierarchical.grantSubMandate(mBeta, customIn);
 
-        // The value 42 satisfies both caps and the leaf’s rule requiring an even number of at least 20.
+        // The value 42 satisfies both caps and the leaf's rule requiring an even number of at least 20.
         requestVm.prank(delegateGamma);
         principalAccount.executeDelegated(
             mGamma, address(customTarget), abi.encodeCall(MockScopedCustomTarget.submitMetric, (42))
         );
         require(customTarget.lastValue() == 42, "42 accepted");
 
-        // The value 41 falls within both caps but fails the leaf’s parity requirement.
+        // The value 41 falls within both caps but fails the leaf's parity requirement.
         requestVm.prank(delegateGamma);
         hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, 41));
         principalAccount.executeDelegated(
             mGamma, address(customTarget), abi.encodeCall(MockScopedCustomTarget.submitMetric, (41))
         );
 
-        // The intermediate policy rejects 80 on both branches, including Delta’s policy-free leaf.
+        // The intermediate policy rejects 80 on both branches, including Delta's policy-free leaf.
         requestVm.prank(delegateGamma);
         hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, 80));
         principalAccount.executeDelegated(
@@ -1161,7 +1161,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
             )
         );
 
-        // A child cannot extend the parent’s expiry.
+        // A child cannot extend the parent's expiry.
         requestVm.prank(delegateAlpha);
         hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, mRoot));
         hierarchical.grantSubMandate(
@@ -1189,7 +1189,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
             )
         );
 
-        // A child’s use cap cannot exceed the parent’s.
+        // A child's use cap cannot exceed the parent's.
         requestVm.prank(delegateAlpha);
         hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, mRoot));
         hierarchical.grantSubMandate(
@@ -1245,7 +1245,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
             )
         );
 
-        // A child must keep the parent’s application.
+        // A child must keep the parent's application.
         AVAHierarchicalDelegation.MandateInput memory mismatch = _evidenceMandate(
             delegateBeta, REQUEST_WORKFLOW, EVIDENCE_TYPE_ALLOWED, pinnedCallHash, nowTs, nowTs + 2 hours, 2, false, 0
         );
@@ -1263,7 +1263,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
         hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, mRoot));
         hierarchical.grantSubMandate(mRoot, flipL1);
 
-        // The child’s remaining sub-delegation depth must be strictly lower than the parent’s.
+        // The child's remaining sub-delegation depth must be strictly lower than the parent's.
         requestVm.prank(delegateAlpha);
         hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, mRoot));
         hierarchical.grantSubMandate(
@@ -1273,7 +1273,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
             )
         );
 
-        // A child grant requires the parent’s sub-delegation permission.
+        // A child grant requires the parent's sub-delegation permission.
         requestVm.prank(delegateAlpha);
         uint256 mLeaf = hierarchical.grantSubMandate(
             mRoot,
@@ -1290,7 +1290,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
             )
         );
 
-        // A child grant must come from the parent mandate’s delegate.
+        // A child grant must come from the parent mandate's delegate.
         requestVm.prank(OUTSIDER);
         hvm.expectRevert(
             abi.encodeWithSelector(AVACoreTypes.NotAuthorised.selector, OUTSIDER, AVACoreTypes.ACTION_REGISTER_EVIDENCE)
@@ -1339,7 +1339,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
         );
 
         uint64 nowTs = uint64(block.timestamp);
-        // The root’s requested remaining depth must fit the configured action cap.
+        // The root's requested remaining depth must fit the configured action cap.
         requestVm.prank(rootOwner);
         hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, 0));
         principalAccount.grantRootMandate(
@@ -1410,7 +1410,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
             )
         );
 
-        // The parent’s delegate cannot also hold its child mandate.
+        // The parent's delegate cannot also hold its child mandate.
         requestVm.prank(delegateAlpha);
         hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, mAlpha));
         hierarchical.grantSubMandate(
@@ -1569,7 +1569,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
         hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, mValid));
         principalAccount.executeDelegated(mValid, address(hierarchical), selfGrantCall);
 
-        // Only the principal’s authorised root-grant path can grant under its subject.
+        // Only the principal's authorised root-grant path can grant under its subject.
         requestVm.prank(delegateAlpha);
         requestVm.expectRevert();
         hierarchical.grantRootMandate(
@@ -1626,7 +1626,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
                 delegateGamma, REQUEST_WORKFLOW, EVIDENCE_TYPE_ALLOWED, bytes32(0), nowTs, nowTs + 2 hours, 3, false, 0
             )
         );
-        // SiblingOne shares Alpha’s root but sits outside Beta’s branch.
+        // SiblingOne shares Alpha's root but sits outside Beta's branch.
         requestVm.prank(delegateAlpha);
         uint256 mSibOne = hierarchical.grantSubMandate(
             mAlpha,
@@ -1705,7 +1705,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
         require(!hierarchical.isMandateActive(mTreeThree), "tree 3 root killed by epoch");
         require(!hierarchical.isMandateActive(mTreeThreeChild), "tree 3 child killed by epoch");
 
-        // Current Core permission and the mandate’s expiry are separate conditions for use.
+        // Current Core permission and the mandate's expiry are separate conditions for use.
         requestVm.prank(rootOwner);
         uint256 mFresh = principalAccount.grantRootMandate(
             _evidenceMandate(
@@ -1840,7 +1840,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
             v1L2Id, address(evidenceRegistry), v1EvCall, deadline, nonce, v2Sig
         );
 
-        // The hierarchical ERC-1271 account rejects the original delegation’s L1 envelope.
+        // The hierarchical ERC-1271 account rejects the original delegation's L1 envelope.
         requestVm.prank(rootOwner);
         uint256 v2L1Id = principalAccount.grantRootMandate(
             AVAHierarchicalDelegation.MandateInput({
@@ -2030,7 +2030,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
         principalAccount.executeDelegated(mGovChild, address(customGov), govCall);
         require(customGov.governanceCalls() == 1, "pre-seal execution succeeded");
 
-        // Sealing the workflow’s governance controller invalidates both existing mandates.
+        // Sealing the workflow's governance controller invalidates both existing mandates.
         packageRegistry.sealGovernance(APP, REQUEST_WORKFLOW, requestPackageId, customGov);
 
         require(!hierarchical.isMandateActive(mGovRoot), "sealed controller must invalidate root");
@@ -2492,7 +2492,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
         });
         bytes memory grantRootCall = abi.encodeCall(AVAHierarchicalDelegation.grantRootMandate, (v2FromV1Input));
 
-        // The root-grant restriction still applies independently when that account’s owner forwards the call.
+        // The root-grant restriction still applies independently when that account's owner forwards the call.
         requestVm.prank(rootOwner);
         hvm.expectRevert(
             abi.encodeWithSelector(
@@ -2710,7 +2710,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
             "7702 delegate L1 ERC-1271 signature must verify"
         );
 
-        // The owner’s native key remains valid for direct ERC-1271 verification.
+        // The owner's native key remains valid for direct ERC-1271 verification.
         requestVm.etch(rootOwner, abi.encodePacked(bytes3(0xef0100), address(customTarget)));
         bytes32 directHash = keccak256("hierarchical.7702.owner.direct");
         require(
@@ -2746,7 +2746,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
         );
         v1RootInput.principalSubjectId = v1Delegated7702Subj;
         // On an EVM without EIP-7702 delegation resolution, run the same interface checks
-        // with the delegated implementation’s runtime code at the account address.
+        // with the delegated implementation's runtime code at the account address.
         (bool resolved7702,) =
             v1Delegated7702Root.staticcall(abi.encodeWithSignature("DELEGATION_REGISTRY()"));
         if (!resolved7702) {
@@ -3053,7 +3053,7 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
                     1
                 )
             );
-            // The grandchild keeps the child’s workflow key and the root’s two hashes.
+            // The grandchild keeps the child's workflow key and the root's two hashes.
             requestVm.prank(delegateBeta);
             uint256 mGrandchild2 = hierarchical.grantSubMandate(
                 mChild2,
@@ -3491,5 +3491,324 @@ contract HierarchicalDelegationTest is RequestAllocationFixture {
             abi.encodeWithSelector(AVAHierarchicalDelegation.DelegatedAccountCannotGrantRoot.selector, address(proxyGranter))
         );
         proxyGranter.grantRoot(hierarchical, inp);
+    }
+
+    function testL1OffchainReceiptExpiresAtBoundedByMandate() public {
+        uint64 nowTs = uint64(block.timestamp);
+        uint64 rootValidUntil = nowTs + 4 hours;
+        uint64 leafValidUntil = nowTs + 2 hours;
+
+        AVAHierarchicalDelegation.MandateInput memory l1In = AVAHierarchicalDelegation.MandateInput({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            roleKey: ROLE_SOURCE,
+            actionKey: ACTION_ATTEST,
+            principalSubjectId: principalSubjectId,
+            delegate: delegateAlpha,
+            target: address(anchor),
+            selector: AVAOffchainAnchorExtension.materializeAnchoredReceipt.selector,
+            scopeHash: bytes32(0),
+            exactCallHash: bytes32(0),
+            policyModule: address(0),
+            validAfter: nowTs,
+            validUntil: rootValidUntil,
+            maxUses: 0,
+            allowOffchainReceipts: true,
+            allowSubDelegation: true,
+            maxSubDelegationDepth: 1
+        });
+        requestVm.prank(rootOwner);
+        uint256 rootId = principalAccount.grantRootMandate(l1In);
+
+        l1In.delegate = delegateBeta;
+        l1In.validUntil = leafValidUntil;
+        l1In.allowSubDelegation = false;
+        l1In.maxSubDelegationDepth = 0;
+        requestVm.prank(delegateAlpha);
+        uint256 leafId = hierarchical.grantSubMandate(rootId, l1In);
+
+        AVAOffchainAnchorExtension.OffchainReceiptData memory base = AVAOffchainAnchorExtension.OffchainReceiptData({
+            kind: AVAOffchainAnchorExtension.ReceiptKind.Attestation,
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: requestPackageId,
+            roleKey: ROLE_SOURCE,
+            actionKey: ACTION_ATTEST,
+            authorityId: principalSubjectId,
+            signer: address(principalAccount),
+            subjectId: principalSubjectId,
+            commitment: keccak256("hierarchical.l1.receipt"),
+            scopeHash: bytes32(0),
+            parentReceiptHash: bytes32(0),
+            issuedAt: nowTs,
+            expiresAt: leafValidUntil,
+            nonce: keccak256("hierarchical.l1.nonce.exact"),
+            uri: "hierarchical:l1-expiry"
+        });
+
+        // Exact boundary expiresAt == leaf.validUntil is permitted.
+        (bytes32 okDigest, bytes memory okSig) = _buildHierarchicalL1Envelope(leafId, 1, DELEGATE_BETA_PK, base);
+        require(
+            principalAccount.isValidSignature(okDigest, okSig) == IERC1271.isValidSignature.selector,
+            "expiresAt == leaf.validUntil must validate"
+        );
+
+        // Zero (non-expiring), exceeding leaf.validUntil (even if <= root.validUntil), uint64.max, and < issuedAt must fail.
+        uint64[5] memory badExpiries =
+            [uint64(0), leafValidUntil + 1, rootValidUntil, type(uint64).max, nowTs - 1];
+        for (uint256 i; i < badExpiries.length; ++i) {
+            AVAOffchainAnchorExtension.OffchainReceiptData memory bad = base;
+            bad.expiresAt = badExpiries[i];
+            bad.nonce = keccak256(abi.encode("hierarchical.l1.bad-expiry", i));
+            (bytes32 badDigest, bytes memory badSig) = _buildHierarchicalL1Envelope(leafId, 1, DELEGATE_BETA_PK, bad);
+            require(
+                principalAccount.isValidSignature(badDigest, badSig) == bytes4(0xffffffff),
+                "unbounded or inverted expiresAt must be rejected on hierarchical L1"
+            );
+        }
+    }
+
+    function testHasPolicyIdentityEdgeCases() public {
+        uint64 nowTs = uint64(block.timestamp);
+        HierarchicalIdentityPolicyFixture policy = new HierarchicalIdentityPolicyFixture();
+        AVAHierarchicalDelegation.MandateInput memory inp = AVAHierarchicalDelegation.MandateInput({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            roleKey: ROLE_SOURCE,
+            actionKey: ACTION_CUSTOM,
+            principalSubjectId: principalSubjectId,
+            delegate: delegateAlpha,
+            target: address(customTarget),
+            selector: MockScopedCustomTarget.submitMetric.selector,
+            scopeHash: bytes32(0),
+            exactCallHash: bytes32(0),
+            policyModule: address(policy),
+            validAfter: nowTs,
+            validUntil: nowTs + 2 hours,
+            maxUses: 5,
+            allowOffchainReceipts: false,
+            allowSubDelegation: false,
+            maxSubDelegationDepth: 0
+        });
+
+        requestVm.prank(rootOwner);
+        uint256 mId = principalAccount.grantRootMandate(inp);
+        require(hierarchical.isMandateActive(mId), "wide 64B policy identity must stay active");
+
+        bytes memory callData = abi.encodeCall(MockScopedCustomTarget.submitMetric, (11));
+        requestVm.prank(delegateAlpha);
+        principalAccount.executeDelegated(mId, address(customTarget), callData);
+        require(customTarget.lastValue() == 11, "wide 64B policy execution failed");
+
+        policy.setMode(1);
+        require(hierarchical.isMandateActive(mId), "exact 32B policy identity must stay active");
+
+        uint8[5] memory badModes = [uint8(2), 3, 4, 5, 6];
+        for (uint256 i; i < badModes.length; ++i) {
+            policy.setMode(badModes[i]);
+            require(!hierarchical.isMandateActive(mId), "invalid policy identity must be inactive");
+            requestVm.prank(delegateAlpha);
+            hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, mId));
+            principalAccount.executeDelegated(mId, address(customTarget), callData);
+        }
+
+        policy.setMode(0);
+        require(hierarchical.isMandateActive(mId), "wide 64B policy must recover before etch");
+        HierarchicalEtchVm(address(uint160(uint256(keccak256("hevm cheat code"))))).etch(address(policy), "");
+        require(!hierarchical.isMandateActive(mId), "no-code policy must be inactive");
+        requestVm.prank(delegateAlpha);
+        hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, mId));
+        principalAccount.executeDelegated(mId, address(customTarget), callData);
+
+        inp.policyModule = delegateBeta;
+        requestVm.prank(rootOwner);
+        hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.EmptyValue.selector));
+        principalAccount.grantRootMandate(inp);
+    }
+
+    function _compactAndBadSigs(uint256 pk, bytes32 digest)
+        private
+        returns (bytes memory compactSig, bytes memory highSSig, bytes memory badVSig)
+    {
+        (uint8 v, bytes32 r, bytes32 s) = hvm.sign(pk, digest);
+        uint256 secp256k1n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+        compactSig = abi.encodePacked(r, bytes32((uint256(v - 27) << 255) | uint256(s)));
+        highSSig = abi.encodePacked(r, bytes32(secp256k1n - uint256(s)), uint8(v == 27 ? 28 : 27));
+        badVSig = abi.encodePacked(r, s, uint8(v - 27));
+    }
+
+    function testCompactEip2098AndMalleabilityParity() public {
+        // 1. AVAHierarchicalDelegatedAccount owner ERC-1271 path (calldata).
+        bytes32 ownerDigest = keccak256("hierarchical.owner.compact");
+        (bytes memory ownerCompact, bytes memory ownerHighS, bytes memory ownerBadV) =
+            _compactAndBadSigs(ROOT_OWNER_PK, ownerDigest);
+        require(
+            principalAccount.isValidSignature(ownerDigest, ownerCompact) == IERC1271.isValidSignature.selector,
+            "hier owner compact"
+        );
+        require(principalAccount.isValidSignature(ownerDigest, ownerHighS) == bytes4(0xffffffff), "hier owner high-s");
+        require(principalAccount.isValidSignature(ownerDigest, ownerBadV) == bytes4(0xffffffff), "hier owner bad-v");
+
+        // 2. AVAHierarchicalDelegation.consumeSignedExecution (calldata).
+        uint64 nowTs = uint64(block.timestamp);
+        bytes memory callData = abi.encodeCall(MockScopedCustomTarget.submitMetric, (99));
+        AVAHierarchicalDelegation.MandateInput memory inp = AVAHierarchicalDelegation.MandateInput({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            roleKey: ROLE_SOURCE,
+            actionKey: ACTION_CUSTOM,
+            principalSubjectId: principalSubjectId,
+            delegate: delegateAlpha,
+            target: address(customTarget),
+            selector: MockScopedCustomTarget.submitMetric.selector,
+            scopeHash: bytes32(0),
+            exactCallHash: keccak256(callData),
+            policyModule: address(0),
+            validAfter: nowTs,
+            validUntil: nowTs + 2 hours,
+            maxUses: 2,
+            allowOffchainReceipts: false,
+            allowSubDelegation: false,
+            maxSubDelegationDepth: 0
+        });
+        requestVm.prank(rootOwner);
+        uint256 l2Id = principalAccount.grantRootMandate(inp);
+        uint64 deadline = nowTs + 60;
+        bytes32 nonce = keccak256("hier.compact.nonce");
+        bytes32 execDigest = hierarchical.hierarchicalExecutionDigest(
+            address(principalAccount), l2Id, 0, address(customTarget), keccak256(callData), deadline, nonce
+        );
+        (bytes memory execCompact, bytes memory execHighS, bytes memory execBadV) =
+            _compactAndBadSigs(DELEGATE_ALPHA_PK, execDigest);
+
+        requestVm.prank(RELAYER);
+        hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.NotAuthorised.selector, delegateAlpha, ACTION_CUSTOM));
+        principalAccount.executeDelegatedWithSignature(l2Id, address(customTarget), callData, deadline, nonce, execHighS);
+
+        requestVm.prank(RELAYER);
+        hvm.expectRevert(abi.encodeWithSelector(AVACoreTypes.NotAuthorised.selector, delegateAlpha, ACTION_CUSTOM));
+        principalAccount.executeDelegatedWithSignature(l2Id, address(customTarget), callData, deadline, nonce, execBadV);
+
+        requestVm.prank(RELAYER);
+        principalAccount.executeDelegatedWithSignature(
+            l2Id, address(customTarget), callData, deadline, nonce, execCompact
+        );
+        require(customTarget.lastValue() == 99, "hier compact relayed L2");
+
+        // 3. AVAHierarchicalDelegation.isValidHierarchicalL1Signature (memory).
+        AVAHierarchicalDelegation.MandateInput memory l1Inp = AVAHierarchicalDelegation.MandateInput({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            roleKey: ROLE_SOURCE,
+            actionKey: ACTION_ATTEST,
+            principalSubjectId: principalSubjectId,
+            delegate: delegateAlpha,
+            target: address(anchor),
+            selector: anchor.materializeAnchoredReceipt.selector,
+            scopeHash: bytes32(0),
+            exactCallHash: bytes32(0),
+            policyModule: address(0),
+            validAfter: nowTs,
+            validUntil: nowTs + 2 hours,
+            maxUses: 0,
+            allowOffchainReceipts: true,
+            allowSubDelegation: false,
+            maxSubDelegationDepth: 0
+        });
+        requestVm.prank(rootOwner);
+        uint256 l1Id = principalAccount.grantRootMandate(l1Inp);
+        AVAOffchainAnchorExtension.OffchainReceiptData memory receipt = AVAOffchainAnchorExtension.OffchainReceiptData({
+            kind: AVAOffchainAnchorExtension.ReceiptKind.Attestation,
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: requestPackageId,
+            roleKey: ROLE_SOURCE,
+            actionKey: ACTION_ATTEST,
+            authorityId: principalSubjectId,
+            signer: address(principalAccount),
+            subjectId: principalSubjectId,
+            commitment: keccak256("hier.l1.compact"),
+            scopeHash: bytes32(0),
+            parentReceiptHash: bytes32(0),
+            issuedAt: nowTs,
+            expiresAt: nowTs + 30 minutes,
+            nonce: keccak256("hier.l1.compact.nonce"),
+            uri: "ava://hier/compact"
+        });
+        bytes32 rDigest = anchor.receiptDigest(receipt);
+        bytes32 hDigest = hierarchical.hierarchicalL1Digest(address(principalAccount), l1Id, 0, rDigest);
+        (bytes memory l1Compact, bytes memory l1HighS, bytes memory l1BadV) =
+            _compactAndBadSigs(DELEGATE_ALPHA_PK, hDigest);
+        bytes memory encodedReceipt = abi.encode(receipt);
+        bytes memory compactEnv = abi.encodePacked(
+            hierarchical.DELEGATED_SIG_MAGIC(),
+            abi.encode(l1Id, address(anchor), AVAHierarchicalDelegation.L1PreimageKind.OffchainReceipt, encodedReceipt, l1Compact)
+        );
+        bytes memory highSEnv = abi.encodePacked(
+            hierarchical.DELEGATED_SIG_MAGIC(),
+            abi.encode(l1Id, address(anchor), AVAHierarchicalDelegation.L1PreimageKind.OffchainReceipt, encodedReceipt, l1HighS)
+        );
+        bytes memory badVEnv = abi.encodePacked(
+            hierarchical.DELEGATED_SIG_MAGIC(),
+            abi.encode(l1Id, address(anchor), AVAHierarchicalDelegation.L1PreimageKind.OffchainReceipt, encodedReceipt, l1BadV)
+        );
+        require(
+            principalAccount.isValidSignature(rDigest, compactEnv) == IERC1271.isValidSignature.selector, "hier L1 compact"
+        );
+        require(principalAccount.isValidSignature(rDigest, highSEnv) == bytes4(0xffffffff), "hier L1 high-s");
+        require(principalAccount.isValidSignature(rDigest, badVEnv) == bytes4(0xffffffff), "hier L1 bad-v");
+    }
+}
+
+interface HierarchicalEtchVm {
+    function etch(address target, bytes calldata newRuntimeBytecode) external;
+}
+
+contract HierarchicalIdentityPolicyFixture {
+    bytes32 private constant IDENT = keccak256("ava.hierarchical.policy.identity.v1");
+    bytes32 private constant OTHER = keccak256("ava.hierarchical.policy.identity.other.v1");
+    uint8 public mode;
+
+    function setMode(uint8 mode_) external {
+        mode = mode_;
+    }
+
+    fallback(bytes calldata data) external returns (bytes memory) {
+        if (data.length < 4) revert AVACoreTypes.InvalidState(0);
+        bytes4 sel = bytes4(data);
+        if (sel == IAVADelegationPolicy.validateDelegation.selector) {
+            return "";
+        }
+        if (sel == RuleModuleIdentity.moduleIdentityHash.selector) {
+            uint8 m = mode;
+            if (m == 0) {
+                bytes32 ident = IDENT;
+                assembly ("memory-safe") {
+                    mstore(0x00, ident)
+                    mstore(0x20, 1)
+                    return(0x00, 0x40)
+                }
+            }
+            if (m == 1) return abi.encode(IDENT);
+            if (m == 2) {
+                assembly ("memory-safe") {
+                    mstore(0x00, 0x1234)
+                    return(0x00, 0x10)
+                }
+            }
+            if (m == 3) revert AVACoreTypes.InvalidState(0);
+            if (m == 4) return abi.encode(bytes32(0));
+            if (m == 5) return abi.encode(OTHER);
+            if (m == 6) {
+                bytes32 other = OTHER;
+                bytes32 ident = IDENT;
+                assembly ("memory-safe") {
+                    mstore(0x00, other)
+                    mstore(0x20, ident)
+                    return(0x00, 0x40)
+                }
+            }
+        }
+        revert AVACoreTypes.InvalidState(0);
     }
 }

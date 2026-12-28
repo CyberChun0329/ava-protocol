@@ -4,14 +4,19 @@ pragma solidity ^0.8.26;
 import {AVACoreTypes} from "../../src/core/AVACoreTypes.sol";
 import {AVAEvidenceRegistry} from "../../src/core/AVAEvidenceRegistry.sol";
 import {AVAGovernanceKernel} from "../../src/core/AVAGovernanceKernel.sol";
+import {IAVACorrectionReview} from "../../src/core/interfaces/IAVACorrectionReview.sol";
+import {AVAChallengeExtension} from "../../src/extensions/challenge/AVAChallengeExtension.sol";
 import {RequestAllocationFixture} from "../helpers/RequestAllocationFixture.sol";
 import {PermissiveApplicationModule} from "../helpers/PermissiveApplicationModule.sol";
 
-/// @notice Stateful DAG handler fuzzing single chains, diamonds, multi-parent joins, evidence revocations, and package upgrades.
+/// @notice Stateful DAG handler fuzzing single chains, diamonds, multi-parent joins, evidence revocations, state corrections, and package upgrades.
 contract RecognitionDependenciesHandler is RequestAllocationFixture {
     bytes32 private constant APP = keccak256("deps.invariant.app");
-    uint256 private constant MAX_NODES = 12;
+    bytes32 private constant CHALLENGER_SUBJECT = keccak256("deps.invariant.challenger");
+    address private constant CHALLENGER = address(0xD9);
+    uint256 private constant MAX_NODES = 20;
 
+    AVAChallengeExtension private challenges;
     uint256[] private objectIds;
     uint256[] private stateIds;
     uint256[] private transitionIds;
@@ -22,6 +27,15 @@ contract RecognitionDependenciesHandler is RequestAllocationFixture {
 
     constructor() {
         _setUpRequestAllocation(APP, new PermissiveApplicationModule(APP), keccak256("deps.invariant.object"));
+        identityRegistry.assignSubject(CHALLENGER, APP, ROLE_SOURCE, CHALLENGER_SUBJECT, "test:deps-challenger");
+        challenges =
+            new AVAChallengeExtension(kernel, authorityMatrix, identityRegistry, packageRegistry, evidenceRegistry);
+        kernel.bindSourceBoundTransitionRequester(requestPackageId, address(challenges));
+        kernel.bindTransitionGuard(requestPackageId, address(challenges));
+        authorityMatrix.setPermission(APP, ROLE_SOURCE, AVACoreTypes.ACTION_FORM_RECOGNISED_STATE, true);
+        authorityMatrix.setPermission(APP, ROLE_SOURCE, AVACoreTypes.ACTION_FILE_CHALLENGE, true);
+        authorityMatrix.setPermission(APP, ROLE_VERIFIER, AVACoreTypes.ACTION_SCREEN_CHALLENGE, true);
+        authorityMatrix.setPermission(APP, ROLE_VERIFIER, AVACoreTypes.ACTION_RESOLVE_CHALLENGE, true);
         // Seed two root nodes so the first invariant step already exercises non-empty batches.
         addNode(0, 0, 0);
         addNode(0, 0, 0);
@@ -134,10 +148,118 @@ contract RecognitionDependenciesHandler is RequestAllocationFixture {
         require(!evidenceRegistry.isEvidenceAvailableForPackage(evId, packageIds[index]), "revoked evidence usable");
     }
 
+    function downgradeOrVoidNode(uint256 seed, bool voidState) public {
+        if (stateIds.length == 0) return;
+        uint256 targetStateId = stateIds[seed % stateIds.length];
+        AVAGovernanceKernel.RecognisedStateReference memory targetRef =
+            kernel.getRecognisedStateReference(targetStateId);
+        if (targetRef.status != AVACoreTypes.RecognisedStateStatus.Vested) return;
+
+        bytes32 tag = keccak256(abi.encode("deps.challenge", targetStateId, ++nonce));
+        requestVm.startPrank(CHALLENGER);
+        uint256 chEvId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: CHALLENGER_SUBJECT,
+                commitment: keccak256(abi.encode("deps.ch.ev", tag)),
+                evidenceTypeHash: keccak256("deps.ch.support"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: CHALLENGER_SUBJECT,
+                uri: "test:deps-ch-ev"
+            })
+        );
+        uint256 chObjId = kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: keccak256("deps.ch.concern"),
+                objectCommitment: tag,
+                parentObjectId: targetRef.governedObjectId,
+                subjectId: CHALLENGER_SUBJECT,
+                evidenceReceiptId: chEvId,
+                disclosurePolicyId: requestPolicyId,
+                metadataHash: tag,
+                authorityId: CHALLENGER_SUBJECT,
+                uri: "test:deps-ch-obj"
+            })
+        );
+        uint256 chStateId = kernel.formRecognisedState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: chObjId,
+                roleKey: ROLE_SOURCE,
+                authorityId: CHALLENGER_SUBJECT,
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Registered,
+                reasonHash: tag,
+                reasonURI: "test:deps-ch-state"
+            })
+        );
+        (bool fOk, bytes memory fRet) = address(challenges)
+            .call(
+                abi.encodeCall(
+                    AVAChallengeExtension.fileChallenge,
+                    (
+                        AVAChallengeExtension.ChallengeFilingInput({
+                            appId: APP,
+                            workflowKey: REQUEST_WORKFLOW,
+                            packageId: requestPackageId,
+                            challengeRecognisedStateId: chStateId,
+                            challengedRecognisedStateId: targetStateId,
+                            roleKey: ROLE_SOURCE,
+                            reasonHash: tag,
+                            reasonURI: "test:deps-ch-file"
+                        })
+                    )
+                )
+            );
+        requestVm.stopPrank();
+        if (!fOk) return;
+
+        uint256 chId = abi.decode(fRet, (uint256));
+        requestVm.prank(VERIFIER_ACTOR);
+        (bool sOk,) = address(challenges)
+            .call(
+                abi.encodeCall(AVAChallengeExtension.screenChallenge, (chId, ROLE_VERIFIER, _authority(ROLE_VERIFIER)))
+            );
+        if (!sOk) return;
+
+        requestVm.prank(VERIFIER_ACTOR);
+        (bool rOk,) = address(challenges)
+            .call(
+                abi.encodeCall(
+                    AVAChallengeExtension.resolveChallenge,
+                    (
+                        AVAChallengeExtension.ChallengeResolutionInput({
+                            challengeId: chId,
+                            roleKey: ROLE_VERIFIER,
+                            authorityId: _authority(ROLE_VERIFIER),
+                            outcome: AVAChallengeExtension.ChallengeOutcome.Upheld,
+                            correctionStatus: voidState
+                                ? AVACoreTypes.RecognisedStateStatus.Voided
+                                : AVACoreTypes.RecognisedStateStatus.Downgraded,
+                            reasonHash: keccak256(abi.encode("deps.ch.res", chId, nonce)),
+                            reasonURI: "test:deps-ch-res",
+                            finding: IAVACorrectionReview.FindingInput(
+                                0, 0, tag, keccak256("use.scope"), keccak256("burden")
+                            )
+                        })
+                    )
+                )
+            );
+        rOk;
+    }
+
     function upgradePackage() public {
         if (packageVersion >= 4) return;
         ++packageVersion;
         requestPackageId = _registerRequestPackage(new PermissiveApplicationModule(APP), packageVersion);
+        kernel.bindSourceBoundTransitionRequester(requestPackageId, address(challenges));
+        kernel.bindTransitionGuard(requestPackageId, address(challenges));
     }
 
     function assertDifferentialInvariants() external view {
@@ -165,12 +287,16 @@ contract RecognitionDependenciesHandler is RequestAllocationFixture {
             .staticcall(abi.encodeCall(kernel.DEPENDENCIES().requireAllCurrent, (ids)));
         require(requireAllOk == allCurrent, "requireAllCurrent diverged from dependenciesCurrent");
 
-        // Differential check 2: areEvidenceAvailableForPackages must match single isEvidenceAvailableForPackage.
+        // Differential check 2: batch & bitmask evidence availability must match single isEvidenceAvailableForPackage.
         bool[] memory batchAvail = evidenceRegistry.areEvidenceAvailableForPackages(evs, pkgs);
         require(batchAvail.length == len, "batch evidence length mismatch");
+        uint256[] memory batchMask = evidenceRegistry.areEvidenceAvailableForPackagesBitmask(evs, pkgs);
+        require(batchMask.length == (len + 255) >> 8, "bitmask evidence length mismatch");
         for (uint256 i; i < len; ++i) {
             bool singleAvail = evidenceRegistry.isEvidenceAvailableForPackage(evs[i], pkgs[i]);
             require(batchAvail[i] == singleAvail, "batch evidence availability diverged from single call");
+            bool maskAvail = ((batchMask[i >> 8] >> (i & 255)) & 1) == 1;
+            require(maskAvail == singleAvail, "bitmask evidence availability diverged from single call");
         }
     }
 }
@@ -193,10 +319,11 @@ contract RecognitionDependenciesInvariantTest {
     }
 
     function targetSelectors() public view returns (FuzzSelector[] memory targets) {
-        bytes4[] memory selectors = new bytes4[](3);
+        bytes4[] memory selectors = new bytes4[](4);
         selectors[0] = RecognitionDependenciesHandler.addNode.selector;
         selectors[1] = RecognitionDependenciesHandler.revokeEvidence.selector;
         selectors[2] = RecognitionDependenciesHandler.upgradePackage.selector;
+        selectors[3] = RecognitionDependenciesHandler.downgradeOrVoidNode.selector;
         targets = new FuzzSelector[](1);
         targets[0] = FuzzSelector(address(handler), selectors);
     }

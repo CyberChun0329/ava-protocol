@@ -234,8 +234,7 @@ contract AVAEvidenceResourceBinding {
     }
 
     function _isUsable(Binding memory binding, bool active) private view returns (bool) {
-        if (!active || !IDENTITY_REGISTRY.getSubjectContext(binding.subjectId).active) return false;
         RULE_PACKAGE_REGISTRY.getVerifiedPackageContext(binding.packageId);
-        return true;
+        return active && IDENTITY_REGISTRY.getSubjectContext(binding.subjectId).active;
     }
 }

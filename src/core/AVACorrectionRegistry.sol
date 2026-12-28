@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.26;
 
+import {AVAAuthorityMatrix} from "./AVAAuthorityMatrix.sol";
 import {AVACoreTypes} from "./AVACoreTypes.sol";
+import {AVACoreCallHelpers} from "./AVACoreCallHelpers.sol";
 import {AVACapabilityKeys} from "./AVACapabilityKeys.sol";
 import {AVAGovernanceKernel} from "./AVAGovernanceKernel.sol";
 import {AVACoreRulePackageRegistry} from "./AVACoreRulePackageRegistry.sol";
@@ -20,12 +22,14 @@ interface IAVAAllocationWithdrawalOrigin {
 /// @notice Separately authorised Core review path for accepted correction cases.
 /// @dev Historical domain policies cannot veto this review path.
 contract AVACorrectionRegistry is IAVACorrectionReview {
+    // Slot order coupled to assembly sload reads (scopeSlot / scopeSlot + 1) in getCase.
     struct PackageScope {
         bytes32 appId;
         bytes32 workflowKey;
     }
 
     struct StoredCaseRecord {
+        // Packed writes in registerCase depend on this slot/bit layout.
         address origin;
         uint64 acceptedAt;
         TargetKind kind;
@@ -44,6 +48,7 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
     }
 
     struct StoredReviewRecord {
+        // Packed writes in review depend on this slot/bit layout.
         address actor;
         uint64 reviewedAt;
         Outcome outcome;
@@ -62,6 +67,7 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
         bytes32 reviewHash;
     }
 
+    // Packed slot/bit layout coupled to _recordFinding, getReview, and _returnFinding.
     struct StoredRecognisedFinding {
         uint64 caseId;
         uint64 targetVersion;
@@ -120,7 +126,7 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
 
     /// @notice Pins an application's request-origin contract by code hash.
     function bindRequestOrigin(bytes32 appId, address origin) external {
-        GOVERNANCE_KERNEL.AUTHORITY_MATRIX().APPLICATION_REGISTRY().requireApplicationAdmin(msg.sender, appId);
+        _requireApplicationAdmin(appId);
         bytes32 codeHash = _requireValidRequestOrigin(origin);
         bytes32 pinned = requestOriginCodeHash[appId][origin];
         if (pinned != bytes32(0) && pinned != codeHash) revert AVACoreTypes.InvalidState(0);
@@ -130,13 +136,17 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
 
     /// @notice Enables or disables future request intake and ordinary findings for a bound origin.
     function setRequestOriginEnabled(bytes32 appId, address origin, bool enabled) external {
-        GOVERNANCE_KERNEL.AUTHORITY_MATRIX().APPLICATION_REGISTRY().requireApplicationAdmin(msg.sender, appId);
+        _requireApplicationAdmin(appId);
         bytes32 pinned = requestOriginCodeHash[appId][origin];
         if (pinned == bytes32(0) || (enabled && _requireValidRequestOrigin(origin) != pinned)) {
             revert AVACoreTypes.InvalidState(0);
         }
         requestOriginDisabled[appId][origin] = !enabled;
         emit RequestOriginEnabled(appId, origin, enabled);
+    }
+
+    function _requireApplicationAdmin(bytes32 appId) private view {
+        GOVERNANCE_KERNEL.AUTHORITY_MATRIX().APPLICATION_REGISTRY().requireApplicationAdmin(msg.sender, appId);
     }
 
     function _requireValidRequestOrigin(address origin) private view returns (bytes32) {
@@ -179,8 +189,15 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
             }
         } else if (item.kind == TargetKind.Source) {
             _requireSourceOriginIdentity(item.targetPackageId, msg.sender, input.caseId);
+        } else {
+            if (
+                GOVERNANCE_KERNEL.RULE_PACKAGE_REGISTRY().getModule(item.packageId, AVACapabilityKeys.PROCEDURE_REVIEW)
+                    != msg.sender
+            ) {
+                revert AVACoreTypes.InvalidState(input.caseId);
+            }
         }
-        return _recordFinding(input.caseId, item, input, false);
+        return _recordFinding(input.caseId, item, input, GOVERNANCE_KERNEL.EVIDENCE_REGISTRY());
     }
 
     function getFinding(uint256 id) external view returns (RecognisedFinding memory) {
@@ -194,15 +211,27 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
         if (finding.caseId == 0) revert AVACoreTypes.UnknownReference(id);
         if (supersededByFindingId[id] != 0) revert AVACoreTypes.InvalidState(id);
         _requireFindingEvidence(
-            finding.caseId, cases[finding.caseId], finding.evidenceId, finding.verifierAuthorityId, finding.independentReview
+            finding.caseId,
+            cases[finding.caseId],
+            finding.evidenceId,
+            finding.verifierAuthorityId,
+            finding.independentReview,
+            false,
+            AVAEvidenceRegistry(address(0))
         );
         _returnFinding(id);
     }
 
-    function _recordFinding(uint256 caseId, StoredCaseRecord storage item, FindingFormation memory input, bool independent)
+    function _recordFinding(
+        uint256 caseId,
+        StoredCaseRecord storage item,
+        FindingFormation memory input,
+        AVAEvidenceRegistry evidenceRegistry
+    )
         private
         returns (uint256 id)
     {
+        bool independent = msg.sig == this.review.selector;
         FindingInput memory accepted = input.finding;
         if (
             findingIdByCase[caseId] != 0 || accepted.claimHash == bytes32(0) || accepted.useScopeHash == bytes32(0)
@@ -215,7 +244,9 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
                 .requireAuthorisedSubject(
                     input.verifier, packageScopes[item.packageId].appId, input.roleKey, _formationAction(item.kind), input.authorityId
                 );
-            _requireFindingEvidence(caseId, item, input.evidenceId, input.authorityId, false);
+            evidenceRegistry = _requireFindingEvidence(
+                caseId, item, input.evidenceId, input.authorityId, false, true, evidenceRegistry
+            );
         }
         if (accepted.existingFindingId != 0) {
             id = accepted.existingFindingId;
@@ -227,14 +258,23 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
                     || accepted.burdenHash != prior.burdenHash
             ) revert AVACoreTypes.InvalidState(id);
             _requireFindingEvidence(
-                prior.caseId, cases[prior.caseId], prior.evidenceId, prior.verifierAuthorityId, prior.independentReview
+                prior.caseId,
+                cases[prior.caseId],
+                prior.evidenceId,
+                prior.verifierAuthorityId,
+                prior.independentReview,
+                false,
+                evidenceRegistry
             );
         } else {
             uint256 previous = accepted.supersedesFindingId;
             if (previous != 0) {
                 StoredRecognisedFinding storage previousFinding = findings[previous];
                 _requireSameFindingTarget(item, previous, previousFinding);
-                if (supersededByFindingId[previous] != 0 || previousFinding.useScopeHash != accepted.useScopeHash) {
+                if (
+                    supersededByFindingId[previous] != 0 || previousFinding.useScopeHash != accepted.useScopeHash
+                        || (!independent && previousFinding.independentReview)
+                ) {
                     revert AVACoreTypes.InvalidState(previous);
                 }
             }
@@ -243,17 +283,18 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
             }
             id = nextFindingId++;
             StoredRecognisedFinding storage rec = findings[id];
-            rec.caseId = uint64(caseId);
-            rec.targetVersion = uint64(input.targetVersion);
+            uint256 fSlot0 = caseId | (input.targetVersion << 64) | (input.evidenceId << 128) | (previous << 192);
+            uint256 fSlot5 = uint256(uint160(input.verifier)) | (uint256(uint64(block.timestamp)) << 160)
+                | (independent ? (uint256(1) << 224) : 0);
+            assembly ("memory-safe") {
+                let s := rec.slot
+                sstore(s, fSlot0)
+                sstore(add(s, 5), fSlot5)
+            }
             rec.claimHash = accepted.claimHash;
             rec.useScopeHash = accepted.useScopeHash;
             rec.burdenHash = accepted.burdenHash;
-            rec.evidenceId = uint64(input.evidenceId);
             rec.verifierAuthorityId = input.authorityId;
-            if (previous != 0) rec.supersedesFindingId = uint64(previous);
-            rec.verifier = input.verifier;
-            rec.independentReview = independent;
-            rec.formedAt = uint64(block.timestamp);
             if (previous != 0) supersededByFindingId[previous] = id;
             emit FindingRecognised(id, caseId, accepted.claimHash, accepted.useScopeHash);
         }
@@ -288,18 +329,24 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
         StoredCaseRecord storage item,
         uint256 id,
         bytes32 authorityId,
-        bool independent
-    ) private view {
+        bool independent,
+        bool authorityVerified,
+        AVAEvidenceRegistry evidenceRegistry
+    ) private view returns (AVAEvidenceRegistry) {
+        if (address(evidenceRegistry) == address(0)) evidenceRegistry = GOVERNANCE_KERNEL.EVIDENCE_REGISTRY();
+        uint256 packageId = item.packageId;
+        PackageScope storage scope = packageScopes[packageId];
+        bool checkAuthority = independent;
         if (independent) {
-            _requireEvidence(caseId, item, id, authorityId);
-            GOVERNANCE_KERNEL.IDENTITY_REGISTRY()
-                .requireActiveSubjectReference(authorityId, packageScopes[item.packageId].appId);
+            _requireEvidence(evidenceRegistry, caseId, item, id, authorityId);
         } else {
-            uint256 packageId = item.packageId;
-            PackageScope storage scope = packageScopes[packageId];
-            GOVERNANCE_KERNEL.EVIDENCE_REGISTRY()
-                .requireCorrectionSupport(id, packageId, scope.appId, scope.workflowKey);
+            checkAuthority =
+                evidenceRegistry.requireCorrectionSupport(id, packageId, scope.appId, scope.workflowKey) != authorityId;
         }
+        if (checkAuthority && !authorityVerified) {
+            GOVERNANCE_KERNEL.IDENTITY_REGISTRY().requireActiveSubjectReference(authorityId, scope.appId);
+        }
+        return evidenceRegistry;
     }
 
     function _formationAction(TargetKind kind) private pure returns (bytes32) {
@@ -379,16 +426,22 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
         }
         id = nextCaseId++;
         StoredCaseRecord storage stored = cases[id];
-        stored.origin = msg.sender;
-        stored.acceptedAt = uint64(block.timestamp);
-        stored.kind = input.kind;
-        stored.packageId = uint64(input.packageId);
-        stored.targetPackageId = uint64(input.targetPackageId);
-        if (input.sourceStateId != 0) stored.sourceStateId = uint64(input.sourceStateId);
-        stored.originCaseId = uint64(input.originCaseId);
-        stored.targetId = uint64(input.targetId);
-        stored.originalTargetVersion = uint64(input.originalTargetVersion);
-        stored.filingEvidenceId = uint64(input.filingEvidenceId);
+        uint256 cSlot0 = uint256(uint160(msg.sender))
+            | (uint256(uint64(block.timestamp)) << 160)
+            | (uint256(uint8(input.kind)) << 224);
+        uint256 cSlot1 = uint256(uint64(input.packageId))
+            | (uint256(uint64(input.targetPackageId)) << 64)
+            | (uint256(uint64(input.sourceStateId)) << 128)
+            | (uint256(uint64(input.originCaseId)) << 192);
+        uint256 cSlot2 = uint256(uint64(input.targetId))
+            | (uint256(uint64(input.originalTargetVersion)) << 64)
+            | (uint256(uint64(input.filingEvidenceId)) << 128);
+        assembly ("memory-safe") {
+            let s := stored.slot
+            sstore(s, cSlot0)
+            sstore(add(s, 1), cSlot1)
+            sstore(add(s, 2), cSlot2)
+        }
         stored.challengerSubjectId = input.challengerSubjectId;
         if (originalActor != address(0)) stored.originalActor = originalActor;
         stored.challenger = input.challenger;
@@ -404,7 +457,7 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
     {
         StoredCaseRecord storage item = _case(id);
         _requirePending(id, item);
-        _requireReviewer(item, actor, roleKey, authorityId);
+        _requireReviewer(GOVERNANCE_KERNEL.AUTHORITY_MATRIX(), item, actor, roleKey, authorityId);
         uint256 packageId = item.packageId;
         PackageScope storage scope = packageScopes[packageId];
         return (scope.appId, scope.workflowKey, packageId);
@@ -415,29 +468,32 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
         if (_activeReviewId() != 0) revert AVACoreTypes.InvalidState(caseId);
         StoredCaseRecord storage item = _case(caseId);
         uint256 targetVersion = _requirePending(caseId, item);
-        _requireReviewer(item, msg.sender, input.roleKey, input.authorityId);
+        AVAAuthorityMatrix authority = GOVERNANCE_KERNEL.AUTHORITY_MATRIX();
+        _requireReviewer(authority, item, msg.sender, input.roleKey, input.authorityId);
         if (
             input.reasonHash == bytes32(0) || input.outcome == Outcome.None || input.expectedTargetVersion != targetVersion
         ) {
             revert AVACoreTypes.InvalidState(caseId);
         }
+        AVAEvidenceRegistry evidenceRegistry;
         if (input.outcome == Outcome.TargetChanged) {
             // Withdrawal retains a procedural head or post-withdrawal allocation head while retiring pending control.
+            // Realised effects are immutable and cannot close neutrally as TargetChanged.
             if (
-                input.evidenceId != 0
-                    || (targetVersion == item.originalTargetVersion
+                input.evidenceId != 0 || item.kind == TargetKind.Effect
+                    || (item.kind == TargetKind.Allocation
+                        && IAVAAllocationWithdrawalOrigin(item.origin)
+                            .withdrawalResolutionIdByRequest(item.targetId) == 0)
+                    || (item.kind != TargetKind.Allocation && targetVersion == item.originalTargetVersion
                         && !(item.kind == TargetKind.Procedure
                             && !IAVAProcedureCorrectionReviewOrigin(item.origin)
-                                .correctionTargetCurrent(item.originCaseId))
-                        && !(item.kind == TargetKind.Allocation
-                            && IAVAAllocationWithdrawalOrigin(item.origin)
-                                .withdrawalResolutionIdByRequest(item.targetId) != 0))
+                                .correctionTargetCurrent(item.originCaseId)))
             ) {
                 revert AVACoreTypes.InvalidState(caseId);
             }
         } else if (input.outcome == Outcome.EvidenceUnavailable) {
             if (input.evidenceId != 0) revert AVACoreTypes.InvalidState(caseId);
-            AVAEvidenceRegistry evidenceRegistry = GOVERNANCE_KERNEL.EVIDENCE_REGISTRY();
+            evidenceRegistry = GOVERNANCE_KERNEL.EVIDENCE_REGISTRY();
             if (
                 _isSubjectActive(item.challengerSubjectId)
                     && _isEvidenceActive(evidenceRegistry, item.filingEvidenceId)
@@ -446,9 +502,11 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
                 revert AVACoreTypes.InvalidState(caseId);
             }
         } else {
-            _requireEvidence(caseId, item, input.evidenceId, input.authorityId);
+            evidenceRegistry = GOVERNANCE_KERNEL.EVIDENCE_REGISTRY();
+            _requireEvidence(evidenceRegistry, caseId, item, input.evidenceId, input.authorityId);
             if (
                 (input.outcome == Outcome.Withdrawn || input.outcome == Outcome.Affirmed)
+                    && (item.kind == TargetKind.Source || item.kind == TargetKind.Procedure)
                     && targetVersion != item.originalTargetVersion
             ) revert AVACoreTypes.InvalidState(caseId);
         }
@@ -460,10 +518,9 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
                 item.kind != TargetKind.Effect || !AVACoreTypes.hasContractCode(input.asset)
                     || input.recipient == address(0) || input.amount == 0
             ) revert AVACoreTypes.InvalidState(caseId);
-            (bool allowed,) = GOVERNANCE_KERNEL.AUTHORITY_MATRIX()
-                .permissionState(
-                    packageScopes[item.packageId].appId, input.roleKey, AVACoreTypes.ACTION_AUTHORISE_REQUEST_REMEDY
-                );
+            (bool allowed,) = authority.permissionState(
+                packageScopes[item.packageId].appId, input.roleKey, AVACoreTypes.ACTION_AUTHORISE_REQUEST_REMEDY
+            );
             if (!allowed) revert AVACoreTypes.NotAuthorised(msg.sender, AVACoreTypes.ACTION_AUTHORISE_REQUEST_REMEDY);
         } else if (input.asset != address(0) || input.recipient != address(0) || input.amount != 0) {
             revert AVACoreTypes.InvalidState(caseId);
@@ -485,7 +542,7 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
                     substantive: true,
                     finding: input.finding
                 }),
-                true
+                evidenceRegistry
             );
             sameAuthAsFinding =
                 input.finding.existingFindingId == 0 || findings[findingId].verifierAuthorityId == input.authorityId;
@@ -499,28 +556,29 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
         ) revert AVACoreTypes.InvalidState(caseId);
         bytes32 reviewHash = keccak256(abi.encode(block.chainid, address(this), id, input, msg.sender));
         StoredReviewRecord storage reviewRec = reviews[id];
-        reviewRec.actor = msg.sender;
-        reviewRec.reviewedAt = uint64(block.timestamp);
-        reviewRec.outcome = input.outcome;
-        reviewRec.sameAuthorityAsFinding = sameAuthAsFinding;
-        reviewRec.caseId = uint64(caseId);
-        reviewRec.expectedTargetVersion = uint64(input.expectedTargetVersion);
+        uint256 rSlot0 = uint256(uint160(msg.sender))
+            | (uint256(uint64(block.timestamp)) << 160)
+            | (uint256(uint8(input.outcome)) << 224)
+            | (sameAuthAsFinding ? (uint256(1) << 232) : 0);
+        uint256 rSlot1 = uint256(uint64(caseId))
+            | (uint256(uint64(input.expectedTargetVersion)) << 64)
+            | (substantive
+                ? ((uint256(uint64(input.evidenceId)) << 128) | (uint256(uint64(input.finding.existingFindingId)) << 192))
+                : 0);
+        uint256 rSlot2 = (input.outcome == Outcome.Compensate ? uint256(uint160(input.asset)) : 0)
+            | (substantive ? (uint256(uint64(input.finding.supersedesFindingId)) << 160) : 0);
+        assembly ("memory-safe") {
+            let s := reviewRec.slot
+            sstore(s, rSlot0)
+            sstore(add(s, 1), rSlot1)
+            if rSlot2 { sstore(add(s, 2), rSlot2) }
+        }
         reviewRec.roleKey = input.roleKey;
         if (!sameAuthAsFinding) reviewRec.authorityId = input.authorityId;
         reviewRec.reasonHash = input.reasonHash;
         if (input.outcome == Outcome.Compensate) {
-            reviewRec.asset = input.asset;
             reviewRec.recipient = input.recipient;
             reviewRec.amount = input.amount;
-        }
-        if (substantive) {
-            reviewRec.evidenceId = uint64(input.evidenceId);
-            if (input.finding.existingFindingId != 0) {
-                reviewRec.findingExistingId = uint64(input.finding.existingFindingId);
-            }
-            if (input.finding.supersedesFindingId != 0) {
-                reviewRec.findingSupersedesId = uint64(input.finding.supersedesFindingId);
-            }
         }
         reviewRec.reviewHash = reviewHash;
         item.reviewId = uint64(id);
@@ -805,34 +863,23 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
         return IAVACorrectionReviewOrigin(item.origin).correctionTargetVersion(item.originCaseId);
     }
 
-    function _requireReviewer(StoredCaseRecord storage item, address actor, bytes32 roleKey, bytes32 authorityId)
-        private
-        view
-    {
-        GOVERNANCE_KERNEL.AUTHORITY_MATRIX()
-            .requireAuthorisedSubject(
-                actor, packageScopes[item.packageId].appId, roleKey, AVACoreTypes.ACTION_REVIEW_CORRECTION, authorityId
-            );
+    function _requireReviewer(
+        AVAAuthorityMatrix authority,
+        StoredCaseRecord storage item,
+        address actor,
+        bytes32 roleKey,
+        bytes32 authorityId
+    ) private view {
+        authority.requireAuthorisedSubject(
+            actor, packageScopes[item.packageId].appId, roleKey, AVACoreTypes.ACTION_REVIEW_CORRECTION, authorityId
+        );
         if (actor == item.originalActor || actor == item.challenger || actor == item.affectedActor) {
             revert AVACoreTypes.NotAuthorised(actor, AVACoreTypes.ACTION_REVIEW_CORRECTION);
         }
     }
 
-    function _isSubjectActive(bytes32 subjectId) private view returns (bool active) {
-        address registry = address(GOVERNANCE_KERNEL.IDENTITY_REGISTRY());
-        bytes4 sel = bytes4(keccak256("getSubjectContext(bytes32)"));
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, sel)
-            mstore(add(ptr, 0x04), subjectId)
-            if iszero(staticcall(gas(), registry, ptr, 0x24, ptr, 0xa0)) {
-                let rsize := returndatasize()
-                returndatacopy(ptr, 0, rsize)
-                revert(ptr, rsize)
-            }
-            if iszero(eq(returndatasize(), 0xa0)) { revert(0, 0) }
-            active := iszero(iszero(mload(add(ptr, 0x80))))
-        }
+    function _isSubjectActive(bytes32 subjectId) private view returns (bool) {
+        return AVACoreCallHelpers.isSubjectActive(GOVERNANCE_KERNEL.IDENTITY_REGISTRY(), subjectId);
     }
 
     function _fetchEvidenceContext(AVAEvidenceRegistry registry, uint256 id)
@@ -847,24 +894,8 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
             bool isReview
         )
     {
-        bytes4 sel = AVAEvidenceRegistry.getEvidenceValidationContext.selector;
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore(ptr, sel)
-            mstore(add(ptr, 0x04), id)
-            if iszero(staticcall(gas(), registry, ptr, 0x24, ptr, 0x120)) {
-                let rsize := returndatasize()
-                returndatacopy(ptr, 0, rsize)
-                revert(ptr, rsize)
-            }
-            if iszero(eq(returndatasize(), 0x120)) { revert(0, 0) }
-            evAppId := mload(ptr)
-            evWorkflowKey := mload(add(ptr, 0x20))
-            evPackageId := mload(add(ptr, 0x40))
-            evSubjectId := mload(add(ptr, 0x80))
-            evStatus := mload(add(ptr, 0xc0))
-            isReview := iszero(iszero(mload(add(ptr, 0x100))))
-        }
+        (evAppId, evWorkflowKey, evPackageId,, evSubjectId,, evStatus,, isReview) =
+            AVACoreCallHelpers.getEvidenceValidationContext(registry, id, false);
     }
 
     function _isEvidenceActive(AVAEvidenceRegistry evidenceRegistry, uint256 id) private view returns (bool) {
@@ -872,11 +903,13 @@ contract AVACorrectionRegistry is IAVACorrectionReview {
         return status == AVACoreTypes.EvidenceStatus.Active;
     }
 
-    function _requireEvidence(uint256 caseId, StoredCaseRecord storage item, uint256 id, bytes32 authorityId)
-        private
-        view
-    {
-        AVAEvidenceRegistry registry = GOVERNANCE_KERNEL.EVIDENCE_REGISTRY();
+    function _requireEvidence(
+        AVAEvidenceRegistry registry,
+        uint256 caseId,
+        StoredCaseRecord storage item,
+        uint256 id,
+        bytes32 authorityId
+    ) private view {
         (
             bytes32 evAppId,
             bytes32 evWorkflowKey,

@@ -11,27 +11,37 @@ Choose the smallest change that meets the need.
 
 Core contracts have no implementation upgrade switch. Administrators still control permissions and operational access. Before a change, identify who will be able to finish a request, admit a challenge and conduct an independent review after it.
 
+## Upgrade from 0.2.0 to 0.3.0
+
+Start with the [matching archives](../README.md#install-the-packages). Use Node.js 24 or later and a version of `viem` compatible with `^2.58.9`. If you build from source, keep the previous archives outside `.local/sdk-artifacts/` so that a wildcard install picks up only one version.
+
+**Updating the SDK leaves deployed contracts unchanged.** Keep the original deployment declaration, ABI, lockfile and receipts for open cases. Verify the addresses and rule bindings before routing new work to a replacement installation. Read old signatures and records under the rules that applied when they were created.
+
+Check the parts your application uses.
+
+| If you use | What to check |
+| --- | --- |
+| Custom request policies | If you overrode `_validateResponseSupport` on `DefaultAVACorePolicyBundle`, move that override to a policy derived from `DefaultCoreAllocationPolicyModule` and bind it under `AVACapabilityKeys.ALLOCATION` in the rule package. The bundle now checks response support and decision context together. Test a pause before approval and again before consumption. |
+| Single-hop delegation | Use a mandate at or after `validAfter` and strictly before `validUntil`. The new [registry](../src/extensions/delegation/AVADelegationRegistry.sol) rejects use at the expiry timestamp. |
+| Split execution | Consume a split request with `consumeSplit`. Obtain recovery authorisation before the request expires. Reconcile unresolved [external effects](spec/external-effects.md) even after that deadline. |
+| Offline rules and notices | The rule format remains v1. If you pin the file, record the [new specification digest](../packages/ava-sdk/README.md#connect-the-evaluation-to-an-application). A missing notice record does not establish that no notice is due. Check the [trigger history](commitment-fulfillment.md#does-anyone-still-need-notice). |
+| Browser access to the Local Service | Use a loopback host and a local origin. The service rejects cross-site requests and nonlocal origins with HTTP 403. |
+
 ## Upgrade from 0.1.0 to 0.2.0
 
-If you build from source, move the previous archives out of `.local/sdk-artifacts/` before running `npm run pack:sdk`. The packer preserves files whose names do not belong to the new version.
+The second preview introduced permission epochs and optional batch and notice contracts. If you still operate a 0.1.0 installation, its authority matrix cannot supply revocation history. Treat a missing epoch as unknown. The [offline evaluation example](../packages/ava-sdk/README.md#try-a-rule-without-a-chain) can run without a deployment.
 
-Start with the [matching archives](../README.md#install-the-packages). Keep the previous lockfile, archives, deployment declaration and chain checkpoints for outstanding work. Choose the change you need.
+## Check batch and notice compatibility
 
-| Goal | What to change | What to check |
-| --- | --- | --- |
-| Evaluate the commitment decision table offline | Install the matching SDK and import `@ava-protocol/sdk/portable-rules`. | Run the [role-change example](../packages/ava-sdk/README.md#try-a-rule-without-a-chain) and pin the `@ava-protocol/sdk/portable-rules/spec.json` digest recorded in the [SDK README](../packages/ava-sdk/README.md#connect-the-evaluation-to-an-application). |
-| Read revocations since approval | Use a Core installation whose `AVAAuthorityMatrix` exposes `permissionState` (and `revocationEpochOf` if callers query epochs directly). | An older matrix (such as v0.1.0) cannot supply an epoch. Treat a failed read as unknown. Never substitute zero. |
-| Settle a batch and track notices | Deploy `AVADispatchTrackGuard`, `AVABatchCommitmentExtension`, and optionally `AVANoticeObligationExtension` against the matching 0.2.0 Core release. | Follow the [batch setup](commitment-fulfillment.md#settle-a-batch) and [notice lifecycle guide](commitment-fulfillment.md#does-anyone-still-need-notice), and use the matching SDK ABI exports in the [SDK README](../packages/ava-sdk/README.md#connect-the-evaluation-to-an-application). |
+Use Core, extensions and SDK archives from the same release for new deployments. To assess an existing installation, check the interfaces used by its enabled features.
 
-An SDK update leaves deployed bytecode unchanged. The supported release combination pairs the 0.2.0 extensions with the matching 0.2.0 Core contracts (arbitrary mixed-version deployments are not supported). Before migrating a kernel, scope capability checks to the extensions you actually install rather than migrating solely because an optional, unused view is absent:
+- **Batch settlement** needs `AVAAuthorityMatrix.permissionState`, `AVAGovernanceKernel.fetchSourceStateTuple`, `AVACoreRulePackageRegistry.hasVerifiedPackageDrift` and matching application and authority bindings. The permission state includes the epoch, so the batch contract needs no separate `revocationEpochOf` call.
+- **Notices** also need the kernel’s authority binding, `getRecognisedStateReference` and `getRecognisedStateTransitionLink`. Check the notice ledger for `effectiveNotice`, `recordNoticeCorrection` and the 11-field `getNoticeState` result, including `voided` and `latestCorrectionId`.
+- **Dispatch** needs `AVADispatchTrackGuard.effectiveProducedRecord` and matching application and authority bindings.
 
-- **Missing Core capabilities:**
-  - `AVABatchCommitmentExtension` requires `AVAAuthorityMatrix.permissionState` (which supplies the permission epoch directly; a separate `revocationEpochOf` call is not a batch prerequisite), `AVAGovernanceKernel.fetchSourceStateTuple`, `AVACoreRulePackageRegistry.hasVerifiedPackageDrift`, and matching application and authority bindings.
-  - Optional `AVANoticeObligationExtension` requires the matching authority binding on `AVAGovernanceKernel`, plus `AVAGovernanceKernel.getRecognisedStateReference` and `AVAGovernanceKernel.getRecognisedStateTransitionLink`.
-  - If your deployment lacks a Core view required by the extensions you install, follow [Move to a new kernel](#move-to-a-new-kernel). Because a revocation epoch belongs to one matrix and permission tuple, finish existing obligations under their original deployment and preserve their historical payloads, signatures, receipts, and proofs.
-- **Guard-only mismatch on a compatible Core:** `AVABatchCommitmentExtension` also checks `AVADispatchTrackGuard.effectiveProducedRecord` and matching application and authority bindings. If Core exposes the views required by the extensions you install and only an existing `AVADispatchTrackGuard` lacks `effectiveProducedRecord`, deploy a new `AVADispatchTrackGuard` against the existing `AVAAuthorityMatrix` and bind new `AVABatchCommitmentExtension` (and optional `AVANoticeObligationExtension` supporting `effectiveNotice`, 11-value `getNoticeState` with `voided` and `latestCorrectionId`, and `recordNoticeCorrection`) instances to that Guard. Because a new Guard starts with separate `dispatchStates`, `handoffEpoch`, and `effectiveProducedRecord` state, keep existing obligations on their original Guard or enforce a cutover that prevents duplicate execution across deployments, preserving original signatures, receipts, and correction history.
+If a required Core view is missing, [move to a new kernel](#move-to-a-new-kernel). A permission epoch belongs to one matrix and permission tuple. Keep outstanding obligations on their original deployment.
 
-Public 0.1.0 did not ship the optional batch-commitment or notice-obligation extensions. For any earlier experimental deployment with a different ABI, wire encoding, EIP-712 domain, or tuple layout, continue auditing those records with their original contract ABI and schema rather than replaying or reinterpreting them against 0.2.0 contracts.
+If only the guard lacks the required view, deploy a replacement against the same authority matrix and bind a new batch contract to it. Add a new notice ledger only if the application tracks notices on-chain. The new guard starts with its own dispatch states, handoff epochs and production records. Keep existing work on the original guard unless your cutover prevents both routes from executing the same obligation. Preserve original signatures, receipts, proofs and correction history.
 
 ## Revise a rule package
 

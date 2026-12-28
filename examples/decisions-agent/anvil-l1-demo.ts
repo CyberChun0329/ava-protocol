@@ -24,7 +24,7 @@ export interface LiveAnvilDemoResult {
 }
 
 /**
- * Submit an L1 decision receipt to the local service over loopback HTTP.
+ * Submit an off-chain decision receipt to the local service over loopback HTTP.
  * Anchor its batch on Anvil and materialize the receipt from a separate relayer account.
  */
 export async function runLiveAnvilL1Demo(): Promise<LiveAnvilDemoResult> {

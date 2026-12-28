@@ -5,11 +5,11 @@
 //! rejected requests with `E_CUSTODY`.
 
 use crate::credentials::{
-    activate_rotation, inspect_credentials, install_portable_profile, open_vault, portable_profile,
-    prepare_rotation,
+    activate_rotation, inspect_credentials, install_portable_profile, open_vault_locked_shared,
+    portable_profile, prepare_rotation,
 };
-use crate::json::{has_exact_keys, has_exact_keys_with_extra, JsonValue};
-use crate::material_custody::{credential_field_name, resolve_credential, run_stdio, RequestError};
+use crate::json::{has_exact_keys, has_exact_keys_with_extra, json_obj, JsonValue};
+use crate::material_custody::{resolve_credential, run_stdio, RequestError};
 use crate::private_files::ProjectRoot;
 use crate::vault::deny_all;
 use std::collections::BTreeMap;
@@ -32,7 +32,7 @@ pub fn operate(
 
     match operation {
         "prepare" => {
-            let cred_field = credential_field_name(obj)?;
+            let cred = resolve_credential(obj)?;
             if !has_exact_keys_with_extra(
                 obj,
                 &[
@@ -41,7 +41,7 @@ pub fn operate(
                     "newMasterKeyFile",
                     "expectedReceipts",
                 ],
-                Some(cred_field),
+                Some(cred.field_name()),
             ) {
                 return Err(RequestError);
             }
@@ -50,7 +50,6 @@ pub fn operate(
                 .and_then(|v| v.as_str())
                 .ok_or(RequestError)?;
             let expected = obj.get("expectedReceipts").ok_or(RequestError)?;
-            let cred = resolve_credential(obj)?;
             prepare_rotation(
                 project_root,
                 root,
@@ -81,18 +80,16 @@ pub fn operate(
                 return Err(RequestError);
             }
             let cred = resolve_credential(obj)?;
-            let vault =
-                open_vault(project_root, root, deny_all(), Some(cred)).map_err(|_| RequestError)?;
+            let (vault, _dir_lock) =
+                open_vault_locked_shared(project_root, root, deny_all(), Some(cred), false)
+                    .map_err(|_| RequestError)?;
             let profile = portable_profile(&vault, true)
                 .map_err(|_| RequestError)?
                 .ok_or(RequestError)?;
-            let mut out = BTreeMap::new();
-            out.insert(
-                "mode".to_string(),
-                JsonValue::String("portable".to_string()),
-            );
-            out.insert("profile".to_string(), profile);
-            Ok(JsonValue::Object(out))
+            Ok(json_obj! {
+                "mode" => JsonValue::String("portable".to_string()),
+                "profile" => profile,
+            })
         }
         "install-profile" => {
             if !has_exact_keys(obj, &["operation", "vaultPath", "profile", "activeKeyFile"]) {
@@ -122,4 +119,98 @@ pub fn run_cli(args: &[String]) -> i32 {
     run_stdio(io::stdin(), io::stdout(), io::stderr(), |req| {
         operate(&project_root, req)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::credentials::{
+        activate_rotation, open_vault, prepare_rotation, CredentialSource, SELECTOR,
+    };
+    use crate::private_files::{open_dir_path, random_bytes, DirFlock};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn export_profile_serializes_behind_exclusive_vault_lock() {
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "ava-operator-lock-{}-{}",
+            std::process::id(),
+            CTR.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = ProjectRoot::new(&dir).unwrap();
+
+        let key1 = dir.join("key1.bin");
+        let key2 = dir.join("key2.bin");
+        fs::write(&key1, random_bytes::<32>().unwrap()).unwrap();
+        fs::set_permissions(&key1, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&key2, random_bytes::<32>().unwrap()).unwrap();
+        fs::set_permissions(&key2, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let vault_dir = dir.join("vault");
+        let _v = open_vault(
+            &root,
+            &vault_dir,
+            deny_all(),
+            Some(CredentialSource::MasterKeyFile(&key1)),
+        )
+        .unwrap();
+        let prep = prepare_rotation(
+            &root,
+            &vault_dir,
+            &key2,
+            &JsonValue::Array(Vec::new()),
+            Some(CredentialSource::MasterKeyFile(&key1)),
+        )
+        .unwrap();
+        let gen_id = prep.as_object().unwrap()["generationId"].as_str().unwrap();
+        activate_rotation(&root, &vault_dir, gen_id).unwrap();
+
+        let ex_fd = open_dir_path(&vault_dir, true).unwrap();
+        let ex_lock = DirFlock::try_lock_exclusive(ex_fd).unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let root_c = root.clone();
+        let vault_str = vault_dir.to_string_lossy().into_owned();
+        let selector_str = vault_dir.join(SELECTOR).to_string_lossy().into_owned();
+        let handle = std::thread::spawn(move || {
+            let mut req = BTreeMap::new();
+            req.insert(
+                "operation".to_string(),
+                JsonValue::String("export-profile".to_string()),
+            );
+            req.insert("vaultPath".to_string(), JsonValue::String(vault_str));
+            req.insert(
+                "credentialProfileFile".to_string(),
+                JsonValue::String(selector_str),
+            );
+            let _ = started_tx.send(());
+            let res = operate(&root_c, &req);
+            let _ = done_tx.send(res);
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "export-profile must block on LOCK_SH while LOCK_EX is held"
+        );
+        drop(ex_lock);
+
+        let result = done_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        handle.join().unwrap();
+        assert_eq!(
+            result.as_object().unwrap()["mode"].as_str(),
+            Some("portable")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -22,6 +22,7 @@ contract RuleGovernanceInvariantHandler is RequestAllocationFixture {
     uint64 private constant DELAY = 5;
 
     AVARecognisedRuleGovernance public governor;
+    address public boundChallenges;
     uint256 public businessPackageId;
     uint256[] public businessHistory;
     uint256[] public proposalIds;
@@ -63,6 +64,7 @@ contract RuleGovernanceInvariantHandler is RequestAllocationFixture {
         governor = new AVARecognisedRuleGovernance(kernel, REQUEST_WORKFLOW);
         AVAChallengeExtension challenges =
             new AVAChallengeExtension(kernel, authorityMatrix, identityRegistry, packageRegistry, evidenceRegistry);
+        boundChallenges = address(challenges);
         kernel.bindSourceBoundTransitionRequester(requestPackageId, address(challenges));
         kernel.bindTransitionGuard(requestPackageId, address(challenges));
         kernel.bindSourceBoundTransitionRequester(businessPackageId, address(challenges));
@@ -231,9 +233,18 @@ contract RuleGovernanceInvariantHandler is RequestAllocationFixture {
             "active business package mismatch"
         );
         for (uint256 i; i < businessHistory.length; ++i) {
-            AVACoreRulePackageRegistry.RulePackage memory pkg = packageRegistry.getRulePackageById(businessHistory[i]);
+            uint256 pkgId = businessHistory[i];
+            AVACoreRulePackageRegistry.RulePackage memory pkg = packageRegistry.getRulePackageById(pkgId);
             require(pkg.version == i + 1, "business package version non-monotonic");
-            if (i > 0) require(businessHistory[i] > businessHistory[i - 1], "business package id non-monotonic");
+            if (i > 0) require(pkgId > businessHistory[i - 1], "business package id non-monotonic");
+            require(
+                kernel.sourceBoundTransitionRequesterByPackage(pkgId) == boundChallenges,
+                "business package lost inherited source-bound requester"
+            );
+            require(
+                address(kernel.transitionGuardByPackage(pkgId)) == boundChallenges,
+                "business package lost inherited transition guard"
+            );
         }
         for (uint256 i; i < proposalIds.length; ++i) {
             uint256 pid = proposalIds[i];
@@ -349,6 +360,7 @@ contract GovernedDisclosureInvariantHandler is RequestAllocationFixture {
         );
         bindings.bindEvidence(targetEvidenceId, RESOURCE, ROLE_SOURCE, _authority(ROLE_SOURCE));
         requestVm.stopPrank();
+        createApprovedDisclosure(200);
     }
 
     function createApprovedDisclosure(uint16 leaseDelta) public {
@@ -503,7 +515,7 @@ contract GovernedDisclosureInvariantHandler is RequestAllocationFixture {
                     (
                         AVARequestAllocation.ResolutionInput({
                             challengeId: chId,
-                            expectedPreviousResolutionId: 0,
+                            expectedPreviousResolutionId: requestAllocation.lastResolutionIdByRequest(reqId),
                             roleKey: ROLE_VERIFIER,
                             authorityId: _authority(ROLE_VERIFIER),
                             decisionEvidenceId: dEv,

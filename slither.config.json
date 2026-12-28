@@ -1,0 +1,7 @@
+{
+  "filter_paths": "^src/vendor/|^test/|^script/|/src/vendor/|/test/|/script/",
+  "exclude_informational": true,
+  "exclude_optimization": true,
+  "exclude_low": true,
+  "triage_database": "slither.db.json"
+}

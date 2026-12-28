@@ -191,7 +191,7 @@ export const PORTABLE_COMMITMENT_RULE_V1 = /* @__PURE__ */ deepFreeze({
   schema: "ava.portable-commitment-rule.v1",
   familyId: "commitment-fulfillment",
   version: "1.0.0",
-  description: "Canonical host-independent rule specification for commitment-fulfillment execution eligibility, temporal bounds, notice lifecycle, and joint-outcome conformance across SQLite, direct EVM, batch commitment, and external proof-settlement (K=1, K=10) tracks.",
+  description: "Canonical host-independent rule specification for commitment-fulfillment execution eligibility, temporal bounds, notice lifecycle, and joint-outcome conformance across SQLite, direct EVM, batch commitment, and external proof-settlement tracks.",
   commitmentExtensions: ["AVANoticeObligationExtension","AVADispatchTrackGuard","AVABatchCommitmentExtension"],
   ruleSpace: {
     syntacticConfigCount: 12,

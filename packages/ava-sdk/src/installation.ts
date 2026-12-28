@@ -5,9 +5,9 @@ import { readContractsCanonicalSettled, unwrapCanonicalResult, type CanonicalRea
 import type { AvaExtensions } from './extensions.js';
 import type { ReadPoint } from './index.js';
 import { AvaReadError, readRejection } from './read-errors.js';
-import { toReadBlockParams, withResolvedReadPoint } from './read-point.js';
+import { withResolvedReadPoint } from './read-point.js';
 import { ensurePinnedHelperPoint, unwrapSettled } from './helper-scope.js';
-import { hasDeployedContractCode } from './validation.js';
+import { hasDeployedContractCode, isNonZeroBytes32, MAX_UINT256, readBlockParams } from './validation.js';
 
 const installationViewAbi = /*#__PURE__*/ parseAbi([
   'struct ApplicationRecord { bytes32 appId; bytes32 applicationIdentityHash; bytes32 authorityId; string uri; address registeredBy; }',
@@ -149,12 +149,14 @@ function classifyInstallationReadFailure(error: unknown): Pick<InstallationFindi
 export async function verifyInstallation(extensions: AvaExtensions, client: PublicClient,
     expected: InstallationExpectations, point?: ReadPoint): Promise<InstallationReadiness> {
   const requirements = snapshotInstallationExpectations(expected);
-  if (requirements.appId === zeroHash || requirements.workflowKey === zeroHash || requirements.activePackageId < 1n) {
+  if (!isNonZeroBytes32(requirements.appId) || !isNonZeroBytes32(requirements.workflowKey)
+    || typeof requirements.activePackageId !== 'bigint' || requirements.activePackageId < 1n
+    || requirements.activePackageId > MAX_UINT256) {
     throw new Error('Explicit nonzero application, workflow and active package are required');
   }
   return withResolvedReadPoint(client, point, async readPoint => {
   const scopedPoint = ensurePinnedHelperPoint(readPoint);
-  const at = toReadBlockParams(readPoint);
+  const at = readBlockParams(readPoint);
   const sdk = extensions.sdk;
   const addresses = sdk.deployment.addresses;
   const compareInto = (target: InstallationFinding[], check: string, actual: string | bigint, wanted: string | bigint) => {

@@ -3,10 +3,10 @@ import { isBytes32Hex } from './validation.js';
 
 /**
  * Recording options for a workflow action.
- * - `offchain-db` (L0) stores mutable application data that others do not rely on as recognised state.
- * - `signed-receipt` (L1) records a signed off-chain receipt.
- * - `anchored-receipt` (L1+) queues a signed receipt for inclusion in an on-chain Merkle batch.
- * - `onchain` (L2) enforces the action on-chain, for example a recognised-state transition, allocation or correction.
+ * - `offchain-db` stores mutable application data that others do not rely on as recognised state.
+ * - `signed-receipt` records a signed off-chain receipt.
+ * - `anchored-receipt` queues a signed off-chain receipt for inclusion in an on-chain Merkle batch.
+ * - `onchain` enforces the action on-chain, for example a recognised-state transition, allocation or correction.
  */
 export type SubstrateTier = 'offchain-db' | 'signed-receipt' | 'anchored-receipt' | 'onchain';
 

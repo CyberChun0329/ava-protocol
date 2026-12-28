@@ -102,8 +102,8 @@ export interface AnthropicChoiceRequest {
   tool_choice: { type: 'tool'; name: 'ava_choice' };
 }
 
-function invalid(provider: string, message = `${provider} provider returned an invalid response`): never {
-  invalidResponse(message);
+function invalid(provider: string): never {
+  invalidResponse(`${provider} provider returned an invalid response`);
 }
 
 export function createChoiceProvider(
@@ -166,16 +166,15 @@ export function parseStructuredChoiceObject(
   parsed: unknown,
   question: ChoiceQuestion,
   metadata: { responseId?: string; servedModel?: string },
-  errorMessage?: string,
 ): ChoiceAnswer {
   if (!isPlainObject(parsed) || !hasOnlyKeys(parsed, STRUCTURED_CHOICE_KEYS)
     || typeof parsed.choice !== 'string') {
-    invalid(provider, errorMessage);
+    invalid(provider);
   }
   const confidence = parsed.confidence === null ? undefined : parsed.confidence;
-  if (confidence !== undefined && !isValidConfidence(confidence)) invalid(provider, errorMessage);
+  if (confidence !== undefined && !isValidConfidence(confidence)) invalid(provider);
   if (parsed.choice === 'abstain') return { kind: 'abstain', reason: 'provider_abstained', ...metadata };
-  if (!question.choices.some(({ value }) => value === parsed.choice)) invalid(provider, errorMessage);
+  if (!question.choices.some(({ value }) => value === parsed.choice)) invalid(provider);
   return {
     kind: 'choice',
     choice: parsed.choice,
@@ -189,12 +188,11 @@ function parseJsonChoice(
   rawText: unknown,
   question: ChoiceQuestion,
   metadata: { responseId?: string; servedModel?: string },
-  errorMessage?: string,
 ): ChoiceAnswer {
-  if (typeof rawText !== 'string') invalid(provider, errorMessage);
+  if (typeof rawText !== 'string') invalid(provider);
   let parsed: unknown;
-  try { parsed = JSON.parse(rawText); } catch { invalid(provider, errorMessage); }
-  return parseStructuredChoiceObject(provider, parsed, question, metadata, errorMessage);
+  try { parsed = JSON.parse(rawText); } catch { invalid(provider); }
+  return parseStructuredChoiceObject(provider, parsed, question, metadata);
 }
 
 /** @deprecated Use `openAIDecisionsProvider` (supports batch predicate/choice/score, multimodal inputs, and developer `systemInstructions`). Retained for backward compatibility. */

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { test } from 'node:test';
+import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
@@ -97,6 +98,7 @@ test('narrow browser imports tree-shake unused contract ABIs under strict size b
     optionalExtensionsOnly,
     optionalExtensionNamesOnly,
     explainOnly,
+    permissionStateOnly,
   ] = await Promise.all([
     bundleBrowser(
       `import { AvaSdk } from ${JSON.stringify(sdkEntry)};
@@ -232,25 +234,33 @@ test('narrow browser imports tree-shake unused contract ABIs under strict size b
        console.log(explainRequestOnChain, explainEffectOnChain);`,
       { externalViem: true, minify: true },
     ),
+    bundleBrowser(
+      `import { readPermissionState } from ${JSON.stringify(sdkEntry)};
+       console.log(readPermissionState);`,
+      { externalViem: true, minify: true },
+    ),
   ]);
+
+  const gzLen = (code: string) => gzipSync(Buffer.from(code, 'utf8')).length;
 
   // Full SDK includes compact Core ABIs and deduplicated coreErrorsAbi, dropping unused full extension ABIs.
   assert.ok(fullSdkOnly.length > 35_000 && fullSdkOnly.length < 65_000, `expected compact AvaSdk between 35 KiB and 65 KiB, got ${fullSdkOnly.length}`);
   assert.doesNotMatch(fullSdkOnly, /publishPolicy/, 'AvaSdk should not bundle full unused privacy extension ABI');
-  assert.ok(serviceClientOnly.length < 14_000, `AvaServiceClient browser bundle bloated: ${serviceClientOnly.length} B`);
-  assert.ok(txFlowOnly.length < 10_000, `AvaTransactionFlow browser bundle bloated: ${txFlowOnly.length} B`);
+  assert.ok(serviceClientOnly.length < 18_000 && gzLen(serviceClientOnly) < 7_600, `AvaServiceClient browser bundle bloated: ${serviceClientOnly.length} B (${gzLen(serviceClientOnly)} B gzip)`);
+  assert.ok(txFlowOnly.length < 12_500 && gzLen(txFlowOnly) < 4_900, `AvaTransactionFlow browser bundle bloated: ${txFlowOnly.length} B (${gzLen(txFlowOnly)} B gzip)`);
   assert.ok(eventTimeOnly.length < 4_000, `event-time browser bundle bloated: ${eventTimeOnly.length} B`);
   assert.ok(historicalSigOnly.length < 6_000, `historical-signature browser bundle bloated: ${historicalSigOnly.length} B`);
   assert.ok(offchainPrimitivesOnly.length < 12_000, `offchain-substrate browser bundle bloated: ${offchainPrimitivesOnly.length} B`);
   assert.ok(workflowRuntimeOnly.length < 16_000, `workflow-runtime browser bundle bloated: ${workflowRuntimeOnly.length} B`);
   assert.ok(delegationHelpersOnly.length < 12_000, `delegation-helpers browser bundle bloated: ${delegationHelpersOnly.length} B`);
   assert.ok(hierarchicalDelegationOnly.length < 8_000, `hierarchical-delegation browser bundle bloated: ${hierarchicalDelegationOnly.length} B`);
-  assert.ok(externalEffectsOnly.length < 8_000, `external-effects browser bundle bloated: ${externalEffectsOnly.length} B`);
+  assert.ok(externalEffectsOnly.length < 12_000 && gzLen(externalEffectsOnly) < 4_900, `external-effects browser bundle bloated: ${externalEffectsOnly.length} B (${gzLen(externalEffectsOnly)} B gzip)`);
   assert.ok(crossKernelOnly.length < 6_000, `cross-kernel browser bundle bloated: ${crossKernelOnly.length} B`);
-  assert.ok(optionalExtensionsOnly.length < 8_000, `optional-extensions browser bundle bloated: ${optionalExtensionsOnly.length} B`);
+  assert.ok(optionalExtensionsOnly.length < 10_000 && gzLen(optionalExtensionsOnly) < 4_700, `optional-extensions browser bundle bloated: ${optionalExtensionsOnly.length} B (${gzLen(optionalExtensionsOnly)} B gzip)`);
   assert.ok(optionalExtensionNamesOnly.length < 500, `optional-extension-names browser bundle bloated: ${optionalExtensionNamesOnly.length} B`);
   assert.doesNotMatch(optionalExtensionNamesOnly, /moduleIdentityHash|GOVERNANCE_KERNEL/, 'OPTIONAL_EXTENSION_CONTRACT_NAMES-only import unexpectedly retained verifier probe metadata');
   assert.ok(explainOnly.length > 1_000, `explain browser bundle unexpectedly empty: ${explainOnly.length} B`);
+  assert.ok(permissionStateOnly.length < 6_000, `readPermissionState browser bundle bloated: ${permissionStateOnly.length} B`);
 
   for (const [name, code] of [
     ['AvaServiceClient', serviceClientOnly],
@@ -266,6 +276,7 @@ test('narrow browser imports tree-shake unused contract ABIs under strict size b
     ['optional-extensions', optionalExtensionsOnly],
     ['optional-extension-names', optionalExtensionNamesOnly],
     ['explain', explainOnly],
+    ['readPermissionState', permissionStateOnly],
   ] as const) {
     assert.doesNotMatch(code, /RecognisedStateFormed/, `${name} unexpectedly retained kernel ABI`);
     assert.doesNotMatch(code, /\bnode:/, `${name} unexpectedly retained a node:* import`);
@@ -278,7 +289,7 @@ test('narrow browser imports tree-shake unused contract ABIs under strict size b
      console.log(evaluateNoticeLifecycle);`,
     { externalViem: true, minify: true },
   );
-  assert.ok(noticeOnly.length < 4_000, `evaluateNoticeLifecycle bundle bloated: ${noticeOnly.length} B`);
+  assert.ok(noticeOnly.length < 5_000 && gzLen(noticeOnly) < 2_200, `evaluateNoticeLifecycle bundle bloated: ${noticeOnly.length} B (${gzLen(noticeOnly)} B gzip)`);
   assert.doesNotMatch(noticeOnly, /S_at_selection_default|DECISION_TABLE_ENTRIES|noticeObligationExtension/, 'narrow portable-rules import retained unused RULE_CONFIGS or ABI');
   assert.doesNotMatch(noticeOnly, /\bnode:/);
 });

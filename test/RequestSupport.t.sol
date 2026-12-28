@@ -12,7 +12,9 @@ import {IAVAApplicationModule} from "../src/interfaces/IAVAApplicationModule.sol
 import {RuleModuleIdentity} from "../src/interfaces/IRuleModuleIdentity.sol";
 import {AVARequestAllocation, AVARequestCorrectionActions} from "../src/extensions/requests/AVARequestAllocation.sol";
 import {AVARequestSupport} from "../src/extensions/requests/AVARequestSupport.sol";
+import {IAVAEvidencePolicyModule} from "../src/core/interfaces/IAVACoreRuleModules.sol";
 import {RequestAllocationFixture} from "./helpers/RequestAllocationFixture.sol";
+import {CallerSensitiveGovernanceEvidencePolicy} from "./RuleGovernance.t.sol";
 
 interface RequestSupportVm {
     function expectRevert(bytes calldata revertData) external;
@@ -204,6 +206,71 @@ contract RequestSupportExecutor {
     function execute(AVARequestAllocation allocation, uint256 id, bytes32 response, bytes32 parameters) external {
         allocation.consume(id, response, parameters, msg.sender);
         allocation.complete(id, keccak256(abi.encode(id, response, parameters)));
+    }
+}
+
+/// @notice Request policy accepting any scoped witness list of length >= 2 for caller-boundary tests.
+contract MultiWitnessCallerTestPolicy is IAVARequestPolicy, IAVAAllocationPolicyModule, RuleModuleIdentity {
+    address private immutable extension;
+    address private immutable support;
+
+    constructor(address extension_) {
+        extension = extension_;
+        support = address(AVARequestAllocation(extension_).SUPPORT());
+    }
+
+    function validateAllocation(AllocationPolicyContext calldata) external pure {}
+
+    function validateResponseSupport(RequestContext calldata request, Witness[] calldata witness) external view {
+        require((msg.sender == extension || msg.sender == support) && request.requestAllocation == extension, "ext");
+        require(witness.length >= 1, "witnesses");
+    }
+
+    function validateRequestAllocation(
+        RequestContext calldata request,
+        Witness[] calldata witness,
+        DecisionContext calldata
+    ) external view {
+        require((msg.sender == extension || msg.sender == support) && request.requestAllocation == extension, "ext");
+        require(witness.length >= 1, "witnesses");
+    }
+
+    function _moduleConfigurationHash() internal view override returns (bytes32) {
+        return keccak256(abi.encode(extension, support));
+    }
+}
+
+/// @notice Caller-sensitive evidence policy permitting Core callers plus AVARequestSupport on the <= 6 fast path.
+contract CallerSensitiveWithSupportEvidencePolicy is IAVAEvidencePolicyModule, RuleModuleIdentity {
+    error UnexpectedEvidenceCaller(address caller);
+
+    address public immutable EVIDENCE_REGISTRY;
+    address public immutable KERNEL;
+    address public immutable POLICY_ROUTER;
+    address public immutable REQUEST_SUPPORT;
+
+    constructor(address evidenceRegistry_, address kernel_, address policyRouter_, address requestSupport_) {
+        EVIDENCE_REGISTRY = evidenceRegistry_;
+        KERNEL = kernel_;
+        POLICY_ROUTER = policyRouter_;
+        REQUEST_SUPPORT = requestSupport_;
+    }
+
+    function validateEvidence(IAVAApplicationModule.EvidenceContext calldata) external view override {
+        if (msg.sender != EVIDENCE_REGISTRY) revert UnexpectedEvidenceCaller(msg.sender);
+    }
+
+    function validateEvidenceUse(IAVAApplicationModule.EvidenceUseContext calldata) external view override {
+        if (
+            msg.sender != EVIDENCE_REGISTRY && msg.sender != KERNEL && msg.sender != POLICY_ROUTER
+                && msg.sender != REQUEST_SUPPORT
+        ) {
+            revert UnexpectedEvidenceCaller(msg.sender);
+        }
+    }
+
+    function _moduleConfigurationHash() internal view override returns (bytes32) {
+        return keccak256(abi.encode(EVIDENCE_REGISTRY, KERNEL, POLICY_ROUTER, REQUEST_SUPPORT));
     }
 }
 
@@ -799,6 +866,54 @@ contract RequestSupportTest is RequestAllocationFixture {
         _expectCreationRevert(_input(witness[0].recognisedStateId, false), witness);
     }
 
+    function testCrossPackageWitnessResolutionCachesForeignPolicyAndBatchesOccurrenceChanged() public {
+        // Create two witnesses under package v2 (initial installed RequestSupportPolicy).
+        uint256 pkgV2 = requestPackageId;
+        IAVARequestPolicy.WitnessInput[] memory sameForeignPair = _pair(true);
+
+        // Supersede to package v3 and create a mixed witness pair (one in v2, one in v3).
+        _installPolicy(address(policy));
+        uint256 pkgV3 = requestPackageId;
+        require(pkgV3 != pkgV2, "package did not advance");
+        kernel.bindSourceBoundTransitionRequester(pkgV3, address(transitionRequester));
+        IAVARequestPolicy.WitnessInput[] memory mixedPair = new IAVARequestPolicy.WitnessInput[](2);
+        mixedPair[0] = sameForeignPair[0];
+        mixedPair[1] = _createScopedState(_reviewScope(true));
+
+        // 1. Both witnesses in the same foreign package (v2) resolved under receiving package v3.
+        AVARequestAllocation.RequestInput memory inputForeign = _input(sameForeignPair[0].recognisedStateId, false);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 reqForeign = requestAllocation.createDecisionRequestForPackage(
+            1, pkgV3, inputForeign, sameForeignPair, ROLE_SOURCE, _authority(ROLE_SOURCE)
+        );
+        require(requestAllocation.validateCurrentSupport(reqForeign) != bytes32(0), "foreign pair support failed");
+        AVARequestSupport support = requestAllocation.SUPPORT();
+        require(!support.occurrenceChanged(reqForeign), "unchanged foreign pair flagged changed");
+
+        // 2. Mixed witnesses (v2 + v3) resolved under receiving package v3.
+        AVARequestAllocation.RequestInput memory inputMixed = _input(mixedPair[0].recognisedStateId, true);
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 reqMixed = requestAllocation.createDecisionRequestForPackage(
+            2, pkgV3, inputMixed, mixedPair, ROLE_SOURCE, _authority(ROLE_SOURCE)
+        );
+        require(requestAllocation.validateCurrentSupport(reqMixed) != bytes32(0), "mixed pair support failed");
+        require(!support.occurrenceChanged(reqMixed), "unchanged mixed pair flagged changed");
+
+        // Transitioning witness[1] flips batched occurrenceChanged(len == 2) to true for reqMixed only.
+        _changeState(
+            mixedPair[1].recognisedStateId,
+            AVACoreTypes.RecognisedStateStatus.Restored,
+            AVACoreTypes.TransitionKind.Restoration
+        );
+        require(support.occurrenceChanged(reqMixed), "transitioned witness not detected by batched occurrenceChanged");
+        require(!support.occurrenceChanged(reqForeign), "unrelated request flagged changed");
+
+        // Revoking witness[0]'s evidence in foreign package v2 invalidates cross-package support.
+        _revokeEvidence(kernel.getRecognisedStateReference(sameForeignPair[0].recognisedStateId).evidenceReceiptId);
+        requestVm.expectRevert();
+        requestAllocation.validateCurrentSupport(reqForeign);
+    }
+
     function testSecondaryEvidenceRevocationAndInactiveSourceBlockLiveSupport() public {
         IAVARequestPolicy.WitnessInput[] memory witness = _pair(true);
         AVARequestAllocation.RequestInput memory input = _input(witness[0].recognisedStateId, false);
@@ -901,6 +1016,155 @@ contract RequestSupportTest is RequestAllocationFixture {
             requestAllocation.supportWitnessHash(id) == beforeSupport && retained.consumed == completed
                 && retained.completed == completed && retained.effectHash == beforeRecord.effectHash,
             "support history changed"
+        );
+    }
+
+    function testCrossPackageAndLargeWitnessSetsPreserveRegistryCallerUnderCallerSensitivePolicy() public {
+        MultiWitnessCallerTestPolicy multiPolicy = new MultiWitnessCallerTestPolicy(address(requestAllocation));
+        CallerSensitiveGovernanceEvidencePolicy registryOnlyEvPolicy = new CallerSensitiveGovernanceEvidencePolicy(
+            address(evidenceRegistry), address(kernel), address(kernel.POLICY_ROUTER())
+        );
+
+        // Install a package whose evidence policy requires Core callers (EVIDENCE_REGISTRY / KERNEL / POLICY_ROUTER).
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindingsA = _coreBindings(application);
+        bindingsA[4] = _coreBinding(AVACapabilityKeys.EVIDENCE_POLICY, address(registryOnlyEvPolicy));
+        bindingsA[9] = _coreBinding(AVACapabilityKeys.ALLOCATION, address(multiPolicy));
+        uint256 pkgStrict = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                requestAppId,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                ++ruleVersion,
+                keccak256("request.compatibility"),
+                "test:caller-sensitive-strict"
+            ),
+            requestPackageId,
+            bindingsA
+        );
+        requestPackageId = pkgStrict;
+
+        IAVARequestPolicy.WitnessInput[] memory sevenStrict = new IAVARequestPolicy.WitnessInput[](7);
+        for (uint256 i; i < 7; ++i) {
+            sevenStrict[i] = _createScopedState(i == 0 ? _completionScope() : _reviewScope(true));
+        }
+        IAVARequestPolicy.WitnessInput[] memory sixStrict = new IAVARequestPolicy.WitnessInput[](6);
+        for (uint256 i; i < 6; ++i) {
+            sixStrict[i] = sevenStrict[i];
+        }
+        IAVARequestPolicy.WitnessInput[] memory foreignPair = new IAVARequestPolicy.WitnessInput[](2);
+        foreignPair[0] = sevenStrict[0];
+        foreignPair[1] = sevenStrict[1];
+
+        // 1. Six same-package witnesses under registry-only policy hit the <= 6 fast path (caller == AVARequestSupport).
+        RequestSupportVm(address(requestVm)).expectRevert(
+            abi.encodeWithSelector(
+                CallerSensitiveGovernanceEvidencePolicy.UnexpectedEvidenceCaller.selector,
+                address(requestAllocation.SUPPORT())
+            )
+        );
+        requestVm.prank(SOURCE_ACTOR);
+        requestAllocation.createDecisionRequestForPackage(
+            101,
+            pkgStrict,
+            _input(sixStrict[0].recognisedStateId, false),
+            sixStrict,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE)
+        );
+
+        // 2. Seven same-package witnesses (> 6) route through EVIDENCE_REGISTRY.requireUsableEvidenceReferencesForPackages -> succeeds.
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 reqSeven = requestAllocation.createDecisionRequestForPackage(
+            102,
+            pkgStrict,
+            _input(sevenStrict[0].recognisedStateId, false),
+            sevenStrict,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE)
+        );
+        require(
+            requestAllocation.validateCurrentSupport(reqSeven) != bytes32(0),
+            "7 same-package witnesses must use registry"
+        );
+
+        // Supersede to a successor package with default evidence policy and create one witness under it.
+        _installPolicy(address(multiPolicy));
+        uint256 pkgNext = requestPackageId;
+        IAVARequestPolicy.WitnessInput[] memory mixedPair = new IAVARequestPolicy.WitnessInput[](2);
+        mixedPair[0] = sevenStrict[0];
+        mixedPair[1] = _createScopedState(_reviewScope(true));
+
+        // 3. Foreign pair (both witnesses in pkgStrict, request in pkgNext) uses EVIDENCE_REGISTRY caller -> succeeds.
+        AVARequestAllocation.RequestInput memory inputForeign = _input(foreignPair[0].recognisedStateId, false);
+        inputForeign.parametersHash = keccak256("caller-sensitive.foreign");
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 reqForeign = requestAllocation.createDecisionRequestForPackage(
+            103, pkgNext, inputForeign, foreignPair, ROLE_SOURCE, _authority(ROLE_SOURCE)
+        );
+        require(requestAllocation.validateCurrentSupport(reqForeign) != bytes32(0), "foreign pair under strict policy");
+
+        // 4. Mixed pair (pkgStrict + pkgNext, request in pkgNext) uses EVIDENCE_REGISTRY caller -> succeeds.
+        AVARequestAllocation.RequestInput memory inputMixed = _input(mixedPair[0].recognisedStateId, true);
+        inputMixed.parametersHash = keccak256("caller-sensitive.mixed");
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 reqMixed = requestAllocation.createDecisionRequestForPackage(
+            104, pkgNext, inputMixed, mixedPair, ROLE_SOURCE, _authority(ROLE_SOURCE)
+        );
+        require(requestAllocation.validateCurrentSupport(reqMixed) != bytes32(0), "mixed pair under strict policy");
+
+        // 5. Single foreign witness (length == 1, witness in pkgStrict, request in pkgNext) uses requireUsableEvidenceReferenceForPackage -> succeeds.
+        IAVARequestPolicy.WitnessInput[] memory foreignSingle = new IAVARequestPolicy.WitnessInput[](1);
+        foreignSingle[0] = sevenStrict[2];
+        AVARequestAllocation.RequestInput memory inputForeignSingle = _input(foreignSingle[0].recognisedStateId, false);
+        inputForeignSingle.parametersHash = keccak256("caller-sensitive.foreign-single");
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 reqForeignSingle = requestAllocation.createDecisionRequestForPackage(
+            105, pkgNext, inputForeignSingle, foreignSingle, ROLE_SOURCE, _authority(ROLE_SOURCE)
+        );
+        require(
+            requestAllocation.validateCurrentSupport(reqForeignSingle) != bytes32(0),
+            "single foreign witness under strict policy"
+        );
+
+        // 6. Six same-package witnesses succeed when the caller-sensitive policy also authorises AVARequestSupport.
+        CallerSensitiveWithSupportEvidencePolicy supportAwareEvPolicy = new CallerSensitiveWithSupportEvidencePolicy(
+            address(evidenceRegistry),
+            address(kernel),
+            address(kernel.POLICY_ROUTER()),
+            address(requestAllocation.SUPPORT())
+        );
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindingsB = _coreBindings(application);
+        bindingsB[4] = _coreBinding(AVACapabilityKeys.EVIDENCE_POLICY, address(supportAwareEvPolicy));
+        bindingsB[9] = _coreBinding(AVACapabilityKeys.ALLOCATION, address(multiPolicy));
+        uint256 pkgSupportAware = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                requestAppId,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                ++ruleVersion,
+                keccak256("request.compatibility"),
+                "test:caller-sensitive-with-support"
+            ),
+            requestPackageId,
+            bindingsB
+        );
+        requestPackageId = pkgSupportAware;
+
+        IAVARequestPolicy.WitnessInput[] memory sixAware = new IAVARequestPolicy.WitnessInput[](6);
+        for (uint256 i; i < 6; ++i) {
+            sixAware[i] = _createScopedState(i == 0 ? _completionScope() : _reviewScope(true));
+        }
+        AVARequestAllocation.RequestInput memory inputSixAware = _input(sixAware[0].recognisedStateId, false);
+        inputSixAware.parametersHash = keccak256("caller-sensitive.six-aware");
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 reqSixAware = requestAllocation.createDecisionRequestForPackage(
+            106, pkgSupportAware, inputSixAware, sixAware, ROLE_SOURCE, _authority(ROLE_SOURCE)
+        );
+        require(
+            requestAllocation.validateCurrentSupport(reqSixAware) != bytes32(0),
+            "6 same-package witnesses with support-aware policy"
         );
     }
 

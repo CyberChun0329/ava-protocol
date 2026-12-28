@@ -16,13 +16,12 @@ import {
   type TypedDataDefinition,
 } from 'viem';
 import { readContract } from 'viem/actions';
-import { readRejection } from './read-errors.js';
+import { isLegacyExecutionRevert, isNonRevertRpcOrHttpFault, readRejection } from './read-errors.js';
 import { isActiveCanonicalSnapshot, type CanonicalSnapshot } from './read-point.js';
-import { isBytes32Hex as isBlockHash, isHexString, isNonEmptyHexBytes, SECP256K1_HALF_N } from './validation.js';
+import { isBytes32Hex, isHexString, isNonEmptyHexBytes, SECP256K1_HALF_N } from './validation.js';
 
 const contractWallet = /*#__PURE__*/ parseAbi(['function isValidSignature(bytes32,bytes) view returns (bytes4)']);
 const ERC6492_MAGIC_SUFFIX = /*#__PURE__*/ '6492'.repeat(16);
-const REVERT_KEYS = ['message', 'shortMessage', 'details'] as const;
 
 /** Saved block number, hash and timestamp for the chain served by the client. */
 export interface HistoricalCheckpoint {
@@ -72,7 +71,7 @@ function fail(code: HistoricalVerificationErrorCode): never {
 
 function checkpointSnapshot(input: HistoricalCheckpoint): CanonicalSnapshot {
   const { blockNumber, blockHash, timestamp } = input ?? {};
-  if (typeof blockNumber !== 'bigint' || blockNumber < 0n || !isBlockHash(blockHash)
+  if (typeof blockNumber !== 'bigint' || blockNumber < 0n || !isBytes32Hex(blockHash)
     || typeof timestamp !== 'bigint' || timestamp < 0n) {
     fail('invalid_input');
   }
@@ -93,7 +92,7 @@ async function assertCanonicalCheckpoint(client: PublicClient, checkpoint: Histo
   } catch {
     fail('read_unavailable');
   }
-  if (block?.number !== checkpoint.blockNumber || !isBlockHash(block.hash)
+  if (block?.number !== checkpoint.blockNumber || !isBytes32Hex(block.hash)
     || typeof block.timestamp !== 'bigint' || block.timestamp < 0n) {
     fail('read_unavailable');
   }
@@ -155,7 +154,7 @@ async function verifyContractDigest(client: PublicClient, address: Address, dige
   } catch (error) {
     if (
       readRejection(error)
-      || (error instanceof BaseError && Boolean(error.walk(cause =>
+      || (error instanceof BaseError && !error.walk(isNonRevertRpcOrHttpFault) && Boolean(error.walk(cause =>
         cause instanceof ContractFunctionZeroDataError || cause instanceof AbiDecodingDataSizeTooSmallError)))
     ) {
       return false;
@@ -169,17 +168,16 @@ function isErc6492Wrapped(signature: Hex): boolean {
 }
 
 function isRawEthCallRevert(error: unknown): boolean {
-  if (readRejection(error)) return true;
+  if (error instanceof BaseError) return readRejection(error) !== undefined;
+  let foundRevert = false;
   let current: unknown = error;
   for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
+    if (isNonRevertRpcOrHttpFault(current)) return false;
     const rec = current as Record<string, unknown>;
-    if (rec.code === 3) return true;
-    for (const key of REVERT_KEYS) {
-      if (typeof rec[key] === 'string' && /execution reverted/i.test(rec[key] as string)) return true;
-    }
+    if (rec.code === 3 || isLegacyExecutionRevert(rec)) foundRevert = true;
     current = rec.cause;
   }
-  return false;
+  return foundRevert;
 }
 
 async function verifyCounterfactualErc6492Digest(
@@ -194,17 +192,20 @@ async function verifyCounterfactualErc6492Digest(
     bytecode: erc6492SignatureValidatorByteCode,
     args: [address, digest, signature],
   });
+  let result: unknown;
   try {
     // Simulate against the canonical block hash.
-    const result: unknown = await client.request({
+    result = await client.request({
       method: 'eth_call',
       params: [{ data }, point],
     } as Parameters<PublicClient['request']>[0]);
-    return typeof result === 'string' && result.toLowerCase() === '0x01';
   } catch (error) {
     if (isRawEthCallRevert(error)) return false;
     throw error;
   }
+  if (result === '0x01') return true;
+  if (result === '0x00') return false;
+  fail('read_unavailable');
 }
 
 async function verifyHistoricalAtCheckpoint(
@@ -292,7 +293,7 @@ const isValidAccountAndSig = (account: unknown, signature: unknown): boolean =>
 export async function verifyHistoricalDigestSignature(client: PublicClient,
   input: HistoricalDigestInput): Promise<boolean> {
   const { account, digest, signature, checkpoint, allowCounterfactualErc6492 } = input ?? {};
-  if (!isValidAccountAndSig(account, signature) || !isBlockHash(digest)) fail('invalid_input');
+  if (!isValidAccountAndSig(account, signature) || !isBytes32Hex(digest)) fail('invalid_input');
   return verifyHistoricalAtCheckpoint(client, account, signature, checkpoint, allowCounterfactualErc6492, digest);
 }
 

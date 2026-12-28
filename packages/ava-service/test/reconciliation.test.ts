@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createPublicClient, custom, keccak256, type Hex } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { AvaTransactions, TransactionValidationError } from '../src/transactions.ts';
 import type { TransactionRecord } from '@ava-protocol/sdk';
 
 const target = '0x0000000000000000000000000000000000000020';
 const blockHash = `0x${'22'.repeat(32)}`, genesis = `0x${'33'.repeat(32)}`;
-const account = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+const account = privateKeyToAccount(generatePrivateKey());
 function signal() {
   let resolve!: () => void;
   const promise = new Promise<void>(accept => { resolve = accept; });

@@ -3,7 +3,9 @@ mod common;
 use ava_custody::json::{canonical_json, parse_unique_json, JsonValue};
 use ava_custody::material_custody::{run_worker, RequestError, MAX_WIRE_BYTES};
 use ava_custody::private_files::{b64_decode, b64_encode, random_bytes};
-use common::{contains_subslice, identifier, json_obj, write_legacy_v1_record, TempDir};
+use common::{
+    contains_subslice, custody_bin, identifier, json_obj, write_legacy_v1_record, TempDir,
+};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -11,10 +13,6 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
-
-fn custody_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_ava-custody")
-}
 
 #[test]
 fn test_ava_custody_cli_rejects_non_utf8_arguments() {
@@ -1060,4 +1058,92 @@ fn test_export_profile_rejects_master_key_file_without_creating_vault_dir() {
     assert!(out.is_empty());
     assert_eq!(err, b"E_CUSTODY\n");
     assert!(!missing_vault.exists());
+}
+
+#[test]
+fn test_read_and_seal_transfer_reject_missing_vault_without_creating_vault_dir() {
+    let tmp = TempDir::new("readonly-missing-vault-no-mkdir");
+    let master_key_file = tmp.write_key("mk");
+    let recipient_key_file = tmp.dir.join("recipient.json");
+    let missing_vault = tmp.dir.join("missing-vault");
+    assert!(!missing_vault.exists());
+
+    let (rc, pub_key_bytes, err) = run_oneshot(
+        &tmp.dir,
+        "material-custody",
+        &canonical_json(&json_obj(vec![
+            (
+                "operation",
+                JsonValue::String("generate-recipient-key".to_string()),
+            ),
+            (
+                "recipientKeyFile",
+                JsonValue::String(recipient_key_file.to_string_lossy().into_owned()),
+            ),
+        ]))
+        .unwrap(),
+    );
+    assert_eq!(rc, 0, "stderr={:?}", String::from_utf8_lossy(&err));
+    let recipient_pub_key = parse_unique_json(&pub_key_bytes).unwrap();
+
+    let res_id = identifier(0xaa);
+    let receipt = json_obj(vec![
+        ("appId", JsonValue::String(identifier(1))),
+        ("caseId", JsonValue::String(identifier(2))),
+        ("ciphertextHash", JsonValue::String(identifier(3))),
+        ("materialClass", JsonValue::String(identifier(4))),
+        ("policyId", JsonValue::int_u64(1)),
+        ("resourceId", JsonValue::String(res_id.clone())),
+        (
+            "uri",
+            JsonValue::String(format!("ava-private:v1:{}", &res_id[2..])),
+        ),
+    ]);
+
+    for (label, request) in [
+        (
+            "read",
+            json_obj(vec![
+                ("operation", JsonValue::String("read".to_string())),
+                (
+                    "vaultPath",
+                    JsonValue::String(missing_vault.to_string_lossy().into_owned()),
+                ),
+                (
+                    "masterKeyFile",
+                    JsonValue::String(master_key_file.to_string_lossy().into_owned()),
+                ),
+                ("receipt", receipt.clone()),
+            ]),
+        ),
+        (
+            "seal-transfer",
+            json_obj(vec![
+                ("operation", JsonValue::String("seal-transfer".to_string())),
+                (
+                    "vaultPath",
+                    JsonValue::String(missing_vault.to_string_lossy().into_owned()),
+                ),
+                (
+                    "masterKeyFile",
+                    JsonValue::String(master_key_file.to_string_lossy().into_owned()),
+                ),
+                ("receipt", receipt),
+                ("recipientPublicKey", recipient_pub_key),
+            ]),
+        ),
+    ] {
+        let (rc, out, err) = run_oneshot(
+            &tmp.dir,
+            "material-custody",
+            &canonical_json(&request).unwrap(),
+        );
+        assert_eq!(rc, 1, "{label}: expected exit code 1");
+        assert!(out.is_empty(), "{label}: expected empty stdout");
+        assert_eq!(err, b"E_CUSTODY\n", "{label}: expected E_CUSTODY");
+        assert!(
+            !missing_vault.exists(),
+            "{label}: nonexistent vault must not be created"
+        );
+    }
 }

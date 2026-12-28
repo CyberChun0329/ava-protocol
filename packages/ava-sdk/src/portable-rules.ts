@@ -208,7 +208,7 @@ export interface PortableRuleFactsInput {
   readonly formationValid?: boolean;
   /** Required (`always`): external observation confirming no prior execution attempt left an unknown effect. */
   readonly effectUnknown?: boolean;
-  /** Derived completeness rollup + optional caller epistemic override (`true` signals an unmodeled host/RPC read failure). */
+  /** Derived completeness rollup + optional caller override (`true` signals an unmodeled host/RPC read failure). */
   readonly insufficientInfo?: boolean;
   /** Optional batch-container flag (`true` only when evaluating an empty batch container; omitted single-order calls treat as `false`). */
   readonly emptyBatch?: boolean;
@@ -767,6 +767,7 @@ export function evaluatePortableRuleV1(
     || (typeof sel === 'bigint' && typeof due === 'bigint' && sel > due)) {
     formationValid = false;
   }
+  if (sel === null || due === null) insufficientByInput = true;
   if (nowVal === null) {
     insufficientInfo = true;
   } else if (typeof nowVal === 'bigint') {
@@ -876,7 +877,7 @@ export function evaluatePortableWindowV1(
 
   const boundsValid = sel !== null && due !== null && sel > 0n && due > 0n && sel <= due;
   const windowOrderValid = va !== null && vb !== null && va > 0n && vb > 0n && va <= vb;
-  const liveNowInWindow = !nowProvided ? true : nowVal !== null && va !== null && vb !== null && nowVal >= va && nowVal <= vb;
+  const liveNowInWindow = !nowProvided ? true : windowOrderValid && nowVal !== null && nowVal >= va! && nowVal <= vb!;
 
   const rawPremature = ownProp(rawWin, 'premature');
   const rawExpired = ownProp(rawWin, 'expired');
@@ -894,17 +895,19 @@ export function evaluatePortableWindowV1(
       : typeof rawFormationValid === 'boolean'
         ? rawFormationValid
         : undefined;
+  const missingFormationOnInvalidWindow = (!boundsValid || !windowOrderValid) && rawFormationValid === undefined;
 
   const liveWindowPremature = windowOrderValid && nowProvided && nowVal !== null && va !== null && nowVal < va;
   const liveWindowExpired = windowOrderValid && nowProvided && nowVal !== null && vb !== null && nowVal > vb;
   const liveWindowBadNow = nowProvided && nowVal === null;
+  const liveWindowBadBounds = sel === null || due === null || va === null || vb === null;
 
   const windowVerdict = evaluatePortableRuleV1(ruleConfig, {
     ...restFacts,
     premature: (rawPremature === true) || (va !== null && sel !== null && va < sel) || liveWindowPremature,
     expired: (rawExpired === true) || (vb !== null && due !== null && vb > due) || liveWindowExpired,
     ...(windowFormationValid !== undefined ? { formationValid: windowFormationValid } : {}),
-    insufficientInfo: (rawInsuff === true) || badWindowBool || liveWindowBadNow,
+    insufficientInfo: (rawInsuff === true) || badWindowBool || liveWindowBadNow || liveWindowBadBounds || missingFormationOnInvalidWindow,
   });
 
   const pointVerdict = nowProvided
@@ -1127,7 +1130,14 @@ export function evaluateNoticeLifecycle(
     rawDerivationStatus === 'unknown' ||
     (exists && !rawRecorded && trig <= 0n);
   const epistemicConflict =
-    (!exists && (rawRecorded || rawConfirmed || voidedVal || (typeof latestCorrParsed === 'bigint' && latestCorrParsed > 0n))) ||
+    (!exists && (
+      rawRecorded ||
+      rawConfirmed ||
+      voidedVal ||
+      (typeof latestCorrParsed === 'bigint' && latestCorrParsed > 0n) ||
+      rawDerivationStatus === DERIVATION_STATUS.TRIGGERED ||
+      rawDerivationStatus === 'triggered'
+    )) ||
     (voidedVal && (rawRecorded || rawConfirmed)) ||
     closureAliasConflict;
   const baseInsufficientInfo =
@@ -1489,7 +1499,7 @@ function incompleteProjectionResult(): PartialInfoProjectionResult {
 /**
  * Partial-information projection guard.
  * Verifies that all compatible worlds agree on BOTH permission (`permitted === true`) AND
- * the supplied compulsory write/notice projection (`requiredWrites`, `noticeDue`,
+ * the supplied required write/notice projection (`requiredWrites`, `noticeDue`,
  * `noticeRef`, `ruleConfigHash`).
  *
  * Scope boundary: when `noticeRef` is omitted (`undefined` or `null`) on every world,

@@ -3,11 +3,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
 import Fastify from 'fastify';
 import {
   createPublicClient, custom, decodeFunctionData, encodeAbiParameters, encodeErrorResult, encodeEventTopics,
-  encodeFunctionResult, keccak256, multicall3Abi, toFunctionSelector, toHex, zeroAddress, zeroHash,
+  encodeFunctionResult, keccak256, multicall3Abi, toFunctionSelector, toHex, zeroHash,
   type Abi, type AbiFunction, type AbiParameter, type Address, type Hex,
 } from 'viem';
 import {
@@ -15,10 +15,11 @@ import {
   explainDependenciesAbi, requestsAbi,
   type CoreAddresses,
 } from '@ava-protocol/sdk';
-import { createBatchReaders } from '../src/batch-readers.ts';
+import { createBatchReaders, requestsSupportAbi } from '../src/batch-readers.ts';
 import { registerExplainRoute, resolveIndexedStateHistory } from '../src/explain-route.ts';
 import { buildAvaService } from '../src/server.ts';
 import { WorkQueue, WorkQueueCancelledError } from '../src/work-queue.ts';
+import { defaultResult as defaultReturn, emptyForParam as empty } from './_abi-defaults.ts';
 
 const address = (n: number) => `0x${n.toString(16).padStart(40, '0')}` as Address;
 const addresses = Object.fromEntries(Object.keys(avaAbis).map((name, i) => [name, address(i + 1)])) as CoreAddresses;
@@ -35,17 +36,6 @@ const appId = keccak256(toHex('batch.impact.concurrency.app.v1'));
 const workflowKey = keccak256(toHex('batch.impact.concurrency.wf.v1'));
 const token = 'batch-impact-concurrency-token-at-least-32-chars';
 
-function empty(p: AbiParameter): unknown {
-  if (p.type.endsWith('[]')) return [];
-  if ('components' in p) return Object.fromEntries(p.components.map(c => [c.name, empty(c)]));
-  if (p.type === 'address') return zeroAddress;
-  if (p.type === 'bool') return false;
-  if (p.type === 'string') return '';
-  if (p.type === 'bytes') return '0x';
-  if (p.type.startsWith('bytes')) return `0x${'00'.repeat(Number(p.type.slice(5)))}`;
-  return 0n;
-}
-
 const abis: Record<string, Abi> = {
   ...Object.fromEntries(Object.keys(avaAbis).map(k => [addresses[k as keyof CoreAddresses].toLowerCase(), avaAbis[k as keyof CoreAddresses]])),
   [optional.decisions.toLowerCase()]: avaExtensionAbis.decisions,
@@ -57,13 +47,7 @@ const abis: Record<string, Abi> = {
   [dependenciesAddress.toLowerCase()]: explainDependenciesAbi,
 };
 
-function defaultReturn(abi: Abi, functionName: string): unknown {
-  const item = abi.find(i => i.type === 'function' && i.name === functionName);
-  assert.ok(item && item.type === 'function', `missing abi fn ${functionName}`);
-  const vals = item.outputs.map(empty);
-  return vals.length === 1 ? vals[0] : vals;
-}
-
+describe('batch and impact concurrency', { concurrency: 4 }, () => {
 test('unified batchCoreRequests covers matching/mismatched EXECUTION, support fallback, and corrections without support', async t => {
   const dir = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'batch-req-'));
   let reportedExecution: Address = executionAddress;
@@ -815,6 +799,385 @@ test('impact waits for root reads and stops before loading downstream records on
   }
 });
 
+test('impact aborts remaining sibling chunked RPC waves when root or a peer leg fails early', async () => {
+  const dir = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'impact-linked-abort-'));
+  const regEvent = avaAbis.kernel.find(i => i.type === 'event' && i.name === 'GovernedObjectRegistered')!;
+  const formedEvent = avaAbis.kernel.find(i => i.type === 'event' && i.name === 'RecognisedStateFormed')!;
+  const reqEvent = avaAbis.requests.find(i => i.type === 'event' && i.name === 'RequestCreated')!;
+
+  const block1Logs: unknown[] = [
+    {
+      address: addresses.kernel,
+      topics: encodeEventTopics({
+        abi: [formedEvent],
+        eventName: 'RecognisedStateFormed',
+        args: { id: 1n, governedObjectId: 1n, appId },
+      }),
+      data: encodeAbiParameters(
+        [{ type: 'uint256' }, { type: 'uint8' }, { type: 'uint8' }, { type: 'uint256' }, { type: 'address' }],
+        [1n, 1, 1, 1n, address(50)],
+      ),
+      blockNumber: '0x1', blockHash: block1, transactionHash: `0x${'01'.repeat(32)}`,
+      transactionIndex: '0x0', logIndex: '0x0', removed: false,
+    },
+  ];
+  // 20 downstream objects and 20 candidate requests create 3 fallback waves (concurrency 8).
+  for (let i = 2; i <= 21; i += 1) {
+    const id = BigInt(i);
+    block1Logs.push(
+      {
+        address: addresses.kernel,
+        topics: encodeEventTopics({
+          abi: [regEvent],
+          eventName: 'GovernedObjectRegistered',
+          args: { id, appId, objectTypeKey: workflowKey },
+        }),
+        data: encodeAbiParameters(
+          [{ type: 'bytes32' }, { type: 'uint256' }, { type: 'bytes32' }, { type: 'uint256' }, { type: 'bytes32' }, { type: 'address' }],
+          [zeroHash, 0n, zeroHash, 1n, zeroHash, address(50)],
+        ),
+        blockNumber: '0x1', blockHash: block1, transactionHash: `0x${i.toString(16).padStart(64, 'a')}`,
+        transactionIndex: '0x0', logIndex: `0x${(i * 2).toString(16)}`, removed: false,
+      },
+      {
+        address: addresses.kernel,
+        topics: encodeEventTopics({
+          abi: [formedEvent],
+          eventName: 'RecognisedStateFormed',
+          args: { id, governedObjectId: id, appId },
+        }),
+        data: encodeAbiParameters(
+          [{ type: 'uint256' }, { type: 'uint8' }, { type: 'uint8' }, { type: 'uint256' }, { type: 'address' }],
+          [1n, 1, 1, id, address(50)],
+        ),
+        blockNumber: '0x1', blockHash: block1, transactionHash: `0x${i.toString(16).padStart(64, 'b')}`,
+        transactionIndex: '0x0', logIndex: `0x${(i * 2 + 1).toString(16)}`, removed: false,
+      },
+    );
+  }
+  for (let i = 1; i <= 20; i += 1) {
+    block1Logs.push({
+      address: addresses.requests,
+      topics: encodeEventTopics({
+        abi: [reqEvent],
+        eventName: 'RequestCreated',
+        args: { requestId: BigInt(i), recognisedStateId: 1n, appId },
+      }),
+      data: encodeAbiParameters([{ type: 'address' }], [address(50)]),
+      blockNumber: '0x1', blockHash: block1, transactionHash: `0x${i.toString(16).padStart(64, 'c')}`,
+      transactionIndex: '0x0', logIndex: `0x${(100 + i).toString(16)}`, removed: false,
+    });
+  }
+
+  let failMode: 'root' | 'witness' | 'hydrate-request' = 'root';
+  const counts = { deps: 0, witness: 0, hydrateState: 0, hydrateReq: 0 };
+  const observedErrors: unknown[] = [];
+
+  const handleCall = (to: Address, data: Hex): { ok: true; data: Hex } => {
+    const abi = abis[to.toLowerCase()];
+    assert.ok(abi, `unknown target ${to}`);
+    const { functionName, args = [] } = decodeFunctionData({ abi, data });
+    const base = defaultReturn(abi, functionName);
+    let res: unknown = base;
+    if (functionName === 'APPLICATION_REGISTRY') res = addresses.applications;
+    else if (functionName === 'IDENTITY_REGISTRY') res = addresses.identities;
+    else if (functionName === 'AUTHORITY_MATRIX') res = addresses.authority;
+    else if (functionName === 'RULE_PACKAGE_REGISTRY') res = addresses.packages;
+    else if (functionName === 'EVIDENCE_REGISTRY') res = addresses.evidence;
+    else if (functionName === 'DISCLOSURE_REGISTRY') res = addresses.disclosure;
+    else if (functionName === 'GOVERNANCE_KERNEL') res = addresses.kernel;
+    else if (functionName === 'REQUEST_ALLOCATION') res = addresses.requests;
+    else if (functionName === 'CORRECTIONS') res = correctionAddress;
+    else if (functionName === 'EXECUTION') res = executionAddress;
+    else if (functionName === 'DEPENDENCIES') res = dependenciesAddress;
+    else if (functionName === 'getRecognisedState') {
+      const sid = args[0] as bigint;
+      res = {
+        ...(base as object),
+        id: sid,
+        governedObjectId: sid,
+        appId,
+        workflowKey,
+        packageId: 1n,
+        lastTransitionId: sid,
+        evidenceReceiptId: 1n,
+      };
+    } else if (functionName === 'getDependencies') {
+      res = [{ recognisedStateId: 1n, transitionId: 1n }];
+    } else if (functionName === 'dependenciesCurrentBatch') {
+      res = (args[0] as readonly bigint[]).map(() => true);
+    } else if (functionName === 'scopedSupportByRequest') {
+      res = true;
+    } else if (functionName === 'getSupportWitness') {
+      res = [];
+    } else if (functionName === 'getRequest') {
+      res = {
+        ...(base as object),
+        id: args[0],
+        appId,
+        workflowKey,
+        packageId: 1n,
+        completed: true,
+        input: { ...(base as Record<string, Record<string, unknown>>).input, recognisedStateId: 1n },
+      };
+    }
+    return { ok: true, data: encodeFunctionResult({ abi, functionName, result: res }) };
+  };
+
+  const client = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getCode') return '0x6000';
+        if (method === 'eth_blockNumber') return '0x1';
+        if (method === 'eth_getBlockByNumber') {
+          const [num] = params as [string];
+          return num === '0x0'
+            ? { number: '0x0', hash: genesis, parentHash: zeroHash, timestamp: '0x0', transactions: [] }
+            : { number: '0x1', hash: block1, parentHash: genesis, timestamp: '0x1', transactions: [] };
+        }
+        if (method === 'eth_getBlockByHash') {
+          const [hash] = params as [Hex];
+          return hash === genesis
+            ? { number: '0x0', hash: genesis, parentHash: zeroHash, timestamp: '0x0', transactions: [] }
+            : { number: '0x1', hash: block1, parentHash: genesis, timestamp: '0x1', transactions: [] };
+        }
+        if (method === 'eth_getLogs') {
+          const [filter] = params as [{ blockHash?: Hex }];
+          return filter.blockHash === block1 ? block1Logs : [];
+        }
+        assert.equal(method, 'eth_call');
+        const [{ to, data }] = params as [{ to: Address; data: Hex }];
+        const abi = abis[to.toLowerCase()]!;
+        const { functionName, args = [] } = decodeFunctionData({ abi, data });
+        if (functionName === 'getEvidenceReference' && failMode === 'root') {
+          throw new Error('root_early_boom');
+        }
+        if (functionName === 'getDependencies') {
+          counts.deps += 1;
+          await delay(failMode === 'witness' ? 30 : 10);
+        } else if (functionName === 'scopedSupportByRequest' || functionName === 'getSupportWitness') {
+          counts.witness += 1;
+          if (failMode === 'witness' && counts.witness === 1) {
+            throw new Error('witness_early_boom');
+          }
+          await delay(failMode === 'witness' ? 2 : 10);
+        } else if (functionName === 'getRecognisedState' && args[0] !== 1n) {
+          counts.hydrateState += 1;
+          await delay(failMode === 'hydrate-request' ? 30 : 10);
+        } else if (functionName === 'getRequest') {
+          counts.hydrateReq += 1;
+          if (failMode === 'hydrate-request' && counts.hydrateReq === 1) {
+            throw new Error('hydrate_request_early_boom');
+          }
+          await delay(failMode === 'hydrate-request' ? 2 : 10);
+        }
+        return handleCall(to, data).data;
+      },
+    }, { retryCount: 0 }),
+  });
+
+  // Omit multicallAddress so each object/request runs as an individual chunk (FALLBACK_CONCURRENCY = 8).
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const service = await buildAvaService({
+    client,
+    sdk,
+    confirmations: 1,
+    databasePath: resolve(dir, 'service.sqlite'),
+    token,
+    readFreshness: 'cached',
+    onError: error => observedErrors.push(error),
+  });
+  try {
+    await service.sync();
+
+    failMode = 'root';
+    counts.deps = 0; counts.witness = 0; counts.hydrateState = 0; counts.hydrateReq = 0; observedErrors.length = 0;
+    const rootRes = await service.app.inject('/v1/recognitions/1/impact');
+    assert.equal(rootRes.statusCode, 503);
+    assert.ok(counts.deps <= 8, `root failure must abort remaining getDependencies waves (saw ${counts.deps})`);
+    assert.ok(counts.witness <= 8, `root failure must abort remaining witness waves (saw ${counts.witness})`);
+    assert.match(String(observedErrors[0]), /root_early_boom/);
+
+    failMode = 'witness';
+    counts.deps = 0; counts.witness = 0; counts.hydrateState = 0; counts.hydrateReq = 0; observedErrors.length = 0;
+    const witnessRes = await service.app.inject('/v1/recognitions/1/impact');
+    assert.equal(witnessRes.statusCode, 503);
+    assert.ok(counts.deps <= 8, `witness failure must abort remaining getDependencies waves (saw ${counts.deps})`);
+    assert.match(String(observedErrors[0]), /witness_early_boom/);
+
+    failMode = 'hydrate-request';
+    counts.deps = 0; counts.witness = 0; counts.hydrateState = 0; counts.hydrateReq = 0; observedErrors.length = 0;
+    const hydrateRes = await service.app.inject('/v1/recognitions/1/impact');
+    assert.equal(hydrateRes.statusCode, 503);
+    assert.ok(counts.hydrateState <= 8, `request hydration failure must abort remaining state hydration waves (saw ${counts.hydrateState})`);
+    assert.match(String(observedErrors[0]), /hydrate_request_early_boom/);
+  } finally {
+    await service.app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('impact preserves root error precedence when downstream fails before both root reads reject', async () => {
+  const dir = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'impact-root-both-fail-'));
+  const formedEvent = avaAbis.kernel.find(i => i.type === 'event' && i.name === 'RecognisedStateFormed')!;
+  const challengeEvent = avaAbis.challenges.find(i => i.type === 'event' && i.name === 'ChallengeFiled')!;
+  const regEvent = avaAbis.kernel.find(i => i.type === 'event' && i.name === 'GovernedObjectRegistered')!;
+
+  const block1Logs: unknown[] = [
+    {
+      address: addresses.kernel,
+      topics: encodeEventTopics({
+        abi: [formedEvent],
+        eventName: 'RecognisedStateFormed',
+        args: { id: 1n, governedObjectId: 1n, appId },
+      }),
+      data: encodeAbiParameters(
+        [{ type: 'uint256' }, { type: 'uint8' }, { type: 'uint8' }, { type: 'uint256' }, { type: 'address' }],
+        [1n, 1, 1, 1n, address(50)],
+      ),
+      blockNumber: '0x1', blockHash: block1, transactionHash: `0x${'01'.repeat(32)}`,
+      transactionIndex: '0x0', logIndex: '0x0', removed: false,
+    },
+    {
+      address: addresses.challenges,
+      topics: encodeEventTopics({
+        abi: [challengeEvent],
+        eventName: 'ChallengeFiled',
+        args: { challengeId: 1n, appId, challengedRecognisedStateId: 1n },
+      }),
+      data: encodeAbiParameters(
+        [
+          { type: 'uint256' },
+          { type: 'uint256' },
+          { type: 'uint256' },
+          { type: 'bytes32' },
+          { type: 'uint256' },
+          { type: 'address' },
+        ],
+        [9n, 1n, 1n, zeroHash, 1n, address(50)],
+      ),
+      blockNumber: '0x1', blockHash: block1, transactionHash: `0x${'02'.repeat(32)}`,
+      transactionIndex: '0x0', logIndex: '0x1', removed: false,
+    },
+    {
+      address: addresses.kernel,
+      topics: encodeEventTopics({
+        abi: [regEvent],
+        eventName: 'GovernedObjectRegistered',
+        args: { id: 2n, appId, objectTypeKey: workflowKey },
+      }),
+      data: encodeAbiParameters(
+        [{ type: 'bytes32' }, { type: 'uint256' }, { type: 'bytes32' }, { type: 'uint256' }, { type: 'bytes32' }, { type: 'address' }],
+        [zeroHash, 0n, zeroHash, 1n, zeroHash, address(50)],
+      ),
+      blockNumber: '0x1', blockHash: block1, transactionHash: `0x${'03'.repeat(32)}`,
+      transactionIndex: '0x0', logIndex: '0x2', removed: false,
+    },
+  ];
+
+  const observedErrors: unknown[] = [];
+  const client = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getCode') return '0x6000';
+        if (method === 'eth_blockNumber') return '0x1';
+        if (method === 'eth_getBlockByNumber') {
+          const [num] = params as [string];
+          return num === '0x0'
+            ? { number: '0x0', hash: genesis, parentHash: zeroHash, timestamp: '0x0', transactions: [] }
+            : { number: '0x1', hash: block1, parentHash: genesis, timestamp: '0x1', transactions: [] };
+        }
+        if (method === 'eth_getBlockByHash') {
+          const [hash] = params as [Hex];
+          return hash === genesis
+            ? { number: '0x0', hash: genesis, parentHash: zeroHash, timestamp: '0x0', transactions: [] }
+            : { number: '0x1', hash: block1, parentHash: genesis, timestamp: '0x1', transactions: [] };
+        }
+        if (method === 'eth_getLogs') {
+          const [filter] = params as [{ blockHash?: Hex }];
+          return filter.blockHash === block1 ? block1Logs : [];
+        }
+        assert.equal(method, 'eth_call');
+        const [{ to, data }] = params as [{ to: Address; data: Hex }];
+        const abi = abis[to.toLowerCase()]!;
+        const { functionName } = decodeFunctionData({ abi, data });
+        if (functionName === 'getDependencies') {
+          throw new Error('downstream_early_failure');
+        }
+        if (functionName === 'getEvidenceReference') {
+          await delay(20);
+          throw new Error('root_evidence_failure');
+        }
+        if (functionName === 'getChallenge') {
+          await delay(25);
+          throw new Error('root_challenge_failure');
+        }
+        const links: Record<string, Address> = {
+          APPLICATION_REGISTRY: addresses.applications,
+          IDENTITY_REGISTRY: addresses.identities,
+          AUTHORITY_MATRIX: addresses.authority,
+          RULE_PACKAGE_REGISTRY: addresses.packages,
+          EVIDENCE_REGISTRY: addresses.evidence,
+          DISCLOSURE_REGISTRY: addresses.disclosure,
+          GOVERNANCE_KERNEL: addresses.kernel,
+          REQUEST_ALLOCATION: addresses.requests,
+          CORRECTIONS: correctionAddress,
+          EXECUTION: executionAddress,
+          DEPENDENCIES: dependenciesAddress,
+        };
+        if (functionName in links) {
+          return encodeFunctionResult({ abi, functionName, result: links[functionName]! });
+        }
+        const base = defaultReturn(abi, functionName);
+        if (functionName === 'getRecognisedState') {
+          return encodeFunctionResult({
+            abi,
+            functionName,
+            result: {
+              ...(base as object),
+              id: 1n,
+              governedObjectId: 1n,
+              appId,
+              workflowKey,
+              packageId: 1n,
+              lastTransitionId: 1n,
+              evidenceReceiptId: 1n,
+            },
+          });
+        }
+        return encodeFunctionResult({ abi, functionName, result: base });
+      },
+    }, { retryCount: 0 }),
+  });
+
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const service = await buildAvaService({
+    client,
+    sdk,
+    confirmations: 1,
+    databasePath: resolve(dir, 'service.sqlite'),
+    token,
+    readFreshness: 'cached',
+    onError: error => observedErrors.push(error),
+  });
+  try {
+    await service.sync();
+    const res = await service.app.inject('/v1/recognitions/1/impact');
+    assert.equal(res.statusCode, 503);
+    assert.deepEqual(res.json(), { error: 'chain_or_query_unavailable' });
+    assert.equal(observedErrors.length, 1);
+    assert.match(String(observedErrors[0]), /root_evidence_failure/);
+  } finally {
+    await service.app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+});
+
 test('request explanations read the delegated decision concurrently, reuse its ID and finish pending reads before a 404', async () => {
   const dir = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'explain-del-overlap-'));
   const delegationAddress = address(24);
@@ -982,7 +1345,7 @@ test('request explanations read the delegated decision concurrently, reuse its I
     } else if (functionName === 'getSubject') {
       res = { ...(base as object), subjectId: args[0], appId, account: allocatorAddr, active: true };
     } else if (functionName === 'getMandate') {
-      res = { ...(base as object), id: args[0], appId, workflowKey, roleKey: keccak256(toHex('role.allocator')), principalSubjectId: allocatorAuth, principalAccount: allocatorAddr, delegate: address(70), maxUses: 5 };
+      res = { ...(base as object), id: args[0], appId, workflowKey, roleKey: keccak256(toHex('role.allocator')), principalSubjectId: allocatorAuth, principalAccount: allocatorAddr, delegate: address(70), target: optional.decisions, maxUses: 5, usedCount: 1 };
     } else if (functionName === 'isMandateActive') {
       res = true;
     } else if (functionName === 'isProcedureCurrent') {
@@ -1115,6 +1478,8 @@ test('request explanations read the delegated decision concurrently, reuse its I
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+describe('mandate batching and reorg/RPC 503 vs 404 classification', { concurrency: 4 }, () => {
 
 test('mandate reads batch a known principal epoch and fall back when the hint is absent or wrong', async () => {
   const dir = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'mandate-multicall-'));
@@ -1485,6 +1850,7 @@ test('explain and impact return 503 for a reorg or RPC failure and 404 for a con
     await rm(dir, { recursive: true, force: true });
   }
 });
+});
 
 test('explain and impact drain all pending RPCs before a 503 and leave no unhandled rejection', async () => {
   const dir = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'http-drain-zero-inflight-'));
@@ -1812,7 +2178,6 @@ test('createBatchReaders short-circuits empty arrays with 0 RPC calls and aborts
   const readers = createBatchReaders({
     client,
     sdk,
-    coreContracts: sdk.contracts(client),
     correctionsAddress: correctionAddress,
     executionAddress,
   });
@@ -1986,7 +2351,7 @@ test('explain resolves approve delegation cleanly on decisionRequestId=0 request
       } else if (functionName === 'getSubject') {
         res = { ...(base as object), subjectId: args[0], appId, account: allocatorAddr, active: true };
       } else if (functionName === 'getMandate') {
-        res = { ...(base as object), id: args[0], appId, workflowKey, roleKey: keccak256(toHex('role.allocator')), principalSubjectId: allocatorAuth, principalAccount: allocatorAddr, delegate: address(70), maxUses: 5 };
+        res = { ...(base as object), id: args[0], appId, workflowKey, roleKey: keccak256(toHex('role.allocator')), principalSubjectId: allocatorAuth, principalAccount: allocatorAddr, delegate: address(70), target: addresses.requests, maxUses: 5, usedCount: 1 };
       } else if (functionName === 'isMandateActive') {
         res = true;
       }
@@ -2182,6 +2547,8 @@ test('explain resolves approve delegation cleanly on decisionRequestId=0 request
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+describe('indexed history filtering and cross-kernel impact reverts', { concurrency: 4 }, () => {
 
 test('resolveIndexedStateHistory skips transition queries and avoids false truncation when includeTransitions is false', async () => {
   const dir = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'explain-state-history-opt-'));
@@ -2456,4 +2823,169 @@ test('resolveIndexedStateHistory skips transition queries and avoids false trunc
     await service?.app.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('impact endpoint decodes cross-kernel policy reverts via Multicall3 without direct fallback eth_call', async () => {
+  const dir = await mkdtemp(resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp', 'impact-ck-revert-'));
+  const formedEvent = avaAbis.kernel.find(i => i.type === 'event' && i.name === 'RecognisedStateFormed')!;
+  const reqEvent = avaAbis.requests.find(i => i.type === 'event' && i.name === 'RequestCreated')!;
+  const supportEvent = avaAbis.requests.find(i => i.type === 'event' && i.name === 'RequestSupportBound')!;
+
+  const block1Logs: unknown[] = [
+    {
+      address: addresses.kernel,
+      topics: encodeEventTopics({
+        abi: [formedEvent],
+        eventName: 'RecognisedStateFormed',
+        args: { id: 1n, governedObjectId: 1n, appId },
+      }),
+      data: encodeAbiParameters(
+        [{ type: 'uint256' }, { type: 'uint8' }, { type: 'uint8' }, { type: 'uint256' }, { type: 'address' }],
+        [1n, 1, 1, 1n, address(50)],
+      ),
+      blockNumber: '0x1', blockHash: block1, transactionHash: `0x${'01'.repeat(32)}`,
+      transactionIndex: '0x0', logIndex: '0x0', removed: false,
+    },
+    {
+      address: addresses.requests,
+      topics: encodeEventTopics({ abi: [supportEvent], eventName: 'RequestSupportBound', args: { requestId: 1n } }),
+      data: encodeAbiParameters([{ type: 'bytes32' }, { type: 'bool' }], [block1, false]),
+      blockNumber: '0x1', blockHash: block1, transactionHash: `0x${'02'.repeat(32)}`,
+      transactionIndex: '0x0', logIndex: '0x1', removed: false,
+    },
+    {
+      address: addresses.requests,
+      topics: encodeEventTopics({
+        abi: [reqEvent], eventName: 'RequestCreated', args: { requestId: 1n, recognisedStateId: 1n, appId },
+      }),
+      data: encodeAbiParameters([{ type: 'address' }], [address(50)]),
+      blockNumber: '0x1', blockHash: block1, transactionHash: `0x${'02'.repeat(32)}`,
+      transactionIndex: '0x0', logIndex: '0x2', removed: false,
+    },
+    {
+      address: addresses.requests,
+      topics: encodeEventTopics({ abi: [supportEvent], eventName: 'RequestSupportBound', args: { requestId: 2n } }),
+      data: encodeAbiParameters([{ type: 'bytes32' }, { type: 'bool' }], [block1, false]),
+      blockNumber: '0x1', blockHash: block1, transactionHash: `0x${'03'.repeat(32)}`,
+      transactionIndex: '0x0', logIndex: '0x3', removed: false,
+    },
+    {
+      address: addresses.requests,
+      topics: encodeEventTopics({
+        abi: [reqEvent], eventName: 'RequestCreated', args: { requestId: 2n, recognisedStateId: 1n, appId },
+      }),
+      data: encodeAbiParameters([{ type: 'address' }], [address(50)]),
+      blockNumber: '0x1', blockHash: block1, transactionHash: `0x${'03'.repeat(32)}`,
+      transactionIndex: '0x0', logIndex: '0x4', removed: false,
+    },
+  ];
+
+  let multicallSupportCalls = 0;
+  let directSupportCalls = 0;
+  const handleCall = (to: Address, data: Hex): { ok: true; data: Hex } | { ok: false; data: Hex } => {
+    const abi = abis[to.toLowerCase()];
+    assert.ok(abi, `unknown target ${to}`);
+    const { functionName, args = [] } = decodeFunctionData({ abi, data });
+    const base = defaultReturn(abi, functionName);
+    let res: unknown = base;
+    if (functionName === 'APPLICATION_REGISTRY') res = addresses.applications;
+    else if (functionName === 'IDENTITY_REGISTRY') res = addresses.identities;
+    else if (functionName === 'AUTHORITY_MATRIX') res = addresses.authority;
+    else if (functionName === 'RULE_PACKAGE_REGISTRY') res = addresses.packages;
+    else if (functionName === 'EVIDENCE_REGISTRY') res = addresses.evidence;
+    else if (functionName === 'DISCLOSURE_REGISTRY') res = addresses.disclosure;
+    else if (functionName === 'GOVERNANCE_KERNEL') res = addresses.kernel;
+    else if (functionName === 'REQUEST_ALLOCATION') res = addresses.requests;
+    else if (functionName === 'CORRECTIONS') res = correctionAddress;
+    else if (functionName === 'EXECUTION') res = executionAddress;
+    else if (functionName === 'DEPENDENCIES') res = dependenciesAddress;
+    else if (functionName === 'getRecognisedState') {
+      res = { ...(base as object), id: args[0], governedObjectId: args[0], appId, workflowKey, packageId: 1n, lastTransitionId: 1n };
+    } else if (functionName === 'getRequest') {
+      res = { ...(base as object), id: args[0], appId, workflowKey, packageId: 1n, input: { ...(base as any).input, recognisedStateId: 1n } };
+    } else if (functionName === 'validateCurrentSupport') {
+      if (args[0] === 1n) {
+        return {
+          ok: false,
+          data: encodeErrorResult({ abi: requestsSupportAbi, errorName: 'ForeignEvidenceNotLive', args: [7n, 8] }),
+        };
+      }
+      return {
+        ok: false,
+        data: encodeErrorResult({ abi: requestsSupportAbi, errorName: 'ForeignProofNotRegistered', args: [appId, block1] }),
+      };
+    }
+    return { ok: true, data: encodeFunctionResult({ abi, functionName, result: res }) };
+  };
+
+  const client = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getCode') return '0x6000';
+        if (method === 'eth_blockNumber') return '0x1';
+        if (method === 'eth_getBlockByNumber') {
+          const [num] = params as [string];
+          return num === '0x0'
+            ? { number: '0x0', hash: genesis, parentHash: zeroHash, timestamp: '0x0', transactions: [] }
+            : { number: '0x1', hash: block1, parentHash: genesis, timestamp: '0x1', transactions: [] };
+        }
+        if (method === 'eth_getBlockByHash') {
+          const [hash] = params as [Hex];
+          return hash === genesis
+            ? { number: '0x0', hash: genesis, parentHash: zeroHash, timestamp: '0x0', transactions: [] }
+            : { number: '0x1', hash: block1, parentHash: genesis, timestamp: '0x1', transactions: [] };
+        }
+        if (method === 'eth_getLogs') {
+          const [filter] = params as [{ blockHash?: Hex }];
+          return filter.blockHash === block1 ? block1Logs : [];
+        }
+        assert.equal(method, 'eth_call');
+        const [{ to, data }] = params as [{ to: Address; data: Hex }];
+        if (to.toLowerCase() === multicallAddress.toLowerCase()) {
+          const { args } = decodeFunctionData({ abi: multicall3Abi, data });
+          const calls = args[0] as readonly { target: Address; allowFailure: boolean; callData: Hex }[];
+          const results = calls.map(c => {
+            const firstAbi = abis[c.target.toLowerCase()]!;
+            if (decodeFunctionData({ abi: firstAbi, data: c.callData }).functionName === 'validateCurrentSupport') {
+              multicallSupportCalls += 1;
+            }
+            const out = handleCall(c.target, c.callData);
+            return { success: out.ok, returnData: out.data };
+          });
+          return encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result: results });
+        }
+        if (to.toLowerCase() === addresses.requests.toLowerCase()) {
+          const decoded = decodeFunctionData({ abi: requestsAbi, data });
+          if (decoded.functionName === 'validateCurrentSupport') directSupportCalls += 1;
+        }
+        const out = handleCall(to, data);
+        if (!out.ok) throw { code: 3, message: 'execution reverted', data: out.data };
+        return out.data;
+      },
+    }, { retryCount: 0 }),
+  });
+
+  const sdk = new AvaSdk({ chainId: 31337, addresses }, { multicallAddress });
+  const service = await buildAvaService({
+    client, sdk, confirmations: 1,
+    databasePath: resolve(dir, 'service.sqlite'), token,
+  });
+  try {
+    const res = await service.app.inject('/v1/recognitions/1/impact');
+    assert.equal(res.statusCode, 200, res.body);
+    const report = res.json();
+    assert.equal(multicallSupportCalls, 2);
+    assert.equal(directSupportCalls, 0, 'impact validateCurrentSupport must decode cross-kernel errors in Multicall3 without fallback eth_call');
+    assert.equal(report.downstreamRequests.length, 2);
+    for (const req of report.downstreamRequests) {
+      assert.equal(req.liveSupportCurrent, false);
+      assert.equal(req.supportRejectionCode, 'contract_reverted');
+    }
+  } finally {
+    await service.app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 });

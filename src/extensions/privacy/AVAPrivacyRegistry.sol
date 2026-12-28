@@ -54,12 +54,12 @@ contract AVAPrivacyRegistry {
         bool deactivated;
     }
 
-    struct Membership {
+    struct Membership { // Packed write in setMember depends on this slot/bit layout.
         uint64 expiresAt;
         uint64 generation;
     }
 
-    struct Grant {
+    struct Grant { // Packed write in _applyGrant depends on this slot/bit layout.
         uint64 expiresAt;
         uint64 membershipGeneration;
         uint64 requestId;
@@ -203,8 +203,11 @@ contract AVAPrivacyRegistry {
         }
         Membership storage member = memberships[_memberKey(caseId, persona, readerRole)];
         uint64 nextGeneration = member.generation + 1;
-        member.expiresAt = expiresAt;
-        member.generation = nextGeneration;
+        // Pack single-slot Membership layout: expiresAt << 0 | generation << 64.
+        uint256 packedMember = uint256(expiresAt) | (uint256(nextGeneration) << 64);
+        assembly ("memory-safe") {
+            sstore(member.slot, packedMember)
+        }
         emit MemberConfigured(caseId, persona, readerRole, expiresAt, nextGeneration, authorityId);
     }
 
@@ -413,12 +416,17 @@ contract AVAPrivacyRegistry {
         Grant storage grant = grants[grantKey];
         uint64 rev = grant.revision;
         if (rev == type(uint64).max) revert AVACoreTypes.InvalidState(revertId);
+        // Pack single-slot Grant layout: expiresAt << 0 | membershipGeneration << 64 | requestId << 128 | revision << 192.
+        uint256 packedGrant;
         unchecked {
-            grant.revision = rev + 1;
+            packedGrant = uint256(expiresAt)
+                | (uint256(memberGen) << 64)
+                | (uint256(uint64(requestId)) << 128)
+                | (uint256(rev + 1) << 192);
         }
-        grant.expiresAt = expiresAt;
-        grant.membershipGeneration = memberGen;
-        if (requestId != 0) grant.requestId = uint64(requestId);
+        assembly ("memory-safe") {
+            sstore(grant.slot, packedGrant)
+        }
         emit AccessConfigured(resourceId, persona, readerRole, purpose, expiresAt, memberGen, authorityId);
     }
 

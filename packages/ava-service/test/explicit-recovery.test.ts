@@ -6,14 +6,14 @@ import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { createPublicClient, custom, decodeFunctionData, encodeFunctionResult, keccak256, toHex, zeroHash,
   type Abi, type Address, type Hex } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { AvaSdk, avaAbis, correctionsAbi, executionAbi, type CoreAddresses } from '@ava-protocol/sdk';
 import { AvaTransactions, TransactionConflictError, TransactionValidationError } from '../src/transactions.ts';
 import { buildAvaService } from '../src/server.ts';
 import { WorkQueueCancelledError, WorkQueueFullError } from '../src/work-queue.ts';
 
-// Anvil's public development key; every transaction and RPC response is synthetic.
-const account = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+// Ephemeral test key; every transaction and RPC response is synthetic.
+const account = privateKeyToAccount(generatePrivateKey());
 const target: Address = '0x0000000000000000000000000000000000000020';
 const genesis = `0x${'33'.repeat(32)}`, block = `0x${'22'.repeat(32)}`;
 const addresses = Object.fromEntries(Object.keys(avaAbis).map((name, index) =>

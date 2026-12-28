@@ -492,7 +492,7 @@ contract HierarchicalDelegationHandler is RequestInvariantHandler {
                 require(m.allowOffchainReceipts && m.usedCount == 0, "L1 mandate mutated usedCount");
             }
 
-            // An ancestor’s persistent revocation or freeze, or a stale principal epoch, keeps the chain inactive.
+            // An ancestor's persistent revocation or freeze, or a stale principal epoch, keeps the chain inactive.
             if (everRevoked[id]) require(m.revoked, "revocation regressed");
             if (everFrozen[id]) require(m.frozen, "freeze regressed");
             if (anyAncestorKilled) {
@@ -500,7 +500,7 @@ contract HierarchicalDelegationHandler is RequestInvariantHandler {
             }
         }
 
-        // Each mandate’s used count equals the total direct uses of that mandate and its descendants.
+        // Each mandate's used count equals the total direct uses of that mandate and its descendants.
         for (uint256 i; i < len; ++i) {
             require(usedCounts[i] == subtreeUses[mandateIds[i]], "quota conservation violated");
         }

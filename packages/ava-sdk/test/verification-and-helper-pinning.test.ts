@@ -466,3 +466,315 @@ test('parallel installation checks respect the concurrency limit and report find
   }
 });
 
+test('AvaSdk.verify registers in-flight CORRECTIONS and EXECUTION reads so concurrent callers share a single RPC', async () => {
+  const abis: Record<string, Abi> = {
+    ...Object.fromEntries(Object.keys(avaAbis).map(k => [addresses[k as keyof CoreAddresses].toLowerCase(), avaAbis[k as keyof CoreAddresses]])),
+    [correctionAddress.toLowerCase()]: correctionsAbi,
+    [executionAddress.toLowerCase()]: executionAbi,
+  };
+  const counts: Record<string, number> = {};
+  let releaseHelpers!: () => void;
+  let helperGate = new Promise<void>(resolve => { releaseHelpers = resolve; });
+  let correctionsStarted!: () => void;
+  let correctionsStartedPromise = new Promise<void>(resolve => { correctionsStarted = resolve; });
+
+  const client = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getCode') return '0x6000';
+        assert.equal(method, 'eth_call');
+        const [{ to, data }] = params as [{ to: Address; data: Hex }];
+        const abi = abis[to.toLowerCase()];
+        const { functionName } = decodeFunctionData({ abi, data });
+        counts[functionName] = (counts[functionName] ?? 0) + 1;
+        if (functionName === 'CORRECTIONS') {
+          correctionsStarted();
+          await helperGate;
+        } else if (functionName === 'EXECUTION') {
+          await helperGate;
+        }
+        const map: Record<string, Address> = {
+          APPLICATION_REGISTRY: addresses.applications, IDENTITY_REGISTRY: addresses.identities,
+          AUTHORITY_MATRIX: addresses.authority, RULE_PACKAGE_REGISTRY: addresses.packages,
+          EVIDENCE_REGISTRY: addresses.evidence, DISCLOSURE_REGISTRY: addresses.disclosure,
+          GOVERNANCE_KERNEL: addresses.kernel, REQUEST_ALLOCATION: addresses.requests,
+          CORRECTIONS: correctionAddress, EXECUTION: executionAddress,
+        };
+        return encodeFunctionResult({ abi, functionName, result: map[functionName] });
+      },
+    }, { retryCount: 0 }),
+  });
+
+  // Start sdk.verify, wait until its CORRECTIONS call is in-flight, then invoke sdk.corrections and sdk.execution concurrently.
+  await sdk.withPinnedHelpers(point, async pinned => {
+    const verifyTask = sdk.verify(client, pinned);
+    await correctionsStartedPromise;
+    const correctionsTask = sdk.corrections(client, pinned);
+    const executionTask = sdk.execution(client, pinned);
+    releaseHelpers();
+    const [, corr, exec] = await Promise.all([verifyTask, correctionsTask, executionTask]);
+    assert.equal(corr.address.toLowerCase(), correctionAddress.toLowerCase());
+    assert.equal(exec.address.toLowerCase(), executionAddress.toLowerCase());
+  });
+  assert.equal(counts.CORRECTIONS, 1, 'concurrent sdk.corrections must reuse sdk.verify in-flight CORRECTIONS call');
+  assert.equal(counts.EXECUTION, 1, 'concurrent sdk.execution must reuse sdk.verify in-flight EXECUTION call');
+
+  // Also verify Multicall3 batched helper path in sdk.verify registers both in-flight helpers.
+  const multicall3Addr = address(200);
+  const multicall3Abi = parseAbi([
+    'struct Call3 { address target; bool allowFailure; bytes callData; }',
+    'struct Result { bool success; bytes returnData; }',
+    'function aggregate3(Call3[] calls) payable returns (Result[] returnData)',
+  ]);
+  const mcCounts: Record<string, number> = {};
+  let releaseMc!: () => void;
+  const mcGate = new Promise<void>(resolve => { releaseMc = resolve; });
+  let mcStarted!: () => void;
+  const mcStartedPromise = new Promise<void>(resolve => { mcStarted = resolve; });
+  const mcSdk = new AvaSdk({ chainId: 31337, addresses }, { multicallAddress: multicall3Addr });
+  const mcClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getCode') return '0x6000';
+        assert.equal(method, 'eth_call');
+        const [{ to, data }] = params as [{ to: Address; data: Hex }];
+        if (to.toLowerCase() === multicall3Addr.toLowerCase()) {
+          const decoded = decodeFunctionData({ abi: multicall3Abi, data });
+          const results = [];
+          for (const call of decoded.args[0]) {
+            const innerAbi = abis[call.target.toLowerCase()];
+            const { functionName } = decodeFunctionData({ abi: innerAbi, data: call.callData });
+            mcCounts[functionName] = (mcCounts[functionName] ?? 0) + 1;
+            if (functionName === 'CORRECTIONS') {
+              mcStarted();
+              await mcGate;
+            }
+            const map: Record<string, Address> = {
+              APPLICATION_REGISTRY: addresses.applications, IDENTITY_REGISTRY: addresses.identities,
+              AUTHORITY_MATRIX: addresses.authority, RULE_PACKAGE_REGISTRY: addresses.packages,
+              EVIDENCE_REGISTRY: addresses.evidence, DISCLOSURE_REGISTRY: addresses.disclosure,
+              GOVERNANCE_KERNEL: addresses.kernel, REQUEST_ALLOCATION: addresses.requests,
+              CORRECTIONS: correctionAddress, EXECUTION: executionAddress,
+            };
+            results.push({ success: true, returnData: encodeFunctionResult({ abi: innerAbi, functionName, result: map[functionName] }) });
+          }
+          return encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result: results });
+        }
+        const innerAbi = abis[to.toLowerCase()];
+        const { functionName } = decodeFunctionData({ abi: innerAbi, data });
+        mcCounts[functionName] = (mcCounts[functionName] ?? 0) + 1;
+        const map: Record<string, Address> = { CORRECTIONS: correctionAddress, EXECUTION: executionAddress };
+        return encodeFunctionResult({ abi: innerAbi, functionName, result: map[functionName] });
+      },
+    }, { retryCount: 0 }),
+  });
+
+  await mcSdk.withPinnedHelpers(point, async pinned => {
+    const verifyTask = mcSdk.verify(mcClient, pinned);
+    await mcStartedPromise;
+    const correctionsTask = mcSdk.corrections(mcClient, pinned);
+    const executionTask = mcSdk.execution(mcClient, pinned);
+    releaseMc();
+    const [, corr, exec] = await Promise.all([verifyTask, correctionsTask, executionTask]);
+    assert.equal(corr.address.toLowerCase(), correctionAddress.toLowerCase());
+    assert.equal(exec.address.toLowerCase(), executionAddress.toLowerCase());
+  });
+  assert.equal(mcCounts.CORRECTIONS, 1, 'multicall sdk.verify must deduplicate concurrent sdk.corrections');
+  assert.equal(mcCounts.EXECUTION, 1, 'multicall sdk.verify must deduplicate concurrent sdk.execution');
+});
+
+test('AvaSdk.verify isolates concurrent CORRECTIONS and EXECUTION lookups from unrelated verify failures and evicts failed helper lookups', async () => {
+  const abis: Record<string, Abi> = {
+    ...Object.fromEntries(Object.keys(avaAbis).map(k => [addresses[k as keyof CoreAddresses].toLowerCase(), avaAbis[k as keyof CoreAddresses]])),
+    [correctionAddress.toLowerCase()]: correctionsAbi,
+    [executionAddress.toLowerCase()]: executionAbi,
+  };
+  const helperValues: Record<string, Address> = {
+    APPLICATION_REGISTRY: addresses.applications, IDENTITY_REGISTRY: addresses.identities,
+    AUTHORITY_MATRIX: addresses.authority, RULE_PACKAGE_REGISTRY: addresses.packages,
+    EVIDENCE_REGISTRY: addresses.evidence, DISCLOSURE_REGISTRY: addresses.disclosure,
+    GOVERNANCE_KERNEL: addresses.kernel, REQUEST_ALLOCATION: addresses.requests,
+    CORRECTIONS: correctionAddress, EXECUTION: executionAddress,
+  };
+  const multicall3Addr = address(200);
+  const multicall3Abi = parseAbi([
+    'struct Call3 { address target; bool allowFailure; bytes callData; }',
+    'struct Result { bool success; bytes returnData; }',
+    'function aggregate3(Call3[] calls) payable returns (Result[] returnData)',
+  ]);
+
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    // (a) Direct transport: missing code at applications rejects verify without failing concurrent helper lookups.
+    {
+      const counts: Record<string, number> = {};
+      let releaseHelpers!: () => void;
+      const helperGate = new Promise<void>(resolve => { releaseHelpers = resolve; });
+      let correctionsStarted!: () => void;
+      const correctionsStartedPromise = new Promise<void>(resolve => { correctionsStarted = resolve; });
+      const client = createPublicClient({
+        cacheTime: 0,
+        transport: custom({
+          request: async ({ method, params }) => {
+            if (method === 'eth_chainId') return '0x7a69';
+            if (method === 'eth_getCode') {
+              const [to] = params as [Address];
+              return to.toLowerCase() === addresses.applications.toLowerCase() ? '0x' : '0x6000';
+            }
+            assert.equal(method, 'eth_call');
+            const [{ to, data }] = params as [{ to: Address; data: Hex }];
+            const abi = abis[to.toLowerCase()];
+            const { functionName } = decodeFunctionData({ abi, data });
+            counts[functionName] = (counts[functionName] ?? 0) + 1;
+            if (functionName === 'CORRECTIONS') {
+              correctionsStarted();
+              await helperGate;
+            } else if (functionName === 'EXECUTION') {
+              await helperGate;
+            }
+            return encodeFunctionResult({ abi, functionName, result: helperValues[functionName] });
+          },
+        }, { retryCount: 0 }),
+      });
+
+      await sdk.withPinnedHelpers(point, async pinned => {
+        const verifyTask = sdk.verify(client, pinned);
+        await correctionsStartedPromise;
+        const correctionsTask = sdk.corrections(client, pinned);
+        const executionTask = sdk.execution(client, pinned);
+        releaseHelpers();
+        const [verifyRes, corrRes, execRes] = await Promise.allSettled([verifyTask, correctionsTask, executionTask]);
+        assert.equal(verifyRes.status, 'rejected');
+        assert.match(String(verifyRes.reason), /No code at applications/);
+        assert.equal(corrRes.status, 'fulfilled');
+        assert.equal(corrRes.value.address.toLowerCase(), correctionAddress.toLowerCase());
+        assert.equal(execRes.status, 'fulfilled');
+        assert.equal(execRes.value.address.toLowerCase(), executionAddress.toLowerCase());
+      });
+      assert.equal(counts.CORRECTIONS, 1);
+      assert.equal(counts.EXECUTION, 1);
+    }
+
+    // (b) Multicall3 batched path: missing code at applications isolates concurrent helper lookups identically.
+    {
+      const mcCounts: Record<string, number> = {};
+      let releaseMc!: () => void;
+      const mcGate = new Promise<void>(resolve => { releaseMc = resolve; });
+      let mcStarted!: () => void;
+      const mcStartedPromise = new Promise<void>(resolve => { mcStarted = resolve; });
+      const mcSdk = new AvaSdk({ chainId: 31337, addresses }, { multicallAddress: multicall3Addr });
+      const mcClient = createPublicClient({
+        cacheTime: 0,
+        transport: custom({
+          request: async ({ method, params }) => {
+            if (method === 'eth_chainId') return '0x7a69';
+            if (method === 'eth_getCode') {
+              const [to] = params as [Address];
+              return to.toLowerCase() === addresses.applications.toLowerCase() ? '0x' : '0x6000';
+            }
+            assert.equal(method, 'eth_call');
+            const [{ to, data }] = params as [{ to: Address; data: Hex }];
+            if (to.toLowerCase() === multicall3Addr.toLowerCase()) {
+              const decoded = decodeFunctionData({ abi: multicall3Abi, data });
+              const results = [];
+              for (const call of decoded.args[0]) {
+                const innerAbi = abis[call.target.toLowerCase()];
+                const { functionName } = decodeFunctionData({ abi: innerAbi, data: call.callData });
+                mcCounts[functionName] = (mcCounts[functionName] ?? 0) + 1;
+                if (functionName === 'CORRECTIONS') {
+                  mcStarted();
+                  await mcGate;
+                }
+                results.push({ success: true, returnData: encodeFunctionResult({ abi: innerAbi, functionName, result: helperValues[functionName] }) });
+              }
+              return encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result: results });
+            }
+            const innerAbi = abis[to.toLowerCase()];
+            const { functionName } = decodeFunctionData({ abi: innerAbi, data });
+            mcCounts[functionName] = (mcCounts[functionName] ?? 0) + 1;
+            return encodeFunctionResult({ abi: innerAbi, functionName, result: helperValues[functionName] });
+          },
+        }, { retryCount: 0 }),
+      });
+
+      await mcSdk.withPinnedHelpers(point, async pinned => {
+        const verifyTask = mcSdk.verify(mcClient, pinned);
+        await mcStartedPromise;
+        const correctionsTask = mcSdk.corrections(mcClient, pinned);
+        const executionTask = mcSdk.execution(mcClient, pinned);
+        releaseMc();
+        const [verifyRes, corrRes, execRes] = await Promise.allSettled([verifyTask, correctionsTask, executionTask]);
+        assert.equal(verifyRes.status, 'rejected');
+        assert.match(String(verifyRes.reason), /No code at applications/);
+        assert.equal(corrRes.status, 'fulfilled');
+        assert.equal(corrRes.value.address.toLowerCase(), correctionAddress.toLowerCase());
+        assert.equal(execRes.status, 'fulfilled');
+        assert.equal(execRes.value.address.toLowerCase(), executionAddress.toLowerCase());
+      });
+      assert.equal(mcCounts.CORRECTIONS, 1);
+      assert.equal(mcCounts.EXECUTION, 1);
+    }
+
+    // (c) Failure eviction: when CORRECTIONS itself throws during verify, verify and concurrent corrections reject,
+    // and a subsequent sdk.corrections call retries and succeeds.
+    {
+      const counts: Record<string, number> = {};
+      let failCorrections = true;
+      let releaseHelpers!: () => void;
+      const helperGate = new Promise<void>(resolve => { releaseHelpers = resolve; });
+      let correctionsStarted!: () => void;
+      const correctionsStartedPromise = new Promise<void>(resolve => { correctionsStarted = resolve; });
+      const client = createPublicClient({
+        cacheTime: 0,
+        transport: custom({
+          request: async ({ method, params }) => {
+            if (method === 'eth_chainId') return '0x7a69';
+            if (method === 'eth_getCode') return '0x6000';
+            assert.equal(method, 'eth_call');
+            const [{ to, data }] = params as [{ to: Address; data: Hex }];
+            const abi = abis[to.toLowerCase()];
+            const { functionName } = decodeFunctionData({ abi, data });
+            counts[functionName] = (counts[functionName] ?? 0) + 1;
+            if (functionName === 'CORRECTIONS') {
+              if (failCorrections) {
+                correctionsStarted();
+                await helperGate;
+                throw { code: -32603, message: 'CORRECTIONS RPC unavailable' };
+              }
+            }
+            return encodeFunctionResult({ abi, functionName, result: helperValues[functionName] });
+          },
+        }, { retryCount: 0 }),
+      });
+
+      await sdk.withPinnedHelpers(point, async pinned => {
+        const verifyTask = sdk.verify(client, pinned);
+        await correctionsStartedPromise;
+        const correctionsTask = sdk.corrections(client, pinned);
+        releaseHelpers();
+        const [verifyRes, corrRes] = await Promise.allSettled([verifyTask, correctionsTask]);
+        assert.equal(verifyRes.status, 'rejected');
+        assert.match(String(verifyRes.reason), /CORRECTIONS RPC unavailable/);
+        assert.equal(corrRes.status, 'rejected');
+        assert.match(String(corrRes.reason), /CORRECTIONS RPC unavailable/);
+
+        failCorrections = false;
+        const recovered = await sdk.corrections(client, pinned);
+        assert.equal(recovered.address.toLowerCase(), correctionAddress.toLowerCase());
+      });
+      assert.equal(counts.CORRECTIONS, 2);
+    }
+
+    await setImmediate();
+    assert.equal(unhandled.length, 0, 'expected zero unhandled rejections');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+

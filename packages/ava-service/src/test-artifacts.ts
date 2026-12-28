@@ -7,40 +7,81 @@ import { createGzip, createGunzip } from 'node:zlib';
 
 export const artifactLimitBytes = 31_000_000_000;
 
+const DISK_WALK_CONCURRENCY = 32;
+
 async function measureDiskUsageBytes(roots: readonly string[]): Promise<number> {
   const seenInodes = new Set<string>();
   const stack: string[] = [...roots];
   let total = 0;
-  while (stack.length > 0) {
-    const current = stack.pop()!;
-    let stats;
-    try {
-      stats = await lstat(current);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      throw error;
-    }
-    const inodeKey = `${stats.dev}:${stats.ino}`;
-    if (seenInodes.has(inodeKey)) continue;
-    seenInodes.add(inodeKey);
-    const entryBytes = typeof stats.blocks === 'number' && Number.isFinite(stats.blocks) && stats.blocks >= 0
-      ? stats.blocks * 512
-      : stats.size;
-    total += entryBytes;
-    if (stats.isDirectory()) {
-      let entries: string[];
+  let active = 0;
+  let hasError = false;
+  let firstError: unknown;
+
+  await new Promise<void>((resolveWalk, rejectWalk) => {
+    const finishIfIdle = () => {
+      if (active === 0 && (hasError || stack.length === 0)) {
+        if (hasError) rejectWalk(firstError);
+        else resolveWalk();
+      }
+    };
+    const visit = async (current: string) => {
+      let stats;
       try {
-        entries = await readdir(current);
+        stats = await lstat(current);
       } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
         throw error;
       }
-      for (const name of entries) {
-        stack.push(join(current, name));
+      if (hasError) return;
+      const inodeKey = `${stats.dev}:${stats.ino}`;
+      if (seenInodes.has(inodeKey)) return;
+      seenInodes.add(inodeKey);
+      const entryBytes = typeof stats.blocks === 'number' && Number.isFinite(stats.blocks) && stats.blocks >= 0
+        ? stats.blocks * 512
+        : stats.size;
+      total += entryBytes;
+      if (stats.isDirectory()) {
+        let entries: string[];
+        try {
+          entries = await readdir(current);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT' || code === 'ENOTDIR') return;
+          throw error;
+        }
+        if (hasError) return;
+        for (const name of entries) {
+          stack.push(join(current, name));
+        }
       }
-    }
-  }
+    };
+    const pump = () => {
+      if (hasError) {
+        finishIfIdle();
+        return;
+      }
+      while (active < DISK_WALK_CONCURRENCY && stack.length > 0) {
+        const current = stack.pop()!;
+        active += 1;
+        void visit(current).then(
+          () => {
+            active -= 1;
+            pump();
+          },
+          (error) => {
+            if (!hasError) {
+              hasError = true;
+              firstError = error;
+            }
+            active -= 1;
+            finishIfIdle();
+          },
+        );
+      }
+      finishIfIdle();
+    };
+    pump();
+  });
   return total;
 }
 
@@ -133,16 +174,27 @@ async function archiveState(statePath: string) {
   if (!before.isFile()) throw new Error('Test checkpoint must be a regular file');
   const checkpointPath = `${statePath}.checkpoint.json`;
   const checkpointBytes = await readFile(checkpointPath);
-  const checkpoint = JSON.parse(checkpointBytes.toString('utf8'));
-  if (checkpoint.status !== 'saved' || !/^[a-f0-9]{64}$/.test(checkpoint.sha256)) {
+  const checkpoint: unknown = JSON.parse(checkpointBytes.toString('utf8'));
+  // Keep this module self-contained (no sibling imports) for isolated launcher fixtures.
+  if (checkpoint === null || typeof checkpoint !== 'object' || Array.isArray(checkpoint)
+    || !('status' in checkpoint) || checkpoint.status !== 'saved'
+    || !('sha256' in checkpoint) || typeof checkpoint.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(checkpoint.sha256)) {
     throw new Error('Test checkpoint is not sealed');
   }
   const temporary = `${statePath}.gz.${randomUUID()}.tmp`;
   try {
     const originalHash = createHash('sha256');
-    const source = createReadStream(statePath);
-    source.on('data', chunk => originalHash.update(chunk));
-    await pipeline(source, createGzip(), createWriteStream(temporary, { flags: 'wx', mode: 0o600 }));
+    await pipeline(
+      createReadStream(statePath),
+      async function* (chunks: AsyncIterable<Buffer | Uint8Array | string>) {
+        for await (const chunk of chunks) {
+          originalHash.update(chunk);
+          yield chunk;
+        }
+      },
+      createGzip(),
+      createWriteStream(temporary, { flags: 'wx', mode: 0o600 }),
+    );
     const restoredHash = createHash('sha256');
     await pipeline(createReadStream(temporary), createGunzip(), async chunks => {
       for await (const chunk of chunks) restoredHash.update(chunk);

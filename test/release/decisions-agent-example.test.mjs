@@ -20,43 +20,44 @@ test('examples/decisions-agent/consumer/workflow.ts uses only public consumer SD
   await assertIndependentSdkImports(resolve(exampleDir, 'consumer'));
 });
 
-test('the decision example runs through L0 to L2 offline and requires an API key in live OpenAI mode', async () => {
-  const { stdout } = await execFileAsync(
-    process.execPath,
-    ['--import', 'tsx', resolve(exampleDir, 'run.ts')],
-    { cwd: root, env: { ...process.env, OPENAI_API_KEY: '' } },
-  );
-  const summary = JSON.parse(stdout);
+describe('examples/decisions-agent live Anvil flows', { concurrency: 4 }, () => {
+  test('the decision example runs through L0 to L2 offline and requires an API key in live OpenAI mode', async () => {
+    const [{ stdout }] = await Promise.all([
+      execFileAsync(
+        process.execPath,
+        ['--import', 'tsx', resolve(exampleDir, 'run.ts')],
+        { cwd: root, env: { ...process.env, OPENAI_API_KEY: '' } },
+      ),
+      // Live mode exits before contacting the provider if OPENAI_API_KEY is missing.
+      assert.rejects(
+        () => execFileAsync(
+          process.execPath,
+          ['--import', 'tsx', resolve(exampleDir, 'run.ts'), '--live-openai'],
+          { cwd: root, env: { ...process.env, OPENAI_API_KEY: '' } },
+        ),
+        (err) => err?.code === 1 && typeof err?.stderr === 'string' && err.stderr.includes('OPENAI_API_KEY'),
+      ),
+    ]);
+    const summary = JSON.parse(stdout);
 
-  assert.equal(summary.mode, 'offline');
-  assert.equal(summary.l1.status, 'assessed');
-  assert.equal(summary.l1.commitmentVerified, true);
-  assert.equal(summary.l1.roundTripVerified, true);
-  assert.deepEqual(summary.l1.tieredProviders, ['ollama', 'openai-decisions']);
-  assert.equal(summary.l1.handoff.version, 'ava.decision-handoff.v1');
-  assert.deepEqual(summary.l1.handoff.unresolvedNames, ['eligible', 'route']);
-  assert.equal(summary.l1.offchainReceipt.commitment, summary.l1.receiptHash);
-  assert.equal(summary.l1.offchainReceipt.scopeHash, summary.l1.questionsHash);
-  assert.equal(summary.l1.offchainReceipt.merkleVerified, true);
+    assert.equal(summary.mode, 'offline');
+    assert.equal(summary.l1.status, 'assessed');
+    assert.equal(summary.l1.commitmentVerified, true);
+    assert.equal(summary.l1.roundTripVerified, true);
+    assert.deepEqual(summary.l1.tieredProviders, ['ollama', 'openai-decisions']);
+    assert.equal(summary.l1.handoff.version, 'ava.decision-handoff.v1');
+    assert.deepEqual(summary.l1.handoff.unresolvedNames, ['eligible', 'route']);
+    assert.equal(summary.l1.offchainReceipt.commitment, summary.l1.receiptHash);
+    assert.equal(summary.l1.offchainReceipt.scopeHash, summary.l1.questionsHash);
+    assert.equal(summary.l1.offchainReceipt.merkleVerified, true);
 
-  assert.equal(summary.l2.status, 'recommended');
-  assert.equal(summary.l2.commitmentVerified, true);
-  assert.equal(summary.l2.roundTripVerified, true);
-  assert.equal(summary.l2.decodedFunction, 'choose');
-  assert.deepEqual(summary.l2.commandKeys, ['data', 'to']);
+    assert.equal(summary.l2.status, 'recommended');
+    assert.equal(summary.l2.commitmentVerified, true);
+    assert.equal(summary.l2.roundTripVerified, true);
+    assert.equal(summary.l2.decodedFunction, 'choose');
+    assert.deepEqual(summary.l2.commandKeys, ['data', 'to']);
+  });
 
-  // Live mode exits before contacting the provider if OPENAI_API_KEY is missing.
-  await assert.rejects(
-    () => execFileAsync(
-      process.execPath,
-      ['--import', 'tsx', resolve(exampleDir, 'run.ts'), '--live-openai'],
-      { cwd: root, env: { ...process.env, OPENAI_API_KEY: '' } },
-    ),
-    (err) => err?.code === 1 && typeof err?.stderr === 'string' && err.stderr.includes('OPENAI_API_KEY'),
-  );
-});
-
-describe('examples/decisions-agent live Anvil flows', { concurrency: 2 }, () => {
   test('examples/decisions-agent/run.ts --anvil completes live Anvil HTTP L1 anchoring and permissionless materialization', async () => {
     const { stdout } = await execFileAsync(
       process.execPath,

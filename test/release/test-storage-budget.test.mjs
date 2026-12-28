@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {mkdir, mkdtemp, readFile, rm, stat, writeFile} from 'node:fs/promises';
+import {link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 
 test('owned checks clean successes, preserve three failures and refuse further accumulation',async()=>{
@@ -38,5 +38,24 @@ test('capacity admission counts allocated bytes and preserves all files when the
   await assert.rejects(assertArtifactCapacity(fixture,1024),/capacity reached/i);
   assert.deepEqual(await readFile(resolve(fixture,'.local','keep.bin')),before);
   assert((await assertArtifactCapacity(fixture))>=16*1024);
+ }finally{await rm(fixture,{recursive:true,force:true,maxRetries:3});}
+});
+
+test('capacity walk deduplicates hardlinks and ignores symlink targets across nested trees',async()=>{
+ const {assertArtifactCapacity}=await import('../../scripts/test-artifacts.mjs');
+ const fixture=await mkdtemp(resolve('.tmp/storage-budget-walk-'));
+ try{
+  const outside=resolve(fixture,'outside');
+  await mkdir(resolve(fixture,'.local/nested/a'),{recursive:true});
+  await mkdir(resolve(fixture,'.tmp/nested/b'),{recursive:true});
+  await mkdir(outside,{recursive:true});
+  await writeFile(resolve(outside,'big.bin'),Buffer.alloc(256*1024,2));
+  const payload=resolve(fixture,'.local/nested/a/shared.bin');
+  await writeFile(payload,Buffer.alloc(64*1024,1));
+  const baseBytes=await assertArtifactCapacity(fixture);
+  await link(payload,resolve(fixture,'.tmp/nested/b/shared-hardlink.bin'));
+  await symlink(outside,resolve(fixture,'.local/nested/outside-link'),'dir');
+  const afterBytes=await assertArtifactCapacity(fixture);
+  assert.ok(afterBytes<baseBytes+32*1024,`expected hardlink dedupe and non-followed symlink, got delta=${afterBytes-baseBytes}`);
  }finally{await rm(fixture,{recursive:true,force:true,maxRetries:3});}
 });

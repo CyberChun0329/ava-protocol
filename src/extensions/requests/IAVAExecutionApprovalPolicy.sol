@@ -8,7 +8,7 @@ library AVAExecutionApproval {
 }
 
 /// @notice Decide whether an existing approval still authorises execution.
-/// @dev This check replaces only the check of the original allocator’s current authority.
+/// @dev This check replaces only the check of the original allocator's current authority.
 ///      Split execution calls it at consumeSplit, completeAttempt and consumeRecovery.
 ///      After consumption, check that the request remains incomplete and uncancelled.
 ///      Requiring an unconsumed request would block both completion and recovery.

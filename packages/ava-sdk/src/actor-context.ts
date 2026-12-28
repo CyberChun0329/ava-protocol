@@ -3,8 +3,23 @@ import { authorityAbi, identitiesAbi, kernelAbi } from './abi.js';
 import { readContractsCanonical, type CanonicalReadCall } from './canonical-batch.js';
 import type { Authority, AvaSdk, ReadPoint } from './index.js';
 import { AvaReadError } from './read-errors.js';
-import { CanonicalSnapshotChanged, withPinnedReadPoint } from './read-point.js';
+import { CanonicalSnapshotChanged, runPinnedRead } from './read-point.js';
 import { isBytes32Hex, isRecord, MAX_UINT64 } from './validation.js';
+
+// Narrow inline ABIs so standalone `readPermissionState` tree-shakes full Core ABIs.
+const kernelAuthorityLinkAbi = [
+  { type: 'function', name: 'AUTHORITY_MATRIX', inputs: [], outputs: [{ name: '', type: 'address' }], stateMutability: 'view' },
+] as const;
+
+const authorityPermissionStateAbi = [
+  {
+    type: 'function',
+    name: 'permissionState',
+    inputs: [{ name: 'appId', type: 'bytes32' }, { name: 'roleKey', type: 'bytes32' }, { name: 'actionKey', type: 'bytes32' }],
+    outputs: [{ name: 'allowed', type: 'bool' }, { name: 'revocationEpoch', type: 'uint64' }],
+    stateMutability: 'view',
+  },
+] as const;
 
 export interface ActorContextQuery {
   account: Address;
@@ -38,7 +53,7 @@ export async function readActorContext(sdk: AvaSdk, client: PublicClient,
     if (!actionKeys.every(isBytes32Hex)) throw new AvaReadError();
     const chainId = sdk.deployment.chainId;
     const { kernel, identities, authority } = sdk.deployment.addresses;
-    return await withPinnedReadPoint(client, chainId, point, async resolvedPoint => {
+    return await runPinnedRead(client, chainId, point, async resolvedPoint => {
       const [identityLink, authorityLink, subjectId] = (await readContractsCanonical(client, [
         { address: kernel, abi: kernelAbi, functionName: 'IDENTITY_REGISTRY' },
         { address: kernel, abi: kernelAbi, functionName: 'AUTHORITY_MATRIX' },
@@ -112,10 +127,10 @@ export async function readPermissionState(
     }
     const chainId = sdk.deployment.chainId;
     const { kernel, authority } = sdk.deployment.addresses;
-    return await withPinnedReadPoint(client, chainId, point, async resolvedPoint => {
+    return await runPinnedRead(client, chainId, point, async resolvedPoint => {
       const [authorityLink, state] = (await readContractsCanonical(client, [
-        { address: kernel, abi: kernelAbi, functionName: 'AUTHORITY_MATRIX' },
-        { address: authority, abi: authorityAbi, functionName: 'permissionState', args: [appId, roleKey, actionKey] },
+        { address: kernel, abi: kernelAuthorityLinkAbi, functionName: 'AUTHORITY_MATRIX' },
+        { address: authority, abi: authorityPermissionStateAbi, functionName: 'permissionState', args: [appId, roleKey, actionKey] },
       ], resolvedPoint, sdk.batchOptions)) as [Address, readonly [boolean, bigint]];
       if (authorityLink.toLowerCase() !== authority.toLowerCase()) throw new AvaReadError();
       if (!Array.isArray(state) || state.length !== 2) throw new AvaReadError();

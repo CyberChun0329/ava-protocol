@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createPublicClient, custom, keccak256, toHex, type Address, type Hex } from 'viem';
 import { DecisionKind, type AvaExtensions } from '@ava-protocol/sdk';
+import { encodeDecisionsCall, makeDecisionOption, makeDecisionRequest } from './_decisions-mock.ts';
 import {
   AvaAgentError,
   AvaDecisionAgent,
@@ -28,6 +29,22 @@ const ROLE = keccak256(toHex('role.reviewer'));
 const AUTH = keccak256(toHex('auth.reviewer'));
 const ACTOR = { account: '0x00000000000000000000000000000000000000a1' as Address, roleKey: ROLE, authorityId: AUTH };
 const REGISTRY = '0x00000000000000000000000000000000000000d1' as Address;
+const encodeDecisionCall = (data: Hex, appId: Hex = APP_ID, workflowKey: Hex = WORKFLOW) =>
+  encodeDecisionsCall(
+    data,
+    makeDecisionRequest({
+      appId,
+      workflowKey,
+      executor: ACTOR.account,
+      creator: ACTOR.account,
+      creatorRoleKey: ACTOR.roleKey,
+      creatorAuthorityId: ACTOR.authorityId,
+    }),
+    [
+      makeDecisionOption(OPT_A, DecisionKind.Substantive, OPT_A),
+      makeDecisionOption(OPT_B, DecisionKind.Substantive, OPT_B),
+    ],
+  );
 const BLOCK_HASH = keccak256(toHex('block.1'));
 
 test('batch validation rejects duplicate question names, invalid cardinality and unsupported media', () => {
@@ -221,6 +238,12 @@ test('computeTopMargin computes exact top1 - top2 probability gap and rejects ma
   assert.equal(computeTopMargin({ a: 0.71, b: 0.29 }), 0.42);
   assert.equal(computeTopMargin({ a: 0.51, b: 0.49, c: 0.0 }), 0.02);
   assert.equal(computeTopMargin({ only: 1 }), undefined);
+  assert.equal(computeTopMargin({ a: 0.7, b: 0.5 }), undefined);
+  assert.equal(computeTopMargin([0.8, 0.3]), undefined);
+  for (const badTotal of [0, 1, -1, 2.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(computeTopMargin({ a: 0.6, b: 0.3 }, badTotal), undefined, `totalCount=${String(badTotal)}`);
+  }
+  assert.equal(computeTopMargin({ a: 0.6, b: 0.2 }, 3), 0.4);
 });
 
 test('asChoiceProvider bridges DecisionProvider into ChoiceProvider preserving probabilities and abstentions', async () => {
@@ -281,31 +304,22 @@ test('AvaDecisionAgent accepts a DecisionProvider directly and enforces minimumM
   const client = createPublicClient({
     cacheTime: 0,
     transport: custom({
-      request: async ({ method }) => {
+      request: async ({ method, params }) => {
         if (method === 'eth_chainId') return '0x7a69';
         if (method === 'eth_getBlockByNumber') {
           return { hash: BLOCK_HASH, number: '0xa', timestamp: '0x640', transactions: [] };
         }
+        if (method === 'eth_call') {
+          const [call] = params as [{ data: Hex }];
+          return encodeDecisionCall(call.data);
+        }
         throw new Error(`Unexpected RPC ${method}`);
       },
-    }),
+    }, { retryCount: 0 }),
   });
   const extensions = {
     sdk: { deployment: { chainId: 31337 } },
-    decisions: () => ({
-      address: REGISTRY,
-      read: {
-        getRequest: async () => ({
-          input: { appId: APP_ID, workflowKey: WORKFLOW, packageId: 1n },
-          supportRevision: 1n,
-          lastDecisionId: 0n,
-        }),
-      },
-    }),
-    admissibleDecisions: async () => [
-      { key: OPT_A, kind: DecisionKind.Substantive, actionKey: OPT_A, parametersHash: OPT_A, notBefore: 0n, conditionsHash: OPT_A },
-      { key: OPT_B, kind: DecisionKind.Substantive, actionKey: OPT_B, parametersHash: OPT_B, notBefore: 0n, conditionsHash: OPT_B },
-    ],
+    decisions: () => ({ address: REGISTRY }),
     chooseDecision: () => ({ to: REGISTRY, data: '0x1234' as Hex }),
   } as unknown as AvaExtensions;
 
@@ -360,32 +374,23 @@ test('AvaDecisionAgent handles JSON and images, respects timeouts and reports in
   const client = createPublicClient({
     cacheTime: 0,
     transport: custom({
-      request: async ({ method }) => {
+      request: async ({ method, params }) => {
         rpcCalls++;
         if (method === 'eth_chainId') return '0x7a69';
         if (method === 'eth_getBlockByNumber') {
           return { hash: BLOCK_HASH, number: '0xa', timestamp: '0x640', transactions: [] };
         }
+        if (method === 'eth_call') {
+          const [call] = params as [{ data: Hex }];
+          return encodeDecisionCall(call.data);
+        }
         throw new Error(`Unexpected RPC ${method}`);
       },
-    }),
+    }, { retryCount: 0 }),
   });
   const extensions = {
     sdk: { deployment: { chainId: 31337 } },
-    decisions: () => ({
-      address: REGISTRY,
-      read: {
-        getRequest: async () => ({
-          input: { appId: APP_ID, workflowKey: WORKFLOW, packageId: 1n },
-          supportRevision: 1n,
-          lastDecisionId: 0n,
-        }),
-      },
-    }),
-    admissibleDecisions: async () => [
-      { key: OPT_A, kind: DecisionKind.Substantive, actionKey: OPT_A, parametersHash: OPT_A, notBefore: 0n, conditionsHash: OPT_A },
-      { key: OPT_B, kind: DecisionKind.Substantive, actionKey: OPT_B, parametersHash: OPT_B, notBefore: 0n, conditionsHash: OPT_B },
-    ],
+    decisions: () => ({ address: REGISTRY }),
     chooseDecision: () => ({ to: REGISTRY, data: '0x1234' as Hex }),
   } as unknown as AvaExtensions;
 
@@ -518,31 +523,22 @@ test('parseAdvice rejects a bad reason hash, an altered snapshot and extra field
   const client = createPublicClient({
     cacheTime: 0,
     transport: custom({
-      request: async ({ method }) => {
+      request: async ({ method, params }) => {
         if (method === 'eth_chainId') return '0x7a69';
         if (method === 'eth_getBlockByNumber') {
           return { hash: BLOCK_HASH, number: '0xa', timestamp: '0x640', transactions: [] };
         }
+        if (method === 'eth_call') {
+          const [call] = params as [{ data: Hex }];
+          return encodeDecisionCall(call.data);
+        }
         throw new Error(`Unexpected RPC ${method}`);
       },
-    }),
+    }, { retryCount: 0 }),
   });
   const extensions = {
     sdk: { deployment: { chainId: 31337 } },
-    decisions: () => ({
-      address: REGISTRY,
-      read: {
-        getRequest: async () => ({
-          input: { appId: APP_ID, workflowKey: WORKFLOW, packageId: 1n },
-          supportRevision: 1n,
-          lastDecisionId: 0n,
-        }),
-      },
-    }),
-    admissibleDecisions: async () => [
-      { key: OPT_A, kind: DecisionKind.Substantive, actionKey: OPT_A, parametersHash: OPT_A, notBefore: 0n, conditionsHash: OPT_A },
-      { key: OPT_B, kind: DecisionKind.Substantive, actionKey: OPT_B, parametersHash: OPT_B, notBefore: 0n, conditionsHash: OPT_B },
-    ],
+    decisions: () => ({ address: REGISTRY }),
     chooseDecision: () => ({ to: REGISTRY, data: '0x1234' as Hex }),
   } as unknown as AvaExtensions;
 
@@ -663,44 +659,21 @@ test('AvaDecisionAgent validates system instructions before RPC and preserves us
   const client = createPublicClient({
     cacheTime: 0,
     transport: custom({
-      request: async ({ method }) => {
+      request: async ({ method, params }) => {
         rpcCalls++;
         if (method === 'eth_chainId') return '0x7a69';
         if (method === 'eth_getBlockByNumber') return { hash: blockHash, number: '0x2', timestamp: '0x20', transactions: [] };
+        if (method === 'eth_call') {
+          const [call] = params as [{ data: Hex }];
+          return encodeDecisionCall(call.data, keccak256(toHex('app')), keccak256(toHex('wf')));
+        }
         throw new Error(`unexpected ${method}`);
       },
     }, { retryCount: 0 }),
   });
   const extensions = {
     sdk: { deployment: { chainId: 31337 } },
-    decisions: () => ({
-      address: REGISTRY,
-      read: {
-        getRequest: async () => ({
-          id: 1n,
-          input: {
-            appId: keccak256(toHex('app')),
-            workflowKey: keccak256(toHex('wf')),
-            packageId: 1n,
-            requestHash: keccak256(toHex('req')),
-            executor: ACTOR.account,
-            responseClass: keccak256(toHex('rc')),
-            burdenHash: keccak256(toHex('bh')),
-            validUntil: 999999n,
-          },
-          creator: ACTOR.account,
-          creatorRoleKey: ACTOR.roleKey,
-          creatorAuthorityId: ACTOR.authorityId,
-          createdAt: 1n,
-          supportRevision: 1n,
-          lastDecisionId: 0n,
-        }),
-      },
-    }),
-    admissibleDecisions: async () => [
-      { key: OPT_A, kind: DecisionKind.Substantive, actionKey: OPT_A, parametersHash: OPT_A, notBefore: 0n, conditionsHash: OPT_A },
-      { key: OPT_B, kind: DecisionKind.Substantive, actionKey: OPT_B, parametersHash: OPT_B, notBefore: 0n, conditionsHash: OPT_B },
-    ],
+    decisions: () => ({ address: REGISTRY }),
     chooseDecision: () => ({ to: REGISTRY, data: '0x1234' as Hex }),
   } as unknown as AvaExtensions;
 
@@ -867,43 +840,20 @@ test('L2 advice keeps tier and member traces, checks media access and respects c
   const client = createPublicClient({
     cacheTime: 0,
     transport: custom({
-      request: async ({ method }) => {
+      request: async ({ method, params }) => {
         if (method === 'eth_chainId') return '0x7a69';
         if (method === 'eth_getBlockByNumber') return { hash: blockHash, number: '0x3', timestamp: '0x30', transactions: [] };
+        if (method === 'eth_call') {
+          const [call] = params as [{ data: Hex }];
+          return encodeDecisionCall(call.data, keccak256(toHex('app')), keccak256(toHex('wf')));
+        }
         throw new Error(`unexpected ${method}`);
       },
     }, { retryCount: 0 }),
   });
   const extensions = {
     sdk: { deployment: { chainId: 31337 } },
-    decisions: () => ({
-      address: REGISTRY,
-      read: {
-        getRequest: async () => ({
-          id: 1n,
-          input: {
-            appId: keccak256(toHex('app')),
-            workflowKey: keccak256(toHex('wf')),
-            packageId: 1n,
-            requestHash: keccak256(toHex('req')),
-            executor: ACTOR.account,
-            responseClass: keccak256(toHex('rc')),
-            burdenHash: keccak256(toHex('bh')),
-            validUntil: 999999n,
-          },
-          creator: ACTOR.account,
-          creatorRoleKey: ACTOR.roleKey,
-          creatorAuthorityId: ACTOR.authorityId,
-          createdAt: 1n,
-          supportRevision: 1n,
-          lastDecisionId: 0n,
-        }),
-      },
-    }),
-    admissibleDecisions: async () => [
-      { key: OPT_A, kind: DecisionKind.Substantive, actionKey: OPT_A, parametersHash: OPT_A, notBefore: 0n, conditionsHash: OPT_A },
-      { key: OPT_B, kind: DecisionKind.Substantive, actionKey: OPT_B, parametersHash: OPT_B, notBefore: 0n, conditionsHash: OPT_B },
-    ],
+    decisions: () => ({ address: REGISTRY }),
     chooseDecision: () => ({ to: REGISTRY, data: '0x1234' as Hex }),
   } as unknown as AvaExtensions;
 

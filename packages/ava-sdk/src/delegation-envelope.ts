@@ -7,7 +7,7 @@ import {
   isNonZeroAddress,
 } from './validation.js';
 
-export const L1_ENVELOPE_PARAMS = [
+const L1_ENVELOPE_PARAMS = [
   { type: 'uint256' },
   { type: 'address' },
   { type: 'uint8' },
@@ -15,7 +15,7 @@ export const L1_ENVELOPE_PARAMS = [
   { type: 'bytes' },
 ] as const;
 
-export interface L1SignatureEnvelopeInput {
+interface L1SignatureEnvelopeInput {
   readonly mandateId: bigint;
   readonly verifyingContract: Address;
   readonly kind: number;
@@ -46,7 +46,7 @@ export function encodeL1Envelope(
   ]);
 }
 
-export interface DecodedL1Envelope {
+interface DecodedL1Envelope {
   readonly mandateId: bigint;
   readonly verifyingContract: Address;
   readonly kind: 1 | 2;
@@ -58,7 +58,7 @@ export function decodeL1Envelope(
   magic: Hex,
   signature: Hex,
 ): DecodedL1Envelope | null {
-  if (typeof signature !== 'string' || signature.length <= 132 || signature.slice(0, 18).toLowerCase() !== magic || !isHexString(signature)) {
+  if (typeof signature !== 'string' || signature.length <= 132 || signature.slice(0, 18).toLowerCase() !== magic.toLowerCase() || !isHexString(signature)) {
     return null;
   }
   const payload = `0x${signature.slice(18)}` as Hex;

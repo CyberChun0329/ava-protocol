@@ -31,7 +31,7 @@ export interface LiveAnvilDelegatedDemoResult {
 }
 
 /**
- * Use v1 delegation on Anvil to sign an L1 receipt and register evidence in L2.
+ * Use delegation on Anvil to sign an off-chain receipt and register evidence on-chain.
  * Check the audit routes and sync the workflow before and after bumping the principal epoch.
  */
 export async function runLiveAnvilDelegatedDemo(): Promise<LiveAnvilDelegatedDemoResult> {
@@ -62,7 +62,7 @@ export async function runLiveAnvilDelegatedDemo(): Promise<LiveAnvilDelegatedDem
       permissions: [[DEMO_ROLE_SIGNER, DEMO_ACTION_ATTEST], [DEMO_ROLE_SIGNER, ACTION_REGISTER_EVIDENCE]],
     });
 
-    // Enable L1 receipt signing and L2 evidence registration.
+    // Enable off-chain receipt signing and on-chain evidence registration.
     const delegatableBase = { appId: DEMO_APP_ID, roleKey: DEMO_ROLE_SIGNER, maxDuration: 7200n, enabled: true };
     await send(admin!, extensions.configureDelegatableAction({
       ...delegatableBase, actionKey: DEMO_ACTION_ATTEST, target: offchainAnchor,
@@ -94,7 +94,7 @@ export async function runLiveAnvilDelegatedDemo(): Promise<LiveAnvilDelegatedDem
     assert.equal(assessment.status, 'assessed');
     const now = latestBlock.timestamp;
 
-    // Grant separate L1 and L2 mandates to the delegate key.
+    // Grant separate off-chain receipt and on-chain execution mandates to the delegate key.
     const mandateBase = {
       appId: DEMO_APP_ID, workflowKey: DEMO_WORKFLOW_KEY, roleKey: DEMO_ROLE_SIGNER, principalSubjectId: principalAuth,
       delegate: agentWallet!.account.address, exactCallHash: zeroHash, policyModule: zeroAddress,
@@ -114,7 +114,7 @@ export async function runLiveAnvilDelegatedDemo(): Promise<LiveAnvilDelegatedDem
     }));
     const l2MandateId = 2n;
 
-    // Sign the L1 receipt and register evidence under the L2 mandate.
+    // Sign the off-chain receipt and register evidence under the on-chain mandate.
     const delegationDomain: DelegationDomain = { chainId: 31337, verifyingContract: delegation };
     const receiptDomain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: offchainAnchor };
     const unsignedReceipt = prepareDecisionOffchainReceipt(assessment, {

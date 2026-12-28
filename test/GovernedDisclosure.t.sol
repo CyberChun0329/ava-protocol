@@ -674,6 +674,260 @@ contract GovernedDisclosureTest is RequestAllocationFixture {
         _assertClosedWithHistory(id, receiptHash);
     }
 
+    function testExecuteDisclosureSupportResourceRetirementAndDriftPrecedence() public {
+        // 1. Healthy packages + retired support resource must revert EvidenceUnavailable(support) atomically.
+        AVAGovernedDisclosure.DisclosureParameters memory params = _parameters();
+        uint256 id = _requestDisclosure(params);
+        _approveRequest(id);
+        uint256 supportEvidence = requestAllocation.getRequest(id).evidenceReceiptId;
+        _deactivateResource(bindings.getBinding(supportEvidence).resourceId);
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.EvidenceUnavailable.selector, supportEvidence));
+        executor.executeDisclosure(id, params);
+        _assertUnconsumed(id);
+
+        // 2. Retired support resource + drifted support package (with separate healthy target package)
+        //    must revert InvalidState(requestPackageId) rather than masking drift as EvidenceUnavailable.
+        (bytes32 driftResource,,,) = _setupDistinctTarget("drift-precedence");
+
+        AVAGovernedDisclosure.DisclosureParameters memory driftParams = _parameters();
+        driftParams.resourceId = driftResource;
+        uint256 driftReqId = _requestDisclosure(driftParams);
+        _approveRequest(driftReqId);
+        uint256 driftSupportEv = requestAllocation.getRequest(driftReqId).evidenceReceiptId;
+        _deactivateResource(bindings.getBinding(driftSupportEv).resourceId);
+
+        address driftedModule = packageRegistry.getModule(requestPackageId, AVACapabilityKeys.APPLICATION);
+        requestVm.etch(driftedModule, hex"600160005260206000f3");
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, requestPackageId));
+        executor.executeDisclosure(driftReqId, driftParams);
+    }
+
+    function _setupDistinctTarget(bytes32 tag)
+        private
+        returns (bytes32 resource, uint256 evidenceId, uint256 packageId, address appModule)
+    {
+        PermissiveApplicationModule targetApp = new PermissiveApplicationModule(APP);
+        appModule = address(targetApp);
+        bytes32 targetWorkflow = keccak256(abi.encode("disclosure.drift.wf", tag));
+        packageId = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                targetWorkflow,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256(abi.encode("disclosure.drift.compat", tag)),
+                "test:drift-target"
+            ),
+            _coreBindings(targetApp)
+        );
+        resource = keccak256(abi.encode("disclosure.drift.res", tag));
+        bytes32 digest = keccak256(abi.encode("disclosure.drift.ct", tag));
+        requestVm.startPrank(SOURCE_ACTOR);
+        privacy.registerResource(resource, CASE_ID, MATERIAL, digest, ROLE_SOURCE, _authority(ROLE_SOURCE));
+        evidenceId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput(
+                APP,
+                targetWorkflow,
+                packageId,
+                ROLE_SOURCE,
+                _authority(ROLE_SOURCE),
+                digest,
+                keccak256("sha256.encrypted-envelope.v1"),
+                requestPolicyId,
+                _authority(ROLE_SOURCE),
+                bindings.uriFor(resource)
+            )
+        );
+        bindings.bindEvidence(evidenceId, resource, ROLE_SOURCE, _authority(ROLE_SOURCE));
+        requestVm.stopPrank();
+    }
+
+    function testDistinctSupportDriftNotMaskedByInactiveTargetResourceEvidenceOrPolicy() public {
+        (bytes32 resA,, ,) = _setupDistinctTarget("sup-res");
+        (bytes32 resB, uint256 evB,,) = _setupDistinctTarget("sup-ev");
+        (bytes32 resC,,,) = _setupDistinctTarget("sup-pol");
+
+        AVAGovernedDisclosure.DisclosureParameters memory pA = _parameters();
+        pA.resourceId = resA;
+        uint256 reqA = _requestDisclosure(pA);
+        _approveRequest(reqA);
+
+        AVAGovernedDisclosure.DisclosureParameters memory pB = _parameters();
+        pB.resourceId = resB;
+        uint256 reqB = _requestDisclosure(pB);
+        _approveRequest(reqB);
+
+        AVAGovernedDisclosure.DisclosureParameters memory pC = _parameters();
+        pC.resourceId = resC;
+        uint256 reqC = _requestDisclosure(pC);
+        _approveRequest(reqC);
+
+        _deactivateResource(resA);
+        _revokeEvidence(evB);
+        requestVm.prank(SOURCE_ACTOR);
+        privacy.deactivatePolicy(privacyPolicyId, ROLE_SOURCE, _authority(ROLE_SOURCE));
+
+        address supportApp = packageRegistry.getModule(requestPackageId, AVACapabilityKeys.APPLICATION);
+        requestVm.etch(supportApp, hex"600160005260206000f3");
+
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, requestPackageId));
+        executor.executeDisclosure(reqA, pA);
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, requestPackageId));
+        executor.executeDisclosure(reqB, pB);
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, requestPackageId));
+        executor.executeDisclosure(reqC, pC);
+    }
+
+    function testDistinctSupportDriftNotMaskedByInactiveTargetSubject() public {
+        PermissiveApplicationModule targetApp = new PermissiveApplicationModule(APP);
+        bytes32 targetWorkflow = keccak256("disclosure.drift.wf.sup-subj");
+        uint256 targetPackage = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                targetWorkflow,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256("disclosure.drift.compat.sup-subj"),
+                "test:drift-target-subj"
+            ),
+            _coreBindings(targetApp)
+        );
+        bytes32 targetRole = keccak256("disclosure.drift.role.sup-subj");
+        bytes32 targetSubject = keccak256("disclosure.drift.subj.sup-subj");
+        address targetActor = address(0x7272);
+        identityRegistry.assignSubject(targetActor, APP, targetRole, targetSubject, "test:drift-target-subj");
+        authorityMatrix.setPermission(APP, targetRole, AVACoreTypes.ACTION_REGISTER_EVIDENCE, true);
+
+        bytes32 resource = keccak256("disclosure.drift.res.sup-subj");
+        bytes32 digest = keccak256("disclosure.drift.ct.sup-subj");
+        requestVm.prank(SOURCE_ACTOR);
+        privacy.registerResource(resource, CASE_ID, MATERIAL, digest, ROLE_SOURCE, _authority(ROLE_SOURCE));
+        string memory uri = bindings.uriFor(resource);
+        requestVm.prank(targetActor);
+        uint256 targetEv = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput(
+                APP,
+                targetWorkflow,
+                targetPackage,
+                targetRole,
+                targetSubject,
+                digest,
+                keccak256("sha256.encrypted-envelope.v1"),
+                requestPolicyId,
+                targetSubject,
+                uri
+            )
+        );
+        requestVm.prank(SOURCE_ACTOR);
+        bindings.bindEvidence(targetEv, resource, ROLE_SOURCE, _authority(ROLE_SOURCE));
+
+        AVAGovernedDisclosure.DisclosureParameters memory params = _parameters();
+        params.resourceId = resource;
+        uint256 reqId = _requestDisclosure(params);
+        _approveRequest(reqId);
+
+        identityRegistry.deactivateSubject(targetSubject);
+        require(
+            evidenceRegistry.getEvidenceReference(targetEv).status == AVACoreTypes.EvidenceStatus.Active,
+            "target evidence status not active"
+        );
+        require(
+            !evidenceRegistry.isEvidenceAvailableForPackage(targetEv, targetPackage),
+            "target evidence still available after subject deactivation"
+        );
+
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.EvidenceUnavailable.selector, targetEv));
+        executor.executeDisclosure(reqId, params);
+
+        address supportApp = packageRegistry.getModule(requestPackageId, AVACapabilityKeys.APPLICATION);
+        requestVm.etch(supportApp, hex"600160005260206000f3");
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, requestPackageId));
+        executor.executeDisclosure(reqId, params);
+        _assertUnconsumed(reqId);
+    }
+
+    function testDistinctTargetDriftNotMaskedByInactiveTargetResourceEvidenceOrPolicy() public {
+        (bytes32 resA,, uint256 pkgA, address appA) = _setupDistinctTarget("tgt-res");
+        (bytes32 resB, uint256 evB, uint256 pkgB, address appB) = _setupDistinctTarget("tgt-ev");
+        (bytes32 resC,, uint256 pkgC, address appC) = _setupDistinctTarget("tgt-pol");
+
+        AVAGovernedDisclosure.DisclosureParameters memory pA = _parameters();
+        pA.resourceId = resA;
+        uint256 reqA = _requestDisclosure(pA);
+        _approveRequest(reqA);
+
+        AVAGovernedDisclosure.DisclosureParameters memory pB = _parameters();
+        pB.resourceId = resB;
+        uint256 reqB = _requestDisclosure(pB);
+        _approveRequest(reqB);
+
+        AVAGovernedDisclosure.DisclosureParameters memory pC = _parameters();
+        pC.resourceId = resC;
+        uint256 reqC = _requestDisclosure(pC);
+        _approveRequest(reqC);
+
+        _deactivateResource(resA);
+        _revokeEvidence(evB);
+        requestVm.prank(SOURCE_ACTOR);
+        privacy.deactivatePolicy(privacyPolicyId, ROLE_SOURCE, _authority(ROLE_SOURCE));
+
+        requestVm.etch(appA, hex"600160005260206000f3");
+        requestVm.etch(appB, hex"600160005260206000f3");
+        requestVm.etch(appC, hex"600160005260206000f3");
+
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, pkgA));
+        executor.executeDisclosure(reqA, pA);
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, pkgB));
+        executor.executeDisclosure(reqB, pB);
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, pkgC));
+        executor.executeDisclosure(reqC, pC);
+    }
+
+    function testSharedSupportDriftNotMaskedByInactiveResourceOrSubject() public {
+        AVAGovernedDisclosure.DisclosureParameters memory pRes = _parameters();
+        pRes.resourceId = keccak256(abi.encode("support resource", evidenceRegistry.nextEvidenceId()));
+        uint256 reqRes = _requestDisclosure(pRes);
+        _approveRequest(reqRes);
+        require(
+            bindings.evidenceByResource(pRes.resourceId) == requestAllocation.getRequest(reqRes).evidenceReceiptId,
+            "fixture not shared (resource)"
+        );
+
+        AVAGovernedDisclosure.DisclosureParameters memory pSubj = _parameters();
+        pSubj.resourceId = keccak256(abi.encode("support resource", evidenceRegistry.nextEvidenceId()));
+        uint256 reqSubj = _requestDisclosure(pSubj);
+        _approveRequest(reqSubj);
+        require(
+            bindings.evidenceByResource(pSubj.resourceId) == requestAllocation.getRequest(reqSubj).evidenceReceiptId,
+            "fixture not shared (subject)"
+        );
+
+        _deactivateResource(pRes.resourceId);
+        identityRegistry.deactivateSubject(_authority(ROLE_SOURCE));
+
+        address supportApp = packageRegistry.getModule(requestPackageId, AVACapabilityKeys.APPLICATION);
+        requestVm.etch(supportApp, hex"600160005260206000f3");
+
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, requestPackageId));
+        executor.executeDisclosure(reqRes, pRes);
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, requestPackageId));
+        executor.executeDisclosure(reqSubj, pSubj);
+    }
+
     function testTargetCoreEvidenceRevocationClosesDeliveryWithHistory() public {
         uint256 id = _authorizedDisclosure();
         bytes32 receiptHash = keccak256(abi.encode(executor.getReceipt(id)));

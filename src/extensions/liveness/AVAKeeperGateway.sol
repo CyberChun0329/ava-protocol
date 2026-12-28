@@ -199,30 +199,39 @@ contract AVAKeeperGateway {
 
     /// @notice Computes the commitment required to trigger a timeout for the current recognised state.
     function computeTransitionCommitment(uint256 recognisedStateId) external view returns (bytes32) {
-        AVAGovernanceKernel.RecognisedStateReference memory state =
-            GOVERNANCE_KERNEL.getRecognisedStateReference(recognisedStateId);
+        (uint256 stateWord,,) = GOVERNANCE_KERNEL.fetchSourceStateTuple(recognisedStateId);
         AVALivenessGuard.DeadlineConfig memory cfg = LIVENESS_GUARD.getDeadline(recognisedStateId);
-        return _computeTransitionCommitment(recognisedStateId, state, cfg.timeoutTargetStatus, cfg.outcome);
+        return _computeTransitionCommitment(
+            recognisedStateId,
+            (stateWord >> 80) & 0xffffffffff,
+            (stateWord >> 248) & 0xff,
+            cfg.timeoutTargetStatus,
+            cfg.outcome
+        );
     }
 
     function _computeTransitionCommitment(
         uint256 recognisedStateId,
-        AVAGovernanceKernel.RecognisedStateReference memory state,
+        uint256 lastTransitionId,
+        uint256 statusVal,
         AVACoreTypes.RecognisedStateStatus timeoutTargetStatus,
         AVALivenessGuard.TimeoutOutcome outcome
-    ) private view returns (bytes32) {
-        return keccak256(
-            abi.encode(
-                COMMITMENT_DOMAIN,
-                block.chainid,
-                address(this),
-                recognisedStateId,
-                state.lastTransitionId,
-                state.status,
-                timeoutTargetStatus,
-                outcome
-            )
-        );
+    ) private view returns (bytes32 commitment) {
+        bytes32 domain = COMMITMENT_DOMAIN;
+        uint256 targetStatusVal = uint8(timeoutTargetStatus);
+        uint256 outcomeVal = uint8(outcome);
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, domain)
+            mstore(add(ptr, 0x20), chainid())
+            mstore(add(ptr, 0x40), address())
+            mstore(add(ptr, 0x60), recognisedStateId)
+            mstore(add(ptr, 0x80), lastTransitionId)
+            mstore(add(ptr, 0xa0), statusVal)
+            mstore(add(ptr, 0xc0), targetStatusVal)
+            mstore(add(ptr, 0xe0), outcomeVal)
+            commitment := keccak256(ptr, 0x100)
+        }
     }
 
     /// @notice Moves an eligible recognised state to Frozen after the deadline.
@@ -271,29 +280,31 @@ contract AVAKeeperGateway {
             revert AVACoreTypes.EmptyValue();
         }
 
-        AVAGovernanceKernel.RecognisedStateReference memory state =
-            GOVERNANCE_KERNEL.getRecognisedStateReference(recognisedStateId);
-        if (state.appId != memo.appId) {
-            AppGatewayConfig storage appCfg = appConfigs[state.appId];
-            if (!appCfg.configured) revert GatewayNotConfigured(state.appId);
-            if (appCfg.allowlistOnly && !allowedKeepers[state.appId][msg.sender]) {
-                revert KeeperNotAllowed(state.appId, msg.sender);
+        (uint256 stateWord, bytes32 stateAppId,) = GOVERNANCE_KERNEL.fetchSourceStateTuple(recognisedStateId);
+        uint256 statePackageId = (stateWord >> 120) & 0xffffffffff;
+        uint256 stateLastTransitionId = (stateWord >> 80) & 0xffffffffff;
+        uint256 stateStatusRaw = (stateWord >> 248) & 0xff;
+        if (stateAppId != memo.appId) {
+            AppGatewayConfig storage appCfg = appConfigs[stateAppId];
+            if (!appCfg.configured) revert GatewayNotConfigured(stateAppId);
+            if (appCfg.allowlistOnly && !allowedKeepers[stateAppId][msg.sender]) {
+                revert KeeperNotAllowed(stateAppId, msg.sender);
             }
             bytes32 roleKey = appCfg.gatewayRoleKey;
             bytes32 subjectId = appCfg.gatewaySubjectId;
-            _assertLeastPrivilege(state.appId, roleKey, subjectId);
+            _assertLeastPrivilege(stateAppId, roleKey, subjectId);
             memo.gatewayRoleKey = roleKey;
             memo.gatewaySubjectId = subjectId;
         }
 
-        bool samePkg = state.packageId == memo.packageId;
+        bool samePkg = statePackageId == memo.packageId;
         if (!samePkg) {
-            address boundGuard = address(GOVERNANCE_KERNEL.transitionGuardByPackage(state.packageId));
+            address boundGuard = address(GOVERNANCE_KERNEL.transitionGuardByPackage(statePackageId));
             if (boundGuard != address(LIVENESS_GUARD)) {
                 address boundRule =
-                    RULE_PACKAGE_REGISTRY.getOptionalModule(state.packageId, AVACapabilityKeys.TRANSITION_RULE);
+                    RULE_PACKAGE_REGISTRY.getOptionalModule(statePackageId, AVACapabilityKeys.TRANSITION_RULE);
                 if (boundRule != address(LIVENESS_GUARD)) {
-                    revert GuardNotBoundToPackage(state.packageId, boundGuard, address(LIVENESS_GUARD));
+                    revert GuardNotBoundToPackage(statePackageId, boundGuard, address(LIVENESS_GUARD));
                 }
             }
         }
@@ -304,14 +315,20 @@ contract AVAKeeperGateway {
             revert TimeoutNotTriggerable(recognisedStateId, relation, outcome);
         }
 
-        if (state.status != AVACoreTypes.RecognisedStateStatus.Challengeable) {
+        if (stateStatusRaw != uint256(AVACoreTypes.RecognisedStateStatus.Challengeable)) {
             revert ForbiddenTimeoutTransition(
-                recognisedStateId, state.status, AVACoreTypes.RecognisedStateStatus.Frozen
+                recognisedStateId,
+                AVACoreTypes.RecognisedStateStatus(stateStatusRaw),
+                AVACoreTypes.RecognisedStateStatus.Frozen
             );
         }
 
         bytes32 expectedCommitment = _computeTransitionCommitment(
-            recognisedStateId, state, AVACoreTypes.RecognisedStateStatus.Frozen, outcome
+            recognisedStateId,
+            stateLastTransitionId,
+            stateStatusRaw,
+            AVACoreTypes.RecognisedStateStatus.Frozen,
+            outcome
         );
         if (transitionCommitment != expectedCommitment) {
             revert InvalidTransitionCommitment(recognisedStateId, expectedCommitment, transitionCommitment);
@@ -319,7 +336,7 @@ contract AVAKeeperGateway {
 
         // Keep these checks for the next batch item only if this transition has no post-transition hook.
         bool canMemo = memo.enabled
-            && (samePkg || address(GOVERNANCE_KERNEL.postTransitionHookByPackage(state.packageId)) == address(0));
+            && (samePkg || address(GOVERNANCE_KERNEL.postTransitionHookByPackage(statePackageId)) == address(0));
 
         string memory reasonURI = outcome == AVALivenessGuard.TimeoutOutcome.EscalateOnExpiry
             ? "ava:liveness:timeout-escalated"
@@ -340,22 +357,23 @@ contract AVAKeeperGateway {
             revert AVACoreTypes.InvalidState(recognisedStateId);
         }
 
-        StoredTimeoutExecutionRecord storage exec = timeoutExecutions[recognisedStateId];
-        exec.keeper = msg.sender;
-        exec.triggeredAt = uint48(block.timestamp);
-        exec.transitionId = uint40(transitionId);
-        exec.outcome = outcome;
-        exec.transitionCommitment = transitionCommitment;
+        timeoutExecutions[recognisedStateId] = StoredTimeoutExecutionRecord({
+            keeper: msg.sender,
+            triggeredAt: uint48(block.timestamp),
+            transitionId: uint40(transitionId),
+            outcome: outcome,
+            transitionCommitment: transitionCommitment
+        });
 
         emit TimeoutTriggered(
-            recognisedStateId, state.appId, transitionId, msg.sender, outcome, transitionCommitment, reasonHash
+            recognisedStateId, stateAppId, transitionId, msg.sender, outcome, transitionCommitment, reasonHash
         );
 
         if (outcome == AVALivenessGuard.TimeoutOutcome.EscalateOnExpiry) {
             AVALivenessGuard.DeadlineConfig memory deadlineCfg = LIVENESS_GUARD.getDeadline(recognisedStateId);
             emit EscalationRecorded(
                 recognisedStateId,
-                state.appId,
+                stateAppId,
                 transitionId,
                 deadlineCfg.escalationWorkflowKey,
                 deadlineCfg.escalationPolicyHash,
@@ -365,8 +383,8 @@ contract AVAKeeperGateway {
         }
 
         if (canMemo) {
-            memo.appId = state.appId;
-            memo.packageId = state.packageId;
+            memo.appId = stateAppId;
+            memo.packageId = statePackageId;
         } else if (memo.enabled) {
             memo.appId = bytes32(0);
             memo.packageId = 0;

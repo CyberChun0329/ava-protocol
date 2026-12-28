@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { createPublicClient, custom, keccak256, toHex, type Hex } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { AvaTransactions } from '../src/transactions.ts';
 
-const account = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+const account = privateKeyToAccount(generatePrivateKey());
 const target = '0x0000000000000000000000000000000000000020';
 const genesis = `0x${'33'.repeat(32)}`, block = `0x${'22'.repeat(32)}`;
 function gate() {

@@ -74,7 +74,7 @@ contract AVAProcedureAdjudication is RuleModuleIdentity, IAVAProcedureCorrection
         uint48 currentDecisionId;
         uint48 replacementDecisionId;
         uint48 decisionEvidenceId;
-        uint48 constitutionalReviewId;
+        uint48 correctionReviewId;
         address resolver;
         uint64 resolvedAt;
         IAVAProcedurePolicy.Outcome outcome;
@@ -109,6 +109,7 @@ contract AVAProcedureAdjudication is RuleModuleIdentity, IAVAProcedureCorrection
         DECISION_REGISTRY = registry;
         REVIEW_POLICY = policy;
         bytes32 reviewPolicyIdentity = policy.moduleIdentityHash();
+        if (reviewPolicyIdentity == bytes32(0)) revert AVACoreTypes.InvalidState(0);
         REVIEW_POLICY_IDENTITY = reviewPolicyIdentity;
         MODULE_CONFIG_HASH = keccak256(abi.encode(address(registry), address(policy), reviewPolicyIdentity));
         AVAGovernanceKernel kernel = registry.GOVERNANCE_KERNEL();
@@ -359,17 +360,17 @@ contract AVAProcedureAdjudication is RuleModuleIdentity, IAVAProcedureCorrection
         uint256 decisionEvidenceId,
         bytes32 replacementKey,
         bytes32 reasonHash,
-        uint256 constitutionalReviewId,
+        uint256 correctionReviewId,
         uint256 revertId
     ) private returns (uint256 id) {
         id = nextResolutionId++;
-        if ((id | challengeId | currentDecisionId | decisionEvidenceId | constitutionalReviewId) > type(uint48).max) {
+        if ((id | challengeId | currentDecisionId | decisionEvidenceId | correctionReviewId) > type(uint48).max) {
             revert AVACoreTypes.InvalidState(revertId);
         }
         challenge.resolutionId = uint48(id);
         StoredResolution storage record = resolutions[id];
         uint256 slot0 =
-            challengeId | (currentDecisionId << 48) | (decisionEvidenceId << 144) | (constitutionalReviewId << 192);
+            challengeId | (currentDecisionId << 48) | (decisionEvidenceId << 144) | (correctionReviewId << 192);
         uint256 slot1 = uint256(uint160(resolver)) | (uint256(uint64(block.timestamp)) << 160)
             | (uint256(uint8(outcome)) << 224);
         assembly ("memory-safe") {
@@ -420,7 +421,7 @@ contract AVAProcedureAdjudication is RuleModuleIdentity, IAVAProcedureCorrection
         assembly ("memory-safe") {
             resolutionId := calldataload(4)
         }
-        return resolutions[resolutionId].constitutionalReviewId;
+        return resolutions[resolutionId].correctionReviewId;
     }
 
     function getChallenge(uint256 id) external view returns (Challenge memory) {

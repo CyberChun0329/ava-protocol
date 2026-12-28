@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPublicClient, custom, decodeFunctionData, encodeFunctionResult, keccak256, toHex, zeroAddress, zeroHash, type Address, type Hex } from 'viem';
+import { createPublicClient, custom, decodeFunctionData, keccak256, toHex, zeroAddress, zeroHash, type Address, type Hex } from 'viem';
 import { AvaExtensions, AvaSdk, DecisionKind, decisionsAbi, type CoreAddresses } from '@ava-protocol/sdk';
+import { encodeDecisionsCall, makeDecisionOption, makeDecisionRequest } from './_decisions-mock.ts';
 import {
   anthropicDecisions,
   assessmentReceiptHash,
@@ -25,6 +26,7 @@ import {
   structuredEngineDecisions,
   tieredDecisionProvider,
   unresolvedQuestions,
+  validateDecisionBatchRequest,
   verifyAdviceInputCommitment,
   verifyAssessmentInputCommitment,
   type AgentActor,
@@ -34,6 +36,7 @@ import {
   type DecisionProvider,
   type DecisionQuestion,
   type DecisionAdvice,
+  type ScoreQuestion,
 } from '../src/index.ts';
 import {
   buildPredicateDefaultConfidence,
@@ -933,6 +936,90 @@ test('choice and score probability consistency rejects contradictory answers whi
   assert.equal(weightedNonLinear.score, 60.4);
   assert.equal(validateDecisionAnswer('mock', nonLinearScoreQ, weightedNonLinear).kind, 'score');
 
+  // Mode-aligned zero-based scores on shifted linear ([1, 2, 3]) and non-linear ([0, 1, 100])
+  // scales stay consistent with levelIndex instead of drifting to an unaligned weighted mean.
+  const shiftedLinearQ: ScoreQuestion = {
+    type: 'score',
+    name: 'quality',
+    instructions: 'Rate quality from 1 to 3.',
+    levels: [
+      { label: '1', value: 1 },
+      { label: '2', value: 2 },
+      { label: '3', value: 3 },
+    ],
+  };
+  const nonLinear100Q: ScoreQuestion = {
+    type: 'score',
+    name: 'severity',
+    instructions: 'Rate severity.',
+    levels: [
+      { label: 'low', value: 0 },
+      { label: 'mid', value: 1 },
+      { label: 'high', value: 100 },
+    ],
+  };
+  const modeAlignedProbs = [
+    { index: 0, probability: 0.6 },
+    { index: 1, probability: 0.2 },
+    { index: 2, probability: 0.2 },
+  ];
+  const shiftedAns = mapZeroBasedScoreAnswer('mock', shiftedLinearQ, 0, 0.6, modeAlignedProbs, {});
+  assert.equal(shiftedAns.score, 1);
+  assert.equal(shiftedAns.levelIndex, 0);
+  assert.equal(shiftedAns.label, '1');
+  assert.equal(validateDecisionAnswer('mock', shiftedLinearQ, shiftedAns).kind, 'score');
+
+  const nonLinear100Ans = mapZeroBasedScoreAnswer('mock', nonLinear100Q, 0, 0.6, modeAlignedProbs, {});
+  assert.equal(nonLinear100Ans.score, 0);
+  assert.equal(nonLinear100Ans.levelIndex, 0);
+  assert.equal(nonLinear100Ans.label, 'low');
+  assert.equal(validateDecisionAnswer('mock', nonLinear100Q, nonLinear100Ans).kind, 'score');
+
+  // Continuous mode-aligned scores (e.g. 0.4 where weightedIdx = 0.85 is within 0.5 of 0.4
+  // but > 0.5 from levelIndex = 0) stay scale-invariant across default, shifted, and non-linear scales.
+  const defaultLinearQ: ScoreQuestion = {
+    type: 'score',
+    name: 'default_quality',
+    instructions: 'Rate quality from 0 to 2.',
+    levels: [
+      { label: '0', value: 0 },
+      { label: '1', value: 1 },
+      { label: '2', value: 2 },
+    ],
+  };
+  const continuousModeProbs = [
+    { index: 0, probability: 0.4 },
+    { index: 1, probability: 0.35 },
+    { index: 2, probability: 0.25 },
+  ];
+  const defaultContAns = mapZeroBasedScoreAnswer('mock', defaultLinearQ, 0.4, 0.4, continuousModeProbs, {});
+  assert.equal(defaultContAns.score, 0.4);
+  assert.equal(defaultContAns.levelIndex, 0);
+  assert.equal(validateDecisionAnswer('mock', defaultLinearQ, defaultContAns).kind, 'score');
+
+  const shiftedContAns = mapZeroBasedScoreAnswer('mock', shiftedLinearQ, 0.4, 0.4, continuousModeProbs, {});
+  assert.equal(shiftedContAns.score, 1.4);
+  assert.equal(shiftedContAns.levelIndex, 0);
+  assert.equal(validateDecisionAnswer('mock', shiftedLinearQ, shiftedContAns).kind, 'score');
+
+  const nonLinearContAns = mapZeroBasedScoreAnswer('mock', nonLinear100Q, 0.4, 0.4, continuousModeProbs, {});
+  assert.equal(nonLinearContAns.score, 0.4);
+  assert.equal(nonLinearContAns.levelIndex, 0);
+  assert.equal(validateDecisionAnswer('mock', nonLinear100Q, nonLinearContAns).kind, 'score');
+
+  // Genuinely contradictory score answers remain rejected on both custom scales.
+  const contradictoryProbs = [
+    { index: 0, probability: 0.1 },
+    { index: 1, probability: 0.2 },
+    { index: 2, probability: 0.7 },
+  ];
+  for (const customQ of [shiftedLinearQ, nonLinear100Q]) {
+    assert.throws(
+      () => mapZeroBasedScoreAnswer('mock', customQ, 0, 0.7, contradictoryProbs, {}),
+      (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_response',
+    );
+  }
+
   // Receipt parser rejects tampered contradictory choice and score answers even when receiptHash is recomputed.
   const evaluator = new AvaDecisionEvaluator();
   const validAssessment = await evaluator.evaluate({
@@ -1223,27 +1310,17 @@ test('AvaDecisionAgent ignores empty batchOptions object when checking multicall
     getChainId: async () => 31337,
     getBlock: async () => ({ number: 1n, hash: blockHash, timestamp: 1_700_000_000n }),
     multicall: async () => { multicallAttempted = true; throw new Error('multicall should not be used'); },
-    call: async () => { multicallAttempted = true; throw new Error('deployless multicall should not be used'); },
+    call: async (params: { data: Hex; batch?: boolean; blockHash?: Hex; requireCanonical?: boolean }) => {
+      assert.equal(params.batch, false);
+      assert.equal(params.blockHash, blockHash);
+      assert.equal(params.requireCanonical, true);
+      directReads++;
+      return { data: encodeDecisionsCall(params.data, makeDecisionRequest(), []) };
+    },
   } as unknown as Parameters<AvaDecisionAgent['advise']>[0];
   const extensions = {
     sdk: { deployment: { chainId: 31337 }, batchOptions: {} },
-    decisions: () => ({
-      address: '0x0000000000000000000000000000000000000020',
-      read: {
-        getRequest: async () => {
-          directReads++;
-          return {
-            input: { appId: keccak256(toHex('app')), workflowKey: keccak256(toHex('wf')), packageId: 1n },
-            supportRevision: 1n,
-            lastDecisionId: 0n,
-          };
-        },
-      },
-    }),
-    admissibleDecisions: async () => {
-      directReads++;
-      return [];
-    },
+    decisions: () => ({ address: '0x0000000000000000000000000000000000000020' }),
   } as unknown as ConstructorParameters<typeof AvaDecisionAgent>[0];
   const agent = new AvaDecisionAgent(extensions, {
     account: '0x0000000000000000000000000000000000000001',
@@ -1856,31 +1933,17 @@ test('AvaDecisionAgent constructor validates actor fields strictly and strips ex
   const agent = new AvaDecisionAgent(extensions, actorWithExtras);
 
   const blockHash = keccak256(toHex('block-10')) as Hex;
-  const record = {
-    id: 1n,
-    input: {
-      appId: keccak256(toHex('app')),
-      workflowKey: keccak256(toHex('wf')),
-      packageId: 1n,
-      requestHash: keccak256(toHex('req')),
-      executor: addr(50),
-      responseClass: keccak256(toHex('resp')),
-      burdenHash: keccak256(toHex('burden')),
-      validUntil: 999999n,
-    },
+  const record = makeDecisionRequest({
+    executor: addr(50),
+    responseClass: keccak256(toHex('resp')),
+    burdenHash: keccak256(toHex('burden')),
     creator: addr(40),
     creatorRoleKey: keccak256(toHex('creator-role')),
     creatorAuthorityId: keccak256(toHex('creator-auth')),
-    createdAt: 1n,
-    supportRevision: 1n,
-    lastDecisionId: 0n,
-    allocationDecisionId: 0n,
-    paused: false,
-    closed: false,
-  };
+  });
   const options = [
-    { key: optA, kind: DecisionKind.Substantive, actionKey: zeroHash, parametersHash: zeroHash, notBefore: 0n, conditionsHash: zeroHash },
-    { key: optB, kind: DecisionKind.Pause, actionKey: zeroHash, parametersHash: zeroHash, notBefore: 0n, conditionsHash: zeroHash },
+    makeDecisionOption(optA, DecisionKind.Substantive),
+    makeDecisionOption(optB, DecisionKind.Pause),
   ];
   const mockClient = createPublicClient({
     cacheTime: 0,
@@ -1890,9 +1953,7 @@ test('AvaDecisionAgent constructor validates actor fields strictly and strips ex
         if (method === 'eth_getBlockByNumber') return { hash: blockHash, number: '0xa', timestamp: '0x640', transactions: [] };
         if (method === 'eth_call') {
           const [call] = params as [{ to: Address; data: Hex }, unknown];
-          const { functionName } = decodeFunctionData({ abi: decisionsAbi, data: call.data });
-          if (functionName === 'getRequest') return encodeFunctionResult({ abi: decisionsAbi, functionName, result: record });
-          if (functionName === 'getAdmissibleDecisions') return encodeFunctionResult({ abi: decisionsAbi, functionName, result: options });
+          return encodeDecisionsCall(call.data, record, options);
         }
         throw new Error(`Unexpected RPC method: ${method}`);
       },
@@ -2646,20 +2707,16 @@ test('probability sums are bounded by 1 + 1e-4 and partial probability maps acco
     roleKey: keccak256(toHex('role')) as Hex,
     authorityId: keccak256(toHex('auth')) as Hex,
   });
-  const advRecord = {
-    id: 1n,
-    input: {
-      appId: keccak256(toHex('app')), workflowKey: keccak256(toHex('wf')), packageId: 1n,
-      requestHash: keccak256(toHex('req')), executor: addr(50), responseClass: keccak256(toHex('resp')),
-      burdenHash: keccak256(toHex('burden')), validUntil: 999999n,
-    },
-    creator: addr(40), creatorRoleKey: keccak256(toHex('cr')), creatorAuthorityId: keccak256(toHex('ca')),
-    createdAt: 1n, supportRevision: 1n, lastDecisionId: 0n, allocationDecisionId: 0n, paused: false, closed: false,
-  };
+  const advRecord = makeDecisionRequest({
+    executor: addr(50),
+    responseClass: keccak256(toHex('resp')),
+    burdenHash: keccak256(toHex('burden')),
+    creator: addr(40),
+  });
   const threeOpts = [
-    { key: optA, kind: DecisionKind.Substantive, actionKey: zeroHash, parametersHash: zeroHash, notBefore: 0n, conditionsHash: zeroHash },
-    { key: optB, kind: DecisionKind.Pause, actionKey: zeroHash, parametersHash: zeroHash, notBefore: 0n, conditionsHash: zeroHash },
-    { key: optC, kind: DecisionKind.Pause, actionKey: zeroHash, parametersHash: zeroHash, notBefore: 0n, conditionsHash: zeroHash },
+    makeDecisionOption(optA, DecisionKind.Substantive),
+    makeDecisionOption(optB, DecisionKind.Pause),
+    makeDecisionOption(optC, DecisionKind.Pause),
   ];
   const advClient = createPublicClient({
     cacheTime: 0,
@@ -2669,9 +2726,7 @@ test('probability sums are bounded by 1 + 1e-4 and partial probability maps acco
         if (method === 'eth_getBlockByNumber') return { hash: blockHash, number: '0xa', timestamp: '0x640', transactions: [] };
         if (method === 'eth_call') {
           const [call] = params as [{ to: Address; data: Hex }, unknown];
-          const { functionName } = decodeFunctionData({ abi: decisionsAbi, data: call.data });
-          if (functionName === 'getRequest') return encodeFunctionResult({ abi: decisionsAbi, functionName, result: advRecord });
-          if (functionName === 'getAdmissibleDecisions') return encodeFunctionResult({ abi: decisionsAbi, functionName, result: threeOpts });
+          return encodeDecisionsCall(call.data, advRecord, threeOpts);
         }
         throw new Error(`Unexpected RPC method: ${method}`);
       },
@@ -3145,11 +3200,18 @@ test('createJsonPostTransport bounds streaming/fallback bodies, aborts stalled r
   const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
   process.on('unhandledRejection', onUnhandled);
   try {
-    // 1. Direct createJsonPostTransport validates timeoutMs upfront.
+    // 1. Direct createJsonPostTransport validates timeoutMs and path traversal upfront.
     for (const badTimeout of [0, -1, Number.NaN, 1.5, 2_147_483_648]) {
       assert.throws(
         () => createJsonPostTransport({ provider: 'Test', baseUrl: 'https://api.example.com', path: '/v1', timeoutMs: badTimeout }),
         (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+      );
+    }
+    for (const badPath of ['/../../admin', '../admin', '/v1/../admin', '//evil.example/v1', '..', '/v1/..']) {
+      assert.throws(
+        () => createJsonPostTransport({ provider: 'Test', baseUrl: 'https://api.example.com/v1/tenant', path: badPath }),
+        (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+        badPath,
       );
     }
 
@@ -3333,7 +3395,7 @@ test('createJsonPostTransport bounds streaming/fallback bodies, aborts stalled r
     await new Promise(r => setTimeout(r, 20));
     assert.equal(lateCancelled, true);
 
-    // 8. Many 0-byte chunks with signal/timeoutMs complete in O(1) reaction memory (no Promise.race chain leak) and still abort cleanly.
+    // 8. Regression: many 0-byte chunks with signal/timeoutMs complete in O(1) reaction memory (no Promise.race chain leak) and still abort cleanly.
     const chunkyAc = new AbortController();
     const chunkyTransport = createJsonPostTransport({
       provider: 'Test',
@@ -3363,7 +3425,7 @@ test('createJsonPostTransport bounds streaming/fallback bodies, aborts stalled r
     });
     assert.deepEqual(await chunkyTransport({ ok: true }, chunkyAc.signal), { ok: true });
 
-    // 9. Null/non-object fetch resolution and throwing headers.get('retry-after') never leak raw errors or secrets.
+    // 9. Regression: null/non-object fetch resolution and throwing headers.get('retry-after') never leak raw errors or secrets.
     const nullRespTransport = createJsonPostTransport({
       provider: 'Test',
       baseUrl: 'https://api.example.com',
@@ -3399,7 +3461,7 @@ test('createJsonPostTransport bounds streaming/fallback bodies, aborts stalled r
     assert.deepEqual(await throwingRetryHeaderTransport({ ok: true }), { ok: true });
     assert.equal(retryHeaderAttempts, 2);
 
-    // 10. The HTTP provider shares one timeout budget and classifies a stalled stream as a timeout.
+    // 10. Regression: built-in HTTP provider uses single timeout budget without double-nesting and classifies stalled stream as timeout.
     let providerStreamCancelled = false;
     const stalledProvider = openAIDecisionsProvider({
       apiKey: secretKey,
@@ -3416,8 +3478,126 @@ test('createJsonPostTransport bounds streaming/fallback bodies, aborts stalled r
         && !e.message.includes(secretKey),
     );
     assert.equal(providerStreamCancelled, true);
+
+    // 11. Path traversal via backslashes or percent-encoded dot segments is rejected at transport construction.
+    for (const badPath of ['/\\..\\..\\admin', '\\..\\admin', '/%2e%2e/admin', '/%2E%2E%2Fadmin', '/%5c../admin', '/%3fdebug=1', '/%23frag', '/%E0%A4%A']) {
+      assert.throws(
+        () => createJsonPostTransport({
+          provider: 'Test',
+          baseUrl: 'https://api.example.com/proxy',
+          path: badPath,
+          fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+        }),
+        (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+        `expected bad path ${badPath} to be rejected`,
+      );
+    }
+    // Valid nested relative paths (including percent-encoded non-traversal chars like %3A) remain allowed.
+    const nestedTransport = createJsonPostTransport({
+      provider: 'Test',
+      baseUrl: 'https://api.example.com/proxy',
+      path: '/v1/models/gemini-2.5%3AgenerateContent',
+      fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    });
+    assert.deepEqual(await nestedTransport({ ok: true }), { ok: true });
+
     assert.equal(unhandled.length, 0, 'expected zero unhandled rejections');
   } finally {
     process.off('unhandledRejection', onUnhandled);
   }
+});
+
+test('validateDecisionBatchRequest rejects whitespace, control chars, and @ authority in HTTPS image and media URLs', () => {
+  for (const badUrl of [
+    'https://@example.com/a.png',
+    'https://user:@example.com/a.png',
+    'https://@example.com?a=1',
+    'https:///@example.com/a.png',
+    'https:///:@example.com/a.png',
+    'https://\\@example.com/a.png',
+    'https://trusted.com\\@evil.com/a.png',
+    'https://user:443\\@evil.com/a.png',
+    'https://example.com\\a.png',
+    'https:///example.com/a.png',
+    'https://example.com/\r\na.png',
+    'https://example.com/ a.png',
+    'https://example.com/\ta.png',
+    'https://example.com/\x00a.png',
+  ]) {
+    assert.throws(
+      () => validateDecisionBatchRequest({
+        input: [{ type: 'image', url: badUrl }],
+        questions: [PREDICATE_Q],
+      }),
+      (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+      `expected image URL to be rejected: ${JSON.stringify(badUrl)}`,
+    );
+    assert.throws(
+      () => validateDecisionBatchRequest({
+        input: [{ type: 'media', mimeType: 'application/pdf', data: badUrl }],
+        questions: [PREDICATE_Q],
+      }),
+      (e: unknown) => e instanceof AvaAgentError && e.code === 'invalid_configuration',
+      `expected media URL to be rejected: ${JSON.stringify(badUrl)}`,
+    );
+  }
+  for (const goodUrl of [
+    'https://example.com/a.png',
+    'https://example.com/a.png?sig=1&user=a@b',
+    'https://example.com?user=a@b',
+  ]) {
+    assert.doesNotThrow(() => validateDecisionBatchRequest({
+      input: [{ type: 'image', url: goodUrl }],
+      questions: [PREDICATE_Q],
+    }));
+  }
+});
+
+test('AvaDecisionAgent.snapshot uses readContractsCanonical for batch:false and deterministic error precedence', async () => {
+  const optKey = keccak256(toHex('opt-a'));
+  const blockHash = keccak256(toHex('blk-precedence'));
+  const registry = '0x0000000000000000000000000000000000000020' as Address;
+  const seenBatchFlags: Array<boolean | undefined> = [];
+  const client = {
+    getChainId: async () => 31337,
+    getBlock: async () => ({ number: 10n, hash: blockHash, timestamp: 1_700_000_000n }),
+    call: async (params: { data: Hex; batch?: boolean; blockHash?: Hex; requireCanonical?: boolean }) => {
+      seenBatchFlags.push(params.batch);
+      assert.deepEqual(
+        { blockHash: params.blockHash, requireCanonical: params.requireCanonical },
+        { blockHash, requireCanonical: true },
+      );
+      const decoded = decodeFunctionData({ abi: decisionsAbi, data: params.data });
+      if (decoded.functionName === 'getRequest') {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        throw new Error('getRequest boom');
+      }
+      throw new Error('admissibleDecisions boom');
+    },
+  } as unknown as Parameters<AvaDecisionAgent['advise']>[0];
+  const extensions = new AvaExtensions(
+    new AvaSdk({
+      chainId: 31337,
+      addresses: Object.fromEntries(
+        ['applications', 'identities', 'authority', 'packages', 'disclosure', 'evidence', 'kernel', 'requests', 'challenges']
+          .map((name, i) => [name, `0x${(i + 1).toString(16).padStart(40, '0')}`]),
+      ) as CoreAddresses,
+    }),
+    { decisions: registry },
+  );
+  const agent = new AvaDecisionAgent(extensions, {
+    account: '0x0000000000000000000000000000000000000001',
+    roleKey: keccak256(toHex('role')),
+    authorityId: keccak256(toHex('auth')),
+  });
+  await assert.rejects(
+    () => agent.advise(client, 1n, okPredicateProvider('p'), {
+      configurationId: 'cfg-precedence',
+      instructions: 'Pick one',
+      input: 'hello',
+      descriptions: { [optKey]: 'Option A' },
+    }),
+    /getRequest boom/,
+  );
+  assert.deepEqual(seenBatchFlags, [false, false]);
 });

@@ -93,13 +93,14 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
         uint256 decisionEvidenceReceiptId;
     }
 
+    // Slot order coupled to assembly sload reads in getChallenge and getChallengeTransition.
     struct PackageScope {
         bytes32 appId;
         bytes32 workflowKey;
     }
 
     struct StoredChallengeRecord {
-        // getChallenge, getChallengeTransition, and packed writes in fileChallenge depend on this slot/bit layout.
+        // getChallenge, getChallengeTransition, and packed writes in fileChallenge and resolveChallenge depend on this slot/bit layout.
         bytes32 challengerSubjectId;
         uint48 packageId;
         uint48 targetPackageId;
@@ -147,6 +148,7 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
         uint256 decisionEvidenceReceiptId;
     }
 
+    // Packed slot/bit layout coupled to _recordTransition and getChallengeTransition.
     struct StoredChallengeTransitionRecord {
         uint40 challengeId;
         uint40 challengeStateTransitionIdBefore;
@@ -405,7 +407,6 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
         bytes32 appId = scope.appId;
         bytes32 workflowKey = scope.workflowKey;
         bytes32 challengerSubjectId = challenge.challengerSubjectId;
-        IDENTITY_REGISTRY.requireActiveSubjectReference(challengerSubjectId, appId);
         _requireUsableEvidenceScope(
             challenge.evidenceReceiptId,
             appId,
@@ -459,7 +460,7 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
     }
 
     function resolveChallenge(ChallengeResolutionInput calldata input) external returns (uint256 transitionId) {
-        return _resolveChallenge(input);
+        return _resolveChallenge(input, 0);
     }
 
     /// @notice Select evidence for this decision while keeping the original filing receipt.
@@ -467,26 +468,19 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
         external
         returns (uint256 transitionId)
     {
-        decisionEvidenceReceiptId;
-        return _resolveChallenge(input);
+        return _resolveChallenge(input, decisionEvidenceReceiptId);
     }
 
-    function _resolveChallenge(ChallengeResolutionInput calldata input)
+    function _resolveChallenge(ChallengeResolutionInput calldata input, uint256 explicitDecisionEvidenceReceiptId)
         private
         nonReentrantLifecycle
         returns (uint256 transitionId)
     {
         StoredChallengeRecord storage challenge = _challengeStorage(input.challengeId);
         ChallengeStatus fromStatus = challenge.status;
-        uint256 decisionEvidenceReceiptId;
-        if (msg.sig == this.resolveChallengeWithEvidence.selector) {
-            // Dynamic input occupies head word 0x04; explicit evidence ID sits at 0x24.
-            assembly ("memory-safe") {
-                decisionEvidenceReceiptId := calldataload(0x24)
-            }
-        } else if (input.outcome != ChallengeOutcome.Unavailable) {
-            decisionEvidenceReceiptId = challenge.evidenceReceiptId;
-        }
+        uint256 decisionEvidenceReceiptId = msg.sig == this.resolveChallengeWithEvidence.selector
+            ? explicitDecisionEvidenceReceiptId
+            : (input.outcome != ChallengeOutcome.Unavailable ? challenge.evidenceReceiptId : 0);
         bool nonMerits =
             input.outcome == ChallengeOutcome.Unavailable || input.outcome == ChallengeOutcome.TargetChangedNoReversal;
         if (
@@ -587,9 +581,16 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
             revert AVACoreTypes.InvalidState(input.challengeId);
         }
 
-        challenge.status = ChallengeStatus.Resolved;
-        challenge.outcome = input.outcome;
-        challenge.targetTransitionIdAfterResolution = _toU48(transitionIdAfter);
+        uint256 trAfter = _toU48(transitionIdAfter);
+        uint256 outcomeWord = uint256(uint8(input.outcome));
+        uint256 statusResolved = uint256(uint8(ChallengeStatus.Resolved));
+        assembly ("memory-safe") {
+            let s4Addr := add(challenge.slot, 4)
+            let s4 := sload(s4Addr)
+            let clearMask := not(or(shl(48, 0xffffffffffff), shl(144, 0xffff)))
+            s4 := or(and(s4, clearMask), or(shl(48, trAfter), or(shl(144, statusResolved), shl(152, outcomeWord))))
+            sstore(s4Addr, s4)
+        }
         transitionId = _recordTransition(
             input.challengeId,
             challenge,
@@ -678,8 +679,7 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
             ChallengeOutcome outcome
         ) = _prepareRestoration(challengeId, ChallengeStatus.Resolved, roleKey, authorityId, reasonHash);
         if (target.status != restorationStatus) {
-            // Check the subject and evidence before offering restoration. Applying it checks both again.
-            IDENTITY_REGISTRY.requireActiveSubjectReference(target.subjectId, target.appId);
+            // Check evidence (and its bound active subject) before offering restoration. Applying it checks again.
             EVIDENCE_REGISTRY.requireUsableEvidenceReferenceForPackage(target.evidenceReceiptId, target.packageId);
         }
         uint256 targetTransitionId = target.lastTransitionId;
@@ -811,7 +811,7 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
         IAVACorrectionReview.Disposition memory review = CORRECTIONS.activeDisposition(reviewId);
         StoredChallengeRecord storage challenge = challenges[review.originCaseId];
         // Core matched the pending case and its current transition before calling back.
-        uint256 beforeId = _stateLastTransitionId(challenge.challengedRecognisedStateId);
+        uint256 beforeId = review.expectedTargetVersion;
         uint256 afterId = beforeId;
         ChallengeOutcome outcome;
         if (review.outcome == IAVACorrectionReview.Outcome.Withdrawn) {
@@ -1080,9 +1080,6 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
             AVAGovernanceKernel.RecognisedStateReference memory target
         )
     {
-        if (address(AVAChallengePolicyValidation).code.length == 0) {
-            revert AVACoreTypes.InvalidState(input.challengeRecognisedStateId);
-        }
         return AVAChallengePolicyValidation.validateFiling(
             GOVERNANCE_KERNEL,
             AUTHORITY_MATRIX,
@@ -1156,7 +1153,6 @@ contract AVAChallengeExtension is IAVATransitionGuard, RuleModuleIdentity {
         AVAGovernanceKernel.RecognisedStateReference memory target,
         StoredPolicyInput memory input
     ) private view returns (bytes32) {
-        if (address(AVAChallengePolicyValidation).code.length == 0) revert AVACoreTypes.InvalidState(challengeId);
         return AVAChallengePolicyValidation.validateStored(
             GOVERNANCE_KERNEL, POLICY_ROUTER, challengeId, appId, workflowKey, challenge, target, input
         );

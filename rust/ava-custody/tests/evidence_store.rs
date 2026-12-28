@@ -2,17 +2,13 @@ mod common;
 
 use ava_custody::evidence;
 use ava_custody::json::{canonical_json, parse_unique_json, JsonValue};
-use common::TempDir;
+use common::{evidence_bin, TempDir};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::process::Command;
-
-fn evidence_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_ava-evidence")
-}
 
 #[test]
 fn test_ava_evidence_cli_rejects_non_utf8_arguments() {

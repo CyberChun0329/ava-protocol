@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -10,11 +8,8 @@ import { build } from 'esbuild';
 import {
   BaseError,
   concatHex,
-  createPublicClient,
-  createWalletClient,
   decodeErrorResult,
   encodeAbiParameters,
-  http,
   keccak256,
   numberToHex,
   stringToHex,
@@ -22,10 +17,9 @@ import {
   zeroHash,
   type Abi,
   type Address,
-  type Chain,
   type Hex,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { createEphemeralAccount, loadForgeArtifactSync as loadForgeArtifact, startAnvil } from './_anvil-helper.ts';
 import { avaAbis } from '@ava-protocol/sdk';
 import {
   APPROVAL_RULE,
@@ -95,17 +89,16 @@ const VALID_TIMING_BASE_FACTS: PortableRuleFactsInput = Object.freeze({
 
 const sdkRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = resolve(sdkRoot, '../..');
-const buildOut = resolve(repoRoot, '.build/out');
 
 const SPEC_ORDER_CORE_SHA256 = 'f25187277bfafe853df255bf8579fe3f538caf3a40827402db2381a12a2dd828';
 const ALT_ORDER_CORE_SHA256 = '5df39d496eee68deb7c496fdbbf5976725cc1188853781e3987a8adce72e2304';
 
-const ROOT_ADMIN = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
-const RESOLVER = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
-const AUTHORISER = privateKeyToAccount('0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a');
-const ACTOR = privateKeyToAccount('0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6');
-const PRODUCER = privateKeyToAccount('0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a');
-const INACTIVE_ACTOR = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba');
+const ROOT_ADMIN = createEphemeralAccount();
+const RESOLVER = createEphemeralAccount();
+const AUTHORISER = createEphemeralAccount();
+const ACTOR = createEphemeralAccount();
+const PRODUCER = createEphemeralAccount();
+const INACTIVE_ACTOR = createEphemeralAccount();
 
 const h = (label: string): Hex => keccak256(stringToHex(label));
 
@@ -119,78 +112,6 @@ function stripAbiInternalTypes(node: unknown, isParam = false): unknown {
     out[k] = recurse && Array.isArray(v) ? stripAbiInternalTypes(v, true) : v;
   }
   return out;
-}
-
-interface ForgeArtifact {
-  abi: Abi;
-  bytecode: Hex;
-  linkReferences: Record<string, Record<string, { start: number; length: number }[]>>;
-}
-
-function loadForgeArtifact(solFile: string, contractName: string): ForgeArtifact {
-  const raw = JSON.parse(readFileSync(resolve(buildOut, solFile, `${contractName}.json`), 'utf8')) as {
-    abi: Abi;
-    bytecode: { object: Hex; linkReferences?: Record<string, Record<string, { start: number; length: number }[]>> };
-  };
-  return {
-    abi: raw.abi,
-    bytecode: raw.bytecode.object,
-    linkReferences: raw.bytecode.linkReferences ?? {},
-  };
-}
-
-function linkBytecode(artifact: ForgeArtifact, linkedAddresses: Record<string, Address>): Hex {
-  let hex = artifact.bytecode.startsWith('0x') ? artifact.bytecode.slice(2) : artifact.bytecode;
-  for (const [sourcePath, libs] of Object.entries(artifact.linkReferences)) {
-    for (const [libName, occurrences] of Object.entries(libs)) {
-      const addr = linkedAddresses[`${sourcePath}:${libName}`];
-      assert.ok(addr, `Missing linked library address for ${sourcePath}:${libName}`);
-      const clean = addr.replace(/^0x/, '').toLowerCase();
-      assert.equal(clean.length, 40);
-      for (const { start, length } of occurrences) {
-        assert.equal(length, 20);
-        hex = hex.slice(0, start * 2) + clean + hex.slice(start * 2 + 40);
-      }
-    }
-  }
-  assert.equal(hex.includes('__$'), false, 'Unresolved bytecode link reference');
-  return `0x${hex}` as Hex;
-}
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const srv = createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr === 'string') {
-        srv.close(() => reject(new Error('Failed to bind ephemeral TCP port')));
-        return;
-      }
-      const { port } = addr;
-      srv.close(err => (err ? reject(err) : resolvePort(port)));
-    });
-  });
-}
-
-async function waitForAnvil(rpcUrl: string, expectedChainId: number): Promise<void> {
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(rpcUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }),
-      });
-      if (res.ok) {
-        const body = (await res.json()) as { result?: Hex };
-        if (body.result && Number(BigInt(body.result)) === expectedChainId) return;
-      }
-    } catch {}
-    await new Promise(r => setTimeout(r, 40));
-  }
-  throw new Error(`Timed out waiting for Anvil at ${rpcUrl}`);
 }
 
 function extractRevertData(err: unknown): Hex | null {
@@ -1417,10 +1338,12 @@ test('strict C1-C5 comparators, formation ingress, window evaluator, and 4-fact 
   assert.equal(absentEffectUnknown.status, 'delivery_outcome_unknown');
   assert.equal(absentEffectUnknown.nextAction, 'investigate_unknown_outcome');
 
-  // Epistemic conflict: !exists + deliveryRecorded/deliveryConfirmed MUST fail closed (insufficientInfo=true, state='unknown', retry_read).
+  // Epistemic conflict: !exists + deliveryRecorded/deliveryConfirmed/triggered derivation MUST fail closed (insufficientInfo=true, state='unknown', retry_read).
   for (const conflictRec of [
     { exists: false, deliveryRecorded: true, actualDeliveredAt: 5, closedAt: 6 },
     { exists: false, deliveryConfirmed: true, actualDeliveredAt: 5 },
+    { exists: false, derivationStatus: DERIVATION_STATUS.TRIGGERED, triggeredAt: 5, dueAt: 20 },
+    { exists: false, derivationStatus: 'triggered' as const, triggeredAt: 5, dueAt: 20 },
   ]) {
     const res = evaluateNoticeLifecycle(conflictRec, 7);
     assert.equal(res.exists, false);
@@ -1832,95 +1755,22 @@ test('strict C1-C5 comparators, formation ingress, window evaluator, and 4-fact 
 });
 
 test('live Anvil E2E against commitment extensions: 12-config hashes, switchApprovalRule, temporal bounds, dual-track exclusion, and 1-slot 4-timestamp notice lifecycle', async () => {
-  const port = await getFreePort();
-  const rpcUrl = `http://127.0.0.1:${port}`;
-  const anvil = spawn(
-    'anvil',
-    [
-      '--host',
-      '127.0.0.1',
-      '--port',
-      String(port),
-      '--chain-id',
-      '31337',
-      '--hardfork',
-      'cancun',
-      '--timestamp',
-      '2',
-      '--silent',
-    ],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
-  );
-  let stderr = '';
-  anvil.stderr.on('data', chunk => {
-    stderr += chunk.toString('utf8');
+  const anvil = await startAnvil({
+    chainId: 31337,
+    name: 'anvil-commitment-sdk',
+    timestamp: 2,
+    rootAccount: ROOT_ADMIN,
+    fundAccounts: [RESOLVER, AUTHORISER, ACTOR, PRODUCER, INACTIVE_ACTOR],
   });
-
-  const stopAnvil = async () => {
-    if (anvil.exitCode !== null) return;
-    await new Promise<void>(resolveExit => {
-      const timer = setTimeout(() => {
-        try {
-          anvil.kill('SIGKILL');
-        } catch {}
-        resolveExit();
-      }, 3_000);
-      anvil.once('exit', () => {
-        clearTimeout(timer);
-        resolveExit();
-      });
-      try {
-        anvil.kill('SIGTERM');
-      } catch {
-        clearTimeout(timer);
-        resolveExit();
-      }
-    });
-  };
+  const { publicClient, walletClient: adminWallet, createWallet, rpcCall, deploy } = anvil;
 
   try {
-    await waitForAnvil(rpcUrl, 31337);
-    const rpcCall = async (method: string, params: unknown[] = []) => {
-      const res = await fetch(rpcUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-      });
-      const body = (await res.json()) as { result?: unknown; error?: { message: string } };
-      if (body.error) throw new Error(`${method} failed: ${body.error.message}`);
-      return body.result;
-    };
-
     // Keep block timestamp pinned at 2 during setup so we can test exact timestamps (t=4, t=6).
     await rpcCall('anvil_setBlockTimestampInterval', [0]);
 
-    const chain: Chain = {
-      id: 31337,
-      name: 'anvil-commitment-sdk',
-      nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
-      rpcUrls: { default: { http: [rpcUrl] } },
-    };
-    const publicClient = createPublicClient({ cacheTime: 0, chain, transport: http(rpcUrl) });
-    const adminWallet = createWalletClient({ account: ROOT_ADMIN, chain, transport: http(rpcUrl) });
-    const resolverWallet = createWalletClient({ account: RESOLVER, chain, transport: http(rpcUrl) });
-    const authoriserWallet = createWalletClient({ account: AUTHORISER, chain, transport: http(rpcUrl) });
-    const producerWallet = createWalletClient({ account: PRODUCER, chain, transport: http(rpcUrl) });
-
-    const deploy = async (
-      artifact: ForgeArtifact,
-      args: readonly unknown[] = [],
-      linked: Record<string, Address> = {},
-    ): Promise<Address> => {
-      const hash = await adminWallet.deployContract({
-        abi: artifact.abi,
-        bytecode: linkBytecode(artifact, linked),
-        args: args as never,
-      });
-      const receipt = await publicClient.waitForTransactionReceipt({ hash });
-      assert.equal(receipt.status, 'success');
-      assert.ok(receipt.contractAddress);
-      return receipt.contractAddress;
-    };
+    const resolverWallet = createWallet(RESOLVER);
+    const authoriserWallet = createWallet(AUTHORISER);
+    const producerWallet = createWallet(PRODUCER);
 
     const writeTx = async (
       wallet: typeof adminWallet,
@@ -3900,12 +3750,13 @@ test('live Anvil E2E against commitment extensions: 12-config hashes, switchAppr
     await writeTx(adminWallet, trackGuard, dispatchTrackGuardAbi, 'setProducer', [eip7702Addr, true]);
     await writeTx(adminWallet, noticeExt, noticeObligationExtensionAbi, 'setProducer', [eip7702Addr, true]);
   } catch (err) {
+    const stderr = anvil.getStderr();
     if (stderr) {
       throw new Error(`${err instanceof Error ? err.message : String(err)}\nAnvil stderr: ${stderr}`);
     }
     throw err;
   } finally {
-    await stopAnvil();
+    await anvil.stop();
   }
 });
 
@@ -4942,4 +4793,150 @@ test('validateFormationIngress bounds string integer length before BigInt parsin
     }
     assert.ok(performance.now() - t0 < 250, 'oversized numeric strings must be rejected in O(1) without BigInt DoS');
   }
+});
+
+test('evaluatePortableWindowV1 preserves INSUFFICIENT_INFO (14) when window bounds are invalid and formationValid is omitted', () => {
+  const { formationValid: _omitted, ...factsWithoutFormation } = VALID_TIMING_BASE_FACTS;
+  const cfg = { approvalRule: 'S', assessmentRule: 'at_selection', requireActiveSubjectOnS: false } as const;
+  const invalidWindow = evaluatePortableWindowV1(cfg, {
+    ...factsWithoutFormation,
+    selectedAt: 10n,
+    dueTick: 5n,
+    validAfter: 10n,
+    validBefore: 5n,
+  });
+  assert.equal(invalidWindow.boundsValid, false);
+  assert.equal(invalidWindow.windowOrderValid, false);
+  assert.equal(invalidWindow.windowAdmissible, false);
+  assert.deepEqual(
+    invalidWindow.windowAllTriggeredCodes,
+    [REFUSAL_CODE.INVALID_FORMATION, REFUSAL_CODE.INSUFFICIENT_INFO],
+  );
+  assert.deepEqual(
+    invalidWindow.windowAllTriggeredCodes,
+    evaluatePortableRuleV1(cfg, { ...factsWithoutFormation, selectedAt: 10n, dueTick: 5n }).allTriggeredCodes,
+  );
+});
+
+test('evaluatePortableWindowV1 reports liveNowInWindow=false on invalid zero window bounds while preserving spec refusal parity', () => {
+  const cfg = { approvalRule: 'S', assessmentRule: 'at_selection', requireActiveSubjectOnS: false } as const;
+
+  const zeroValidAfter = evaluatePortableWindowV1(cfg, {
+    ...VALID_TIMING_BASE_FACTS,
+    selectedAt: 10n,
+    dueTick: 20n,
+    validAfter: 0n,
+    validBefore: 20n,
+    now: 15n,
+  });
+  assert.equal(zeroValidAfter.boundsValid, true);
+  assert.equal(zeroValidAfter.windowOrderValid, false);
+  assert.equal(zeroValidAfter.liveNowInWindow, false);
+  assert.equal(zeroValidAfter.windowAdmissible, false);
+  assert.equal(zeroValidAfter.windowCode, REFUSAL_CODE.PREMATURE);
+  assert.deepEqual(
+    zeroValidAfter.windowAllTriggeredCodes,
+    [REFUSAL_CODE.PREMATURE, REFUSAL_CODE.INVALID_FORMATION],
+  );
+
+  const zeroDueTick = evaluatePortableWindowV1(cfg, {
+    ...VALID_TIMING_BASE_FACTS,
+    selectedAt: 10n,
+    dueTick: 0n,
+    validAfter: 10n,
+    validBefore: 15n,
+    now: 12n,
+  });
+  assert.equal(zeroDueTick.boundsValid, false);
+  assert.equal(zeroDueTick.windowOrderValid, true);
+  assert.equal(zeroDueTick.liveNowInWindow, true);
+  assert.equal(zeroDueTick.windowAdmissible, false);
+  assert.equal(zeroDueTick.windowCode, REFUSAL_CODE.EXPIRED);
+  assert.deepEqual(
+    zeroDueTick.windowAllTriggeredCodes,
+    [REFUSAL_CODE.EXPIRED, REFUSAL_CODE.INVALID_FORMATION],
+  );
+
+  // Valid positive straddling windows still classify as PREMATURE (4) / EXPIRED (5).
+  const straddlingEarly = evaluatePortableWindowV1(cfg, {
+    ...VALID_TIMING_BASE_FACTS,
+    selectedAt: 10n,
+    dueTick: 20n,
+    validAfter: 5n,
+    validBefore: 15n,
+    now: 12n,
+  });
+  assert.equal(straddlingEarly.windowCode, REFUSAL_CODE.PREMATURE);
+  assert.equal(straddlingEarly.windowAdmissible, false);
+
+  const straddlingLate = evaluatePortableWindowV1(cfg, {
+    ...VALID_TIMING_BASE_FACTS,
+    selectedAt: 10n,
+    dueTick: 20n,
+    validAfter: 12n,
+    validBefore: 25n,
+    now: 15n,
+  });
+  assert.equal(straddlingLate.windowCode, REFUSAL_CODE.EXPIRED);
+  assert.equal(straddlingLate.windowAdmissible, false);
+});
+
+test('non-integer timing inputs emit INSUFFICIENT_INFO (14) consistently while valid non-positive integer bounds keep INVALID_FORMATION (12)', () => {
+  const cfg = { approvalRule: 'S', assessmentRule: 'at_selection', requireActiveSubjectOnS: false } as const;
+  for (const badVal of [Number.NaN, 1.5, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const pointSel = evaluatePortableRuleV1(cfg, {
+      ...VALID_TIMING_BASE_FACTS,
+      selectedAt: badVal,
+      dueTick: 20n,
+      now: 15n,
+    });
+    assert.equal(pointSel.permitted, false);
+    assert.equal(pointSel.refusalCode, REFUSAL_CODE.INVALID_FORMATION);
+    assert.deepEqual(pointSel.allTriggeredCodes, [REFUSAL_CODE.INVALID_FORMATION, REFUSAL_CODE.INSUFFICIENT_INFO]);
+
+    const pointDue = evaluatePortableRuleV1(cfg, {
+      ...VALID_TIMING_BASE_FACTS,
+      selectedAt: 10n,
+      dueTick: badVal,
+      now: 15n,
+    });
+    assert.equal(pointDue.permitted, false);
+    assert.equal(pointDue.refusalCode, REFUSAL_CODE.INVALID_FORMATION);
+    assert.deepEqual(pointDue.allTriggeredCodes, [REFUSAL_CODE.INVALID_FORMATION, REFUSAL_CODE.INSUFFICIENT_INFO]);
+
+    for (const key of ['selectedAt', 'dueTick', 'validAfter', 'validBefore'] as const) {
+      const win = evaluatePortableWindowV1(cfg, {
+        ...VALID_TIMING_BASE_FACTS,
+        selectedAt: 10n,
+        dueTick: 20n,
+        validAfter: 10n,
+        validBefore: 20n,
+        now: 15n,
+        [key]: badVal,
+      });
+      assert.equal(win.windowAdmissible, false, `${key}=${String(badVal)}`);
+      assert.equal(win.windowCode, REFUSAL_CODE.INVALID_FORMATION, `${key}=${String(badVal)}`);
+      assert.ok(
+        win.windowAllTriggeredCodes.includes(REFUSAL_CODE.INSUFFICIENT_INFO),
+        `${key}=${String(badVal)} expected 14 in ${JSON.stringify(win.windowAllTriggeredCodes)}`,
+      );
+    }
+  }
+
+  // Valid non-positive integer bounds do not spuriously emit INSUFFICIENT_INFO (14).
+  const zeroSelPoint = evaluatePortableRuleV1(cfg, {
+    ...VALID_TIMING_BASE_FACTS,
+    selectedAt: 0n,
+    dueTick: 20n,
+    now: 15n,
+  });
+  assert.deepEqual(zeroSelPoint.allTriggeredCodes, [REFUSAL_CODE.INVALID_FORMATION]);
+
+  const zeroDuePoint = evaluatePortableRuleV1(cfg, {
+    ...VALID_TIMING_BASE_FACTS,
+    selectedAt: 10n,
+    dueTick: 0n,
+    now: 15n,
+  });
+  assert.deepEqual(zeroDuePoint.allTriggeredCodes, [REFUSAL_CODE.EXPIRED, REFUSAL_CODE.INVALID_FORMATION]);
 });

@@ -1,9 +1,43 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { decodeAbiParameters, decodeEventLog, keccak256, stringToHex, toEventSelector, type Abi, type AbiEvent, type AbiParameter, type Address, type Hex, type PublicClient } from 'viem';
+import { keccak256, stringToHex, zeroAddress, type Abi, type Address, type Hex, type PublicClient } from 'viem';
 import { correctionsAbi } from '@ava-protocol/sdk';
-import { ADDRESS_HEX, BYTES32_HEX, normalizeChainPin, parseUint256Decimal, sameBlockHash, type FinalityTag } from './chain-policy.ts';
+import {
+  CONTROL_CHAR_RE,
+  MAX_UINT256,
+  isAddressHex,
+  isBytes32Hex,
+  isObjectRecord,
+  isPlainObject,
+  isPositiveUint256BigInt,
+  isReservedObjectKey,
+  isUint256BigInt,
+  normalizeChainPin,
+  parseUint256Decimal,
+  parseUint256Input,
+  sameBlockHash,
+  type FinalityTag,
+} from './chain-policy.ts';
 import { mapBounded as mapBoundedConcurrent } from './concurrency.ts';
+import {
+  decodeBlockLogsSync,
+  indexSourceEvents,
+  isValidAbiInputs,
+  isValidScalarArgument,
+  normalizeEventAbi,
+  type DecodedBlockLog,
+  type IndexedSource,
+  type PendingCaseAttribution,
+} from './query-decoder.ts';
+import {
+  BLOOM_HEX,
+  ZERO_BLOOM,
+  anyProbeMatchesBloom,
+  compileBloomProbes,
+  isRangeLimitError,
+  isTransientRateLimitError,
+  type BloomProbe,
+} from './query-rpc.ts';
 import { decodeCursorPayload, encodeCursorPayload, inImmediateTxn, openWalDatabase, prepareCachedStatement, tryCheckpointWalTruncate } from './sqlite.ts';
 
 import type { QueryEvent, QueryHealth, QuerySyncMetrics } from '@ava-protocol/sdk';
@@ -75,309 +109,40 @@ interface NormalizedConfig {
   confirmations: number;
   sources: Record<string, { address: Address; abi: Abi }>;
 }
-interface CompiledIndexedParam {
-  readonly name: string;
-  readonly hashed: boolean;
-  readonly abiParam: readonly [AbiParameter];
-}
-interface CompiledEvent {
-  readonly name: string;
-  readonly indexed: readonly CompiledIndexedParam[];
-  readonly indexedParams: readonly AbiParameter[];
-  readonly allIndexedStatic: boolean;
-  readonly nonIndexed: readonly AbiParameter[];
-  readonly nonIndexedNames: readonly string[];
-}
-interface DecodedBlockLog {
-  readonly source: string;
-  readonly address: Address;
-  readonly event: string;
-  readonly args: Record<string, unknown>;
-  argsJson?: string;
-  readonly transactionHash: Hex;
-  readonly logIndex: number;
-}
-interface PendingCaseAttribution {
-  readonly address: Address;
-  readonly blockHash: Hex;
-  readonly args: Record<string, unknown>;
-  readonly caseId: bigint;
-}
-interface IndexedSource {
-  readonly address: Address;
-  readonly abi: Abi;
-  readonly eventsByTopic: ReadonlyMap<Hex, readonly AbiEvent[]>;
-  readonly compiledByTopic: ReadonlyMap<Hex, CompiledEvent>;
-  readonly anonymousEvents: readonly AbiEvent[];
-  readonly eventNames: ReadonlySet<string>;
-  readonly scalarArgs: ReadonlySet<string>;
-  readonly scalarArgsByEvent: ReadonlyMap<string, ReadonlySet<string>>;
-}
-const ARRAY_ABI_TYPE = /^(.*)\[(\d+)?\]$/;
-const SCALAR_ABI_TYPE_RE = /^(u?int([0-9]+)?|bytes([0-9]+)?|address|bool|string)$/;
-const argumentName = /^[A-Za-z_][A-Za-z0-9_]{0,99}$/;
-function computeValidScalarArgs(events: readonly AbiEvent[], requireInEveryEvent: boolean): ReadonlySet<string> {
-  if (events.length === 0) return new Set();
-  const typeByName = new Map<string, string | null>();
-  const eventCountByName = new Map<string, number>();
-  for (const ev of events) {
-    const seenInEvent = new Set<string>();
-    for (const input of ev.inputs) {
-      const name = input.name;
-      if (!name || !argumentName.test(name)) continue;
-      if (seenInEvent.has(name)) {
-        typeByName.set(name, null);
-        continue;
-      }
-      seenInEvent.add(name);
-      eventCountByName.set(name, (eventCountByName.get(name) ?? 0) + 1);
-      if (!SCALAR_ABI_TYPE_RE.test(input.type)) {
-        typeByName.set(name, null);
-        continue;
-      }
-      const prev = typeByName.get(name);
-      if (prev === undefined) {
-        typeByName.set(name, input.type);
-      } else if (prev !== input.type) {
-        typeByName.set(name, null);
-      }
-    }
-  }
-  const allowed = new Set<string>();
-  for (const [name, type] of typeByName) {
-    if (type === null) continue;
-    if (requireInEveryEvent && eventCountByName.get(name) !== events.length) continue;
-    allowed.add(name);
-  }
-  return allowed;
-}
-function compileEvent(event: AbiEvent): CompiledEvent | undefined {
-  const seenNames = new Set<string>();
-  const indexed: CompiledIndexedParam[] = [];
-  const indexedParams: AbiParameter[] = [];
-  let allIndexedStatic = true;
-  const nonIndexed: AbiParameter[] = [];
-  const nonIndexedNames: string[] = [];
-  for (const input of event.inputs) {
-    if (!input.name || input.name === '__proto__' || seenNames.has(input.name)) return undefined;
-    seenNames.add(input.name);
-    if (input.indexed) {
-      // EVM logs emit keccak256 hashes for indexed dynamic/reference types; viem returns those topics as raw Hex.
-      const hashed = input.type === 'string'
-        || input.type === 'bytes'
-        || input.type === 'tuple'
-        || ARRAY_ABI_TYPE.test(input.type);
-      if (hashed) allIndexedStatic = false;
-      indexed.push({ name: input.name, hashed, abiParam: [input] });
-      indexedParams.push(input);
-    } else {
-      nonIndexed.push(input);
-      nonIndexedNames.push(input.name);
-    }
-  }
-  return {
-    name: event.name,
-    indexed,
-    indexedParams,
-    allIndexedStatic,
-    nonIndexed,
-    nonIndexedNames,
-  };
-}
-function assignCompiledArg(args: Record<string, unknown>, name: string, value: unknown): void {
-  if (value === undefined) return;
-  args[name] = typeof value === 'bigint'
-    ? value.toString()
-    : (typeof value === 'object' && value !== null ? normalizeLogArgs(value) : value);
-}
-
-function tryDecodeCompiledEvent(
-  compiled: CompiledEvent,
-  data: Hex,
-  topics: readonly Hex[],
-): { eventName: string; args: Record<string, unknown> } | undefined {
-  const indexedCount = compiled.indexed.length;
-  if (topics.length !== 1 + indexedCount) {
-    return undefined;
-  }
-  const args: Record<string, unknown> = {};
-  try {
-    if (indexedCount > 1 && compiled.allIndexedStatic) {
-      let combined = '0x';
-      for (let i = 1; i <= indexedCount; i++) {
-        const topic = topics[i];
-        if (!topic || topic.length !== 66 || !topic.startsWith('0x')) return undefined;
-        combined += topic.slice(2);
-      }
-      const decodedTopics = decodeAbiParameters(compiled.indexedParams, combined as Hex);
-      for (let i = 0; i < indexedCount; i++) {
-        assignCompiledArg(args, compiled.indexed[i]!.name, decodedTopics[i]);
-      }
-    } else {
-      for (let i = 0; i < indexedCount; i++) {
-        const topic = topics[i + 1];
-        if (!topic) return undefined;
-        const param = compiled.indexed[i]!;
-        const value = param.hashed ? topic : decodeAbiParameters(param.abiParam, topic)[0];
-        assignCompiledArg(args, param.name, value);
-      }
-    }
-    if (compiled.nonIndexed.length > 0) {
-      if (!data || data === '0x') return undefined;
-      const decodedData = decodeAbiParameters(compiled.nonIndexed, data);
-      for (let i = 0; i < compiled.nonIndexed.length; i++) {
-        assignCompiledArg(args, compiled.nonIndexedNames[i]!, decodedData[i]);
-      }
-    }
-  } catch {
-    return undefined;
-  }
-  return {
-    eventName: compiled.name,
-    args,
-  };
-}
-function indexSourceEvents(source: { address: Address; abi: Abi }): IndexedSource {
-  const eventsByTopic = new Map<Hex, AbiEvent[]>();
-  const anonymousEvents: AbiEvent[] = [];
-  const allEvents: AbiEvent[] = [];
-  const eventsByName = new Map<string, AbiEvent[]>();
-  for (const item of source.abi) {
-    if (item.type !== 'event') continue;
-    allEvents.push(item);
-    let byName = eventsByName.get(item.name);
-    if (!byName) { byName = []; eventsByName.set(item.name, byName); }
-    byName.push(item);
-    if (item.anonymous) {
-      anonymousEvents.push(item);
-      continue;
-    }
-    const selector = toEventSelector(item).toLowerCase() as Hex;
-    const bucket = eventsByTopic.get(selector);
-    if (bucket) bucket.push(item);
-    else eventsByTopic.set(selector, [item]);
-  }
-  const compiledByTopic = new Map<Hex, CompiledEvent>();
-  for (const [selector, events] of eventsByTopic) {
-    if (events.length !== 1) continue;
-    const compiled = compileEvent(events[0]!);
-    if (compiled) compiledByTopic.set(selector, compiled);
-  }
-  const scalarArgs = computeValidScalarArgs(allEvents, false);
-  const scalarArgsByEvent = new Map<string, ReadonlySet<string>>();
-  for (const [eventName, events] of eventsByName) {
-    scalarArgsByEvent.set(eventName, computeValidScalarArgs(events, true));
-  }
-  return {
-    address: source.address,
-    abi: source.abi,
-    eventsByTopic,
-    compiledByTopic,
-    anonymousEvents,
-    eventNames: new Set(eventsByName.keys()),
-    scalarArgs,
-    scalarArgsByEvent,
-  };
-}
-const ZERO_BLOOM = `0x${'00'.repeat(256)}`;
-const BLOOM_HEX = /^0x[0-9a-fA-F]{512}$/;
-const TRANSIENT_RPC_RE = /\b(429|503)\b|too many requests|rate.?limit/i;
-const OUTAGE_STATUS_CODES = new Set([401, 403, 408, 500, 502, 504]);
-const OUTAGE_ERR_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN']);
-const OUTAGE_TEXT_RE = /\b(?:http(?:\s+status)?|status(?:\s+code)?)\s*[:=]?\s*(401|403|408|500|502|504)\b|\b(?:bad gateway|gateway timeout|internal server error|unauthorized|forbidden|request timeout)\b|ECONNREFUSED|ECONNRESET|ETIMEDOUT|timed?\s*out/i;
-const RANGE_LIMIT_RE = /block range|range getLogs|range exceeds|exceeds max|more than .* results|response size exceeded|too many(?! requests)|limited to|not supported|query returned more than/i;
-const INVALID_PARAMS_RANGE_RE = /range|block|log|unsupported|not supported|limit|exceed/i;
-
-const ERROR_TEXT_KEYS = ['message', 'shortMessage', 'details'] as const;
-
-function isTransientRateLimitError(error: unknown): boolean {
-  let current: unknown = error;
-  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
-    const rec = current as Record<string, unknown>;
-    if (rec.status === 429 || rec.status === 503 || rec.code === 429) return true;
-    for (const key of ERROR_TEXT_KEYS) {
-      if (typeof rec[key] === 'string' && TRANSIENT_RPC_RE.test(rec[key] as string)) return true;
-    }
-    current = rec.cause;
-  }
-  return typeof error === 'string' && TRANSIENT_RPC_RE.test(error);
-}
-
-function isRangeLimitError(error: unknown): boolean {
-  if (typeof error === 'string') {
-    return !TRANSIENT_RPC_RE.test(error) && !OUTAGE_TEXT_RE.test(error) && RANGE_LIMIT_RE.test(error);
-  }
-  let matched = false;
-  let current: unknown = error;
-  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
-    const rec = current as Record<string, unknown>;
-    if (
-      rec.status === 429 || rec.status === 503 || rec.code === 429
-      || (typeof rec.status === 'number' && OUTAGE_STATUS_CODES.has(rec.status))
-      || rec.code === -32603
-      || (typeof rec.code === 'string' && OUTAGE_ERR_CODES.has(rec.code))
-    ) {
-      return false;
-    }
-    let hasInvalidParamsRangeText = false;
-    for (const key of ERROR_TEXT_KEYS) {
-      const text = rec[key];
-      if (typeof text !== 'string') continue;
-      if (TRANSIENT_RPC_RE.test(text) || OUTAGE_TEXT_RE.test(text)) return false;
-      if (RANGE_LIMIT_RE.test(text)) matched = true;
-      if (INVALID_PARAMS_RANGE_RE.test(text)) hasInvalidParamsRangeText = true;
-    }
-    if (rec.code === -32005 || (rec.code === -32602 && hasInvalidParamsRangeText)) {
-      matched = true;
-    }
-    current = rec.cause;
-  }
-  return matched;
-}
-
-interface BloomProbe {
-  readonly offset: number;
-  readonly mask: number;
-}
-
-/** Pre-compute Ethereum yellow-paper 2048-bit logsBloom byte offsets and bitmasks once per watched address. */
-function compileBloomProbes(address: Address): readonly BloomProbe[] {
-  const hashHex = keccak256(address.toLowerCase() as Hex).slice(2);
-  const probes: BloomProbe[] = [];
-  for (let i = 0; i < 6; i += 2) {
-    const bitIndex = ((parseInt(hashHex.slice(i * 2, i * 2 + 2), 16) << 8)
-      | parseInt(hashHex.slice(i * 2 + 2, i * 2 + 4), 16)) & 2047;
-    const bytePos = 255 - (bitIndex >> 3);
-    probes.push({ offset: 2 + bytePos * 2, mask: 1 << (bitIndex & 7) });
-  }
-  return probes;
-}
-
-function hexNibble(code: number): number {
-  if (code <= 57) return code - 48;
-  return code >= 97 ? code - 87 : code - 55;
-}
-
-/** Test whether a block's log bloom can contain any watched address. A positive result requires a log read. */
-function anyProbeMatchesBloom(bloomHex: string, compiledProbes: readonly (readonly BloomProbe[])[]): boolean {
-  if (bloomHex === ZERO_BLOOM) return false;
-  for (const probes of compiledProbes) {
-    let matched = true;
-    for (const { offset, mask } of probes) {
-      const byte = (hexNibble(bloomHex.charCodeAt(offset)) << 4) | hexNibble(bloomHex.charCodeAt(offset + 1));
-      if ((byte & mask) === 0) {
-        matched = false;
-        break;
-      }
-    }
-    if (matched) return true;
-  }
-  return false;
-}
-
 const bigintReplacer = (_key: string, v: unknown) => (typeof v === 'bigint' ? v.toString() : v);
 const json = (value: unknown): string => JSON.stringify(value, bigintReplacer);
 const ABI_ITEM_TYPES = new Set(['constructor', 'error', 'event', 'fallback', 'function', 'receive']);
+const MAX_SOURCE_NAME_LENGTH = 80;
+
+function isValidSourceName(name: string): boolean {
+  return name.length > 0
+    && name.length <= MAX_SOURCE_NAME_LENGTH
+    && !CONTROL_CHAR_RE.test(name)
+    && !isReservedObjectKey(name);
+}
+
+function isValidAbiArray(abi: unknown): abi is readonly unknown[] {
+  if (!Array.isArray(abi)) return false;
+  for (let i = 0; i < abi.length; i += 1) {
+    if (!Object.hasOwn(abi, i)) return false;
+    const item = abi[i];
+    if (!isPlainObject(item) || typeof item.type !== 'string' || !ABI_ITEM_TYPES.has(item.type)) {
+      return false;
+    }
+    if (item.type === 'event' && (typeof item.name !== 'string' || !isValidAbiInputs(item.inputs))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidIndexedArgs(indexedArgs: unknown): indexedArgs is readonly string[] {
+  if (!Array.isArray(indexedArgs)) return false;
+  for (let i = 0; i < indexedArgs.length; i += 1) {
+    if (!Object.hasOwn(indexedArgs, i) || typeof indexedArgs[i] !== 'string') return false;
+  }
+  return true;
+}
 const ID_KIND_SPECS = {
   objects: { source: 'kernel', event: 'GovernedObjectRegistered', select: "e.height, e.log_index, b.hash, json_extract(e.args, '$.id') AS item_id" },
   recognitions: { source: 'kernel', event: 'RecognisedStateFormed', select: "e.height, e.log_index, b.hash, json_extract(e.args, '$.id') AS item_id" },
@@ -492,6 +257,8 @@ const SQL_REQUEST_CHALLENGE_IDS = boundedSqlPair(
 const SQL_REQUESTS_FOR_STATE = boundedSqlPair(WHERE_REQUESTS_FOR_STATE);
 const SQL_SOURCE_EVENTS_AT_BLOCK = `${SELECT_EVENTS_JOIN} WHERE e.source = ? AND e.event = ? AND e.height = ? ORDER BY e.log_index ASC LIMIT ?`;
 const SQL_SOURCE_EVENTS_AT_BLOCK_TX = `${SELECT_EVENTS_JOIN} WHERE e.source = ? AND e.event = ? AND e.height = ? AND lower(e.transaction_hash) = ? ORDER BY e.log_index ASC LIMIT ?`;
+const SQL_SOURCE_EVENTS_ALL = `${SELECT_EVENTS_JOIN} WHERE e.source = ? ${ORDER_EVENTS_ASC}`;
+const SQL_SOURCE_EVENTS_FROM = `${SELECT_EVENTS_JOIN} WHERE e.source = ? AND e.height >= ? ${ORDER_EVENTS_ASC}`;
 const extractItemId = (row: Row): string => String(row.item_id);
 function unpadHeight(padded: string): string {
   let i = 0;
@@ -512,64 +279,28 @@ function rowToEvent(row: Row): QueryEvent {
     logIndex: Number(row.log_index),
   };
 }
-function normalizeLogArgs(value: unknown): unknown {
-  if (typeof value === 'bigint') return value.toString();
-  if (Array.isArray(value)) return value.map(item => (item === undefined ? null : normalizeLogArgs(item)));
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v === undefined) continue;
-      const normalized = normalizeLogArgs(v);
-      if (k === '__proto__') {
-        Object.defineProperty(out, k, { value: normalized, enumerable: true, writable: true, configurable: true });
-      } else {
-        out[k] = normalized;
-      }
-    }
-    return out;
-  }
-  return value;
-}
-function stripAbiParameterInternalType(param: unknown): unknown {
-  if (!param || typeof param !== 'object' || Array.isArray(param)) return param;
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(param as Record<string, unknown>)) {
-    if (key === 'internalType') continue;
-    out[key] = key === 'components' && Array.isArray(value)
-      ? value.map(stripAbiParameterInternalType)
-      : value;
-  }
-  return out;
-}
-function normalizeEventAbi(abi: readonly unknown[]): Abi {
-  return abi
-    .filter(item => (item as { type?: string }).type === 'event')
-    .map(item => {
-      const event = item as Record<string, unknown>;
-      if (!Array.isArray(event.inputs)) return item;
-      return { ...event, inputs: event.inputs.map(stripAbiParameterInternalType) };
-    }) as Abi;
+function sliceBoundedRows(rows: Row[], limit: number): { readonly rows: Row[]; readonly truncated: boolean } {
+  const truncated = rows.length > limit;
+  if (truncated) rows.length = limit;
+  return { rows, truncated };
 }
 function parseNormalizedConfig(raw: string): NormalizedConfig | undefined {
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    if (!isPlainObject(parsed)) return undefined;
     const keys = Object.keys(parsed);
     if (keys.length !== 3 || !Object.hasOwn(parsed, 'confirmations') || !Object.hasOwn(parsed, 'sources') || !Object.hasOwn(parsed, 'startBlock')) return undefined;
-    if (typeof parsed.startBlock !== 'string' || !Number.isSafeInteger(parsed.confirmations)
-      || !parsed.sources || typeof parsed.sources !== 'object' || Array.isArray(parsed.sources)) return undefined;
-    const sources: Record<string, { address: Address; abi: Abi }> = {};
-    for (const [name, source] of Object.entries(parsed.sources as Record<string, unknown>)) {
-      if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
-      const entry = source as { address?: unknown; abi?: unknown };
-      if (typeof entry.address !== 'string' || !Array.isArray(entry.abi)
-        || entry.abi.some(item => !item || typeof item !== 'object'
-          || !ABI_ITEM_TYPES.has((item as { type?: string }).type ?? ''))) {
+    if (typeof parsed.startBlock !== 'string' || typeof parsed.confirmations !== 'number'
+      || !Number.isSafeInteger(parsed.confirmations) || !isPlainObject(parsed.sources)) return undefined;
+    const sources: Record<string, { address: Address; abi: Abi }> = Object.create(null);
+    for (const [name, source] of Object.entries(parsed.sources)) {
+      if (!isValidSourceName(name) || !isPlainObject(source)) return undefined;
+      if (typeof source.address !== 'string' || !isValidAbiArray(source.abi)) {
         return undefined;
       }
       sources[name] = {
-        address: entry.address.toLowerCase() as Address,
-        abi: normalizeEventAbi(entry.abi),
+        address: source.address.toLowerCase() as Address,
+        abi: normalizeEventAbi(source.abi),
       };
     }
     return { startBlock: parsed.startBlock, confirmations: parsed.confirmations, sources };
@@ -588,16 +319,19 @@ const appIndexSql = "CREATE INDEX IF NOT EXISTS q_events_app_order ON q_events(l
 // Validate the identifier against the ABI before interpolation and bind values separately.
 const scalarSql = (name: string) => `CASE json_type(args, '$.${name}') WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE CAST(json_extract(args, '$.${name}') AS TEXT) END`;
 function requireScalarArgument(source: IndexedSource | undefined, name: string, event?: string): void {
-  const allowed = event === undefined ? source?.scalarArgs : source?.scalarArgsByEvent.get(event);
-  if (!allowed?.has(name)) throw new QueryFilterError('unknown or ambiguous scalar event argument');
+  if (!isValidScalarArgument(source, name, event)) throw new QueryFilterError('unknown or ambiguous scalar event argument');
 }
 function stable(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stable);
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, stable(v)]));
   return value;
 }
+// Non-narrowing wrapper so typed interface inputs keep their declared property types.
+function isFilterRecord(value: unknown): boolean {
+  return isObjectRecord(value);
+}
 function pageLimit(value = 50): number {
-  if (!Number.isSafeInteger(value) || value < 1) throw new Error('limit must be a positive integer');
+  if (!Number.isSafeInteger(value) || value < 1) throw new QueryFilterError('limit must be a positive integer');
   return Math.min(value, 100);
 }
 
@@ -605,6 +339,7 @@ function pageLimit(value = 50): number {
 export class AvaQuery {
   private static readonly MAX_STMT_CACHE = 64;
   private static readonly RANGE_SPAN_RECOVERY_THRESHOLD = 16;
+  private static readonly OPTIMIZE_EVENT_THRESHOLD = 1000;
   private readonly db: DatabaseSync;
   private readonly client: PublicClient;
   private readonly sources: QueryOptions['sources'];
@@ -623,8 +358,11 @@ export class AvaQuery {
   private readonly stmtDeleteEventsAfter: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtDeleteBlocksAfter: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtEventsByReceiptDigest: ReturnType<DatabaseSync['prepare']>;
+  private readonly stmtLatestAnchoredBatch: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtSourceEventsAll: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtSourceEventsFrom: ReturnType<DatabaseSync['prepare']>;
+  private sourceEventsAllInUse = false;
+  private sourceEventsFromInUse = false;
   private cachedChain?: Record<string, unknown>;
   private cachedChainJson?: string;
   private lastSyncCheckpoint?: string;
@@ -643,6 +381,8 @@ export class AvaQuery {
   private readonly onCommitted?: (health: QueryHealth, meta?: { readonly backfilled?: boolean }) => void;
   private readonly argumentIndexSql: string[];
   private indexesEnsured = false;
+  private eventsSinceOptimize = 0;
+  private optimizedClean = false;
   private effectiveRangeSpan: number;
   private healthyRangeChunks = 0;
   private readonly metrics = {
@@ -662,7 +402,7 @@ export class AvaQuery {
 
   constructor(options: QueryOptions) {
     this.client = options.client;
-    this.startBlock = options.startBlock ?? 0n;
+    this.startBlock = options.startBlock === undefined ? 0n : options.startBlock;
     this.confirmations = options.confirmations ?? 1;
     this.syncBatchSize = options.syncBatchSize ?? 16;
     this.logFetchMode = options.logFetchMode ?? 'per-block';
@@ -692,10 +432,27 @@ export class AvaQuery {
     if (this.logFetchMode !== 'per-block' && this.logFetchMode !== 'range') throw new Error('logFetchMode must be per-block or range');
     if (!Number.isSafeInteger(this.syncBatchSize) || this.syncBatchSize < 1 || this.syncBatchSize > 100) throw new Error('syncBatchSize must be an integer between 1 and 100');
     this.effectiveRangeSpan = this.syncBatchSize;
-    if (this.startBlock < 0n || !Number.isSafeInteger(this.confirmations) || this.confirmations < 1) throw new Error('invalid startBlock or confirmations');
-    this.sources = Object.fromEntries(Object.entries(options.sources).map(([name, source]) => [name, {
-      address: source.address.toLowerCase() as Address, abi: normalizeEventAbi(source.abi),
-    }]));
+    if (!isUint256BigInt(this.startBlock) || !Number.isSafeInteger(this.confirmations) || this.confirmations < 1) throw new Error('invalid startBlock or confirmations');
+    if (!isPlainObject(options.sources)) throw new Error('sources must be a plain object');
+    const normalizedEntries: [string, { address: Address; abi: Abi }][] = [];
+    const indexedArgsBySource: [string, readonly string[]][] = [];
+    for (const [name, source] of Object.entries(options.sources)) {
+      if (!isValidSourceName(name)) throw new Error('sources require valid names');
+      if (!isPlainObject(source)) throw new Error('sources require valid source objects');
+      if (!isAddressHex(source.address) || source.address.toLowerCase() === zeroAddress) {
+        throw new Error('sources require nonzero contract addresses');
+      }
+      if (!isValidAbiArray(source.abi)) throw new Error('sources require valid abi arrays');
+      if (source.indexedArgs !== undefined) {
+        if (!isValidIndexedArgs(source.indexedArgs)) throw new Error('sources require valid indexedArgs arrays');
+        indexedArgsBySource.push([name, source.indexedArgs]);
+      }
+      normalizedEntries.push([name, {
+        address: source.address.toLowerCase() as Address,
+        abi: normalizeEventAbi(source.abi),
+      }]);
+    }
+    this.sources = Object.fromEntries(normalizedEntries);
     const addresses = Object.values(this.sources).map(s => s.address);
     if (!addresses.length || new Set(addresses).size !== addresses.length) throw new Error('sources require distinct contract addresses');
     this.watchedAddresses = addresses;
@@ -707,7 +464,7 @@ export class AvaQuery {
       this.indexedSources.set(name, indexed);
       this.sourcesByAddress.set(source.address, [name, indexed]);
     }
-    this.argumentIndexSql = Object.entries(options.sources).flatMap(([name, source]) => [...new Set(source.indexedArgs ?? [])].map(arg => {
+    this.argumentIndexSql = indexedArgsBySource.flatMap(([name, indexedArgs]) => [...new Set(indexedArgs)].map(arg => {
       requireScalarArgument(this.indexedSources.get(name), arg);
       const id = keccak256(stringToHex(json([name, arg]))).slice(2);
       return `CREATE INDEX IF NOT EXISTS q_events_arg_${id} ON q_events(${scalarSql(arg)}, height, log_index) WHERE source = '${name.replaceAll("'", "''")}'`;
@@ -735,10 +492,14 @@ export class AvaQuery {
       this.stmtDeleteEventsAfter = this.db.prepare('DELETE FROM q_events WHERE height > ?');
       this.stmtDeleteBlocksAfter = this.db.prepare('DELETE FROM q_blocks WHERE height > ?');
       this.stmtEventsByReceiptDigest = this.db.prepare(
-        `${SELECT_EVENTS_JOIN} WHERE e.source = ? AND lower(json_extract(e.args, '$.receiptDigest')) = ? ${ORDER_EVENTS_ASC}`,
+        `${SELECT_EVENTS_JOIN} WHERE e.source = ? AND json_extract(e.args, '$.receiptDigest') IS NOT NULL AND lower(json_extract(e.args, '$.receiptDigest')) = ? ${ORDER_EVENTS_ASC}`,
       );
-      this.stmtSourceEventsAll = this.db.prepare(`${SELECT_EVENTS_JOIN} WHERE e.source = ? ${ORDER_EVENTS_ASC}`);
-      this.stmtSourceEventsFrom = this.db.prepare(`${SELECT_EVENTS_JOIN} WHERE e.source = ? AND e.height >= ? ${ORDER_EVENTS_ASC}`);
+      const batchIdText = "CAST(json_extract(e.args, '$.batchId') AS TEXT)";
+      this.stmtLatestAnchoredBatch = this.db.prepare(
+        `${SELECT_EVENTS_JOIN} WHERE e.source = ? AND e.event = 'OffchainBatchAnchored' AND lower(json_extract(e.args, '$.batchRoot')) = ? AND lower(json_extract(e.args, '$.appId')) = ? AND lower(json_extract(e.args, '$.workflowKey')) = ? AND json_type(e.args, '$.packageId') IN ('text', 'integer') AND CAST(json_extract(e.args, '$.packageId') AS TEXT) = ? AND json_type(e.args, '$.leafCount') IN ('text', 'integer') AND CAST(json_extract(e.args, '$.leafCount') AS TEXT) = ? AND json_type(e.args, '$.batchId') IN ('text', 'integer') AND length(CAST(json_extract(e.args, '$.batchId') AS BLOB)) = length(${batchIdText}) AND length(${batchIdText}) BETWEEN 1 AND 78 AND ${batchIdText} NOT GLOB '*[^0-9]*' AND (${batchIdText} = '0' OR substr(${batchIdText}, 1, 1) != '0') AND (length(${batchIdText}) < 78 OR ${batchIdText} <= '${MAX_UINT256.toString()}') ORDER BY e.height DESC, e.log_index DESC LIMIT 1`,
+      );
+      this.stmtSourceEventsAll = this.db.prepare(SQL_SOURCE_EVENTS_ALL);
+      this.stmtSourceEventsFrom = this.db.prepare(SQL_SOURCE_EVENTS_FROM);
       this.reconcileConfig(config, options.allowSourceExpansion === true);
       this.cachedChainJson = this.meta('chain');
       this.lastSyncCheckpoint = this.meta('lastSyncCheckpoint');
@@ -763,15 +524,21 @@ export class AvaQuery {
 
   private ensureEventIndexes(): void {
     if (this.indexesEnsured) return;
+    const listEventIndexes = (): string[] =>
+      (this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'q_events'").all() as { name?: string }[])
+        .map(row => row.name)
+        .filter((name): name is string => typeof name === 'string');
+    const existingIndexes = new Set(listEventIndexes());
     this.db.exec(`
       ${appIndexSql};
       CREATE INDEX IF NOT EXISTS q_events_source_height ON q_events(source, height, log_index);
       CREATE INDEX IF NOT EXISTS q_events_event_order ON q_events(event, height, log_index);
       CREATE INDEX IF NOT EXISTS q_events_source_event_order ON q_events(source, event, height, log_index);
       CREATE INDEX IF NOT EXISTS q_events_source_event_app_order ON q_events(source, event, lower(json_extract(args, '$.appId')), height, log_index);
-      CREATE INDEX IF NOT EXISTS q_events_workflow_order ON q_events(lower(json_extract(args, '$.workflowKey')), height, log_index);
-      CREATE INDEX IF NOT EXISTS q_events_app_workflow_order ON q_events(lower(json_extract(args, '$.appId')), lower(json_extract(args, '$.workflowKey')), height, log_index);
-      CREATE INDEX IF NOT EXISTS q_events_receipt_digest ON q_events(source, lower(json_extract(args, '$.receiptDigest')), height, log_index);
+      CREATE INDEX IF NOT EXISTS q_events_workflow_order ON q_events(lower(json_extract(args, '$.workflowKey')), height, log_index) WHERE json_extract(args, '$.workflowKey') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS q_events_app_workflow_order ON q_events(lower(json_extract(args, '$.appId')), lower(json_extract(args, '$.workflowKey')), height, log_index) WHERE json_extract(args, '$.appId') IS NOT NULL AND json_extract(args, '$.workflowKey') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS q_events_receipt_digest ON q_events(source, lower(json_extract(args, '$.receiptDigest')), height, log_index) WHERE json_extract(args, '$.receiptDigest') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS q_events_offchain_batch_root ON q_events(source, lower(json_extract(args, '$.batchRoot')), height, log_index) WHERE event = 'OffchainBatchAnchored';
       CREATE INDEX IF NOT EXISTS q_events_kernel_formed_by_id ON q_events(CAST(json_extract(args, '$.id') AS TEXT), height, log_index) WHERE source = 'kernel' AND event = 'RecognisedStateFormed';
       CREATE INDEX IF NOT EXISTS q_events_kernel_formed_by_object ON q_events(CAST(json_extract(args, '$.governedObjectId') AS TEXT), height, log_index) WHERE source = 'kernel' AND event = 'RecognisedStateFormed';
       CREATE INDEX IF NOT EXISTS q_events_kernel_state_transitions ON q_events(CAST(json_extract(args, '$.recognisedStateId') AS TEXT), height, log_index) WHERE source = 'kernel' AND event = 'RecognisedStateTransitioned';
@@ -780,8 +547,33 @@ export class AvaQuery {
       CREATE INDEX IF NOT EXISTS q_events_requests_by_state ON q_events(CAST(json_extract(args, '$.recognisedStateId') AS TEXT), height, log_index) WHERE source = 'requests' AND event = 'RequestCreated';
     `);
     for (const sql of this.argumentIndexSql) this.db.exec(sql);
-    this.db.exec('PRAGMA optimize=0x10002');
+    const createdIndex = listEventIndexes().some(name => !existingIndexes.has(name));
+    const hasStats = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'").get()
+      && this.db.prepare("SELECT 1 FROM sqlite_stat1 WHERE tbl = 'q_events' LIMIT 1").get(),
+    );
+    if (createdIndex || !hasStats) {
+      try {
+        this.db.exec('PRAGMA optimize=0x10002');
+      } catch {
+        /* Optimization is best-effort and must not fail open or sync. */
+      }
+    }
     this.indexesEnsured = true;
+    this.eventsSinceOptimize = 0;
+  }
+
+  private optimizeIfNeeded(force = false): void {
+    if (!this.indexesEnsured) return;
+    if (force && this.optimizedClean) return;
+    if (!force && this.eventsSinceOptimize < AvaQuery.OPTIMIZE_EVENT_THRESHOLD) return;
+    try {
+      this.db.exec('PRAGMA optimize');
+    } catch {
+      /* Optimization is best-effort and must not fail sync or shutdown. */
+    }
+    this.eventsSinceOptimize = 0;
+    if (force) this.optimizedClean = true;
   }
 
   private reconcileConfig(config: string, allowSourceExpansion: boolean): void {
@@ -803,12 +595,12 @@ export class AvaQuery {
           && normalized.startBlock === this.startBlock.toString()
           && normalized.confirmations === this.confirmations) {
           const allExistingPreserved = Object.entries(normalized.sources).every(([name, prev]) => {
-            const current = this.sources[name];
+            const current = Object.hasOwn(this.sources, name) ? this.sources[name] : undefined;
             return current !== undefined
               && current.address === prev.address
               && json(stable(current.abi)) === json(stable(prev.abi));
           });
-          const addedNames = Object.keys(this.sources).filter(name => !(name in normalized.sources)).sort();
+          const addedNames = Object.keys(this.sources).filter(name => !Object.hasOwn(normalized.sources, name)).sort();
           if (allExistingPreserved && addedNames.length > 0) {
             const existingPendingRaw = this.meta('pending_backfill');
             if (existingPendingRaw !== undefined) {
@@ -897,15 +689,15 @@ export class AvaQuery {
           throw new Error('query database chain identity mismatch');
         }
       }
-      if (typeof head !== 'bigint' || head < 0n) {
+      if (!isUint256BigInt(head)) {
         throw new Error('inconsistent RPC block height');
       }
       this.headBlock = head.toString();
       let target = head - BigInt(this.confirmations - 1);
       if (this.finalityTag !== 'latest') {
         const finalityBlock = finalityResult.value;
-        if (!finalityBlock || typeof finalityBlock.number !== 'bigint' || finalityBlock.number < 0n
-          || typeof finalityBlock.hash !== 'string' || !BYTES32_HEX.test(finalityBlock.hash)) {
+        if (!finalityBlock || !isUint256BigInt(finalityBlock.number)
+          || !isBytes32Hex(finalityBlock.hash)) {
           throw new Error(`${this.finalityTag} finality block unavailable`);
         }
         if (finalityBlock.number < target) target = finalityBlock.number;
@@ -964,12 +756,18 @@ export class AvaQuery {
         // A canonical descendant plus contiguous parent hashes anchors the whole window.
         const checked = await this.getBlockAt(last.number);
         if (!sameBlockHash(last.block.hash, checked.hash)) throw new Error('chain changed while fetching logs; retry required');
+        let committedEvents = 0;
         this.transaction(() => {
           for (const { blockHeight, block, decoded } of batch) {
             this.stmtInsertBlock.run(blockHeight, block.hash!, block.parentHash);
-            for (const event of decoded) this.stmtInsertEvent.run(blockHeight, event.logIndex, event.source, event.address, event.event, event.argsJson!, event.transactionHash);
+            for (const event of decoded) {
+              this.stmtInsertEvent.run(blockHeight, event.logIndex, event.source, event.address, event.event, event.argsJson!, event.transactionHash);
+              committedEvents += 1;
+            }
           }
         });
+        this.eventsSinceOptimize += committedEvents;
+        this.optimizeIfNeeded();
         previousHash = last.block.hash!;
         verifiedCanonicalTip = { height: last.number, hash: last.block.hash! };
         advanced = true;
@@ -1016,38 +814,53 @@ export class AvaQuery {
     mapRow: (row: Row) => T,
   ): { items: T[]; nextCursor?: string } {
     this.ensureEventIndexes();
+    if (!isFilterRecord(filter)) throw new QueryFilterError('invalid event filter');
     const limit = pageLimit(filter.limit);
-    if (filter.fromBlock !== undefined && filter.fromBlock < 0n) throw new Error('fromBlock must be nonnegative');
-    const order = filter.order ?? 'asc';
+    if (filter.fromBlock !== undefined && !isUint256BigInt(filter.fromBlock)) throw new QueryFilterError('fromBlock must be nonnegative');
+    const order = filter.order === undefined ? 'asc' : filter.order;
     if (order !== 'asc' && order !== 'desc') throw new QueryFilterError('invalid event order');
+    if (filter.source !== undefined && typeof filter.source !== 'string') throw new QueryFilterError('invalid event source');
+    if (filter.event !== undefined && typeof filter.event !== 'string') throw new QueryFilterError('invalid event name');
     const indexedSource = filter.source !== undefined ? this.indexedSources.get(filter.source) : undefined;
     if (filter.expectedSourceAddress !== undefined) {
-      if (!ADDRESS_HEX.test(filter.expectedSourceAddress) || !indexedSource
+      if (!isAddressHex(filter.expectedSourceAddress) || !indexedSource
         || indexedSource.address !== filter.expectedSourceAddress.toLowerCase()) throw new QueryFilterError('event source mismatch');
       if (filter.event !== undefined && !indexedSource.eventNames.has(filter.event)) {
         throw new QueryFilterError('unknown source event');
       }
     }
     if (filter.arg !== undefined) {
+      if (!isFilterRecord(filter.arg) || typeof filter.arg.name !== 'string') {
+        throw new QueryFilterError('unknown or ambiguous scalar event argument');
+      }
       const arg = filter.arg;
       requireScalarArgument(indexedSource, arg.name, filter.event);
       if (typeof arg.value !== 'string' || arg.value.length > 1024) {
         throw new QueryFilterError('unknown scalar event argument');
       }
     }
-    if (filter.before !== undefined && (filter.before.blockNumber < 0n
+    if (filter.before !== undefined && (!isFilterRecord(filter.before) || !isUint256BigInt(filter.before.blockNumber)
       || !Number.isSafeInteger(filter.before.logIndex) || filter.before.logIndex < 0)) throw new QueryFilterError('invalid event position');
     if (filter.at !== undefined) {
+      if (!isFilterRecord(filter.at) || !isUint256BigInt(filter.at.blockNumber) || !isBytes32Hex(filter.at.blockHash)) {
+        throw new QueryFilterError('invalid event snapshot');
+      }
       const at = filter.at;
-      if (at.blockNumber < 0n || !BYTES32_HEX.test(at.blockHash)) throw new QueryFilterError('invalid event snapshot');
       const tip = this.tip();
       const block = this.stmtBlockHash.get(height(at.blockNumber)) as Row | undefined;
       if (this.status !== 'synced' || !tip || BigInt(String(tip.height)) < at.blockNumber
         || !sameBlockHash(block?.hash, at.blockHash)) throw new Error('event snapshot unavailable');
     }
-    const appId = filter.appId?.toLowerCase();
-    const workflowKey = filter.workflowKey?.toLowerCase();
-    if (workflowKey !== undefined && !BYTES32_HEX.test(workflowKey)) throw new QueryFilterError('invalid workflowKey');
+    let appId: string | undefined;
+    if (filter.appId !== undefined) {
+      if (!isBytes32Hex(filter.appId)) throw new QueryFilterError('invalid appId');
+      appId = filter.appId.toLowerCase();
+    }
+    let workflowKey: string | undefined;
+    if (filter.workflowKey !== undefined) {
+      if (!isBytes32Hex(filter.workflowKey)) throw new QueryFilterError('invalid workflowKey');
+      workflowKey = filter.workflowKey.toLowerCase();
+    }
     let cachedFingerprint: string | undefined;
     const getFingerprint = (): string => {
       if (cachedFingerprint !== undefined) return cachedFingerprint;
@@ -1074,8 +887,14 @@ export class AvaQuery {
       }
     }
     if (filter.event !== undefined) { where.push('e.event = ?'); values.push(filter.event); }
-    if (appId !== undefined) { where.push("lower(json_extract(e.args, '$.appId')) = ?"); values.push(appId); }
-    if (workflowKey !== undefined) { where.push("lower(json_extract(e.args, '$.workflowKey')) = ?"); values.push(workflowKey); }
+    if (appId !== undefined) {
+      where.push("json_extract(e.args, '$.appId') IS NOT NULL AND lower(json_extract(e.args, '$.appId')) = ?");
+      values.push(appId);
+    }
+    if (workflowKey !== undefined) {
+      where.push("json_extract(e.args, '$.workflowKey') IS NOT NULL AND lower(json_extract(e.args, '$.workflowKey')) = ?");
+      values.push(workflowKey);
+    }
     if (filter.fromBlock !== undefined) { where.push('e.height >= ?'); values.push(height(filter.fromBlock)); }
     if (filter.arg !== undefined) {
       where.push(`${scalarSql(filter.arg.name)} = ?`);
@@ -1121,6 +940,7 @@ export class AvaQuery {
   idsPage(kind: 'objects' | 'recognitions' | 'requests', filter: Pick<EventFilter, 'appId' | 'limit' | 'after'> = {}):
     { items: string[]; nextCursor?: string } {
     if (!Object.hasOwn(ID_KIND_SPECS, kind)) throw new Error('unknown id kind');
+    if (!isFilterRecord(filter)) throw new QueryFilterError('invalid event filter');
     const spec = ID_KIND_SPECS[kind];
     return this.runEventQuery(
       { ...filter, source: spec.source, event: spec.event },
@@ -1133,6 +953,7 @@ export class AvaQuery {
   correctionCaseIdsPage(
     filter: Pick<EventFilter, 'appId' | 'limit' | 'after'> = {},
   ): { items: string[]; nextCursor?: string } {
+    if (!isFilterRecord(filter)) throw new QueryFilterError('invalid event filter');
     return this.runEventQuery(
       { ...filter, source: 'corrections', event: 'CaseAccepted' },
       "e.height, e.log_index, b.hash, json_extract(e.args, '$.caseId') AS item_id",
@@ -1200,7 +1021,9 @@ export class AvaQuery {
   // An RPC response must identify the requested height before it can anchor the index.
   private async getBlockAt(blockNumber: bigint) {
     const block = await this.withRpcRetry(() => this.client.getBlock({ blockNumber }));
-    if (block?.number !== blockNumber || !BYTES32_HEX.test(block.hash)) throw new Error('inconsistent RPC block identity');
+    if (block?.number !== blockNumber || !isBytes32Hex(block.hash) || !isBytes32Hex(block.parentHash)) {
+      throw new Error('inconsistent RPC block identity');
+    }
     return block;
   }
 
@@ -1228,6 +1051,17 @@ export class AvaQuery {
       outFallbackBlocks.push(blocks[0]!);
       return;
     }
+    if (this.effectiveRangeSpan === 1) {
+      this.healthyRangeChunks += 1;
+      if (this.healthyRangeChunks >= AvaQuery.RANGE_SPAN_RECOVERY_THRESHOLD) {
+        this.effectiveRangeSpan = Math.min(this.syncBatchSize, 2);
+        this.healthyRangeChunks = 0;
+      } else {
+        this.metrics.rangeFallbacks += 1;
+        for (let i = 0; i < blocks.length; i++) outFallbackBlocks.push(blocks[i]!);
+        return;
+      }
+    }
     if (blocks.length > this.effectiveRangeSpan) {
       let index = 0;
       while (index < blocks.length) {
@@ -1235,6 +1069,10 @@ export class AvaQuery {
         const slice = blocks.slice(index, index + span);
         await this.collectRangeLogsChunk(addresses, slice, outLogs, outFallbackBlocks);
         index += slice.length;
+        if (this.effectiveRangeSpan === 1 && index < blocks.length) {
+          for (let j = index; j < blocks.length; j++) outFallbackBlocks.push(blocks[j]!);
+          return;
+        }
       }
       return;
     }
@@ -1263,10 +1101,15 @@ export class AvaQuery {
         const mid = Math.floor(blocks.length / 2);
         this.effectiveRangeSpan = Math.min(this.effectiveRangeSpan, Math.max(2, mid));
         await this.collectRangeLogsChunk(addresses, blocks.slice(0, mid), outLogs, outFallbackBlocks);
-        await this.collectRangeLogsChunk(addresses, blocks.slice(mid), outLogs, outFallbackBlocks);
+        if (this.effectiveRangeSpan === 1) {
+          for (let i = mid; i < blocks.length; i++) outFallbackBlocks.push(blocks[i]!);
+        } else {
+          await this.collectRangeLogsChunk(addresses, blocks.slice(mid), outLogs, outFallbackBlocks);
+        }
         return;
       }
       this.metrics.rangeFallbacks += 1;
+      this.effectiveRangeSpan = 1;
       for (let i = 0; i < blocks.length; i++) outFallbackBlocks.push(blocks[i]!);
     }
   }
@@ -1287,7 +1130,16 @@ export class AvaQuery {
       const fallbackHeights = fallbackBlocks.length > 0 ? new Set(fallbackBlocks.map(item => item.number)) : undefined;
       const logsByHeight = new Map<bigint, Awaited<ReturnType<PublicClient['getLogs']>>>();
       for (const log of rangeLogs) {
-        if (log.removed || log.blockNumber === null || !log.blockHash || log.logIndex === null || !log.transactionHash) {
+        if (
+          !log
+          || log.removed
+          || typeof log.blockNumber !== 'bigint'
+          || !isBytes32Hex(log.blockHash)
+          || typeof log.logIndex !== 'number'
+          || !Number.isSafeInteger(log.logIndex)
+          || log.logIndex < 0
+          || !isBytes32Hex(log.transactionHash)
+        ) {
           throw new Error('inconsistent RPC log identity');
         }
         const block = byHeight.get(log.blockNumber);
@@ -1336,7 +1188,7 @@ export class AvaQuery {
       const results = blocks.map(({ number, block }) => {
         const blockLogs = logsByHeight.get(number);
         const decoded = blockLogs && blockLogs.length > 0
-          ? this.decodeBlockLogsSync(number, block.hash!, blockLogs, this.sourcesByAddress, caseItems)
+          ? decodeBlockLogsSync(number, block.hash!, blockLogs, this.sourcesByAddress, caseItems)
           : [];
         return { number, blockHeight: height(number), block, decoded };
       });
@@ -1352,7 +1204,7 @@ export class AvaQuery {
       const block = await this.getBlockAt(number);
       const logs = await this.withRpcRetry(() => this.client.getLogs({ address: addresses, blockHash: block.hash }));
       const decoded = logs.length > 0
-        ? this.decodeBlockLogsSync(number, block.hash, logs, this.sourcesByAddress, caseItems)
+        ? decodeBlockLogsSync(number, block.hash, logs, this.sourcesByAddress, caseItems)
         : [];
       return { number, blockHeight: height(number), block, decoded };
     });
@@ -1375,72 +1227,6 @@ export class AvaQuery {
     }
   }
 
-  private decodeBlockLogsSync(
-    blockNumber: bigint,
-    blockHash: Hex,
-    logs: Awaited<ReturnType<PublicClient['getLogs']>>,
-    sourceMap: Map<string, [string, IndexedSource]>,
-    caseItems: PendingCaseAttribution[],
-  ): DecodedBlockLog[] {
-    const parsed: DecodedBlockLog[] = [];
-    for (const log of logs) {
-      if (log.removed || !sameBlockHash(log.blockHash, blockHash) || log.blockNumber !== blockNumber || log.logIndex === null || !log.transactionHash) {
-        throw new Error('inconsistent RPC log identity');
-      }
-      const entry = sourceMap.get(log.address) ?? sourceMap.get(log.address.toLowerCase());
-      if (!entry) throw new Error('unexpected event source');
-      const [sourceName, source] = entry;
-      const rawTopic0 = log.topics[0];
-      const topic0 = rawTopic0 ? (rawTopic0.toLowerCase() as Hex) : undefined;
-      const compiled = topic0 ? source.compiledByTopic.get(topic0) : undefined;
-      let eventName: string;
-      let args: Record<string, unknown>;
-      const fastResult = compiled ? tryDecodeCompiledEvent(compiled, log.data, log.topics) : undefined;
-      if (fastResult !== undefined) {
-        eventName = fastResult.eventName;
-        args = fastResult.args;
-      } else {
-        const topicEvents = topic0 ? source.eventsByTopic.get(topic0) : undefined;
-        if (topicEvents === undefined && source.anonymousEvents.length === 0) {
-          // ABIs may intentionally omit unrelated public or anonymous LOG0 events.
-          continue;
-        }
-        try {
-          let result: ReturnType<typeof decodeEventLog>;
-          if (topicEvents !== undefined) {
-            try {
-              result = decodeEventLog({ abi: topicEvents, data: log.data, topics: log.topics, strict: true });
-            } catch (error) {
-              if (source.anonymousEvents.length === 0) throw error;
-              try {
-                result = decodeEventLog({ abi: source.anonymousEvents, data: log.data, topics: log.topics, strict: true });
-              } catch (fallbackError) {
-                if (fallbackError instanceof Error && fallbackError.name === 'AbiEventSignatureNotFoundError') throw error;
-                throw fallbackError;
-              }
-            }
-          } else {
-            result = decodeEventLog({ abi: source.anonymousEvents, data: log.data, topics: log.topics, strict: true });
-          }
-          eventName = result.eventName!;
-          args = normalizeLogArgs(result.args ?? {}) as Record<string, unknown>;
-        } catch (error) {
-          // ABIs may intentionally omit unrelated public events.
-          if (error instanceof Error && error.name === 'AbiEventSignatureNotFoundError') continue;
-          throw error;
-        }
-      }
-      if (sourceName === 'corrections' && eventName === 'CaseAccepted') {
-        caseItems.push({ address: source.address, blockHash, args, caseId: BigInt(String(args.caseId)) });
-      }
-      parsed.push({
-        source: sourceName, address: source.address, event: eventName, args,
-        transactionHash: log.transactionHash, logIndex: log.logIndex,
-      });
-    }
-    return parsed;
-  }
-
   private async resolveCaseAppIds(caseItems: readonly PendingCaseAttribution[]): Promise<void> {
     await mapBounded(caseItems, async item => {
       // Attribute application scope for this event through the configured registry's case records.
@@ -1461,7 +1247,7 @@ export class AvaQuery {
     const addedSources = new Map<string, [string, IndexedSource]>();
     const addedAddresses: Address[] = [];
     for (const name of pending.sources) {
-      const source = this.sources[name];
+      const source = Object.hasOwn(this.sources, name) ? this.sources[name] : undefined;
       if (!source) throw new Error('query database configuration mismatch');
       addedSources.set(source.address, this.sourcesByAddress.get(source.address)!);
       addedAddresses.push(source.address);
@@ -1485,7 +1271,7 @@ export class AvaQuery {
       const batch = await mapBounded(rows, async ({ number, blockHeight, hash }) => {
         const logs = await this.withRpcRetry(() => this.client.getLogs({ address: addedAddresses, blockHash: hash }));
         const decoded = logs.length > 0
-          ? this.decodeBlockLogsSync(number, hash, logs, addedSources, caseItems)
+          ? decodeBlockLogsSync(number, hash, logs, addedSources, caseItems)
           : [];
         return { number, blockHeight, decoded };
       });
@@ -1499,14 +1285,18 @@ export class AvaQuery {
       }
       const nextBlock = (last.number + 1n).toString();
       const pendingMetaJson = json({ ...pending, nextBlock } satisfies PendingBackfill);
+      let committedEvents = 0;
       this.transaction(() => {
         for (const { blockHeight, decoded } of batch) {
           for (const event of decoded) {
             insertEvent.run(blockHeight, event.logIndex, event.source, event.address, event.event, event.argsJson!, event.transactionHash);
+            committedEvents += 1;
           }
         }
         this.setMeta('pending_backfill', pendingMetaJson);
       });
+      this.eventsSinceOptimize += committedEvents;
+      this.optimizeIfNeeded();
       cursor = last.number + 1n;
     }
     this.transaction(() => {
@@ -1531,47 +1321,92 @@ export class AvaQuery {
 
   /** Test whether the index currently pairs this block height with the supplied hash. */
   hasCanonicalBlock(blockNumber: bigint, blockHash: Hex): boolean {
+    if (!isUint256BigInt(blockNumber) || !isBytes32Hex(blockHash)) return false;
     const row = this.stmtBlockHash.get(height(blockNumber)) as Row | undefined;
     return sameBlockHash(row?.hash, blockHash);
   }
 
   /** Indexed ascending scan of all canonical events for one source from an optional starting block. */
   sourceEvents(source: string, fromBlock?: bigint): QueryEvent[] {
-    if (fromBlock !== undefined && fromBlock < 0n) throw new Error('fromBlock must be nonnegative');
+    if (typeof source !== 'string') throw new QueryFilterError('invalid event source');
+    if (fromBlock !== undefined && !isUint256BigInt(fromBlock)) throw new QueryFilterError('fromBlock must be nonnegative');
     this.ensureEventIndexes();
-    const rows = (fromBlock === undefined
-      ? this.stmtSourceEventsAll.all(source)
-      : this.stmtSourceEventsFrom.all(source, height(fromBlock))) as Row[];
-    return rows.map(rowToEvent);
+    if (fromBlock === undefined) {
+      const stmt = this.sourceEventsAllInUse ? this.db.prepare(SQL_SOURCE_EVENTS_ALL) : this.stmtSourceEventsAll;
+      return (stmt.all(source) as Row[]).map(rowToEvent);
+    }
+    const stmt = this.sourceEventsFromInUse ? this.db.prepare(SQL_SOURCE_EVENTS_FROM) : this.stmtSourceEventsFrom;
+    return (stmt.all(source, height(fromBlock)) as Row[]).map(rowToEvent);
   }
 
   /** Streaming indexed ascending scan of canonical events for one source from an optional starting block. */
   iterateSourceEvents(source: string, fromBlock?: bigint): IterableIterator<QueryEvent> {
-    if (fromBlock !== undefined && fromBlock < 0n) throw new Error('fromBlock must be nonnegative');
+    if (typeof source !== 'string') throw new QueryFilterError('invalid event source');
+    if (fromBlock !== undefined && !isUint256BigInt(fromBlock)) throw new QueryFilterError('fromBlock must be nonnegative');
     this.ensureEventIndexes();
-    // Prepare a dedicated StatementSync per iterator so interleaved scans never share a mutable sqlite3_stmt cursor.
-    const sql = fromBlock === undefined
-      ? `${SELECT_EVENTS_JOIN} WHERE e.source = ? ${ORDER_EVENTS_ASC}`
-      : `${SELECT_EVENTS_JOIN} WHERE e.source = ? AND e.height >= ? ${ORDER_EVENTS_ASC}`;
     const minHeight = fromBlock === undefined ? undefined : height(fromBlock);
-    const db = this.db;
+    const useAll = minHeight === undefined;
+    const self = this;
+    // Reuse the prepared statement when idle; acquire inside the generator so early return() before next() cannot leak the slot.
     return (function* (): IterableIterator<QueryEvent> {
-      const stmt = db.prepare(sql);
-      const rows = (minHeight === undefined
-        ? stmt.iterate(source)
-        : stmt.iterate(source, minHeight)) as IterableIterator<Row>;
-      for (const row of rows) {
-        yield rowToEvent(row);
+      const inUse = useAll ? self.sourceEventsAllInUse : self.sourceEventsFromInUse;
+      const stmt = inUse
+        ? self.db.prepare(useAll ? SQL_SOURCE_EVENTS_ALL : SQL_SOURCE_EVENTS_FROM)
+        : (useAll ? self.stmtSourceEventsAll : self.stmtSourceEventsFrom);
+      if (!inUse) {
+        if (useAll) self.sourceEventsAllInUse = true;
+        else self.sourceEventsFromInUse = true;
+      }
+      try {
+        const rows = (minHeight === undefined
+          ? stmt.iterate(source)
+          : stmt.iterate(source, minHeight)) as IterableIterator<Row>;
+        for (const row of rows) {
+          yield rowToEvent(row);
+        }
+      } finally {
+        if (!inUse) {
+          if (useAll) self.sourceEventsAllInUse = false;
+          else self.sourceEventsFromInUse = false;
+        }
       }
     })();
   }
 
   /** Indexed lookup of canonical events referencing a specific receiptDigest for a source. */
   eventsByReceiptDigest(source: string, digest: Hex): QueryEvent[] {
-    if (!BYTES32_HEX.test(digest)) throw new QueryFilterError('invalid receiptDigest');
+    if (typeof source !== 'string') throw new QueryFilterError('invalid event source');
+    if (!isBytes32Hex(digest)) throw new QueryFilterError('invalid receiptDigest');
     this.ensureEventIndexes();
     const rows = this.stmtEventsByReceiptDigest.all(source, digest.toLowerCase()) as Row[];
     return rows.map(rowToEvent);
+  }
+
+  /** Indexed lookup of the newest canonical OffchainBatchAnchored event matching a prepared batch. */
+  latestAnchoredBatchEvent(
+    source: string,
+    filter: { batchRoot: Hex; appId: Hex; workflowKey: Hex; packageId: bigint | string; leafCount: number },
+  ): QueryEvent | undefined {
+    if (typeof source !== 'string') throw new QueryFilterError('invalid event source');
+    if (!isObjectRecord(filter)) throw new QueryFilterError('invalid batch filter');
+    if (!isBytes32Hex(filter.batchRoot)) throw new QueryFilterError('invalid batchRoot');
+    if (!isBytes32Hex(filter.appId)) throw new QueryFilterError('invalid appId');
+    if (!isBytes32Hex(filter.workflowKey)) throw new QueryFilterError('invalid workflowKey');
+    const packageId = typeof filter.packageId === 'number' ? undefined : parseUint256Input(filter.packageId);
+    if (packageId === undefined) throw new QueryFilterError('invalid packageId');
+    if (!Number.isSafeInteger(filter.leafCount) || filter.leafCount < 0) {
+      throw new QueryFilterError('invalid leafCount');
+    }
+    this.ensureEventIndexes();
+    const row = this.stmtLatestAnchoredBatch.get(
+      source,
+      filter.batchRoot.toLowerCase(),
+      filter.appId.toLowerCase(),
+      filter.workflowKey.toLowerCase(),
+      packageId.toString(),
+      String(filter.leafCount),
+    ) as Row | undefined;
+    return row ? rowToEvent(row) : undefined;
   }
 
   private queryBoundedIndexedRows(
@@ -1580,15 +1415,13 @@ export class AvaQuery {
     maxBlock: bigint | undefined,
     limit: number,
   ): { readonly rows: Row[]; readonly truncated: boolean } {
-    if (maxBlock !== undefined && maxBlock < 0n) throw new QueryFilterError('invalid maxBlock');
+    if (maxBlock !== undefined && !isUint256BigInt(maxBlock)) throw new QueryFilterError('invalid maxBlock');
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 2000) throw new QueryFilterError('invalid limit');
     this.ensureEventIndexes();
     const rows = (maxBlock === undefined
       ? this.prepareStatic(sqlPair[0]).all(...params, limit + 1)
       : this.prepareStatic(sqlPair[1]).all(...params, height(maxBlock), limit + 1)) as Row[];
-    const truncated = rows.length > limit;
-    if (truncated) rows.length = limit;
-    return { rows, truncated };
+    return sliceBoundedRows(rows, limit);
   }
 
   private queryBoundedIndexed(
@@ -1622,14 +1455,15 @@ export class AvaQuery {
     maxBlock: bigint | undefined,
     limitPerGroup: number,
   ): Map<bigint, BoundedItems<bigint>> {
-    if (maxBlock !== undefined && maxBlock < 0n) throw new QueryFilterError('invalid maxBlock');
+    if (maxBlock !== undefined && !isUint256BigInt(maxBlock)) throw new QueryFilterError('invalid maxBlock');
     if (!Number.isSafeInteger(limitPerGroup) || limitPerGroup < 1 || limitPerGroup > 2000) {
       throw new QueryFilterError('invalid limit');
     }
     const results = new Map<bigint, BoundedItems<bigint>>();
+    if (!Array.isArray(ids)) throw new QueryFilterError(invalidIdMessage);
     const uniqueIdStrings: string[] = [];
     for (const id of ids) {
-      if (id <= 0n) throw new QueryFilterError(invalidIdMessage);
+      if (!isPositiveUint256BigInt(id)) throw new QueryFilterError(invalidIdMessage);
       if (!results.has(id)) {
         results.set(id, { items: [], truncated: false });
         uniqueIdStrings.push(id.toString());
@@ -1666,8 +1500,8 @@ export class AvaQuery {
 
   /** Indexed lookup of the RecognisedStateFormed event for one recognised state ID. */
   recognisedStateFormedEvent(stateId: bigint, maxBlock?: bigint): QueryEvent | undefined {
-    if (stateId <= 0n) throw new QueryFilterError('invalid stateId');
-    if (maxBlock !== undefined && maxBlock < 0n) throw new QueryFilterError('invalid maxBlock');
+    if (!isPositiveUint256BigInt(stateId)) throw new QueryFilterError('invalid stateId');
+    if (maxBlock !== undefined && !isUint256BigInt(maxBlock)) throw new QueryFilterError('invalid maxBlock');
     this.ensureEventIndexes();
     const row = (maxBlock === undefined
       ? this.prepareStatic(SQL_FORMED_BY_ID[0]).get(stateId.toString())
@@ -1680,8 +1514,8 @@ export class AvaQuery {
     stateId: bigint,
     maxBlock?: bigint,
   ): { readonly blockNumber: bigint; readonly transitionId?: bigint } | undefined {
-    if (stateId <= 0n) throw new QueryFilterError('invalid stateId');
-    if (maxBlock !== undefined && maxBlock < 0n) throw new QueryFilterError('invalid maxBlock');
+    if (!isPositiveUint256BigInt(stateId)) throw new QueryFilterError('invalid stateId');
+    if (maxBlock !== undefined && !isUint256BigInt(maxBlock)) throw new QueryFilterError('invalid maxBlock');
     this.ensureEventIndexes();
     const row = (maxBlock === undefined
       ? this.prepareStatic(SQL_FORMED_META_BY_ID[0]).get(stateId.toString())
@@ -1700,12 +1534,13 @@ export class AvaQuery {
     stateIds: readonly bigint[],
     maxBlock?: bigint,
   ): Map<bigint, { readonly blockNumber: bigint; readonly transitionId?: bigint }> {
-    if (maxBlock !== undefined && maxBlock < 0n) throw new QueryFilterError('invalid maxBlock');
+    if (maxBlock !== undefined && !isUint256BigInt(maxBlock)) throw new QueryFilterError('invalid maxBlock');
     const results = new Map<bigint, { readonly blockNumber: bigint; readonly transitionId?: bigint }>();
+    if (!Array.isArray(stateIds)) throw new QueryFilterError('invalid stateId');
     const seen = new Set<bigint>();
     const uniqueIdStrings: string[] = [];
     for (const stateId of stateIds) {
-      if (stateId <= 0n) throw new QueryFilterError('invalid stateId');
+      if (!isPositiveUint256BigInt(stateId)) throw new QueryFilterError('invalid stateId');
       if (!seen.has(stateId)) {
         seen.add(stateId);
         uniqueIdStrings.push(stateId.toString());
@@ -1735,13 +1570,13 @@ export class AvaQuery {
 
   /** Indexed lookup of RecognisedStateFormed events for one governed object ID. */
   recognisedStatesFormedForObject(objectId: bigint, maxBlock?: bigint, limit = 16): BoundedQueryEvents {
-    if (objectId <= 0n) throw new QueryFilterError('invalid objectId');
+    if (!isPositiveUint256BigInt(objectId)) throw new QueryFilterError('invalid objectId');
     return this.queryBoundedIndexed(SQL_FORMED_BY_OBJECT, [objectId.toString()], maxBlock, limit);
   }
 
   /** Read the IDs of recognised states formed for this governed object. */
   recognisedStateIdsFormedForObject(objectId: bigint, maxBlock?: bigint, limit = 16): BoundedItems<bigint> {
-    if (objectId <= 0n) throw new QueryFilterError('invalid objectId');
+    if (!isPositiveUint256BigInt(objectId)) throw new QueryFilterError('invalid objectId');
     return this.queryBoundedBigInts(SQL_FORMED_IDS_BY_OBJECT, [objectId.toString()], maxBlock, limit);
   }
 
@@ -1762,13 +1597,13 @@ export class AvaQuery {
 
   /** Indexed lookup of RecognisedStateTransitioned events for one recognised state ID. */
   recognisedStateTransitions(stateId: bigint, maxBlock?: bigint, limit = 200): BoundedQueryEvents {
-    if (stateId <= 0n) throw new QueryFilterError('invalid stateId');
+    if (!isPositiveUint256BigInt(stateId)) throw new QueryFilterError('invalid stateId');
     return this.queryBoundedIndexed(SQL_STATE_TRANSITIONS, [stateId.toString()], maxBlock, limit);
   }
 
   /** Read indexed transition IDs for this recognised state. */
   recognisedStateTransitionIds(stateId: bigint, maxBlock?: bigint, limit = 200): BoundedItems<bigint> {
-    if (stateId <= 0n) throw new QueryFilterError('invalid stateId');
+    if (!isPositiveUint256BigInt(stateId)) throw new QueryFilterError('invalid stateId');
     return this.queryBoundedBigInts(SQL_STATE_TRANSITION_IDS, [stateId.toString()], maxBlock, limit);
   }
 
@@ -1789,13 +1624,13 @@ export class AvaQuery {
 
   /** Indexed lookup of ChallengeFiled events targeting a specific recognised state ID. */
   coreChallengesForState(stateId: bigint, maxBlock?: bigint, limit = 100): BoundedQueryEvents {
-    if (stateId <= 0n) throw new QueryFilterError('invalid stateId');
+    if (!isPositiveUint256BigInt(stateId)) throw new QueryFilterError('invalid stateId');
     return this.queryBoundedIndexed(SQL_CORE_CHALLENGES, [stateId.toString()], maxBlock, limit);
   }
 
   /** Read indexed challenge IDs for this recognised state. */
   coreChallengeIdsForState(stateId: bigint, maxBlock?: bigint, limit = 100): BoundedItems<bigint> {
-    if (stateId <= 0n) throw new QueryFilterError('invalid stateId');
+    if (!isPositiveUint256BigInt(stateId)) throw new QueryFilterError('invalid stateId');
     return this.queryBoundedBigInts(SQL_CORE_CHALLENGE_IDS, [stateId.toString()], maxBlock, limit);
   }
 
@@ -1821,19 +1656,20 @@ export class AvaQuery {
     maxBlock?: bigint,
     limit = 100,
   ): BoundedQueryEvents {
-    if (requestId <= 0n) throw new QueryFilterError('invalid requestId');
+    if (typeof event !== 'string') throw new QueryFilterError('invalid event name');
+    if (!isPositiveUint256BigInt(requestId)) throw new QueryFilterError('invalid requestId');
     return this.queryBoundedIndexed(SQL_REQUEST_EVENTS, [event, requestId.toString()], maxBlock, limit);
   }
 
   /** Read indexed challenge IDs for this request. */
   requestChallengeIds(requestId: bigint, maxBlock?: bigint, limit = 100): BoundedItems<bigint> {
-    if (requestId <= 0n) throw new QueryFilterError('invalid requestId');
+    if (!isPositiveUint256BigInt(requestId)) throw new QueryFilterError('invalid requestId');
     return this.queryBoundedBigInts(SQL_REQUEST_CHALLENGE_IDS, ['RequestChallengeFiled', requestId.toString()], maxBlock, limit);
   }
 
-  /** Indexed lookup of RequestCreated events directly referencing a recognisedStateId. */
+  /** Lookup of RequestCreated events directly referencing a recognisedStateId via q_events_requests_by_state. */
   requestsCreatedForState(stateId: bigint, maxBlock?: bigint, limit = 200): BoundedQueryEvents {
-    if (stateId <= 0n) throw new QueryFilterError('invalid stateId');
+    if (!isPositiveUint256BigInt(stateId)) throw new QueryFilterError('invalid stateId');
     return this.queryBoundedIndexed(SQL_REQUESTS_FOR_STATE, [stateId.toString()], maxBlock, limit);
   }
 
@@ -1845,9 +1681,11 @@ export class AvaQuery {
     limit = 200,
     transactionHash?: Hex,
   ): BoundedQueryEvents {
-    if (blockNumber < 0n) throw new QueryFilterError('invalid blockNumber');
+    if (typeof source !== 'string') throw new QueryFilterError('invalid event source');
+    if (typeof event !== 'string') throw new QueryFilterError('invalid event name');
+    if (!isUint256BigInt(blockNumber)) throw new QueryFilterError('invalid blockNumber');
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 2000) throw new QueryFilterError('invalid limit');
-    if (transactionHash !== undefined && !BYTES32_HEX.test(transactionHash)) {
+    if (transactionHash !== undefined && !isBytes32Hex(transactionHash)) {
       throw new QueryFilterError('invalid transactionHash');
     }
     this.ensureEventIndexes();
@@ -1855,7 +1693,8 @@ export class AvaQuery {
       ? this.prepareStatic(SQL_SOURCE_EVENTS_AT_BLOCK).all(source, event, height(blockNumber), limit + 1)
       : this.prepareStatic(SQL_SOURCE_EVENTS_AT_BLOCK_TX).all(source, event, height(blockNumber), transactionHash.toLowerCase(), limit + 1)
     ) as Row[];
-    return this.boundedEvents(rows, limit);
+    const { rows: bounded, truncated } = sliceBoundedRows(rows, limit);
+    return { items: bounded.map(rowToEvent), truncated };
   }
 
   private queryAppWindowRows(
@@ -1865,11 +1704,14 @@ export class AvaQuery {
     appId: Hex,
     options: { fromBlock?: bigint; toBlock?: bigint; limit?: number } = {},
   ): { readonly rows: Row[]; readonly truncated: boolean } {
-    if (!BYTES32_HEX.test(appId)) throw new QueryFilterError('invalid appId');
-    const limit = options.limit ?? 1000;
+    if (typeof source !== 'string') throw new QueryFilterError('invalid event source');
+    if (typeof event !== 'string') throw new QueryFilterError('invalid event name');
+    if (!isBytes32Hex(appId)) throw new QueryFilterError('invalid appId');
+    if (!isObjectRecord(options)) throw new QueryFilterError('invalid window options');
+    const limit = options.limit === undefined ? 1000 : options.limit;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 5000) throw new QueryFilterError('invalid limit');
-    if (options.fromBlock !== undefined && options.fromBlock < 0n) throw new QueryFilterError('invalid fromBlock');
-    if (options.toBlock !== undefined && options.toBlock < 0n) throw new QueryFilterError('invalid toBlock');
+    if (options.fromBlock !== undefined && !isUint256BigInt(options.fromBlock)) throw new QueryFilterError('invalid fromBlock');
+    if (options.toBlock !== undefined && !isUint256BigInt(options.toBlock)) throw new QueryFilterError('invalid toBlock');
     this.ensureEventIndexes();
     const where = [
       'e.source = ?',
@@ -1887,9 +1729,7 @@ export class AvaQuery {
     }
     const sql = `${selectFrom} WHERE ${where.join(' AND ')} ${ORDER_EVENTS_ASC} LIMIT ?`;
     const rows = this.prepareStatic(sql).all(...params, limit + 1) as Row[];
-    const truncated = rows.length > limit;
-    if (truncated) rows.length = limit;
-    return { rows, truncated };
+    return sliceBoundedRows(rows, limit);
   }
 
   /** Indexed bounded window query for one (source, event, appId) using q_events_source_event_app_order. */
@@ -1927,6 +1767,7 @@ export class AvaQuery {
     appId: Hex,
     options: { fromBlock?: bigint; toBlock?: bigint; limit?: number; includeSupport?: boolean } = {},
   ): BoundedItems<CreatedRequestSummary> {
+    if (!isObjectRecord(options)) throw new QueryFilterError('invalid window options');
     // Both creation paths emit RequestSupportBound immediately before RequestCreated.
     // Use a pinned contract read when the adjacent log leaves the support mode unknown.
     const select = "SELECT json_extract(e.args, '$.requestId') AS request_id, json_extract(e.args, '$.recognisedStateId') AS state_id";
@@ -1955,12 +1796,14 @@ export class AvaQuery {
     return { items, truncated };
   }
 
-  /** Try to truncate the WAL after closing all other handles to this SQLite file. */
+  /** Optimize query stats before truncating the WAL on the final open SQLite handle. */
   checkpointWalTruncate(): void {
+    this.optimizeIfNeeded(true);
     tryCheckpointWalTruncate(this.db);
   }
 
   close(): void {
+    this.optimizeIfNeeded(true);
     this.staticStmtCache.clear();
     this.stmtCache.clear();
     this.db.close();
@@ -1981,26 +1824,23 @@ export class AvaQuery {
   } {
     try {
       const cursor = decodeCursorPayload(raw, 4096) as { v: number; b: string; h: string; l: number; f: string; i: string };
-      const cursorBlock = cursor && typeof cursor === 'object' ? parseUint256Decimal(cursor.b) : undefined;
-      if (!cursor || typeof cursor !== 'object' || cursor.v !== 1 || cursorBlock === undefined
-        || typeof cursor.h !== 'string' || !Number.isSafeInteger(cursor.l) || cursor.l < 0 || cursor.f !== fingerprint || cursor.i !== this.indexId) {
+      const cursorBlock = isObjectRecord(cursor) ? parseUint256Decimal(cursor.b) : undefined;
+      if (!isObjectRecord(cursor) || cursor.v !== 1 || cursorBlock === undefined
+        || !isBytes32Hex(cursor.h)
+        || !Number.isSafeInteger(cursor.l) || cursor.l < 0 || cursor.f !== fingerprint || cursor.i !== this.indexId) {
         throw new Error();
       }
       const cursorHeight = height(cursorBlock);
-      const existsSql = `SELECT 1 FROM q_events e JOIN q_blocks b ON b.height = e.height WHERE ${where.length ? `${where.join(' AND ')} AND ` : ''}e.height = ? AND e.log_index = ? AND b.hash = ?`;
-      const event = this.prepareCached(existsSql).get(...values, cursorHeight, cursor.l, cursor.h);
+      const existsSql = `SELECT 1 FROM q_events e JOIN q_blocks b ON b.height = e.height WHERE ${where.length ? `${where.join(' AND ')} AND ` : ''}e.height = ? AND e.log_index = ? AND lower(b.hash) = ?`;
+      const event = this.prepareCached(existsSql).get(...values, cursorHeight, cursor.l, cursor.h.toLowerCase());
       if (!event) throw new Error();
       return { cursorHeight, logIndex: cursor.l };
     } catch { throw new QueryCursorError('invalid or orphaned event cursor'); }
   }
-  private boundedEvents(rows: Row[], limit: number): BoundedQueryEvents {
-    const truncated = rows.length > limit;
-    if (truncated) rows.length = limit;
-    return { items: rows.map(rowToEvent), truncated };
-  }
   private tip(): Row | undefined { return this.stmtTip.get() as Row | undefined; }
   private meta(key: string): string | undefined { return (this.stmtMetaGet.get(key) as Row | undefined)?.value as string | undefined; }
   private setMeta(key: string, value: string): void {
+    this.optimizedClean = false;
     this.stmtMetaSet.run(key, value);
     if (key === 'chain') {
       this.cachedChain = undefined;
@@ -2008,6 +1848,7 @@ export class AvaQuery {
     }
   }
   private transaction(action: () => void): void {
+    this.optimizedClean = false;
     inImmediateTxn(this.db, action);
   }
 }

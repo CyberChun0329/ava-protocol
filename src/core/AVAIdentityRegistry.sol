@@ -48,7 +48,8 @@ contract AVAIdentityRegistry {
             revert AVACoreTypes.EmptyValue();
         }
         APPLICATION_REGISTRY.requireApplicationAdmin(msg.sender, appId);
-        if (subjects[subjectId].appId != bytes32(0)) revert AVACoreTypes.InvalidState(uint256(subjectId));
+        StoredSubjectRecord storage subject = subjects[subjectId];
+        if (subject.appId != bytes32(0)) revert AVACoreTypes.InvalidState(uint256(subjectId));
 
         bytes32 canonicalKey = _canonicalKey(account, appId, roleKey);
         bytes32 existingSubjectId = canonicalSubjectByAccountRole[canonicalKey];
@@ -56,7 +57,6 @@ contract AVAIdentityRegistry {
             revert AVACoreTypes.InvalidState(uint256(existingSubjectId));
         }
 
-        StoredSubjectRecord storage subject = subjects[subjectId];
         subject.appId = appId;
         subject.roleKey = roleKey;
         uint256 slot2 = uint256(uint160(account)) | (uint256(1) << 160) | (uint256(uint64(block.timestamp)) << 168);

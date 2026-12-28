@@ -211,11 +211,11 @@ def isNonConflictedReviewer (c : CorrectionCase) (actor : Nat) : Prop :=
   actor ≠ c.originalActor ∧ actor ≠ c.challenger ∧ actor ≠ c.affectedActor
 
 /-- Current version of a case target (`IAVACorrectionReviewOrigin.correctionTargetVersion`). -/
-def currentTargetVersion (st : CorrState) (c : CorrectionCase) : Nat :=
-  match c.kind with
-  | .source => st.stateLastTransitionId c.targetId
-  | .allocation | .effect => st.requestLastResolutionId c.targetId
-  | .procedure => st.procedureVersion c.targetId
+def currentTargetVersion (st : CorrState) (kind : TargetKind) (targetId : Nat) : Nat :=
+  match kind with
+  | .source => st.stateLastTransitionId targetId
+  | .allocation | .effect => st.requestLastResolutionId targetId
+  | .procedure => st.procedureVersion targetId
 
 /-- Modelled eligibility conditions for each outcome. See
     `AVACorrectionRegistry.review`, `AVAChallengeExtension.applyCorrectionReview`, and
@@ -223,9 +223,9 @@ def currentTargetVersion (st : CorrState) (c : CorrectionCase) : Nat :=
 def outcomePreconditionsHold (st : CorrState) (c : CorrectionCase) (outcome : ReviewOutcome) : Prop :=
   match outcome with
   | .none => False
-  | .affirmed => currentTargetVersion st c = c.originalTargetVersion
+  | .affirmed => currentTargetVersion st c.kind c.targetId = c.originalTargetVersion
   | .withdrawn =>
-      currentTargetVersion st c = c.originalTargetVersion ∧
+      currentTargetVersion st c.kind c.targetId = c.originalTargetVersion ∧
       c.kind ≠ .effect ∧
       (c.kind = .source → isChallengeTarget (st.stateStatus c.targetId) = true) ∧
       (c.kind = .allocation →
@@ -236,7 +236,7 @@ def outcomePreconditionsHold (st : CorrState) (c : CorrectionCase) (outcome : Re
   | .evidenceUnavailable =>
       ¬ (st.challengerActive c.id = true ∧ st.filingEvidenceAvailable c.id = true)
   | .targetChanged =>
-      currentTargetVersion st c ≠ c.originalTargetVersion ∨
+      currentTargetVersion st c.kind c.targetId ≠ c.originalTargetVersion ∨
       (c.kind = .procedure ∧ st.procedureTargetCurrent c.originCaseId = false)
 
 /-- Protocol actions for Axiom 6. -/
@@ -385,7 +385,7 @@ inductive CorrStep : CorrState → CorrAction → CorrState → Prop where
                     originCaseId := challengeId
                     kind := kind
                     targetId := targetId
-                    originalTargetVersion := st.stateLastTransitionId targetId
+                    originalTargetVersion := currentTargetVersion st kind targetId
                     originalActor := originalActor
                     challenger := challenger
                     affectedActor := affectedActor
@@ -716,28 +716,27 @@ theorem independent_non_compensate_review_reachable_under_obstruction
       (∃ c', st'.cases caseId = some c' ∧ c'.reviewId = some st.nextReviewId) ∧
       st.history <+: st'.history := by
   refine ⟨fun _ _ _ _ _ => obstructive_domain_blocks_ordinary_transitions hobs, ?_⟩
-  rcases hout with rfl | rfl | rfl | rfl
+  rcases hout with rfl | rfl | hneut
   · have hpre₁ : outcomePreconditionsHold (registerReviewEvState st caseId actor) c .affirmed := by
       simpa [outcomePreconditionsHold, currentTargetVersion, registerReviewEvState] using hpre
     have htrace := two_step_substantive_non_compensate_trace hcase hscreened hpending hauth
       hnonConf hfreshEv hfreshRev hfreshFind rfl (by decide) hpre₁
     exact ⟨_, htrace,
-      ⟨_, by simp only [applyIndependentReview, registerReviewEvState, hcid, natUpdate, ↓reduceIte]; rfl, rfl⟩,
+      ⟨_, by simp only [applyIndependentReview, registerReviewEvState, hcid, natUpdate_self]; rfl, rfl⟩,
       corrTrace_preserves_history_prefix htrace⟩
   · have htrace := two_step_substantive_non_compensate_trace (outcome := .residual) hcase hscreened
       hpending hauth hnonConf hfreshEv hfreshRev hfreshFind rfl (by decide) trivial
     exact ⟨_, htrace,
-      ⟨_, by simp only [applyIndependentReview, registerReviewEvState, hcid, natUpdate, ↓reduceIte]; rfl, rfl⟩,
+      ⟨_, by simp only [applyIndependentReview, registerReviewEvState, hcid, natUpdate_self]; rfl, rfl⟩,
       corrTrace_preserves_history_prefix htrace⟩
-  · have htrace := one_step_neutral_review_trace hcase hscreened hpending hauth hnonConf
-      hfreshRev rfl (by decide) hpre
+  · have hnotSub : isSubstantiveOutcome outcome = false := by
+      rcases hneut with rfl | rfl <;> decide
+    have hnotComp : outcome ≠ .compensate := by
+      rcases hneut with rfl | rfl <;> decide
+    have htrace := one_step_neutral_review_trace hcase hscreened hpending hauth hnonConf
+      hfreshRev hnotSub hnotComp hpre
     exact ⟨_, htrace,
-      ⟨_, by simp only [applyIndependentReview, hcid, natUpdate, ↓reduceIte]; rfl, rfl⟩,
-      corrTrace_preserves_history_prefix htrace⟩
-  · have htrace := one_step_neutral_review_trace hcase hscreened hpending hauth hnonConf
-      hfreshRev rfl (by decide) hpre
-    exact ⟨_, htrace,
-      ⟨_, by simp only [applyIndependentReview, hcid, natUpdate, ↓reduceIte]; rfl, rfl⟩,
+      ⟨_, by simp only [applyIndependentReview, hcid, natUpdate_self]; rfl, rfl⟩,
       corrTrace_preserves_history_prefix htrace⟩
 
 /-- **Axiom 6c. Reviewer conflicts (`AX6.4`).**

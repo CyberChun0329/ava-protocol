@@ -67,8 +67,8 @@ test('preserves bounded execution revert data and sanitizes other upstream failu
 
 test('viem local-account preparation falls back from fill to bounded reads', async () => {
   const { createWalletClient } = await import('viem');
-  const { privateKeyToAccount } = await import('viem/accounts');
-  const account = privateKeyToAccount(`0x${'01'.repeat(32)}`);
+  const { generatePrivateKey, privateKeyToAccount } = await import('viem/accounts');
+  const account = privateKeyToAccount(generatePrivateKey());
   const methods: string[] = [];
   const upstream = createPublicClient({ transport: custom({ request: async ({ method, params }) => {
     methods.push(method);
@@ -206,4 +206,49 @@ test('rejects prototype-inherited properties, throwing getters, and getter TOCTO
     assert.deepEqual(await dispatch(actor, input), { error: { code: -32602, message: 'Invalid parameters' } });
   }
   assert.equal(forwarded.length, 3);
+});
+
+test('rejects zero gas, sub-intrinsic eth_estimateGas gas, and invalid dispatcher configuration', async () => {
+  let calls = 0;
+  const client = createPublicClient({ transport: custom({ request: async () => { calls++; return '0x'; } }) });
+  assert.throws(
+    () => createSigningReadDispatcher({ client, allowedTargets: [target], maxGas: Number.NaN as unknown as bigint }),
+    /Invalid signing read configuration/,
+  );
+  assert.throws(
+    () => createSigningReadDispatcher({ client, allowedTargets: target as unknown as readonly Address[] }),
+    /Invalid signing read configuration/,
+  );
+  const dispatch = createSigningReadDispatcher({ client, allowedTargets: [target], maxGas: 500_000n });
+  const call = { from: actor, to: target, data: '0x' };
+  for (const input of [
+    { method: 'eth_call', params: [{ ...call, gas: '0x0' }] },
+    { method: 'eth_estimateGas', params: [{ ...call, gas: '0x0' }] },
+    { method: 'eth_estimateGas', params: [{ ...call, gas: '0x5207' }] },
+  ]) {
+    assert.deepEqual(await dispatch(actor, input), { error: { code: -32602, message: 'Invalid parameters' } });
+  }
+  assert.deepEqual(await dispatch(actor, { method: 'eth_estimateGas', params: [{ ...call, gas: '0x5208' }] }), { result: '0x' });
+  assert.deepEqual(await dispatch(actor, { method: 'eth_call', params: [{ ...call, gas: '0x5207' }] }), { result: '0x' });
+  assert.equal(calls, 2);
+
+  // maxGas < 21_000n with omitted tx.gas must reject eth_estimateGas while still allowing eth_call.
+  const lowMaxForwarded: Array<{ method: string; params: [{ gas?: string }] }> = [];
+  const lowMaxClient = createPublicClient({ transport: custom({ request: async req => {
+    lowMaxForwarded.push(req as { method: string; params: [{ gas?: string }] });
+    return '0x';
+  } }) });
+  const lowMaxDispatch = createSigningReadDispatcher({ client: lowMaxClient, allowedTargets: [target], maxGas: 20_999n });
+  assert.deepEqual(
+    await lowMaxDispatch(actor, { method: 'eth_estimateGas', params: [call] }),
+    { error: { code: -32602, message: 'Invalid parameters' } },
+  );
+  assert.deepEqual(await lowMaxDispatch(actor, { method: 'eth_call', params: [call] }), { result: '0x' });
+  const exactIntrinsicDispatch = createSigningReadDispatcher({ client: lowMaxClient, allowedTargets: [target], maxGas: 21_000n });
+  assert.deepEqual(await exactIntrinsicDispatch(actor, { method: 'eth_estimateGas', params: [call] }), { result: '0x' });
+  assert.equal(lowMaxForwarded.length, 2);
+  assert.equal(lowMaxForwarded[0]!.method, 'eth_call');
+  assert.equal(lowMaxForwarded[0]!.params[0].gas, '0x5207');
+  assert.equal(lowMaxForwarded[1]!.method, 'eth_estimateGas');
+  assert.equal(lowMaxForwarded[1]!.params[0].gas, '0x5208');
 });

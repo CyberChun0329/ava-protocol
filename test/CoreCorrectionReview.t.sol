@@ -192,6 +192,173 @@ contract RetainedCorrectionOrigin {
     }
 }
 
+/// @notice Exercises direct boundary checks on sourceRepair, applyAuthorisedCorrection, and requireActiveProcedureWithdrawal during active review callbacks.
+contract BoundaryProbeOrigin {
+    AVAGovernanceKernel public immutable GOVERNANCE_KERNEL;
+    IAVACorrectionReview public immutable CORRECTIONS;
+    bytes32 private immutable identity;
+
+    uint256 public currentTargetVersion;
+    uint8 public mode; // 1 = source affirmed probe, 2 = allocation withdrawn probe, 3 = source withdrawn + replay probe, 4 = procedure withdrawn probes, 5 = procedure affirmed probe
+    uint256 public probeDecisionId;
+    bytes32 public probeAppId;
+    bytes32 public probeWorkflowKey;
+    uint256 public probePackageId;
+    uint256 public appliedTransitionId;
+
+    constructor(AVAGovernanceKernel host, bytes32 identity_) {
+        GOVERNANCE_KERNEL = host;
+        CORRECTIONS = host.CORRECTIONS();
+        identity = identity_;
+    }
+
+    function moduleIdentityHash() external view returns (bytes32) {
+        return identity;
+    }
+
+    function setTargetVersion(uint256 v) external {
+        currentTargetVersion = v;
+    }
+
+    function configure(uint8 mode_, uint256 decisionId_, bytes32 appId_, bytes32 wf_, uint256 pkgId_) external {
+        mode = mode_;
+        probeDecisionId = decisionId_;
+        probeAppId = appId_;
+        probeWorkflowKey = wf_;
+        probePackageId = pkgId_;
+    }
+
+    function accept(IAVACorrectionReview.CaseInput calldata input) external returns (uint256) {
+        return CORRECTIONS.registerCase(input);
+    }
+
+    function correctionTargetVersion(uint256) external view returns (uint256) {
+        return currentTargetVersion;
+    }
+
+    function applyCorrectionReview(uint256 reviewId) external {
+        // Direct non-kernel sourceRepair must always revert InvalidState(reviewId), even during active callback.
+        _expectRevert(
+            address(CORRECTIONS),
+            abi.encodeCall(CORRECTIONS.sourceRepair, (reviewId, address(this))),
+            abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, reviewId)
+        );
+        if (mode == 1) {
+            // Source + Affirmed: applyAuthorisedCorrection rejects non-Withdrawn outcome; procedure withdrawal rejects Source kind.
+            _expectRevert(
+                address(GOVERNANCE_KERNEL),
+                abi.encodeCall(GOVERNANCE_KERNEL.applyAuthorisedCorrection, (reviewId)),
+                abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, reviewId)
+            );
+            _expectRevert(
+                address(CORRECTIONS),
+                abi.encodeCall(
+                    CORRECTIONS.requireActiveProcedureWithdrawal,
+                    (reviewId, address(this), probeDecisionId, probeAppId, probeWorkflowKey, probePackageId)
+                ),
+                abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, probeDecisionId)
+            );
+        } else if (mode == 2) {
+            // Allocation + Withdrawn: applyAuthorisedCorrection rejects non-Source target kind.
+            _expectRevert(
+                address(GOVERNANCE_KERNEL),
+                abi.encodeCall(GOVERNANCE_KERNEL.applyAuthorisedCorrection, (reviewId)),
+                abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, reviewId)
+            );
+        } else if (mode == 3) {
+            // Source + Withdrawn: wrong reviewId rejected; first real apply succeeds; second apply (stale head / Voided) rejects InvalidState(stateId).
+            _expectRevert(
+                address(GOVERNANCE_KERNEL),
+                abi.encodeCall(GOVERNANCE_KERNEL.applyAuthorisedCorrection, (reviewId + 1)),
+                abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, reviewId + 1)
+            );
+            appliedTransitionId = GOVERNANCE_KERNEL.applyAuthorisedCorrection(reviewId);
+            _expectRevert(
+                address(GOVERNANCE_KERNEL),
+                abi.encodeCall(GOVERNANCE_KERNEL.applyAuthorisedCorrection, (reviewId)),
+                abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, probeDecisionId)
+            );
+            // Procedure withdrawal still rejects Source + Withdrawn.
+            _expectRevert(
+                address(CORRECTIONS),
+                abi.encodeCall(
+                    CORRECTIONS.requireActiveProcedureWithdrawal,
+                    (reviewId, address(this), probeDecisionId, probeAppId, probeWorkflowKey, probePackageId)
+                ),
+                abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, probeDecisionId)
+            );
+        } else if (mode == 4) {
+            // Procedure + Withdrawn: every single field mismatch reverts InvalidState(decisionId); exact match succeeds.
+            _expectRevert(
+                address(CORRECTIONS),
+                abi.encodeCall(
+                    CORRECTIONS.requireActiveProcedureWithdrawal,
+                    (reviewId + 1, address(this), probeDecisionId, probeAppId, probeWorkflowKey, probePackageId)
+                ),
+                abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, probeDecisionId)
+            );
+            _expectRevert(
+                address(CORRECTIONS),
+                abi.encodeCall(
+                    CORRECTIONS.requireActiveProcedureWithdrawal,
+                    (reviewId, address(0xD00D), probeDecisionId, probeAppId, probeWorkflowKey, probePackageId)
+                ),
+                abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, probeDecisionId)
+            );
+            _expectRevert(
+                address(CORRECTIONS),
+                abi.encodeCall(
+                    CORRECTIONS.requireActiveProcedureWithdrawal,
+                    (reviewId, address(this), probeDecisionId + 1, probeAppId, probeWorkflowKey, probePackageId)
+                ),
+                abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, probeDecisionId + 1)
+            );
+            _expectRevert(
+                address(CORRECTIONS),
+                abi.encodeCall(
+                    CORRECTIONS.requireActiveProcedureWithdrawal,
+                    (reviewId, address(this), probeDecisionId, keccak256("wrong.app"), probeWorkflowKey, probePackageId)
+                ),
+                abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, probeDecisionId)
+            );
+            _expectRevert(
+                address(CORRECTIONS),
+                abi.encodeCall(
+                    CORRECTIONS.requireActiveProcedureWithdrawal,
+                    (reviewId, address(this), probeDecisionId, probeAppId, keccak256("wrong.wf"), probePackageId)
+                ),
+                abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, probeDecisionId)
+            );
+            _expectRevert(
+                address(CORRECTIONS),
+                abi.encodeCall(
+                    CORRECTIONS.requireActiveProcedureWithdrawal,
+                    (reviewId, address(this), probeDecisionId, probeAppId, probeWorkflowKey, probePackageId + 1)
+                ),
+                abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, probeDecisionId)
+            );
+            CORRECTIONS.requireActiveProcedureWithdrawal(
+                reviewId, address(this), probeDecisionId, probeAppId, probeWorkflowKey, probePackageId
+            );
+        } else if (mode == 5) {
+            // Procedure + Affirmed: non-Withdrawn outcome rejected.
+            _expectRevert(
+                address(CORRECTIONS),
+                abi.encodeCall(
+                    CORRECTIONS.requireActiveProcedureWithdrawal,
+                    (reviewId, address(this), probeDecisionId, probeAppId, probeWorkflowKey, probePackageId)
+                ),
+                abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, probeDecisionId)
+            );
+        }
+    }
+
+    function _expectRevert(address target, bytes memory data, bytes memory expected) private {
+        (bool ok, bytes memory reason) = target.call(data);
+        require(!ok && keccak256(reason) == keccak256(expected), "unexpected boundary probe revert");
+    }
+}
+
 /// @notice Exercise correction through public calls on deployed contracts, without editing code or storage.
 contract CoreCorrectionReviewTest is RequestAllocationFixture {
     bytes32 private constant APP = keccak256("core.correction.review.app");
@@ -360,6 +527,23 @@ contract CoreCorrectionReviewTest is RequestAllocationFixture {
         authorityMatrix.setPermission(APP, ROLE_REVIEW, AVACoreTypes.ACTION_REVIEW_CORRECTION, false);
         require(corrections.requireUsableFindingReference(id).id == id, "historical authority is not reauthorised");
         authorityMatrix.setPermission(APP, ROLE_REVIEW, AVACoreTypes.ACTION_RECORD_EVIDENCE_LIFECYCLE, true);
+        requestVm.prank(REVIEWER);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(
+                abi.encodeWithSelector(
+                    AVACoreTypes.NotAuthorised.selector, REVIEWER, AVACoreTypes.ACTION_REVIEW_CORRECTION
+                )
+            );
+        evidenceRegistry.recordEvidenceLifecycle(
+            support,
+            ROLE_REVIEW,
+            REVIEW_SUBJECT,
+            AVACoreTypes.EvidenceLifecycleKind.Expire,
+            0,
+            keccak256("expire finding evidence without review authority"),
+            "test:expire-finding-blocked"
+        );
+        authorityMatrix.setPermission(APP, ROLE_REVIEW, AVACoreTypes.ACTION_REVIEW_CORRECTION, true);
         requestVm.prank(REVIEWER);
         evidenceRegistry.recordEvidenceLifecycle(
             support,
@@ -1550,27 +1734,77 @@ contract CoreCorrectionReviewTest is RequestAllocationFixture {
             sameWfReviewInput, IAVACorrectionReview(address(sameWorkflowRegistry)), 81
         );
 
-        // Superseding review evidence is blocked (whether targeting ordinary or another review receipt).
+        // Ordinary ACTION_RECORD_EVIDENCE_LIFECYCLE actors cannot revoke, expire, or supersede review evidence.
         authorityMatrix.setPermission(APP, ROLE_SOURCE, AVACoreTypes.ACTION_RECORD_EVIDENCE_LIFECYCLE, true);
         requestVm.prank(SOURCE_ACTOR);
         CoreCorrectionReviewVm(address(requestVm))
-            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, ordinaryId));
+            .expectRevert(
+                abi.encodeWithSelector(
+                    AVACoreTypes.NotAuthorised.selector, SOURCE_ACTOR, AVACoreTypes.ACTION_REVIEW_CORRECTION
+                )
+            );
+        evidenceRegistry.recordEvidenceLifecycle(
+            sameWfReviewId,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("ordinary.review.revoke"),
+            "test:ordinary-review-revoke"
+        );
+        requestVm.prank(SOURCE_ACTOR);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(
+                abi.encodeWithSelector(
+                    AVACoreTypes.NotAuthorised.selector, SOURCE_ACTOR, AVACoreTypes.ACTION_REVIEW_CORRECTION
+                )
+            );
+        evidenceRegistry.recordEvidenceLifecycle(
+            secondReviewId,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            AVACoreTypes.EvidenceLifecycleKind.Expire,
+            0,
+            keccak256("ordinary.review.expire"),
+            "test:ordinary-review-expire"
+        );
+        requestVm.prank(SOURCE_ACTOR);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(
+                abi.encodeWithSelector(
+                    AVACoreTypes.NotAuthorised.selector, SOURCE_ACTOR, AVACoreTypes.ACTION_REVIEW_CORRECTION
+                )
+            );
         evidenceRegistry.recordEvidenceLifecycle(
             sameWfReviewId,
             ROLE_SOURCE,
             _authority(ROLE_SOURCE),
             AVACoreTypes.EvidenceLifecycleKind.Supersede,
             ordinaryId,
+            keccak256("ordinary.review.supersede"),
+            "test:ordinary-review-supersede"
+        );
+
+        // Even an authorised reviewer cannot supersede review evidence (targeting ordinary or another review receipt).
+        requestVm.prank(REVIEWER);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, ordinaryId));
+        evidenceRegistry.recordEvidenceLifecycle(
+            sameWfReviewId,
+            ROLE_REVIEW,
+            REVIEW_SUBJECT,
+            AVACoreTypes.EvidenceLifecycleKind.Supersede,
+            ordinaryId,
             keccak256("review.supersede.ordinary"),
             "test:review-supersede-ordinary"
         );
-        requestVm.prank(SOURCE_ACTOR);
+        requestVm.prank(REVIEWER);
         CoreCorrectionReviewVm(address(requestVm))
             .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, secondReviewId));
         evidenceRegistry.recordEvidenceLifecycle(
             sameWfReviewId,
-            ROLE_SOURCE,
-            _authority(ROLE_SOURCE),
+            ROLE_REVIEW,
+            REVIEW_SUBJECT,
             AVACoreTypes.EvidenceLifecycleKind.Supersede,
             secondReviewId,
             keccak256("review.supersede.review"),
@@ -1581,12 +1815,12 @@ contract CoreCorrectionReviewTest is RequestAllocationFixture {
             "blocked review supersede mutated status"
         );
 
-        // Revoke and Expire on review evidence continue to work.
-        requestVm.prank(SOURCE_ACTOR);
+        // Authorised reviewer (ACTION_REVIEW_CORRECTION) can revoke and expire review evidence without ordinary lifecycle role.
+        requestVm.prank(REVIEWER);
         evidenceRegistry.recordEvidenceLifecycle(
             sameWfReviewId,
-            ROLE_SOURCE,
-            _authority(ROLE_SOURCE),
+            ROLE_REVIEW,
+            REVIEW_SUBJECT,
             AVACoreTypes.EvidenceLifecycleKind.Revoke,
             0,
             keccak256("review.revoke"),
@@ -1596,11 +1830,11 @@ contract CoreCorrectionReviewTest is RequestAllocationFixture {
             evidenceRegistry.getEvidence(sameWfReviewId).status == AVACoreTypes.EvidenceStatus.Revoked,
             "review revoke failed"
         );
-        requestVm.prank(SOURCE_ACTOR);
+        requestVm.prank(REVIEWER);
         evidenceRegistry.recordEvidenceLifecycle(
             secondReviewId,
-            ROLE_SOURCE,
-            _authority(ROLE_SOURCE),
+            ROLE_REVIEW,
+            REVIEW_SUBJECT,
             AVACoreTypes.EvidenceLifecycleKind.Expire,
             0,
             keccak256("review.expire"),
@@ -1611,7 +1845,7 @@ contract CoreCorrectionReviewTest is RequestAllocationFixture {
             "review expire failed"
         );
 
-        // Review evidence registration must still succeed on a drifted/vetoed historical package.
+        // Review evidence registration and lifecycle revocation must both succeed on a drifted/vetoed historical package.
         vetoPolicy.invalidatePinnedIdentity();
         sameWfReviewInput.commitment = keccak256("drifted.historical.review.evidence");
         requestVm.prank(REVIEWER);
@@ -1621,6 +1855,83 @@ contract CoreCorrectionReviewTest is RequestAllocationFixture {
         require(
             evidenceRegistry.reviewEvidenceCaseIdById(driftedReviewId) == 82,
             "drifted historical package review registration failed"
+        );
+        requestVm.prank(REVIEWER);
+        evidenceRegistry.recordEvidenceLifecycle(
+            driftedReviewId,
+            ROLE_REVIEW,
+            REVIEW_SUBJECT,
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("drifted.review.revoke"),
+            "test:drifted-review-revoke"
+        );
+        require(
+            evidenceRegistry.getEvidence(driftedReviewId).status == AVACoreTypes.EvidenceStatus.Revoked,
+            "drifted historical package review revoke failed"
+        );
+    }
+
+    function testNonRegistrantWithReviewAuthorityCannotRevokeAnotherReviewersEvidence() public {
+        uint256 support = _reviewEvidence(caseId);
+        // Grant the conflicted party and a separate reviewer ACTION_REVIEW_CORRECTION.
+        authorityMatrix.setPermission(APP, ROLE_SOURCE, AVACoreTypes.ACTION_REVIEW_CORRECTION, true);
+        address otherReviewer = address(0xC9);
+        bytes32 otherReviewSubject = keccak256("core.correction.other.review.subject");
+        identityRegistry.assignSubject(otherReviewer, APP, ROLE_REVIEW, otherReviewSubject, "test:other-reviewer");
+
+        requestVm.prank(SOURCE_ACTOR);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(
+                abi.encodeWithSelector(
+                    AVACoreTypes.NotAuthorised.selector, SOURCE_ACTOR, AVACoreTypes.ACTION_REVIEW_CORRECTION
+                )
+            );
+        evidenceRegistry.recordEvidenceLifecycle(
+            support,
+            ROLE_SOURCE,
+            _authority(ROLE_SOURCE),
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("conflicted.revoke.other.review"),
+            "test:conflicted-revoke"
+        );
+
+        requestVm.prank(otherReviewer);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(
+                abi.encodeWithSelector(
+                    AVACoreTypes.NotAuthorised.selector, otherReviewer, AVACoreTypes.ACTION_REVIEW_CORRECTION
+                )
+            );
+        evidenceRegistry.recordEvidenceLifecycle(
+            support,
+            ROLE_REVIEW,
+            otherReviewSubject,
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("other.reviewer.revoke"),
+            "test:other-reviewer-revoke"
+        );
+        require(
+            evidenceRegistry.getEvidence(support).status == AVACoreTypes.EvidenceStatus.Active,
+            "non-registrant mutated active review evidence"
+        );
+
+        // The original registrant can still revoke its own review evidence.
+        requestVm.prank(REVIEWER);
+        evidenceRegistry.recordEvidenceLifecycle(
+            support,
+            ROLE_REVIEW,
+            REVIEW_SUBJECT,
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("registrant.revoke"),
+            "test:registrant-revoke"
+        );
+        require(
+            evidenceRegistry.getEvidence(support).status == AVACoreTypes.EvidenceStatus.Revoked,
+            "registrant could not revoke own review evidence"
         );
     }
 
@@ -1842,6 +2153,553 @@ contract CoreCorrectionReviewTest is RequestAllocationFixture {
         requester.setIdentity(initialIdentity);
         uint256 findingId = requester.recordFinding(formation);
         require(findingId != 0 && corrections.findingIdByCase(acceptedId) == findingId, "valid origin finding rejected");
+    }
+
+    function testOrdinaryAdjudicationCannotSupersedeIndependentReviewFinding() public {
+        bytes32 wf = keccak256("core.review.supersede.guard.workflow");
+        uint256 pkgId = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP, wf, ROLE_PACKAGE, _authority(ROLE_PACKAGE), 1, keccak256("core.review.supersede.compat"), "test:s"
+            ),
+            _coreBindings(new PermissiveApplicationModule(APP))
+        );
+        DriftingSourceRequesterOrigin requester =
+            new DriftingSourceRequesterOrigin(kernel, keccak256("supersede.requester.id"));
+        kernel.bindSourceBoundTransitionRequester(pkgId, address(requester));
+
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 evId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: wf,
+                packageId: pkgId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: keccak256("supersede.guard.ev"),
+                evidenceTypeHash: keccak256("supersede.guard.ev.type"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:supersede-guard-ev"
+            })
+        );
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 objId = kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP,
+                workflowKey: wf,
+                packageId: pkgId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: keccak256("supersede.guard.obj"),
+                objectCommitment: keccak256("supersede.guard.obj.commit"),
+                parentObjectId: 0,
+                subjectId: _authority(ROLE_SOURCE),
+                evidenceReceiptId: evId,
+                disclosurePolicyId: requestPolicyId,
+                metadataHash: keccak256("supersede.guard.obj.meta"),
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:supersede-guard-obj"
+            })
+        );
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 stId = kernel.formChallengeableState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: objId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _authority(ROLE_VERIFIER),
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Provisional,
+                reasonHash: keccak256("supersede.guard.form"),
+                reasonURI: ""
+            }),
+            keccak256("supersede.guard.challengeable"),
+            ""
+        );
+        uint256 headTx = kernel.getRecognisedStateReference(stId).lastTransitionId;
+        requester.setTargetVersion(headTx);
+
+        // Case 1: Independent Core review recognises an independent finding.
+        uint256 firstCaseId = requester.accept(
+            IAVACorrectionReview.CaseInput({
+                kind: IAVACorrectionReview.TargetKind.Source,
+                appId: APP,
+                workflowKey: wf,
+                packageId: pkgId,
+                targetPackageId: pkgId,
+                sourceStateId: stId,
+                originCaseId: 601,
+                targetId: stId,
+                originalTargetVersion: headTx,
+                filingEvidenceId: evId,
+                challengerSubjectId: CHALLENGER_SUBJECT,
+                originalActor: address(0),
+                challenger: CHALLENGER,
+                affectedActor: address(0)
+            })
+        );
+        requestVm.prank(REVIEWER);
+        uint256 reviewEvId = evidenceRegistry.registerReviewEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: wf,
+                packageId: pkgId,
+                roleKey: ROLE_REVIEW,
+                subjectId: REVIEW_SUBJECT,
+                commitment: keccak256("supersede.guard.review.ev"),
+                evidenceTypeHash: keccak256("core.review.support"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: REVIEW_SUBJECT,
+                uri: "test:supersede-guard-review-ev"
+            }),
+            corrections,
+            firstCaseId
+        );
+        IAVACorrectionReview.FindingInput memory baseFinding = _findingInput(true);
+        requestVm.prank(REVIEWER);
+        corrections.review(
+            IAVACorrectionReview.ReviewInput({
+                caseId: firstCaseId,
+                expectedTargetVersion: headTx,
+                outcome: IAVACorrectionReview.Outcome.Affirmed,
+                evidenceId: reviewEvId,
+                roleKey: ROLE_REVIEW,
+                authorityId: REVIEW_SUBJECT,
+                reasonHash: keccak256("supersede.guard.independent.affirm"),
+                asset: address(0),
+                recipient: address(0),
+                amount: 0,
+                finding: baseFinding
+            })
+        );
+        uint256 independentFindingId = corrections.findingIdByCase(firstCaseId);
+        require(independentFindingId != 0, "independent finding missing");
+
+        // Case 2: Ordinary adjudication origin tries to supersede the independent review finding.
+        uint256 secondCaseId = requester.accept(
+            IAVACorrectionReview.CaseInput({
+                kind: IAVACorrectionReview.TargetKind.Source,
+                appId: APP,
+                workflowKey: wf,
+                packageId: pkgId,
+                targetPackageId: pkgId,
+                sourceStateId: stId,
+                originCaseId: 602,
+                targetId: stId,
+                originalTargetVersion: headTx,
+                filingEvidenceId: evId,
+                challengerSubjectId: SECOND_CHALLENGER_SUBJECT,
+                originalActor: address(0),
+                challenger: SECOND_CHALLENGER,
+                affectedActor: address(0)
+            })
+        );
+        IAVACorrectionReview.FindingInput memory attempt = baseFinding;
+        attempt.supersedesFindingId = independentFindingId;
+        attempt.claimHash = keccak256("ordinary adjudication trying to supersede independent review");
+
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, independentFindingId));
+        requester.recordFinding(
+            IAVACorrectionReview.FindingFormation({
+                caseId: secondCaseId,
+                targetVersion: headTx,
+                evidenceId: evId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _authority(ROLE_VERIFIER),
+                verifier: VERIFIER_ACTOR,
+                substantive: true,
+                finding: attempt
+            })
+        );
+        require(corrections.supersededByFindingId(independentFindingId) == 0, "independent finding superseded");
+        require(
+            corrections.requireUsableFindingReference(independentFindingId).id == independentFindingId,
+            "independent finding lost usability"
+        );
+    }
+
+    function testProcedureCaseRecordFindingRejectsDriftedOrZeroOriginIdentity() public {
+        bytes32 driftedWorkflow = keccak256("core.review.drifted.procedure.finding.workflow");
+        bytes32 initialIdentity = keccak256("drifted.procedure.origin.identity.v1");
+        DriftingSourceRequesterOrigin procedureOrigin = new DriftingSourceRequesterOrigin(kernel, initialIdentity);
+
+        AVACoreRulePackageRegistry.ModuleBinding[] memory baseBindings =
+            _coreBindings(new PermissiveApplicationModule(APP));
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindings =
+            new AVACoreRulePackageRegistry.ModuleBinding[](baseBindings.length + 1);
+        for (uint256 i; i < baseBindings.length; ++i) {
+            bindings[i] = baseBindings[i];
+        }
+        bindings[baseBindings.length] = _coreBinding(AVACapabilityKeys.PROCEDURE_REVIEW, address(procedureOrigin));
+
+        uint256 driftedPackageId = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                driftedWorkflow,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256("core.review.drifted.procedure.compat"),
+                "test:drifted-procedure-pkg"
+            ),
+            bindings
+        );
+        authorityMatrix.setPermission(APP, ROLE_VERIFIER, AVACoreTypes.ACTION_RESOLVE_PROCEDURE_CHALLENGE, true);
+
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 evId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: driftedWorkflow,
+                packageId: driftedPackageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: keccak256("drifted.procedure.ev"),
+                evidenceTypeHash: keccak256("drifted.procedure.ev.type"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:drifted-procedure-ev"
+            })
+        );
+        uint256 targetVersion = 1;
+        procedureOrigin.setTargetVersion(targetVersion);
+
+        uint256 acceptedId = procedureOrigin.accept(
+            IAVACorrectionReview.CaseInput({
+                kind: IAVACorrectionReview.TargetKind.Procedure,
+                appId: APP,
+                workflowKey: driftedWorkflow,
+                packageId: driftedPackageId,
+                targetPackageId: driftedPackageId,
+                sourceStateId: 0,
+                originCaseId: 701,
+                targetId: 1,
+                originalTargetVersion: targetVersion,
+                filingEvidenceId: evId,
+                challengerSubjectId: CHALLENGER_SUBJECT,
+                originalActor: VERIFIER_ACTOR,
+                challenger: CHALLENGER,
+                affectedActor: SOURCE_ACTOR
+            })
+        );
+
+        IAVACorrectionReview.FindingFormation memory formation = IAVACorrectionReview.FindingFormation({
+            caseId: acceptedId,
+            targetVersion: targetVersion,
+            evidenceId: evId,
+            roleKey: ROLE_VERIFIER,
+            authorityId: _authority(ROLE_VERIFIER),
+            verifier: VERIFIER_ACTOR,
+            substantive: true,
+            finding: _findingInput(true)
+        });
+
+        // Drifted non-zero identity must be rejected at origin check BEFORE verifier authority check.
+        authorityMatrix.setPermission(APP, ROLE_VERIFIER, AVACoreTypes.ACTION_RESOLVE_PROCEDURE_CHALLENGE, false);
+        procedureOrigin.setIdentity(keccak256("drifted.procedure.origin.identity.v2"));
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, driftedPackageId));
+        procedureOrigin.recordFinding(formation);
+        require(corrections.findingIdByCase(acceptedId) == 0, "drifted procedure origin recorded finding");
+
+        // Zero identity must also be rejected at origin check BEFORE verifier authority check.
+        procedureOrigin.setIdentity(bytes32(0));
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, driftedPackageId));
+        procedureOrigin.recordFinding(formation);
+        require(corrections.findingIdByCase(acceptedId) == 0, "zero-identity procedure origin recorded finding");
+
+        // Restored matching identity reaches authority check and succeeds once permitted.
+        procedureOrigin.setIdentity(initialIdentity);
+        authorityMatrix.setPermission(APP, ROLE_VERIFIER, AVACoreTypes.ACTION_RESOLVE_PROCEDURE_CHALLENGE, true);
+        uint256 findingId = procedureOrigin.recordFinding(formation);
+        require(
+            findingId != 0 && corrections.findingIdByCase(acceptedId) == findingId,
+            "valid procedure origin finding rejected"
+        );
+    }
+
+    function testDirectBoundaryChecksForSourceRepairApplyAuthorisedCorrectionAndProcedureWithdrawal() public {
+        // 1. Idle / unauthorized direct calls all revert InvalidState with their respective IDs.
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(0)));
+        kernel.applyAuthorisedCorrection(0);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(999)));
+        kernel.applyAuthorisedCorrection(999);
+
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(0)));
+        corrections.sourceRepair(0, address(challenges));
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(1)));
+        corrections.sourceRepair(1, address(challenges));
+
+        requestVm.prank(address(kernel));
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(0)));
+        corrections.sourceRepair(0, address(challenges));
+
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(42)));
+        corrections.requireActiveProcedureWithdrawal(0, address(this), 42, APP, REQUEST_WORKFLOW, requestPackageId);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, uint256(42)));
+        corrections.requireActiveProcedureWithdrawal(999, address(this), 42, APP, REQUEST_WORKFLOW, requestPackageId);
+
+        // 2. Active-callback negative boundaries via a dedicated probe origin bound as Source, Allocation, and Procedure origin.
+        bytes32 probeWf = keccak256("core.review.boundary.probe.workflow");
+        BoundaryProbeOrigin probe = new BoundaryProbeOrigin(kernel, keccak256("boundary.probe.identity.v1"));
+        AVACoreRulePackageRegistry.ModuleBinding[] memory baseBindings =
+            _coreBindings(new PermissiveApplicationModule(APP));
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindings =
+            new AVACoreRulePackageRegistry.ModuleBinding[](baseBindings.length + 1);
+        for (uint256 i; i < baseBindings.length; ++i) {
+            bindings[i] = baseBindings[i];
+        }
+        bindings[baseBindings.length] = _coreBinding(AVACapabilityKeys.PROCEDURE_REVIEW, address(probe));
+        uint256 probePkgId = packageRegistry.registerRulePackage(
+            _corePackageInput(
+                APP,
+                probeWf,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                1,
+                keccak256("core.review.boundary.probe.compat"),
+                "test:boundary-probe-pkg"
+            ),
+            bindings
+        );
+        kernel.bindSourceBoundTransitionRequester(probePkgId, address(probe));
+        corrections.bindRequestOrigin(APP, address(probe));
+
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 evId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: probeWf,
+                packageId: probePkgId,
+                roleKey: ROLE_SOURCE,
+                subjectId: _authority(ROLE_SOURCE),
+                commitment: keccak256("boundary.probe.ev"),
+                evidenceTypeHash: keccak256("boundary.probe.ev.type"),
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:boundary-probe-ev"
+            })
+        );
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 objId = kernel.registerGovernedObject(
+            AVAGovernanceKernel.GovernedObjectInput({
+                appId: APP,
+                workflowKey: probeWf,
+                packageId: probePkgId,
+                roleKey: ROLE_SOURCE,
+                objectTypeKey: keccak256("boundary.probe.obj"),
+                objectCommitment: keccak256("boundary.probe.obj.commit"),
+                parentObjectId: 0,
+                subjectId: _authority(ROLE_SOURCE),
+                evidenceReceiptId: evId,
+                disclosurePolicyId: requestPolicyId,
+                metadataHash: keccak256("boundary.probe.obj.meta"),
+                authorityId: _authority(ROLE_SOURCE),
+                uri: "test:boundary-probe-obj"
+            })
+        );
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 stId = kernel.formChallengeableState(
+            AVAGovernanceKernel.RecognisedStateFormationInput({
+                governedObjectId: objId,
+                roleKey: ROLE_VERIFIER,
+                authorityId: _authority(ROLE_VERIFIER),
+                stage: AVACoreTypes.Stage.Verification,
+                status: AVACoreTypes.RecognisedStateStatus.Provisional,
+                reasonHash: keccak256("boundary.probe.form"),
+                reasonURI: ""
+            }),
+            keccak256("boundary.probe.challengeable"),
+            ""
+        );
+        uint256 headTx = kernel.getRecognisedStateReference(stId).lastTransitionId;
+
+        // 2a. Source + Affirmed: rejects applyAuthorisedCorrection (wrong outcome) & procedure withdrawal (wrong kind).
+        probe.setTargetVersion(headTx);
+        probe.configure(1, stId, APP, probeWf, probePkgId);
+        uint256 c1 = probe.accept(
+            IAVACorrectionReview.CaseInput({
+                kind: IAVACorrectionReview.TargetKind.Source,
+                appId: APP,
+                workflowKey: probeWf,
+                packageId: probePkgId,
+                targetPackageId: probePkgId,
+                sourceStateId: stId,
+                originCaseId: 801,
+                targetId: stId,
+                originalTargetVersion: headTx,
+                filingEvidenceId: evId,
+                challengerSubjectId: CHALLENGER_SUBJECT,
+                originalActor: address(0),
+                challenger: CHALLENGER,
+                affectedActor: address(0)
+            })
+        );
+        _runProbeReview(c1, probeWf, probePkgId, headTx, IAVACorrectionReview.Outcome.Affirmed);
+
+        // 2b. Allocation + Withdrawn: rejects applyAuthorisedCorrection (wrong TargetKind).
+        probe.setTargetVersion(0);
+        probe.configure(2, 802, APP, probeWf, probePkgId);
+        uint256 c2 = probe.accept(
+            IAVACorrectionReview.CaseInput({
+                kind: IAVACorrectionReview.TargetKind.Allocation,
+                appId: APP,
+                workflowKey: probeWf,
+                packageId: probePkgId,
+                targetPackageId: probePkgId,
+                sourceStateId: stId,
+                originCaseId: 802,
+                targetId: 802,
+                originalTargetVersion: 0,
+                filingEvidenceId: evId,
+                challengerSubjectId: CHALLENGER_SUBJECT,
+                originalActor: VERIFIER_ACTOR,
+                challenger: CHALLENGER,
+                affectedActor: SOURCE_ACTOR
+            })
+        );
+        _runProbeReview(c2, probeWf, probePkgId, 0, IAVACorrectionReview.Outcome.Withdrawn);
+
+        // 2c. Source + Withdrawn: first applyAuthorisedCorrection succeeds, replay inside same callback reverts InvalidState(stId).
+        probe.setTargetVersion(headTx);
+        probe.configure(3, stId, APP, probeWf, probePkgId);
+        uint256 c3 = probe.accept(
+            IAVACorrectionReview.CaseInput({
+                kind: IAVACorrectionReview.TargetKind.Source,
+                appId: APP,
+                workflowKey: probeWf,
+                packageId: probePkgId,
+                targetPackageId: probePkgId,
+                sourceStateId: stId,
+                originCaseId: 803,
+                targetId: stId,
+                originalTargetVersion: headTx,
+                filingEvidenceId: evId,
+                challengerSubjectId: SECOND_CHALLENGER_SUBJECT,
+                originalActor: address(0),
+                challenger: SECOND_CHALLENGER,
+                affectedActor: address(0)
+            })
+        );
+        uint256 withdrawnReviewId =
+            _runProbeReview(c3, probeWf, probePkgId, headTx, IAVACorrectionReview.Outcome.Withdrawn);
+        require(probe.appliedTransitionId() != 0, "valid source repair did not apply");
+        require(
+            kernel.getRecognisedStateReference(stId).status == AVACoreTypes.RecognisedStateStatus.Voided,
+            "source not voided"
+        );
+        // Post-completion replay of sourceRepair / applyAuthorisedCorrection reverts InvalidState(reviewId).
+        requestVm.prank(address(kernel));
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, withdrawnReviewId));
+        corrections.sourceRepair(withdrawnReviewId, address(probe));
+        requestVm.prank(address(probe));
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, withdrawnReviewId));
+        kernel.applyAuthorisedCorrection(withdrawnReviewId);
+
+        // 2d. Procedure + Withdrawn: tests every parameter mismatch + positive control + post-completion rejection.
+        uint256 decisionId = 55;
+        probe.setTargetVersion(decisionId);
+        probe.configure(4, decisionId, APP, probeWf, probePkgId);
+        uint256 c4 = probe.accept(
+            IAVACorrectionReview.CaseInput({
+                kind: IAVACorrectionReview.TargetKind.Procedure,
+                appId: APP,
+                workflowKey: probeWf,
+                packageId: probePkgId,
+                targetPackageId: probePkgId,
+                sourceStateId: 0,
+                originCaseId: 804,
+                targetId: decisionId,
+                originalTargetVersion: decisionId,
+                filingEvidenceId: evId,
+                challengerSubjectId: CHALLENGER_SUBJECT,
+                originalActor: VERIFIER_ACTOR,
+                challenger: CHALLENGER,
+                affectedActor: SOURCE_ACTOR
+            })
+        );
+        uint256 procWithdrawnReviewId =
+            _runProbeReview(c4, probeWf, probePkgId, decisionId, IAVACorrectionReview.Outcome.Withdrawn);
+        CoreCorrectionReviewVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, decisionId));
+        corrections.requireActiveProcedureWithdrawal(
+            procWithdrawnReviewId, address(probe), decisionId, APP, probeWf, probePkgId
+        );
+
+        // 2e. Procedure + Affirmed: rejects requireActiveProcedureWithdrawal due to non-Withdrawn outcome.
+        uint256 decisionId2 = 56;
+        probe.setTargetVersion(decisionId2);
+        probe.configure(5, decisionId2, APP, probeWf, probePkgId);
+        uint256 c5 = probe.accept(
+            IAVACorrectionReview.CaseInput({
+                kind: IAVACorrectionReview.TargetKind.Procedure,
+                appId: APP,
+                workflowKey: probeWf,
+                packageId: probePkgId,
+                targetPackageId: probePkgId,
+                sourceStateId: 0,
+                originCaseId: 805,
+                targetId: decisionId2,
+                originalTargetVersion: decisionId2,
+                filingEvidenceId: evId,
+                challengerSubjectId: CHALLENGER_SUBJECT,
+                originalActor: VERIFIER_ACTOR,
+                challenger: CHALLENGER,
+                affectedActor: SOURCE_ACTOR
+            })
+        );
+        _runProbeReview(c5, probeWf, probePkgId, decisionId2, IAVACorrectionReview.Outcome.Affirmed);
+    }
+
+    function _runProbeReview(
+        uint256 reviewCaseId,
+        bytes32 wf,
+        uint256 pkgId,
+        uint256 expectedVersion,
+        IAVACorrectionReview.Outcome outcome
+    ) private returns (uint256) {
+        requestVm.prank(REVIEWER);
+        uint256 revEv = evidenceRegistry.registerReviewEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: wf,
+                packageId: pkgId,
+                roleKey: ROLE_REVIEW,
+                subjectId: REVIEW_SUBJECT,
+                commitment: keccak256(abi.encode("boundary.probe.rev.ev", reviewCaseId)),
+                evidenceTypeHash: REVIEW_SUPPORT,
+                disclosurePolicyId: requestPolicyId,
+                authorityId: REVIEW_SUBJECT,
+                uri: "test:boundary-probe-rev"
+            }),
+            corrections,
+            reviewCaseId
+        );
+        requestVm.prank(REVIEWER);
+        return corrections.review(
+            IAVACorrectionReview.ReviewInput({
+                caseId: reviewCaseId,
+                expectedTargetVersion: expectedVersion,
+                outcome: outcome,
+                evidenceId: revEv,
+                roleKey: ROLE_REVIEW,
+                authorityId: REVIEW_SUBJECT,
+                reasonHash: keccak256(abi.encode("boundary.probe.reason", reviewCaseId)),
+                asset: address(0),
+                recipient: address(0),
+                amount: 0,
+                finding: _findingInput(true)
+            })
+        );
     }
 
     function _reviewerObject(uint256 evidenceId) private view returns (AVAGovernanceKernel.GovernedObjectInput memory) {

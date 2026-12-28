@@ -7,7 +7,9 @@ use ava_custody::transfer::{
     validate_recipient_public_key, MLKEM768_EK_BYTES, TRANSFER_SUITE, TRANSFER_VERSION,
 };
 use ava_custody::vault::{Vault, MAX_PLAINTEXT_BYTES};
-use common::{contains_subslice, identifier, json_obj, write_legacy_v1_record, TempDir};
+use common::{
+    compute_pub_key_id, contains_subslice, identifier, json_obj, write_legacy_v1_record, TempDir,
+};
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
@@ -48,22 +50,6 @@ const LOW_ORDER_X25519_POINTS: [[u8; 32]; 7] = [
 
 fn allow_all_vault(dir: &std::path::Path, master_key: &[u8; 32]) -> Vault {
     Vault::new(dir, master_key, Box::new(|_, _, _, _| Ok(true))).unwrap()
-}
-
-fn compute_pub_key_id(x25519_b64: &str, mlkem_b64: &str) -> String {
-    let mat = json_obj(vec![
-        (
-            "mlkem768PublicKeyBase64",
-            JsonValue::String(mlkem_b64.to_string()),
-        ),
-        ("suite", JsonValue::String(TRANSFER_SUITE.to_string())),
-        ("version", JsonValue::int_u64(TRANSFER_VERSION)),
-        (
-            "x25519PublicKeyBase64",
-            JsonValue::String(x25519_b64.to_string()),
-        ),
-    ]);
-    format!("0x{}", sha256_hex(&canonical_json(&mat).unwrap()))
 }
 
 fn flip_one_bit_b64(encoded: &str) -> String {

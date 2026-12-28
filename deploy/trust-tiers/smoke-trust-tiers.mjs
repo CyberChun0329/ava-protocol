@@ -10,16 +10,14 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fromRlp, keccak256, toHex } from 'viem';
+import { fromRlp } from 'viem';
 import {
   AvaExtensions,
   AvaSdk,
   applicationsAbi,
   authorityAbi,
-  evidenceAbi,
   identitiesAbi,
-  offchainAnchorAbi,
-  requestsAbi,
+  withCanonicalSnapshot,
 } from '@ava-protocol/sdk';
 import {
   ANVIL_ACCOUNTS,
@@ -32,6 +30,15 @@ import {
   startEphemeralAnvil,
   withTempScope,
 } from '../../scripts/local-core-harness.mjs';
+import { isMainModule } from '../../scripts/script-helpers.mjs';
+import {
+  MIN_BESU_VERSION,
+  PINNED_BESU_IMAGE_RE,
+  assertRejectedNotAdmin,
+  collectNamedContractsAndDomains,
+  compareCrossTierRuntime,
+  compareSemver,
+} from './trust-tier-helpers.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const TEMP_PREFIX = resolve(REPO_ROOT, '.tmp/trust-tier-smoke');
@@ -53,98 +60,282 @@ function checkNoCommittedSecrets(label, text) {
   }
 }
 
-function compareSemver(a, b) {
-  for (let i = 0; i < 3; i += 1) {
-    if (a[i] !== b[i]) return a[i] - b[i];
-  }
-  return 0;
-}
-
-const MIN_BESU_VERSION = [26, 8, 1];
-const BESU_IMAGE_RE = /image:\s*\$\{BESU_IMAGE:-hyperledger\/besu:(\d+)\.(\d+)\.(\d+)\}/;
-const RPC_HTTP_API_RE = /--rpc-http-api=([^\s]+)/g;
-const ALLOWED_RPC_APIS = new Set(['ETH', 'NET', 'WEB3']);
-const SAFE_RPC_API_RE = /--rpc-http-api=ETH,NET,WEB3(?:\s|$)/;
+const COMPOSE_BESU_IMAGE_RE = /image:\s*\$\{BESU_IMAGE:-([^}\s]+)\}/;
 const VALIDATOR_KEY_RE = /--node-private-key-file=\/opt\/besu\/keys\/node\.key/;
+const DISALLOWED_BESU_ENV_RE = /\b(BESU_(?!IMAGE\b)[A-Z0-9_]+)\b/;
 const COMPOSE_REQUIRED_SERVICE_CHECKS = [
   [/user:\s*"1000:1000"/, 'non-root user required'],
   [/read_only:\s*true/, 'read_only rootfs required'],
   [/cap_drop:\s*\n\s*-\s*ALL/, 'cap_drop ALL required'],
   [/no-new-privileges:true/, 'no-new-privileges required'],
+  [/tmpfs:\s*\n\s*-\s*\/tmp:rw,exec,nosuid,nodev,size=\d+[kmg](?:\s|$)/i, 'bounded exec-enabled /tmp tmpfs required for Besu native libraries under read_only rootfs'],
   [/--genesis-file=\/opt\/besu\/config\/genesis\.json/, 'genesis mount flag required'],
   [/--data-path=\/opt\/besu\/data/, 'persistent data path required'],
+  [/-\s+(?:\$\{[A-Z0-9_]+_DATA_DIR:-\.\/[^}\s]+\}|(?:\.?\/)[^\s:]+):\/opt\/besu\/data(?:\s|$)/, 'host bind-mounted /opt/besu/data directory required (named volumes default to root:root 0755)'],
   [/--static-nodes-file=\/opt\/besu\/config\/static-nodes\.json/, '--static-nodes-file required for discovery-disabled peering'],
   [/\/opt\/besu\/config\/static-nodes\.json:ro/, 'read-only static-nodes.json volume mount required'],
   [/--Xdns-enabled=true/, '--Xdns-enabled=true required for Docker service hostnames in static-nodes.json'],
   [/--Xdns-update-enabled=true/, '--Xdns-update-enabled=true required for Docker service hostnames in static-nodes.json'],
 ];
 
-function validateComposeYaml(label, text, { expectedServices, observerService, validatorServices, validatorsDisableRpc }) {
+const LOOPBACK_PORT_MAPPING_RE = /^(?:"127\.0\.0\.1:\d+:\d+(?:\/(?:tcp|udp))?"|'127\.0\.0\.1:\d+:\d+(?:\/(?:tcp|udp))?'|127\.0\.0\.1:\d+:\d+(?:\/(?:tcp|udp))?)$/;
+
+function stripYamlComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        if (line[i + 1] === "'") i += 1;
+        else quote = null;
+      }
+    } else if (quote === '"') {
+      if (ch === '\\' && i + 1 < line.length) i += 1;
+      else if (ch === '"') quote = null;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === '#' && (i === 0 || line[i - 1] === ' ' || line[i - 1] === '\t')) {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function unquoteYamlScalar(raw) {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2
+    && ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function parseServiceListBlock(label, name, body, keyName, { inlineError, duplicateError, entryLabel }) {
+  const lines = body.split('\n');
+  const keyRe = new RegExp(`^[ \\t]+${keyName}:[ \\t]*(.*)$`);
+  let foundIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const active = stripYamlComment(lines[i]);
+    const match = active.match(keyRe);
+    if (!match) continue;
+    if (match[1].trim() !== '') {
+      assert.fail(`${label}/${name}: ${inlineError}`);
+    }
+    if (foundIdx !== -1) {
+      assert.fail(`${label}/${name}: ${duplicateError}`);
+    }
+    foundIdx = i;
+  }
+  if (foundIdx === -1) return null;
+  const baseIndent = lines[foundIdx].match(/^([ \t]*)/)[1].length;
+  const items = [];
+  for (let i = foundIdx + 1; i < lines.length; i += 1) {
+    const active = stripYamlComment(lines[i]);
+    if (!active.trim()) continue;
+    const indent = active.match(/^([ \t]*)/)[1].length;
+    if (indent <= baseIndent) break;
+    const item = active.match(/^[ \t]*-[ \t]*(.*?)[ \t]*$/);
+    assert.ok(item, `${label}/${name}: unsupported ${entryLabel} entry "${lines[i]}"`);
+    items.push(item[1]);
+  }
+  return items;
+}
+
+function parseServicePorts(label, name, body) {
+  return parseServiceListBlock(label, name, body, 'ports', {
+    inlineError: 'inline ports: syntax is not supported; use list entries bound to 127.0.0.1',
+    duplicateError: 'duplicate ports: block is not allowed',
+    entryLabel: 'ports',
+  });
+}
+
+function parseServiceCommandArgs(label, name, body) {
+  const items = parseServiceListBlock(label, name, body, 'command', {
+    inlineError: 'inline command: syntax is not supported; use YAML list entries',
+    duplicateError: 'duplicate command: block is not allowed',
+    entryLabel: 'command',
+  });
+  assert.ok(items && items.length > 0, `${label}/${name}: non-empty command: list is required`);
+  return items.map(unquoteYamlScalar);
+}
+
+function findCliFlags(args, flagName) {
+  return args.filter(arg => arg === flagName || arg.startsWith(`${flagName}=`));
+}
+
+export function validateComposeYaml(label, text, { expectedServices, observerService, validatorServices, validatorsDisableRpc }) {
   checkNoCommittedSecrets(label, text);
   assert.match(text, /^services:\s*$/m, `${label}: missing top-level services block`);
-  assert.match(text, /^volumes:\s*$/m, `${label}: missing top-level volumes block`);
+  assert.equal(
+    /^volumes:\s*$/m.test(text),
+    false,
+    `${label}: must use host bind-mounted /opt/besu/data directories rather than root-owned top-level named volumes`,
+  );
   assert.match(text, /^networks:\s*$/m, `${label}: missing top-level networks block`);
   assert.equal(/\t/.test(text), false, `${label}: YAML must not contain tabs`);
 
-  const servicesMatch = text.match(/^services:\n([\s\S]*?)^(?:volumes|networks):/m);
+  const servicesMatch = text.match(/^services:\n([\s\S]*?)^networks:/m);
   assert.ok(servicesMatch, `${label}: unable to parse services section`);
   const rawBlocks = new Map();
   let current = null;
   for (const line of servicesMatch[1].split('\n')) {
-    const svcMatch = line.match(/^  ([a-z0-9-]+):\s*$/);
-    if (svcMatch) {
-      current = svcMatch[1];
+    if (/^  [^\s#]/.test(line)) {
+      const svcMatch = line.match(/^  ([A-Za-z0-9._-]+):\s*(?:#.*)?$/);
+      if (!svcMatch) {
+        assert.fail(`${label}: unrecognized or unsupported service declaration under services: ${line}`);
+      }
+      const name = svcMatch[1];
+      assert.equal(rawBlocks.has(name), false, `${label}: duplicate service declaration "${name}"`);
+      current = name;
       rawBlocks.set(current, []);
     } else if (current) {
       rawBlocks.get(current).push(line);
     }
   }
   const blocks = new Map([...rawBlocks].map(([k, lines]) => [k, lines.join('\n')]));
+  assert.deepEqual(
+    [...blocks.keys()].sort(),
+    [...expectedServices].sort(),
+    `${label}: unexpected services in Compose template`,
+  );
+
+  const activeBodies = new Map();
+  const serviceCommandArgs = new Map();
+  const serviceRpcEnabled = new Map();
 
   for (const name of expectedServices) {
-    assert.ok(blocks.has(name), `${label}: missing expected service "${name}"`);
     const body = blocks.get(name);
-    const imgMatch = body.match(BESU_IMAGE_RE);
-    assert.ok(imgMatch, `${label}/${name}: pinned Besu semver image required`);
+    const activeLines = body.split('\n').map(stripYamlComment).filter(line => line.trim() !== '');
+    const activeBody = activeLines.join('\n');
+    activeBodies.set(name, activeBody);
+
+    assert.equal(
+      /^[ \t]+(?:network_mode|env_file|entrypoint|privileged|cap_add|pid|ipc|devices|<<):(?:[ \t]|$)/m.test(activeBody),
+      false,
+      `${label}/${name}: network_mode:, env_file:, entrypoint:, privileged:, cap_add:, pid:, ipc:, devices:, and YAML merge (<<:) overrides are not allowed`,
+    );
+    const envOverride = activeBody.match(DISALLOWED_BESU_ENV_RE);
+    assert.equal(
+      envOverride,
+      null,
+      `${label}/${name}: disallowed environment override ${envOverride?.[1] ?? ''} in Compose service`,
+    );
+
+    const rawImage = activeBody.match(COMPOSE_BESU_IMAGE_RE)?.[1];
+    const imgMatch = rawImage?.match(PINNED_BESU_IMAGE_RE);
+    assert.ok(imgMatch, `${label}/${name}: pinned Besu semver image required (optional @sha256 digest)`);
     const version = [Number(imgMatch[1]), Number(imgMatch[2]), Number(imgMatch[3])];
     assert.ok(
       compareSemver(version, MIN_BESU_VERSION) >= 0,
       `${label}/${name}: Besu default tag ${version.join('.')} must be >= ${MIN_BESU_VERSION.join('.')}`,
     );
     for (const [re, msg] of COMPOSE_REQUIRED_SERVICE_CHECKS) {
-      assert.match(body, re, `${label}/${name}: ${msg}`);
+      assert.match(activeBody, re, `${label}/${name}: ${msg}`);
     }
-    assert.equal(body.includes('--bootnodes='), false, `${label}/${name}: must not rely on --bootnodes when --discovery-enabled=false`);
 
-    for (const apiMatch of body.matchAll(RPC_HTTP_API_RE)) {
-      const rawApis = apiMatch[1].replace(/^(['"])(.*)\1$/, '$2');
-      const apis = rawApis.split(',').map(api => api.trim().toUpperCase());
-      const disallowed = apis.filter(api => !api || !ALLOWED_RPC_APIS.has(api));
+    const commandArgs = parseServiceCommandArgs(label, name, body);
+    serviceCommandArgs.set(name, commandArgs);
+
+    assert.deepEqual(
+      findCliFlags(commandArgs, '--bootnodes'),
+      [],
+      `${label}/${name}: must not rely on --bootnodes when --discovery-enabled=false`,
+    );
+
+    const discoveryFlags = findCliFlags(commandArgs, '--discovery-enabled');
+    assert.deepEqual(
+      discoveryFlags,
+      ['--discovery-enabled=false'],
+      `${label}/${name}: must specify exactly --discovery-enabled=false with no overrides`,
+    );
+
+    const rpcEnabledFlags = findCliFlags(commandArgs, '--rpc-http-enabled');
+    assert.equal(
+      rpcEnabledFlags.length,
+      1,
+      `${label}/${name}: must specify exactly one --rpc-http-enabled=true|false flag (found ${rpcEnabledFlags.length})`,
+    );
+    assert.ok(
+      rpcEnabledFlags[0] === '--rpc-http-enabled=true' || rpcEnabledFlags[0] === '--rpc-http-enabled=false',
+      `${label}/${name}: invalid --rpc-http-enabled flag "${rpcEnabledFlags[0]}" (expected true or false)`,
+    );
+    const rpcEnabled = rpcEnabledFlags[0] === '--rpc-http-enabled=true';
+    serviceRpcEnabled.set(name, rpcEnabled);
+
+    const ports = parseServicePorts(label, name, body);
+    if (rpcEnabled) {
+      const corsFlags = findCliFlags(commandArgs, '--rpc-http-cors-origins');
       assert.deepEqual(
-        disallowed,
-        [],
-        `${label}/${name}: disallowed RPC API(s) in --rpc-http-api (${apiMatch[1]}); only ETH,NET,WEB3 are allowed`,
+        corsFlags,
+        ['--rpc-http-cors-origins=none'],
+        `${label}/${name}: RPC-enabled service requires exactly --rpc-http-cors-origins=none`,
+      );
+
+      const allowlistFlags = findCliFlags(commandArgs, '--host-allowlist');
+      assert.equal(
+        allowlistFlags.length,
+        1,
+        `${label}/${name}: RPC-enabled service requires exactly one --host-allowlist= flag`,
+      );
+      assert.ok(
+        allowlistFlags[0].startsWith('--host-allowlist='),
+        `${label}/${name}: --host-allowlist must use explicit --host-allowlist=<hosts> syntax`,
+      );
+      const rawAllowlist = allowlistFlags[0].slice('--host-allowlist='.length);
+      const unquotedAllowlist = unquoteYamlScalar(rawAllowlist);
+      const hostTokens = unquotedAllowlist.split(',').map(token => token.trim());
+      assert.ok(
+        unquotedAllowlist.length > 0
+          && hostTokens.length > 0
+          && hostTokens.every(token => /^[^\s"']+$/.test(token) && token !== '*' && token.toLowerCase() !== 'all'),
+        `${label}/${name}: --host-allowlist must contain non-empty, non-wildcard host tokens (got "${rawAllowlist}")`,
+      );
+
+      const apiFlags = findCliFlags(commandArgs, '--rpc-http-api');
+      assert.deepEqual(
+        apiFlags,
+        ['--rpc-http-api=ETH,NET,WEB3'],
+        `${label}/${name}: RPC-enabled service requires exactly --rpc-http-api=ETH,NET,WEB3`,
+      );
+
+      assert.ok(ports && ports.length > 0, `${label}/${name}: RPC-enabled service must declare loopback-only ports:`);
+      for (const mapping of ports) {
+        assert.match(
+          mapping,
+          LOOPBACK_PORT_MAPPING_RE,
+          `${label}/${name}: RPC-enabled service ports mapping "${mapping}" must be bound to 127.0.0.1:`,
+        );
+      }
+    } else {
+      assert.equal(
+        ports,
+        null,
+        `${label}/${name}: RPC-disabled service must not expose ports:`,
       );
     }
   }
 
-  const observerBody = blocks.get(observerService);
+  const observerBody = activeBodies.get(observerService);
+  const observerArgs = serviceCommandArgs.get(observerService);
   assert.equal(
     observerBody.includes('--node-private-key-file'),
     false,
     `${label}/${observerService}: read-only observer must not mount a validator signing key`,
   );
-  assert.match(observerBody, /--sync-mode=FULL/, `${label}/${observerService}: observer should run FULL sync`);
-  assert.match(observerBody, /--rpc-http-enabled=true/, `${label}/${observerService}: observer must expose read-only RPC`);
-  assert.match(observerBody, SAFE_RPC_API_RE, `${label}/${observerService}: observer RPC API must be restricted to ETH,NET,WEB3`);
+  assert.deepEqual(
+    findCliFlags(observerArgs, '--sync-mode'),
+    ['--sync-mode=FULL'],
+    `${label}/${observerService}: observer must run FULL sync with no overrides`,
+  );
+  assert.equal(serviceRpcEnabled.get(observerService), true, `${label}/${observerService}: observer must expose read-only RPC`);
 
   for (const val of validatorServices) {
-    const valBody = blocks.get(val);
+    const valBody = activeBodies.get(val);
     assert.match(valBody, VALIDATOR_KEY_RE, `${label}/${val}: validator key path required`);
     if (validatorsDisableRpc) {
-      assert.match(valBody, /--rpc-http-enabled=false/, `${label}/${val}: consortium validators must disable HTTP RPC`);
-    } else if (valBody.includes('--rpc-http-enabled=true')) {
-      assert.match(valBody, SAFE_RPC_API_RE, `${label}/${val}: validator RPC API must be restricted to ETH,NET,WEB3`);
+      assert.equal(serviceRpcEnabled.get(val), false, `${label}/${val}: consortium validators must disable HTTP RPC`);
     }
   }
 }
@@ -294,36 +485,32 @@ async function deployAndVerifyTier(tierLabel, rpcUrl, chainId, artifacts) {
   });
 
   const [
-    onchainRootAdmin,
-    onchainAppAdmin,
-    executorAllowed,
-    executorForbidden,
-    ,
-    evidenceDomainSeparator,
-    offchainAnchorDomainSeparator,
-    requestCommitment,
+    {
+      onchainRootAdmin,
+      onchainAppAdmin,
+      executorAllowed,
+      executorForbidden,
+    },
+    { domains },
   ] = await Promise.all([
-    observerClient.readContract({ address: applications, abi: applicationsAbi, functionName: 'ADMIN' }),
-    observerClient.readContract({ address: applications, abi: applicationsAbi, functionName: 'applicationAdmin', args: [appId] }),
-    observerClient.readContract({ address: authority, abi: authorityAbi, functionName: 'isAuthorised', args: [executor.address, appId, executorRole, allowedAction] }),
-    observerClient.readContract({ address: authority, abi: authorityAbi, functionName: 'isAuthorised', args: [executor.address, appId, executorRole, forbiddenAdminAction] }),
-    assert.rejects(
-      observerClient.readContract({ address: applications, abi: applicationsAbi, functionName: 'requireApplicationAdmin', args: [executor.address, appId] }),
-      'Operational executor must be rejected by requireApplicationAdmin',
-    ),
-    observerClient.readContract({ address: evidence, abi: evidenceAbi, functionName: 'domainSeparator' }),
-    observerClient.readContract({ address: offchainAnchor, abi: offchainAnchorAbi, functionName: 'domainSeparator' }),
-    observerClient.readContract({
-      address: requests,
-      abi: requestsAbi,
-      functionName: 'commitmentFor',
-      args: [
-        appId, executor.address,
-        keccak256(toHex('ava.response.execute.v1')),
-        keccak256(toHex('ava.params.smoke.v1')),
-        keccak256(toHex('ava.burden.smoke.v1')),
-        1_900_000_000n,
-      ],
+    withCanonicalSnapshot(observerClient, async snap => {
+      const blockParams = { blockHash: snap.blockHash, requireCanonical: true };
+      const [root, app, allowed, forbidden] = await Promise.all([
+        observerClient.readContract({ address: applications, abi: applicationsAbi, functionName: 'ADMIN', ...blockParams }),
+        observerClient.readContract({ address: applications, abi: applicationsAbi, functionName: 'applicationAdmin', args: [appId], ...blockParams }),
+        observerClient.readContract({ address: authority, abi: authorityAbi, functionName: 'isAuthorised', args: [executor.address, appId, executorRole, allowedAction], ...blockParams }),
+        observerClient.readContract({ address: authority, abi: authorityAbi, functionName: 'isAuthorised', args: [executor.address, appId, executorRole, forbiddenAdminAction], ...blockParams }),
+        assertRejectedNotAdmin(observerClient, applications, executor.address, appId, {
+          ...blockParams,
+          label: tierLabel,
+        }),
+      ]);
+      return { onchainRootAdmin: root, onchainAppAdmin: app, executorAllowed: allowed, executorForbidden: forbidden };
+    }),
+    collectNamedContractsAndDomains(observerClient, core.addresses, offchainAnchor, {
+      appId,
+      executorAddress: executor.address,
+      domainTag: 'smoke',
     }),
   ]);
 
@@ -337,7 +524,7 @@ async function deployAndVerifyTier(tierLabel, rpcUrl, chainId, artifacts) {
   return {
     chainId,
     runtimeInfo,
-    domains: { evidenceDomainSeparator, offchainAnchorDomainSeparator, requestCommitment },
+    domains,
   };
 }
 
@@ -357,24 +544,12 @@ async function main() {
       deployAndVerifyTier('consortium', consortiumNode.rpcUrl, consortiumChainId, artifacts),
     ]);
 
-    const contractNames = Object.keys(localTier.runtimeInfo);
-    let maxRuntimeBytes = 0;
-    let maxContractName = '';
-    for (const name of contractNames) {
-      const a = localTier.runtimeInfo[name];
-      const b = consortiumTier.runtimeInfo[name];
-      assert.equal(a.address.toLowerCase(), b.address.toLowerCase(), `Address mismatch for ${name}`);
-      assert.equal(a.sizeBytes, b.sizeBytes, `Runtime size mismatch for ${name}`);
-      assert.equal(a.extcodehash, b.extcodehash, `Runtime extcodehash mismatch for ${name}`);
-      if (a.sizeBytes > maxRuntimeBytes) {
-        maxRuntimeBytes = a.sizeBytes;
-        maxContractName = name;
-      }
-    }
-
-    assert.notEqual(localTier.domains.evidenceDomainSeparator, consortiumTier.domains.evidenceDomainSeparator, 'AVAEvidenceRegistry.domainSeparator() must differ across chainIds');
-    assert.notEqual(localTier.domains.offchainAnchorDomainSeparator, consortiumTier.domains.offchainAnchorDomainSeparator, 'AVAOffchainAnchorExtension.domainSeparator() must differ across chainIds');
-    assert.notEqual(localTier.domains.requestCommitment, consortiumTier.domains.requestCommitment, 'AVARequestAllocation.commitmentFor() must differ across chainIds');
+    const comparison = compareCrossTierRuntime(
+      localTier.runtimeInfo,
+      consortiumTier.runtimeInfo,
+      localTier.domains,
+      consortiumTier.domains,
+    );
 
     console.log(JSON.stringify({
       status: 'ok',
@@ -386,23 +561,16 @@ async function main() {
         'deploy/trust-tiers/consortium/besu-qbft-3val.compose.yml',
       ],
       simulatedTiers: { localOrgChainId: localChainId, consortiumChainId },
-      contractsVerified: contractNames.length,
-      identicalRuntimeCodeHashesAcrossTiers: true,
-      maxRuntimeSize: {
-        contract: maxContractName,
-        bytes: maxRuntimeBytes,
-        eip170Limit: EIP_170_LIMIT,
-        headroomBytes: EIP_170_LIMIT - maxRuntimeBytes,
-      },
+      contractsVerified: comparison.contractsCompared,
+      identicalRuntimeCodeHashesAcrossTiers: comparison.identicalRuntimeCodeHashes,
+      maxRuntimeSize: comparison.maxRuntimeSize,
       observerSdkVerifyPassed: true,
       roleSeparationVerified: true,
-      crossChainDomainSeparation: {
-        evidenceDomainDiffers: true,
-        offchainAnchorDomainDiffers: true,
-        requestCommitmentDiffers: true,
-      },
+      crossChainDomainSeparation: comparison.crossChainDomainSeparation,
     }, null, 2));
   });
 }
 
-await main();
+if (isMainModule(import.meta.url)) {
+  await main();
+}

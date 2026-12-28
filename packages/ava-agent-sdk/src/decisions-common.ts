@@ -21,6 +21,7 @@ import type {
   DecisionTierTrace,
   DecisionUsage,
   MultiChoiceQuestion,
+  PredicateThresholds,
   ProviderAbstentionReason,
   ScoreAnswer,
   ScoreLevelProbability,
@@ -29,8 +30,9 @@ import type {
 } from './types.js';
 
 export const keySet = (s: string): ReadonlySet<string> => /*#__PURE__*/ new Set(s.split(' '));
+export const MAX_UINT256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffn;
 export const BYTES32_HEX = /^0x[\da-fA-F]{64}$/;
-export const UNSAFE_HEADER_CHARS = /[\r\n\0]/;
+export const UNSAFE_HEADER_CHARS = /[\x00-\x08\x0a-\x1f\x7f]|[^\x00-\xff]/;
 export const NON_NEGATIVE_INT_RE = /^(?:0|[1-9]\d*)$/;
 const DIGITS_RE = /^\d+$/;
 const RETRY_AFTER_SECONDS_RE = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
@@ -66,6 +68,7 @@ export function invalidResponse(message: string): never {
 export function invalidAdvice(message: string): never {
   throw new AvaAgentError('invalid_advice', message);
 }
+export const normZero = (n: number): number => (n === 0 ? 0 : n);
 export const isNonEmptyString = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 export const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 export const isSafeIntInRange = (value: unknown, min: number, max?: number): value is number =>
@@ -89,6 +92,7 @@ export type ProviderSkipHook = (
 interface TrustedProviderEntry {
   readonly evaluate: DecisionProvider['evaluate'];
   readonly skipHook?: ProviderSkipHook;
+  readonly maxBatchLimit?: number;
 }
 
 type BatchMetadataEntry =
@@ -112,9 +116,22 @@ export function getValidatedBatchFullQuestionNames(request: DecisionBatchRequest
   return getValidatedBatchEntry(request)?.fullQuestionNames;
 }
 
-export function markTrustedInternalProvider<T extends DecisionProvider>(provider: T, skipHook?: ProviderSkipHook): T {
-  TRUSTED_PROVIDERS.set(provider, skipHook ? { evaluate: provider.evaluate, skipHook } : { evaluate: provider.evaluate });
+export function markTrustedInternalProvider<T extends DecisionProvider>(
+  provider: T,
+  skipHook?: ProviderSkipHook,
+  maxBatchLimit?: number,
+): T {
+  TRUSTED_PROVIDERS.set(provider, {
+    evaluate: provider.evaluate,
+    ...(skipHook ? { skipHook } : {}),
+    ...(maxBatchLimit !== undefined ? { maxBatchLimit } : {}),
+  });
   return provider;
+}
+
+export function effectiveBatchLimitForProvider(provider: DecisionProvider): number | undefined {
+  const registered = TRUSTED_PROVIDERS.get(provider);
+  return registered && registered.evaluate === provider.evaluate ? registered.maxBatchLimit : undefined;
 }
 
 function isTrustedInternalProvider(provider: DecisionProvider): boolean {
@@ -141,7 +158,7 @@ export function defineOwn(target: Record<string, unknown>, key: string, value: u
   });
 }
 const DATA_IMAGE_URL_PREFIX = /^data:image\/[a-zA-Z0-9.+-]+;base64,/;
-const BASE64_PAYLOAD = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/;
+const BASE64_PAYLOAD = /^[A-Za-z0-9+/]+={0,2}$/;
 const GS_URI = /^gs:\/\/[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]\/[^\s\0]+$/i;
 const SAFE_MIME = /^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,63}\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,63}$/;
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -149,6 +166,11 @@ const FORBIDDEN_CUSTOM_HEADERS = /*#__PURE__*/ keySet('content-type content-leng
 const FORBIDDEN_KEYS = /*#__PURE__*/ keySet('__proto__ constructor prototype');
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_RETRY_DELAY_MS = 30_000;
+export const nowMs = (): number =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+export function remainingBudgetMs(deadline: number, timeoutMs: number): number {
+  return Math.min(timeoutMs, MAX_TIMEOUT_MS, Math.ceil(deadline - nowMs()));
+}
 export const PROBABILITY_SUM_TOLERANCE = 1e-4;
 const LOOPBACK_HOSTS = /*#__PURE__*/ keySet('localhost 127.0.0.1 [::1]');
 const TRUSTED_TRANSPORT_ERRORS = /*#__PURE__*/ new WeakSet<AvaAgentError>();
@@ -248,7 +270,11 @@ function everyDenseElement<T>(arr: readonly unknown[], predicate: (item: unknown
 }
 
 function isValidHttpsUrl(url: string): boolean {
-  if (!url.startsWith('https://')) return false;
+  if (!url.startsWith('https://') || /[\s\x00-\x1f\x7f\\]/.test(url)) return false;
+  const afterScheme = url.slice(8);
+  const authorityEnd = afterScheme.search(/[/?#]/);
+  const authority = authorityEnd >= 0 ? afterScheme.slice(0, authorityEnd) : afterScheme;
+  if (!authority || authority.includes('@')) return false;
   try {
     const parsed = new URL(url);
     return parsed.protocol === 'https:' && parsed.hostname.length > 0 && !parsed.username && !parsed.password;
@@ -607,7 +633,7 @@ export function validateDecisionQuestions(
   return questions;
 }
 
-export function validateAndCloneParts(input: DecisionInput, clone = true): readonly DecisionInputPart[] {
+function validateAndCloneParts(input: DecisionInput, clone = true): readonly DecisionInputPart[] {
   const rawParts = normalizeDecisionInput(input);
   if (rawParts.length === 0) configError('Decision input cannot be empty');
   const parts: DecisionInputPart[] = new Array(rawParts.length);
@@ -776,7 +802,7 @@ export function assertSupportedModalities(
   return parts;
 }
 
-export function validateProbabilityMap(
+function validateProbabilityMap(
   raw: unknown,
   errorCode: AgentErrorCode,
   message: string,
@@ -793,8 +819,9 @@ export function validateProbabilityMap(
     if (!isSafeRecordKey(key) || (allowedKeys !== undefined && !allowedKeys.has(key)) || !isValidConfidence(value)) {
       throw new AvaAgentError(errorCode, message);
     }
-    sum += value;
-    if (out) out[key] = value;
+    const normalized = normZero(value);
+    sum += normalized;
+    if (out) out[key] = normalized;
     count++;
   }
   if (count === 0 || sum > 1 + PROBABILITY_SUM_TOLERANCE) throw new AvaAgentError(errorCode, message);
@@ -855,8 +882,9 @@ export function validateChoiceProbabilities(
         || Object.hasOwn(map, entry.value) || !isValidConfidence(entry.probability)) {
         throw new AvaAgentError(errorCode, message);
       }
-      sum += entry.probability;
-      map[entry.value] = entry.probability;
+      const prob = normZero(entry.probability);
+      sum += prob;
+      map[entry.value] = prob;
     }
     if (sum > 1 + PROBABILITY_SUM_TOLERANCE) throw new AvaAgentError(errorCode, message);
     probabilities = map;
@@ -1048,8 +1076,9 @@ export function validateScoreProbabilities(
       }
     }
     seenLabels.add(entry.label);
-    sum += entry.probability;
-    if (out) out.push({ label: entry.label, value: entry.value, probability: entry.probability });
+    const probability = normZero(entry.probability);
+    sum += probability;
+    if (out) out.push({ label: entry.label, value: normZero(entry.value), probability });
   }
   if (sum > 1 + PROBABILITY_SUM_TOLERANCE) throw new AvaAgentError(errorCode, message);
   return out ?? (raw as ScoreLevelProbability[]);
@@ -1071,6 +1100,7 @@ export function computeTopMarginBy<T>(
   totalCount?: number,
 ): number | undefined {
   if (!items || items.length < 2) return undefined;
+  if (totalCount !== undefined && !isSafeIntInRange(totalCount, items.length)) return undefined;
   let first = -1;
   let second = -1;
   let sum = 0;
@@ -1085,6 +1115,7 @@ export function computeTopMarginBy<T>(
       second = v;
     }
   }
+  if (sum > 1 + PROBABILITY_SUM_TOLERANCE) return undefined;
   const effectiveSecond = totalCount !== undefined && items.length < totalCount
     ? Math.max(second, Math.max(0, 1 - sum))
     : second;
@@ -1128,12 +1159,14 @@ export function mapZeroBasedScoreAnswer(
 
   const isDefaultScale = question.levels.every((_, i) => scoreLevelValue(question, i) === i);
   const clamped = Math.min(maxIdx, Math.max(0, rawZeroBasedScore));
+  const levelIndex = Math.min(maxIdx, Math.max(0, Math.round(clamped)));
 
   if (indexedProbs !== undefined) {
     if (indexedProbs.length === 0) invalidResponse(`${provider} provider returned empty score probabilities`);
     const seen = new Set<number>();
     probabilities = [];
     let weightSum = 0;
+    let sumIdxProb = 0;
     for (const entry of indexedProbs) {
       if (entry === undefined || !Number.isInteger(entry.index) || entry.index < 0 || entry.index > maxIdx
         || seen.has(entry.index) || !isValidConfidence(entry.probability)) {
@@ -1142,6 +1175,7 @@ export function mapZeroBasedScoreAnswer(
       seen.add(entry.index);
       const value = scoreLevelValue(question, entry.index);
       weightSum += entry.probability;
+      sumIdxProb += entry.index * entry.probability;
       probabilities.push({ label: question.levels[entry.index]!.label, value, probability: entry.probability });
     }
     if (weightSum > 1 + PROBABILITY_SUM_TOLERANCE) {
@@ -1149,7 +1183,11 @@ export function mapZeroBasedScoreAnswer(
     }
     if (isDefaultScale) {
       mappedScore = round12(clamped);
-    } else if (weightSum > 0 && (seen.size === question.levels.length || Math.abs(weightSum - 1) <= 1e-6)) {
+    } else if (
+      weightSum > 0
+      && (seen.size === question.levels.length || Math.abs(weightSum - 1) <= 1e-6)
+      && Math.abs(sumIdxProb / weightSum - levelIndex) <= 0.5 + 1e-6
+    ) {
       mappedScore = meanBy(probabilities, entry => entry.value, entry => entry.probability / weightSum);
     } else {
       mappedScore = interpolateZeroBasedScore(question, clamped);
@@ -1158,7 +1196,6 @@ export function mapZeroBasedScoreAnswer(
     mappedScore = isDefaultScale ? round12(clamped) : interpolateZeroBasedScore(question, clamped);
   }
 
-  const levelIndex = Math.min(maxIdx, Math.max(0, Math.round(clamped)));
   const label = question.levels[levelIndex]!.label;
   if (probabilities !== undefined && isContradictoryScore(mappedScore, levelIndex, label, probabilities, question)) {
     invalidResponse(`${provider} provider returned contradictory score and probabilities`);
@@ -1219,7 +1256,7 @@ export function extractResponseMeta(
 function pickNonNeg(raw: Record<string, unknown>, ...keys: string[]): number | undefined {
   for (const k of keys) {
     const v = raw[k];
-    if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+    if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? normZero(v) : undefined;
   }
   return undefined;
 }
@@ -1267,7 +1304,7 @@ function cleanUsageObject(
     if ((strictKeys && !USAGE_KEYS.has(k)) || !isSafeIntInRange(v, 0)) {
       throw new AvaAgentError(errorCode, invalidFieldMsg(k));
     }
-    clean[k] = v;
+    clean[k] = normZero(v);
     count++;
   }
   return count > 0 ? clean as DecisionUsage : undefined;
@@ -1676,23 +1713,30 @@ const UTF8 = /*#__PURE__*/ new TextEncoder();
 
 function cancelDiscardedBody(body: Pick<ReadableStream, 'cancel'> | null): void {
   // Cancellation can stay pending when another branch of a cloned stream is open.
-  try { void body?.cancel().catch(() => {}); } catch { /* ignore locked or already-closed streams */ }
+  try { if (body) void Promise.resolve(body.cancel()).catch(() => {}); } catch { /* ignore locked or already-closed streams */ }
+}
+
+function cancelResponseBody(response: unknown): void {
+  try {
+    cancelDiscardedBody(response && typeof response === 'object' ? (response as Response).body : null);
+  } catch { /* ignore throwing body getters */ }
 }
 
 async function readBoundedText(response: Response, provider: string, signal?: AbortSignal): Promise<string> {
   const safeMsg = `${provider} provider failed`;
   const oversized = (): never => { throw transportError('invalid_response', `${provider} provider response exceeded maximum size`); };
   if (signal?.aborted) {
-    cancelDiscardedBody(response.body);
+    cancelResponseBody(response);
     throw providerFailure(undefined, signal, safeMsg);
   }
   const cl = response.headers?.get?.('content-length')?.trim();
   if (cl && DIGITS_RE.test(cl) && Number(cl) > MAX_PROVIDER_RESPONSE_BYTES) {
-    cancelDiscardedBody(response.body);
+    cancelResponseBody(response);
     oversized();
   }
-  if (response.body != null && typeof response.body.getReader === 'function') {
-    const reader = response.body.getReader();
+  const body = response.body;
+  if (body != null && typeof body.getReader === 'function') {
+    const reader = body.getReader();
     const decoder = new TextDecoder();
     let out = '';
     let totalBytes = 0;
@@ -1713,6 +1757,10 @@ async function readBoundedText(response: Response, provider: string, signal?: Ab
         signal.addEventListener('abort', onAbort, { once: true });
       }
       for (;;) {
+        if (signal?.aborted) {
+          cancelDiscardedBody(reader);
+          throw providerFailure(undefined, signal, safeMsg);
+        }
         const readPromise = reader.read();
         const { done, value } = signal
           ? await new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
@@ -1764,9 +1812,15 @@ async function readBoundedText(response: Response, provider: string, signal?: Ab
   const text = await raceWithAbort(
     signal,
     () => Promise.resolve().then(() => response.text()),
-    sig => providerFailure(undefined, sig, safeMsg),
+    sig => {
+      cancelResponseBody(response);
+      return providerFailure(undefined, sig, safeMsg);
+    },
   );
-  if (signal?.aborted) throw providerFailure(undefined, signal, safeMsg);
+  if (signal?.aborted) {
+    cancelResponseBody(response);
+    throw providerFailure(undefined, signal, safeMsg);
+  }
   if (typeof text !== 'string') {
     throw transportError('invalid_response', `${provider} provider returned non-text response body`);
   }
@@ -1795,10 +1849,52 @@ export function createJsonPostTransport(options: {
   const normalizedBase = validateHttpBaseUrl(provider, options.baseUrl, options.allowInsecureHttp === true);
   if (typeof options.path !== 'string') configError(`${provider} provider requires a valid path`);
   const trimmedPath = options.path.trim();
-  if (trimmedPath.length === 0 || /[?#\s\x00-\x1f\x7f]/.test(trimmedPath)) {
-    configError(`${provider} path must not be empty or include query, fragment, whitespace, or control characters`);
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(trimmedPath);
+  } catch {
+    configError(`${provider} path contains invalid percent-encoding`);
+  }
+  if (
+    trimmedPath.length === 0
+    || /[\\?#\s\x00-\x1f\x7f]/.test(trimmedPath)
+    || /(?:^|\/)\.\.(?:\/|$)/.test(trimmedPath)
+    || /[\\?#\s\x00-\x1f\x7f]/.test(decodedPath)
+    || /(?:^|\/)\.\.(?:\/|$)/.test(decodedPath)
+    || trimmedPath.startsWith('//')
+  ) {
+    configError(`${provider} path must be a single relative path without traversal, query, fragment, whitespace, or control characters`);
   }
   const endpoint = `${normalizedBase}${trimmedPath.startsWith('/') ? trimmedPath : `/${trimmedPath}`}`;
+  let parsedBase: URL;
+  let parsedEndpoint: URL;
+  try {
+    parsedBase = new URL(normalizedBase);
+    parsedEndpoint = new URL(endpoint);
+  } catch {
+    configError(`${provider} provider requires a valid endpoint URL`);
+  }
+  const basePrefix = parsedBase.pathname === '/' ? '/' : `${parsedBase.pathname.replace(/\/+$/, '')}/`;
+  if (
+    parsedEndpoint.origin !== parsedBase.origin
+    || !parsedEndpoint.pathname.startsWith(basePrefix)
+    || parsedEndpoint.search.length > 0
+    || parsedEndpoint.hash.length > 0
+  ) {
+    configError(`${provider} path must stay within the configured baseUrl origin and path prefix`);
+  }
+  let decodedSuffix: string;
+  try {
+    decodedSuffix = decodeURIComponent(parsedEndpoint.pathname.slice(basePrefix.length));
+  } catch {
+    configError(`${provider} path contains invalid percent-encoding`);
+  }
+  if (
+    /[\\?#\s\x00-\x1f\x7f]/.test(decodedSuffix)
+    || /(?:^|\/)\.\.(?:\/|$)/.test(decodedSuffix)
+  ) {
+    configError(`${provider} path must stay within the configured baseUrl origin and path prefix`);
+  }
   const fetchFn = options.fetch ?? globalThis.fetch;
   if (typeof fetchFn !== 'function') configError(`${provider} provider requires a fetch implementation`);
   const maxRetries = options.maxRetries ?? 0;
@@ -1821,10 +1917,10 @@ export function createJsonPostTransport(options: {
     if (signal?.aborted) throw providerFailure(undefined, signal, safeMsg);
     const serialized = JSON.stringify(body);
     return runWithTimeout(signal, timeoutMs, async (effectiveSignal) => {
-      const deadlineMs = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+      const deadlineMs = timeoutMs !== undefined ? nowMs() + timeoutMs : undefined;
       const waitRetry = async (attempt: number, overrideDelay?: number): Promise<void> => {
         const delay = overrideDelay ?? Math.min(MAX_RETRY_DELAY_MS, retryBaseDelayMs * (2 ** attempt));
-        if (deadlineMs !== undefined && Date.now() + delay >= deadlineMs) {
+        if (deadlineMs !== undefined && nowMs() + delay >= deadlineMs) {
           throw transportError('timeout', `${provider} provider timed out`);
         }
         await abortableSleep(delay, effectiveSignal);
@@ -1849,7 +1945,7 @@ export function createJsonPostTransport(options: {
           }));
           if (effectiveSignal) {
             fetchPromise.then(
-              res => { if (effectiveSignal.aborted) cancelDiscardedBody(res?.body ?? null); },
+              res => { if (effectiveSignal.aborted) cancelResponseBody(res); },
               () => {},
             );
           }
@@ -1861,11 +1957,15 @@ export function createJsonPostTransport(options: {
         }
 
         if (effectiveSignal?.aborted) {
-          try { cancelDiscardedBody(response && typeof response === 'object' ? response.body : null); } catch { /* ignore */ }
+          cancelResponseBody(response);
           throw providerFailure(undefined, effectiveSignal, safeMsg);
         }
         if (!response || typeof response !== 'object') {
           throw transportError('invalid_response', `${provider} provider returned invalid response`);
+        }
+        if (response.redirected === true || response.type === 'opaqueredirect') {
+          cancelResponseBody(response);
+          throw transportError('transport_error', `${provider} provider HTTP redirect rejected`);
         }
         if (!response.ok) {
           const isTimeoutStatus = response.status === 408 || response.status === 504;
@@ -1876,9 +1976,9 @@ export function createJsonPostTransport(options: {
           if (shouldRetry && response.headers?.get) {
             try { retryAfter = parseRetryAfterMs(response.headers.get('retry-after')); } catch { retryAfter = undefined; }
           }
-          try { cancelDiscardedBody(response.body); } catch { /* ignore */ }
+          cancelResponseBody(response);
           if (shouldRetry) {
-            if (retryAfter !== undefined && deadlineMs !== undefined && Date.now() + retryAfter >= deadlineMs) {
+            if (retryAfter !== undefined && deadlineMs !== undefined && nowMs() + retryAfter >= deadlineMs) {
               throw transportError('timeout', `${provider} provider timed out`);
             }
             if (retryAfter === undefined || retryAfter <= MAX_RETRY_DELAY_MS) {
@@ -1893,6 +1993,7 @@ export function createJsonPostTransport(options: {
         try {
           rawText = await readBoundedText(response, provider, effectiveSignal);
         } catch (error) {
+          cancelResponseBody(response);
           if (error instanceof AvaAgentError && TRUSTED_TRANSPORT_ERRORS.has(error)) throw error;
           throwIfNonRetryable(error);
           if (attempt < maxRetries) { await waitRetry(attempt); continue; }
@@ -1946,8 +2047,8 @@ export function validateDecisionAnswer(
       kind: 'predicate',
       name: question.name,
       outcome: answer.outcome,
-      ...(answer.probability !== undefined ? { probability: answer.probability } : {}),
-      ...(answer.confidence !== undefined ? { confidence: answer.confidence } : {}),
+      ...(answer.probability !== undefined ? { probability: normZero(answer.probability) } : {}),
+      ...(answer.confidence !== undefined ? { confidence: normZero(answer.confidence) } : {}),
       ...meta,
     };
   }
@@ -1967,7 +2068,7 @@ export function validateDecisionAnswer(
       kind: 'choice',
       name: question.name,
       choice,
-      ...(answer.confidence !== undefined ? { confidence: answer.confidence } : {}),
+      ...(answer.confidence !== undefined ? { confidence: normZero(answer.confidence) } : {}),
       ...(probabilities !== undefined ? { probabilities } : {}),
       ...meta,
     };
@@ -1992,7 +2093,7 @@ export function validateDecisionAnswer(
         )
       : undefined;
     const clampedScore = Math.min(max, Math.max(min, answer.score));
-    const normalizedScore = clampedScore === 0 ? 0 : clampedScore;
+    const normalizedScore = normZero(clampedScore);
     if (isContradictoryScore(normalizedScore, answer.levelIndex, answer.label, probabilities, sq)) {
       invalidResponse(`${provider} provider returned contradictory score answer`);
     }
@@ -2002,7 +2103,7 @@ export function validateDecisionAnswer(
       score: normalizedScore,
       levelIndex: answer.levelIndex,
       label: answer.label,
-      ...(answer.confidence !== undefined ? { confidence: answer.confidence } : {}),
+      ...(answer.confidence !== undefined ? { confidence: normZero(answer.confidence) } : {}),
       ...(probabilities !== undefined ? { probabilities } : {}),
       ...meta,
     };
@@ -2185,6 +2286,43 @@ export function asChoiceProvider(provider: DecisionProvider): ChoiceProvider {
       });
     },
   };
+}
+
+export interface PolicyAbstentionInput {
+  readonly kind: 'predicate' | 'choice' | 'score';
+  readonly confidence?: number;
+  readonly margin?: number;
+  readonly probability?: number;
+  readonly minimumConfidence?: number;
+  readonly minimumMargin?: number;
+  readonly predicateThresholds?: PredicateThresholds;
+}
+
+export interface PolicyAbstentionResult {
+  readonly abstentionReason?: AbstentionReason;
+  readonly predicateOutcome?: boolean;
+}
+
+/** Evaluate policy abstention thresholds (predicate band, minimumConfidence, minimumMargin). */
+export function evaluatePolicyAbstention(input: PolicyAbstentionInput): PolicyAbstentionResult {
+  let abstentionReason: AbstentionReason | undefined;
+  let predicateOutcome: boolean | undefined;
+  if (input.kind === 'predicate' && input.predicateThresholds) {
+    const band = input.predicateThresholds;
+    if (input.probability === undefined) abstentionReason = 'missing_probabilities';
+    else if (input.probability >= band.acceptAtLeast) predicateOutcome = true;
+    else if (input.probability <= band.rejectAtMost) predicateOutcome = false;
+    else abstentionReason = 'uncertain_predicate';
+  }
+  if (abstentionReason === undefined && input.minimumConfidence !== undefined) {
+    if (input.confidence === undefined) abstentionReason = 'missing_confidence';
+    else if (input.confidence < input.minimumConfidence) abstentionReason = 'low_confidence';
+  }
+  if (input.kind !== 'predicate' && abstentionReason === undefined && input.minimumMargin !== undefined) {
+    if (input.margin === undefined) abstentionReason = 'missing_probabilities';
+    else if (input.margin < input.minimumMargin) abstentionReason = 'low_margin';
+  }
+  return { abstentionReason, predicateOutcome };
 }
 
 export function buildPredicateDefaultConfidence(probability: number): number {

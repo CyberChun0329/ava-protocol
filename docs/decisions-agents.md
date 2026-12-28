@@ -287,5 +287,5 @@ if (advice.status === 'recommended') {
 ## Runnable examples
 
 - Run the offline walkthrough, local Anvil demos or opt-in OpenAI call in the [Decisions Agent Example](../examples/decisions-agent/README.md).
-- With `OPENAI_API_KEY` set, run the standalone check with `node --import tsx scripts/smoke_openai_decisions.mjs`.
+- After running `npm run build:runtime`, with `OPENAI_API_KEY` set, run the standalone check with `node --import tsx scripts/smoke_openai_decisions.mjs`.
 - See the [Agent SDK README](../packages/ava-agent-sdk/README.md) for package exports.

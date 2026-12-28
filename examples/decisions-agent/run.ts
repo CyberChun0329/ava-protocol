@@ -1,11 +1,11 @@
 /**
- * Run a decision assessment, sign an L1 receipt or prepare an unsigned L2 decision call.
+ * Run a decision assessment, sign an off-chain receipt or prepare an unsigned on-chain decision call.
  * Setup instructions are in README.md.
  *
  * Usage:
  *   node --import tsx examples/decisions-agent/run.ts              # Offline walkthrough using fixtures after setup
- *   node --import tsx examples/decisions-agent/run.ts --anvil      # Anchor and materialize an L1 receipt on Anvil
- *   node --import tsx examples/decisions-agent/run.ts --delegated  # Try scoped v1 delegation and workflow sync on Anvil
+ *   node --import tsx examples/decisions-agent/run.ts --anvil      # Anchor and materialize an off-chain receipt on Anvil
+ *   node --import tsx examples/decisions-agent/run.ts --delegated  # Try scoped delegation and workflow sync on Anvil
  *   OPENAI_API_KEY=sk-... node --import tsx examples/decisions-agent/run.ts --live-openai
  */
 import { openAIDecisionsProvider, type DecisionProvider } from '@ava-protocol/agent-sdk';

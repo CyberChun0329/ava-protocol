@@ -9,6 +9,7 @@ import type { QueryHealth, QueryEvent, TransactionRecord, ServicePage, ServicePa
 import { AvaServiceError, type AvaServiceErrorKind } from './service-error.js';
 import {
   hasUrlCredentials,
+  isAbortTimeout,
   isAddressHex,
   isAllowedHttpUrl,
   isBytes32Hex as hash,
@@ -19,6 +20,8 @@ import {
   isSafeBatchId,
   isSafeTxKey,
   matchesTransaction,
+  MAX_TIMER_MS,
+  MAX_UINT256,
   sleepUntilAborted,
   snapshotAcceptedHashes,
   validObservation,
@@ -47,8 +50,18 @@ export interface TransactionObservationOptions extends ServiceRequestOptions {
 
 const arr = Array.isArray;
 const enc = encodeURIComponent;
-const MAX_I32 = 2_147_483_647;
+const UTF8 = /*#__PURE__*/ new TextEncoder();
 const MAX_RESPONSE_BYTES = 8_388_608;
+const MAX_RETRY_DELAY_MS = 30_000;
+const UNSAFE_HEADER_CHARS = /[\x00-\x08\x0a-\x1f\x7f]|[^\x00-\xff]/;
+const RETRY_AFTER_SECONDS_RE = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+const HTTP_MONTHS = 'JanFebMarAprMayJunJulAugSepOctNovDec';
+const HTTP_MON = 'Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec';
+const HTTP_DAY = 'Mon|Tue|Wed|Thu|Fri|Sat|Sun';
+const HTTP_TIME = '(\\d{2}):(\\d{2}):(\\d{2})';
+const IMF_FIXDATE_RE = /*#__PURE__*/ new RegExp(`^(?:${HTTP_DAY}), (\\d{2}) (${HTTP_MON}) (\\d{4}) ${HTTP_TIME} GMT$`);
+const RFC850_DATE_RE = /*#__PURE__*/ new RegExp(`^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\\d{2})-(${HTTP_MON})-(\\d{2}) ${HTTP_TIME} GMT$`);
+const ASCTIME_DATE_RE = /*#__PURE__*/ new RegExp(`^(?:${HTTP_DAY}) (${HTTP_MON}) ( \\d|\\d{2}) ${HTTP_TIME} (\\d{4})$`);
 const V1 = '/v1/';
 const TX_PATH = `${V1}transactions`;
 const OFFCHAIN = `${V1}offchain/`;
@@ -67,7 +80,10 @@ const opt = (v: unknown, fn: (x: unknown) => boolean): boolean => v === undefine
 const isBlockNum = (v: unknown): boolean => (typeof v === 'bigint' && v >= 0n) || decimal(v);
 const optBig = (v: string | bigint | undefined): bigint | undefined => (v === undefined ? undefined : BigInt(v));
 const cancelBody = (target?: { cancel(): Promise<unknown> } | null) => {
-  try { target?.cancel().catch(() => {}); } catch {}
+  try { if (target) Promise.resolve(target.cancel()).catch(() => {}); } catch {}
+};
+const cancelResponseBody = (res?: Response) => {
+  try { cancelBody(res?.body); } catch {}
 };
 function failType(what: string): never { throw new TypeError(`Invalid ${what}`); }
 function failRange(what: string): never { throw new RangeError(`Invalid ${what}`); }
@@ -93,7 +109,7 @@ function requireBatchId(batchId: string): void {
 }
 function positiveId(value: string | bigint, label = 'mandateId'): string {
   const id = typeof value === 'bigint' ? value.toString() : value;
-  if (!decimal(id) || id === '0') failType(label);
+  if (!decimal(id) || id === '0' || BigInt(id) > MAX_UINT256) failType(label);
   return id;
 }
 
@@ -116,7 +132,7 @@ const eventQueryKeys = /*#__PURE__*/ split('source expectedSourceAddress event a
 const impactSummaryKeys = /*#__PURE__*/ split('downstreamStateCount invalidatedDownstreamStateCount downstreamRequestCount completedEffectCount openRequestCount');
 function getFiltered<T>(client: AvaServiceClient, path: string, filter: Readonly<Record<string, unknown>>, keys: readonly string[], options?: ServiceRequestOptions): Promise<T> {
   const q = new URLSearchParams();
-  for (const key of keys) if (filter[key] !== undefined) q.set(key, String(filter[key]));
+  for (const key of keys) if (Object.hasOwn(filter, key) && filter[key] !== undefined) q.set(key, String(filter[key]));
   const qs = q.toString();
   return client.call(qs ? `${path}?${qs}` : path, undefined, options) as Promise<T>;
 }
@@ -139,7 +155,7 @@ function getPage<T>(client: AvaServiceClient, kind: string, appId: Hex, options?
 }
 
 const serviceErrorCodes = /*#__PURE__*/ new Set(/*#__PURE__*/ split(
-  'local_host_required bearer_token_required relay_disabled_read_only'
+  'local_host_required cross_origin_forbidden bearer_token_required relay_disabled_read_only'
   + ' invalid_request invalid_cursor invalid_transaction transaction_conflict transaction_not_found'
   + ' invalid_offchain_receipt offchain_receipt_conflict offchain_receipts_disabled'
   + ' offchain_receipt_not_found offchain_batch_not_found mandate_not_found'
@@ -160,7 +176,7 @@ function eventPage(value: unknown, query: ServiceEventQuery): ServicePage<QueryE
     && opt(h.indexedBlockHash, hash)
     && opt(h.lastSyncAt, str)
     && opt(h.error, str)
-    && opt(nextCursor, v => nonEmpty(v) && v.length <= 4096)
+    && opt(nextCursor, v => nonEmpty(v) && v.length <= 2000)
     && items.length <= Math.min(query.limit ?? 50, 100));
   const indexed = optBig(h.indexedBlock as string | undefined);
   const indexedHash = h.indexedBlockHash as string | undefined;
@@ -189,7 +205,7 @@ function eventPage(value: unknown, query: ServiceEventQuery): ServicePage<QueryE
       && (source === undefined || iSrc === source)
       && (expectedSourceAddress === undefined || eqi(address, expectedSourceAddress))
       && (event === undefined || iEv === event)
-      && (appId === undefined || (str(args.appId) && eqi(args.appId, appId)))
+      && (appId === undefined || (Object.hasOwn(args, 'appId') && str(args.appId) && eqi(args.appId, appId)))
       && (fromBlock === undefined || block >= fromBlock)
       && (beforeBlock === undefined || block < beforeBlock || (block === beforeBlock && logIndex < before!.logIndex))
       && (atBlock === undefined || block < atBlock || (block === atBlock && eqi(itemHash, at!.blockHash))));
@@ -208,9 +224,6 @@ function eventPage(value: unknown, query: ServiceEventQuery): ServicePage<QueryE
   return value as unknown as ServicePage<QueryEvent>;
 }
 
-function isAbortTimeout(signal: AbortSignal | undefined): boolean {
-  return signal?.reason instanceof DOMException && signal.reason.name === 'TimeoutError';
-}
 const cancelErr = (signal: AbortSignal | undefined, status?: number) =>
   new AvaServiceError('cancelled', isAbortTimeout(signal) ? 'request_timeout' : 'request_cancelled', status);
 
@@ -221,38 +234,165 @@ const onAbort = (signal: AbortSignal | undefined, fn: () => void) => {
 };
 
 async function readBoundedText(response: Response, signal?: AbortSignal): Promise<string> {
-  const tooBig = (target?: { cancel(): Promise<unknown> } | null): never => {
-    cancelBody(target);
-    malformed(response.status);
-  };
+  const status = response.status;
+  const abortWith = (cancel: () => void): never => { cancel(); throw cancelErr(signal, status); };
+  const abortResp = () => { if (signal?.aborted) abortWith(() => cancelResponseBody(response)); };
+  abortResp();
   const cl = response.headers?.get('content-length')?.trim();
-  if (cl && /^\d+$/.test(cl) && Number(cl) > MAX_RESPONSE_BYTES) tooBig(response.body);
+  if (cl && /^\d+$/.test(cl) && Number(cl) > MAX_RESPONSE_BYTES) {
+    cancelResponseBody(response);
+    malformed(status);
+  }
   const body = response.body;
   if (body?.getReader) {
     const reader = body.getReader();
     const dec = new TextDecoder();
     let out = '', n = 0;
-    const cancel = () => cancelBody(reader);
+    let rejectPending: ((err: unknown) => void) | undefined;
+    const cancelReader = () => cancelBody(reader);
+    const cancel = () => {
+      cancelReader();
+      const rej = rejectPending;
+      rejectPending = undefined;
+      rej?.(cancelErr(signal, status));
+    };
+    const abortReader = () => { if (signal?.aborted) abortWith(cancelReader); };
     try {
       onAbort(signal, cancel);
       for (;;) {
-        const { done, value } = await reader.read();
+        abortReader();
+        const readPromise = reader.read();
+        const { done, value } = signal
+          ? await new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+              if (signal.aborted) {
+                readPromise.catch(() => {});
+                cancelReader();
+                reject(cancelErr(signal, status));
+                return;
+              }
+              rejectPending = reject;
+              readPromise.then(
+                res => { rejectPending = undefined; resolve(res); },
+                err => { rejectPending = undefined; reject(err); },
+              );
+            })
+          : await readPromise;
+        abortReader();
         if (done) return out + dec.decode();
-        if (value) {
-          if ((n += value.byteLength) > MAX_RESPONSE_BYTES) tooBig(reader);
-          out += dec.decode(value, { stream: true });
+        if (value !== undefined) {
+          const rawChunk: unknown = value;
+          const chunk = rawChunk instanceof Uint8Array
+            ? rawChunk
+            : ArrayBuffer.isView(rawChunk)
+              ? new Uint8Array(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength)
+              : rawChunk instanceof ArrayBuffer
+                ? new Uint8Array(rawChunk)
+                : null;
+          if (chunk === null || (n += chunk.byteLength) > MAX_RESPONSE_BYTES) {
+            cancelReader();
+            malformed(status);
+          }
+          out += dec.decode(chunk, { stream: true });
         }
       }
     } finally {
+      rejectPending = undefined;
       signal?.removeEventListener('abort', cancel);
       try { reader.releaseLock(); } catch {}
     }
   }
-  const text = await response.text();
+  const textPromise = Promise.resolve().then(() => response.text());
+  const text = signal
+    ? await new Promise<string>((resolve, reject) => {
+        const abort = () => {
+          textPromise.catch(() => {});
+          cancelResponseBody(response);
+          reject(cancelErr(signal, status));
+        };
+        if (signal.aborted) { abort(); return; }
+        signal.addEventListener('abort', abort, { once: true });
+        textPromise.then(
+          val => { signal.removeEventListener('abort', abort); resolve(val); },
+          err => { signal.removeEventListener('abort', abort); reject(err); },
+        );
+      })
+    : await textPromise;
+  abortResp();
+  if (text.length > MAX_RESPONSE_BYTES) malformed(status);
   if (text.length * 3 > MAX_RESPONSE_BYTES) {
-    assertWire(new TextEncoder().encode(text).byteLength <= MAX_RESPONSE_BYTES, response.status);
+    assertWire(UTF8.encode(text).byteLength <= MAX_RESPONSE_BYTES, status);
   }
   return text;
+}
+
+function parseHttpDateMs(trimmed: string, nowMs: number): number | undefined {
+  let dayStr: string;
+  let monthStr: string;
+  let yearStr: string;
+  let hourStr: string;
+  let minStr: string;
+  let secStr: string;
+  let isRfc850 = false;
+  const imf = IMF_FIXDATE_RE.exec(trimmed);
+  if (imf) {
+    [, dayStr!, monthStr!, yearStr!, hourStr!, minStr!, secStr!] = imf;
+  } else {
+    const rfc850 = RFC850_DATE_RE.exec(trimmed);
+    if (rfc850) {
+      [, dayStr!, monthStr!, yearStr!, hourStr!, minStr!, secStr!] = rfc850;
+      isRfc850 = true;
+    } else {
+      const asctime = ASCTIME_DATE_RE.exec(trimmed);
+      if (!asctime) return undefined;
+      [, monthStr!, dayStr!, hourStr!, minStr!, secStr!, yearStr!] = asctime;
+    }
+  }
+  const month = HTTP_MONTHS.indexOf(monthStr!) / 3;
+  const day = Number(dayStr);
+  const hour = Number(hourStr);
+  const minute = Number(minStr);
+  const second = Number(secStr);
+  if (month < 0 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return undefined;
+  let year = Number(yearStr);
+  if (isRfc850) {
+    const nowYear = new Date(nowMs).getUTCFullYear();
+    year += Math.floor(nowYear / 100) * 100;
+    // RFC 9110 §5.6.7: 2-digit years >50 years ahead belong to the previous century (and >50 years past to the next).
+    const futureCutoff = new Date(nowMs);
+    futureCutoff.setUTCFullYear(nowYear + 50);
+    const candidate = Date.UTC(year, month, day, hour, minute, second);
+    if (candidate > futureCutoff.getTime()) {
+      year -= 100;
+    } else {
+      const pastCutoff = new Date(nowMs);
+      pastCutoff.setUTCFullYear(nowYear - 50);
+      if (candidate < pastCutoff.getTime()) year += 100;
+    }
+  }
+  const parsed = new Date(0);
+  parsed.setUTCFullYear(year, month, day);
+  parsed.setUTCHours(hour, minute, second, 0);
+  if (
+    parsed.getUTCFullYear() !== year
+    || parsed.getUTCMonth() !== month
+    || parsed.getUTCDate() !== day
+  ) return undefined;
+  return parsed.getTime();
+}
+
+function parseRetryAfterMs(headerValue: string | null | undefined): number | undefined {
+  if (typeof headerValue !== 'string' || !headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (RETRY_AFTER_SECONDS_RE.test(trimmed)) {
+    const secs = Number(trimmed);
+    return Number.isFinite(secs) ? Math.min(Math.ceil(secs * 1000), MAX_RETRY_DELAY_MS) : MAX_RETRY_DELAY_MS;
+  }
+  const nowMs = Date.now();
+  const parsedDate = parseHttpDateMs(trimmed, nowMs);
+  if (parsedDate !== undefined) {
+    return Math.min(Math.max(0, parsedDate - nowMs), MAX_RETRY_DELAY_MS);
+  }
+  return undefined;
 }
 
 export class AvaServiceClient {
@@ -260,6 +400,9 @@ export class AvaServiceClient {
   declare readonly url: string;
   private declare readonly token?: string;
   constructor(url: string, token?: string, options: AvaServiceClientOptions = {}) {
+    if (token !== undefined && (!nonEmpty(token) || token.trim().length === 0 || UNSAFE_HEADER_CHARS.test(token))) {
+      failType('service token');
+    }
     this.url = url;
     this.token = token;
     let parsed: URL;
@@ -273,9 +416,9 @@ export class AvaServiceClient {
     if (!str(path) || !path.startsWith('/') || path.startsWith('//')) failType('service request path');
     const isGet = body === undefined;
     const { signal, timeoutMs, maxRetries = 0, retryBaseDelayMs = 100 } = options;
-    if (!opt(timeoutMs, v => intRange(v, 1, MAX_I32))) failRange('request timeoutMs');
+    if (!opt(timeoutMs, v => intRange(v, 1, MAX_TIMER_MS))) failRange('request timeoutMs');
     if (!intRange(maxRetries, 0, 5)) failRange('maxRetries');
-    if (!intRange(retryBaseDelayMs, 1, 30_000)) failRange('retryBaseDelayMs');
+    if (!intRange(retryBaseDelayMs, 1, MAX_RETRY_DELAY_MS)) failRange('retryBaseDelayMs');
     const attempts = isGet ? maxRetries + 1 : 1;
     const url = new URL(path, this.baseUrl);
     if (url.origin !== this.baseUrl.origin || hasUrlCredentials(url)) {
@@ -285,15 +428,16 @@ export class AvaServiceClient {
     if (!isGet) headers['content-type'] = 'application/json';
     if (this.token) headers.authorization = `Bearer ${this.token}`;
     const payload = isGet ? undefined : JSON.stringify(body);
+    const timeoutSignal = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
+    const effectiveSignal = signal && timeoutSignal ? AbortSignal.any([signal, timeoutSignal]) : (signal ?? timeoutSignal);
 
     for (let attempt = 0; ; attempt++) {
-      const timeoutSignal = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
-      const effectiveSignal = signal && timeoutSignal ? AbortSignal.any([signal, timeoutSignal]) : (signal ?? timeoutSignal);
       const canRetry = attempt + 1 < attempts;
-      const checkAborted = (status?: number, b?: ReadableStream | null) => {
-        if (effectiveSignal?.aborted) { cancelBody(b); throw cancelErr(effectiveSignal, status); }
+      const checkAborted = (status?: number, res?: Response) => {
+        if (effectiveSignal?.aborted) { cancelResponseBody(res); throw cancelErr(effectiveSignal, status); }
       };
       checkAborted();
+      let retryAfterMs: number | undefined;
       let response: Response | undefined;
       try {
         response = await fetch(url, {
@@ -303,9 +447,14 @@ export class AvaServiceClient {
           headers,
           body: payload,
         });
-        checkAborted(response.status, response.body);
+        checkAborted(response.status, response);
+        if (response.redirected === true || response.type === 'opaqueredirect') {
+          cancelResponseBody(response);
+          throw new AvaServiceError('transport', 'transport_error', response.status);
+        }
         if (!response.ok && (response.status === 429 || response.status === 503) && canRetry) {
-          cancelBody(response.body);
+          try { retryAfterMs = parseRetryAfterMs(response.headers?.get('retry-after')); } catch {}
+          cancelResponseBody(response);
         } else {
           const text = await readBoundedText(response, effectiveSignal);
           checkAborted(response.status);
@@ -322,11 +471,12 @@ export class AvaServiceClient {
         }
       } catch (err) {
         if (err instanceof AvaServiceError) throw err;
-        checkAborted(response?.status);
+        checkAborted(response?.status, response);
+        cancelResponseBody(response);
         if (!canRetry) throw new AvaServiceError('transport', 'transport_error', response?.status);
       }
-      await sleepUntilAborted(Math.min(retryBaseDelayMs * (2 ** attempt), 30_000), signal);
-      if (signal?.aborted) throw cancelErr(signal);
+      await sleepUntilAborted(retryAfterMs ?? Math.min(retryBaseDelayMs * (2 ** attempt), MAX_RETRY_DELAY_MS), effectiveSignal);
+      if (effectiveSignal?.aborted) throw cancelErr(effectiveSignal);
     }
   }
   submit(key: string, serializedTransaction: Hex, options?: ServiceRequestOptions): Promise<TransactionRecord> {
@@ -359,7 +509,7 @@ export class AvaServiceClient {
     const { pollIntervalMs = 500, timeoutMs = 30_000, signal, acceptedHashes, maxRetries, retryBaseDelayMs } = options;
     if (!isSafeTxKey(key) || !hash(txHash)) failType('transaction observation identity');
     const allowedHashes = snapshotAcceptedHashes(acceptedHashes);
-    if (!intRange(timeoutMs, 0, MAX_I32) || !intRange(pollIntervalMs, 1, MAX_I32)) {
+    if (!intRange(timeoutMs, 0, MAX_TIMER_MS) || !intRange(pollIntervalMs, 1, MAX_TIMER_MS)) {
       failRange('transaction observation timing');
     }
     const controller = new AbortController();
@@ -377,8 +527,10 @@ export class AvaServiceClient {
         throwIfStopped();
         const result = await this.transaction(key, { signal: controller.signal, maxRetries, retryBaseDelayMs });
         throwIfStopped();
-        const rec = requireTransactionIdentity(result, key, txHash, allowedHashes);
-        if (rec.status === 'confirmed' || rec.status === 'reverted') return rec;
+        if (!matchesTransaction(result, key, txHash, allowedHashes)) {
+          throw new AvaServiceError(MALFORMED, 'transaction_identity_mismatch');
+        }
+        if (result.status === 'confirmed' || result.status === 'reverted') return result;
         await sleepUntilAborted(pollIntervalMs, controller.signal);
       }
     } catch (error) {
@@ -419,13 +571,24 @@ export class AvaServiceClient {
       };
       for (let i = 0; i < 5; i++) if (vals[i] !== undefined) (captured as Record<string, unknown>)[eventQueryKeys[i]!] = vals[i];
     } else {
-      const { arg, before, at } = query;
+      if (!record(query)) failType(EVENT_QUERY);
+      const { arg, before, at } = query as ServiceEventQuery;
+      if ((arg !== undefined && !record(arg)) || (before !== undefined && !record(before)) || (at !== undefined && !record(at))) {
+        failType(EVENT_QUERY);
+      }
       captured = { ...query, arg: arg && { ...arg }, before: before && { ...before }, at: at && { ...at } };
     }
     const { arg: cArg, before: cBefore, at: cAt, order } = captured;
     if (!opt(captured.limit, v => intRange(v, 1, 100))) failRange('limit');
     if (!opt(order, v => v === 'asc' || v === 'desc')
+      || !opt(captured.source, nonEmpty)
+      || !opt(captured.event, nonEmpty)
+      || !opt(captured.after, nonEmpty)
+      || !opt(captured.appId, hash)
       || !opt(captured.fromBlock, isBlockNum)
+      || !opt(captured.expectedSourceAddress, isAddressHex)
+      || (captured.expectedSourceAddress !== undefined && !nonEmpty(captured.source))
+      || (cArg && (!nonEmpty(cArg.name) || !str(cArg.value)))
       || (cBefore && (!isBlockNum(cBefore.blockNumber) || !intRange(cBefore.logIndex, 0)))
       || (cAt && (!isBlockNum(cAt.blockNumber) || !hash(cAt.blockHash)))) {
       failType(EVENT_QUERY);
@@ -490,7 +653,7 @@ export class AvaServiceClient {
     if (!record(input)) failType(OFFCHAIN_BATCH);
     const { appId, workflowKey, roleKey, authorityId, batchURI, maxReceipts } = input;
     if (![appId, workflowKey, roleKey, authorityId].every(hash)
-      || !opt(batchURI, str) || !opt(maxReceipts, v => intRange(v, 1))) {
+      || !opt(batchURI, v => nonEmpty(v) && v.length <= 2048) || !opt(maxReceipts, v => intRange(v, 1, 1000))) {
       failType(OFFCHAIN_BATCH);
     }
     const packageId = positiveId(input.packageId, 'packageId');
@@ -555,7 +718,7 @@ export class AvaServiceClient {
       limit,
     });
     assertWire(delegate === undefined || page.items.every(item =>
-      str(item.args.delegate) && eqi(item.args.delegate, delegate)));
+      Object.hasOwn(item.args, 'delegate') && str(item.args.delegate) && eqi(item.args.delegate, delegate)));
     return page;
   }
   async explainRequest(requestId: string | bigint, options?: ServiceRequestOptions): Promise<RequestExplanation> {

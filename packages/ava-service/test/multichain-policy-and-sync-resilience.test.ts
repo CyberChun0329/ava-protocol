@@ -7,7 +7,7 @@ import {
   createPublicClient, custom, decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionResult,
   keccak256, toHex, zeroHash, type Abi, type Address, type Hex, type PublicClient,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import {
   AvaSdk, avaAbis, correctionsAbi, executionAbi, kernelAbi, rpcClient, type CoreAddresses,
 } from '@ava-protocol/sdk';
@@ -19,7 +19,7 @@ const addresses = Object.fromEntries(Object.keys(avaAbis).map((name, i) => [name
 const correctionAddress = address(90), executionAddress = address(91);
 const token = 'multichain-policy-test-token-at-least-32-chars';
 const appId = keccak256(toHex('policy.multichain.app.v1'));
-const account = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+const account = privateKeyToAccount(generatePrivateKey());
 
 function mockChain(chainId: number, genesisHash: Hex) {
   const block1Hash = keccak256(toHex(`block1:${chainId}:${genesisHash}`));
@@ -630,6 +630,73 @@ test('AvaQuery fails fast without bisecting on RPC outages and recovers effectiv
       const afterFullRecovery = await query.sync();
       assert.equal(afterFullRecovery.indexedBlock, '192');
       assert.equal(afterFullRecovery.syncMetrics?.effectiveRangeSpan, 16, '16 more healthy chunks must recover effectiveRangeSpan to syncBatchSize');
+    } finally {
+      query.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('AvaQuery counts rangeFallbacks once when a range-span recovery probe fails mid-window', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-range-fallback-count-'));
+  try {
+    const genesisHash = `0x${'d4'.repeat(32)}` as Hex;
+    const blockHash = (n: bigint): Hex => `0x${n.toString(16).padStart(64, '0')}` as Hex;
+    const emptyBloom = `0x${'00'.repeat(256)}` as Hex;
+    let head = 64n;
+    const rangeCalls: Array<{ fromBlock: bigint; toBlock: bigint }> = [];
+
+    const client = {
+      async getChainId() { return 84532; },
+      async getBlockNumber() { return head; },
+      async getBlock(args: { blockNumber?: bigint }) {
+        const n = args.blockNumber ?? 0n;
+        return {
+          number: n,
+          hash: n === 0n ? genesisHash : blockHash(n),
+          parentHash: n <= 1n ? genesisHash : blockHash(n - 1n),
+          logsBloom: emptyBloom,
+        };
+      },
+      async getLogs(args: { fromBlock?: bigint; toBlock?: bigint }) {
+        if (args.fromBlock !== undefined && args.toBlock !== undefined) {
+          rangeCalls.push({ fromBlock: args.fromBlock, toBlock: args.toBlock });
+          const err = new Error('eth_getLogs block range exceeds max') as Error & { code?: number };
+          err.code = -32005;
+          throw err;
+        }
+        return [];
+      },
+    } as unknown as PublicClient;
+
+    const query = new AvaQuery({
+      client,
+      databasePath: join(dir, 'fallback-count.sqlite'),
+      sources: { kernel: { address: `0x${'44'.repeat(20)}` as Address, abi: avaAbis.kernel as Abi } },
+      startBlock: 1n,
+      syncBatchSize: 4,
+      logFetchMode: 'range',
+      expectedChainId: 84532,
+      expectedGenesisHash: genesisHash,
+      rpcMaxRetries: 0,
+    });
+
+    try {
+      // Window 1 (blocks 1..4) bisects and falls back once (span -> 1); windows 2..16 record 15 more fallbacks.
+      const beforeProbe = await query.sync();
+      assert.equal(beforeProbe.indexedBlock, '64');
+      assert.equal(beforeProbe.syncMetrics?.effectiveRangeSpan, 1);
+      assert.equal(beforeProbe.syncMetrics?.rangeFallbacks, 16);
+
+      // Window 17 (blocks 65..68) triggers a 2-block recovery probe (65..66) that fails mid-window.
+      rangeCalls.length = 0;
+      head = 68n;
+      const afterProbe = await query.sync();
+      assert.equal(afterProbe.indexedBlock, '68');
+      assert.deepEqual(rangeCalls, [{ fromBlock: 65n, toBlock: 66n }]);
+      assert.equal(afterProbe.syncMetrics?.effectiveRangeSpan, 1);
+      assert.equal(afterProbe.syncMetrics?.rangeFallbacks, 17, 'mid-window recovery probe failure must increment rangeFallbacks once');
     } finally {
       query.close();
     }

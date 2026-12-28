@@ -4,7 +4,10 @@ pragma solidity ^0.8.26;
 import {AVAApplicationRegistry} from "../../AVAApplicationRegistry.sol";
 import {AVAAuthorityMatrix} from "../../core/AVAAuthorityMatrix.sol";
 import {AVACoreTypes} from "../../core/AVACoreTypes.sol";
+import {AVAEvidenceRegistry} from "../../core/AVAEvidenceRegistry.sol";
 import {AVAGovernanceKernel} from "../../core/AVAGovernanceKernel.sol";
+import {AVARecognitionDependencies} from "../../core/AVARecognitionDependencies.sol";
+import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
 import {AVACommitmentRuleLib} from "./AVACommitmentRuleLib.sol";
 
 /// @title AVANoticeObligationExtension
@@ -21,7 +24,6 @@ contract AVANoticeObligationExtension {
     uint8 public constant DERIVATION_UNKNOWN = 2;
 
     uint8 private constant READ_OK = 0;
-    uint8 private constant READ_INVALID_REF = 1;
     uint8 private constant READ_FAILED = 2;
 
     uint256 public constant MAX_STATE_TRANSITION_HOPS = 64;
@@ -34,6 +36,7 @@ contract AVANoticeObligationExtension {
     }
 
     /// @notice Packed 1-slot immutable initial notice record (25 bytes).
+    /// @dev Packed writes in `_writePackedNotice` depend on this slot/bit layout.
     struct NoticeRecord {
         uint48 triggeredAt;
         uint48 dueAt;
@@ -42,7 +45,8 @@ contract AVANoticeObligationExtension {
         uint8 flags; // bit0 = EXISTS, bit1 = CLOSED
     }
 
-    /// @notice Provenance metadata separated from the hot 1-slot notice record (2 storage slots).
+    /// @notice Provenance metadata separated from the 1-slot notice record (2 storage slots).
+    /// @dev Packed writes in `_writePackedNotice` depend on this slot/bit layout.
     struct NoticeProvenance {
         uint64 originStateId;
         uint64 originTransitionId;
@@ -91,6 +95,8 @@ contract AVANoticeObligationExtension {
     }
 
     AVAGovernanceKernel public immutable KERNEL;
+    AVAEvidenceRegistry private immutable EVIDENCE;
+    AVARecognitionDependencies private immutable DEPENDENCIES;
     AVAAuthorityMatrix public immutable AUTHORITY_MATRIX;
     AVAApplicationRegistry public immutable APPLICATION_REGISTRY;
     bytes32 public immutable APP_ID;
@@ -178,14 +184,35 @@ contract AVANoticeObligationExtension {
             revert InvalidCoreBinding();
         }
         if (
-            !_supportsKernelUnknownRefProbe(address(kernel_), AVAGovernanceKernel.getRecognisedStateReference.selector)
-                || !_supportsKernelUnknownRefProbe(
+            !AVAExtensionHelpers.supportsZeroUnknownRefProbe(
+                address(kernel_), AVAGovernanceKernel.getRecognisedStateReference.selector
+            )
+                || !AVAExtensionHelpers.supportsZeroUnknownRefProbe(
                     address(kernel_), AVAGovernanceKernel.getRecognisedStateTransitionLink.selector
                 )
         ) {
             revert InvalidCoreBinding();
         }
+        AVAEvidenceRegistry evidence_ = AVAEvidenceRegistry(address(0));
+        AVARecognitionDependencies dependencies_ = AVARecognitionDependencies(address(0));
+        if (
+            AVAExtensionHelpers.supportsZeroUnknownRefProbe(
+                address(kernel_), AVAGovernanceKernel.fetchSourceStateTuple.selector
+            )
+        ) {
+            try kernel_.EVIDENCE_REGISTRY() returns (AVAEvidenceRegistry e) {
+                if (AVACoreTypes.hasContractCode(address(e))) evidence_ = e;
+            } catch {}
+            try kernel_.DEPENDENCIES() returns (AVARecognitionDependencies d) {
+                if (AVACoreTypes.hasContractCode(address(d))) dependencies_ = d;
+            } catch {}
+            if (address(evidence_) == address(0) || address(dependencies_) == address(0)) {
+                revert InvalidCoreBinding();
+            }
+        }
         KERNEL = kernel_;
+        EVIDENCE = evidence_;
+        DEPENDENCIES = dependencies_;
         AUTHORITY_MATRIX = authorityMatrix_;
         APPLICATION_REGISTRY = authorityMatrix_.APPLICATION_REGISTRY();
         APP_ID = appId_;
@@ -492,18 +519,13 @@ contract AVANoticeObligationExtension {
             _resolveMaterializableTrigger(originStateId, originTransitionId);
         if (!ok) return 0;
 
+        (uint256 noticeWord, uint256 provWord0) =
+            _packNoticeWords(originStateId, originTransitionId, triggerTxId, triggeredAt, dueAt);
+
         for (uint256 i = 0; i < count;) {
             bytes32 obligationId = obligationIds[i];
             if (obligationId != bytes32(0) && (notices[obligationId].flags & FLAG_EXISTS) == 0) {
-                _writeMaterializedNotice(
-                    obligationId,
-                    originStateId,
-                    originTransitionId,
-                    triggerTxId,
-                    triggeredAt,
-                    dueAt,
-                    recipientHashes[i]
-                );
+                _writePackedNotice(obligationId, triggeredAt, dueAt, noticeWord, provWord0, recipientHashes[i]);
                 unchecked {
                     ++materializedCount;
                 }
@@ -841,23 +863,6 @@ contract AVANoticeObligationExtension {
         );
     }
 
-    function _supportsKernelUnknownRefProbe(address kernelAddr, bytes4 selector)
-        private
-        view
-        returns (bool supported)
-    {
-        bytes4 unknownRefSel = AVACoreTypes.UnknownReference.selector;
-        assembly ("memory-safe") {
-            mstore(0x00, selector)
-            mstore(0x04, 0)
-            let success := staticcall(gas(), kernelAddr, 0x00, 0x24, 0x00, 0x00)
-            if and(iszero(success), eq(returndatasize(), 0x24)) {
-                returndatacopy(0x00, 0x00, 0x24)
-                supported := and(eq(and(mload(0x00), shl(224, 0xffffffff)), unknownRefSel), iszero(mload(0x04)))
-            }
-        }
-    }
-
     function _readTransitionLink(uint256 txId)
         private
         view
@@ -924,6 +929,23 @@ contract AVANoticeObligationExtension {
         }
     }
 
+    function _validateOriginTransition(uint256 originStateId, uint256 originTransitionId)
+        private
+        view
+        returns (bool valid, uint8 failStatus)
+    {
+        (uint8 origStatus, uint256 origStateId,, AVACoreTypes.RecognisedStateStatus origToStatus,) =
+            _readTransitionLink(originTransitionId);
+        if (origStatus == READ_FAILED) return (false, DERIVATION_UNKNOWN);
+        if (
+            origStatus != READ_OK || origStateId != originStateId
+                || origToStatus != AVACoreTypes.RecognisedStateStatus.Vested
+        ) {
+            return (false, DERIVATION_NOT_TRIGGERED);
+        }
+        return (true, 0);
+    }
+
     function _verifyFirstNarrowingTrigger(
         uint256 originStateId,
         uint256 originTransitionId,
@@ -933,7 +955,7 @@ contract AVANoticeObligationExtension {
             return (DERIVATION_NOT_TRIGGERED, 0);
         }
 
-        (uint8 stateStatus, uint256 lastTxId) = _readStateLastTx(originStateId);
+        (uint8 stateStatus, uint256 lastTxId,) = _readStateHead(originStateId);
         if (stateStatus == READ_FAILED) return (DERIVATION_UNKNOWN, 0);
         if (stateStatus != READ_OK || triggerTransitionId > lastTxId) return (DERIVATION_NOT_TRIGGERED, 0);
 
@@ -945,13 +967,8 @@ contract AVANoticeObligationExtension {
         }
         if (cur >= triggerTransitionId) return (DERIVATION_UNKNOWN, 0);
 
-        (uint8 origStatus, uint256 origStateId,, AVACoreTypes.RecognisedStateStatus origToStatus,) =
-            _readTransitionLink(originTransitionId);
-        if (origStatus == READ_FAILED) return (DERIVATION_UNKNOWN, 0);
-        if (origStatus != READ_OK || origStateId != originStateId || origToStatus != AVACoreTypes.RecognisedStateStatus.Vested)
-        {
-            return (DERIVATION_NOT_TRIGGERED, 0);
-        }
+        (bool origOk, uint8 origFailStatus) = _validateOriginTransition(originStateId, originTransitionId);
+        if (!origOk) return (origFailStatus, 0);
 
         for (uint256 hops = 1; hops <= MAX_STATE_TRANSITION_HOPS;) {
             if (cur == originTransitionId) {
@@ -986,17 +1003,18 @@ contract AVANoticeObligationExtension {
     {
         if (originStateId == 0 || originTransitionId == 0) return (DERIVATION_NOT_TRIGGERED, 0, 0);
 
-        (uint8 stateStatus, uint256 lastTxId) = _readStateLastTx(originStateId);
+        (uint8 stateStatus, uint256 lastTxId, uint256 stateWord) = _readStateHead(originStateId);
         if (stateStatus == READ_FAILED) return (DERIVATION_UNKNOWN, 0, 0);
-        if (stateStatus != READ_OK || lastTxId <= originTransitionId) return (DERIVATION_NOT_TRIGGERED, 0, 0);
-
-        (uint8 origStatus, uint256 origStateId,, AVACoreTypes.RecognisedStateStatus origToStatus,) =
-            _readTransitionLink(originTransitionId);
-        if (origStatus == READ_FAILED) return (DERIVATION_UNKNOWN, 0, 0);
-        if (origStatus != READ_OK || origStateId != originStateId || origToStatus != AVACoreTypes.RecognisedStateStatus.Vested)
-        {
+        if (stateStatus != READ_OK || lastTxId < originTransitionId) return (DERIVATION_NOT_TRIGGERED, 0, 0);
+        if (lastTxId == originTransitionId) {
+            if (address(EVIDENCE) != address(0) && !_isStateWordEvidenceAndDepsCurrent(stateWord)) {
+                return (DERIVATION_UNKNOWN, 0, 0);
+            }
             return (DERIVATION_NOT_TRIGGERED, 0, 0);
         }
+
+        (bool origOk, uint8 origFailStatus) = _validateOriginTransition(originStateId, originTransitionId);
+        if (!origOk) return (origFailStatus, 0, 0);
 
         uint256 cur = lastTxId;
         uint256 earliestNarrowingTx;
@@ -1034,35 +1052,90 @@ contract AVANoticeObligationExtension {
         return (DERIVATION_UNKNOWN, 0, 0);
     }
 
-    /// @dev Reads `appId` (offset 0x40) and `lastTransitionId` (offset 0x140) from
-    ///      `KERNEL.getRecognisedStateReference(uint256)`, distinguishing verified wrong-application
-    ///      or `UnknownReference(stateId)` (`READ_INVALID_REF`) from genuine read failures (`READ_FAILED`).
-    function _readStateLastTx(uint256 stateId) private view returns (uint8 readStatus, uint256 lastTxId) {
+    /// @dev Returns true only when a `Vested` state's evidence and upstream dependencies report current;
+    ///      returns false on revocation, downgrade, or failed subcalls.
+    function _isStateWordEvidenceAndDepsCurrent(uint256 stateWord) private view returns (bool current) {
+        if (((stateWord >> 248) & 0xff) != uint256(AVACoreTypes.RecognisedStateStatus.Vested)) {
+            return true;
+        }
+        address evAddr = address(EVIDENCE);
+        address depsAddr = address(DEPENDENCIES);
+        bytes32 expectedAppId = APP_ID;
+        bytes4 evAvailSel = AVAEvidenceRegistry.isEvidenceAvailableForPackage.selector;
+        bytes4 depsCurSel = AVARecognitionDependencies.dependenciesCurrentForVerifiedObject.selector;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, evAvailSel)
+            mstore(add(ptr, 0x04), and(shr(160, stateWord), 0xffffffffff))
+            mstore(add(ptr, 0x24), and(shr(120, stateWord), 0xffffffffff))
+            let evOk := staticcall(gas(), evAddr, ptr, 0x44, 0x00, 0x20)
+            if and(and(evOk, eq(returndatasize(), 0x20)), eq(mload(0x00), 1)) {
+                mstore(ptr, depsCurSel)
+                mstore(add(ptr, 0x04), and(stateWord, 0xffffffffff))
+                mstore(add(ptr, 0x24), expectedAppId)
+                let depOk := staticcall(gas(), depsAddr, ptr, 0x44, 0x00, 0x20)
+                if and(and(depOk, eq(returndatasize(), 0x20)), eq(mload(0x00), 1)) {
+                    current := 1
+                }
+            }
+        }
+    }
+
+    /// @dev Reads state head from `fetchSourceStateTuple` when supported by `KERNEL` (constructor-verified
+    ///      via non-zero `EVIDENCE`), falling back to `getRecognisedStateReference` otherwise.
+    function _readStateHead(uint256 stateId)
+        private
+        view
+        returns (uint8 readStatus, uint256 lastTxId, uint256 stateWord)
+    {
         address kernelAddr = address(KERNEL);
         bytes32 expectedAppId = APP_ID;
-        bytes4 sel = AVAGovernanceKernel.getRecognisedStateReference.selector;
+        bool useTuple = address(EVIDENCE) != address(0);
+        bytes4 sel = useTuple
+            ? AVAGovernanceKernel.fetchSourceStateTuple.selector
+            : AVAGovernanceKernel.getRecognisedStateReference.selector;
         bytes4 unknownRefSel = AVACoreTypes.UnknownReference.selector;
+        uint256 maxStage = uint256(type(AVACoreTypes.Stage).max);
+        uint256 maxStatus = uint256(type(AVACoreTypes.RecognisedStateStatus).max);
         assembly ("memory-safe") {
             mstore(0x00, sel)
             mstore(0x04, stateId)
             let success := staticcall(gas(), kernelAddr, 0x00, 0x24, 0x00, 0x00)
+            readStatus := 2 // READ_FAILED
             switch success
             case 1 {
-                readStatus := 2 // READ_FAILED (truncated or malformed response)
-                if iszero(lt(returndatasize(), 0x160)) {
-                    returndatacopy(0x00, 0x00, 0x20)
-                    if eq(mload(0x00), stateId) {
-                        returndatacopy(0x00, 0x40, 0x20)
-                        let gotAppId := mload(0x00)
-                        if iszero(iszero(gotAppId)) {
+                switch useTuple
+                case 1 {
+                    if eq(returndatasize(), 0x60) {
+                        let ptr := mload(0x40)
+                        returndatacopy(ptr, 0x00, 0x60)
+                        let word := mload(ptr)
+                        let gotAppId := mload(add(ptr, 0x20))
+                        let gotWorkflowKey := mload(add(ptr, 0x40))
+                        let gId := and(word, 0xffffffffff)
+                        let firstTx := and(shr(40, word), 0xffffffffff)
+                        let lastTx := and(shr(80, word), 0xffffffffff)
+                        let pId := and(shr(120, word), 0xffffffffff)
+                        let eId := and(shr(160, word), 0xffffffffff)
+                        let discId := and(shr(200, word), 0xffffffffff)
+                        let stStage := and(shr(240, word), 0xff)
+                        let stStatus := and(shr(248, word), 0xff)
+                        let malformed := or(
+                            or(or(iszero(gId), iszero(firstTx)), or(lt(lastTx, firstTx), iszero(pId))),
+                            or(
+                                or(or(iszero(eId), iszero(discId)), or(iszero(gotAppId), iszero(gotWorkflowKey))),
+                                or(
+                                    or(iszero(stStage), gt(stStage, maxStage)),
+                                    or(iszero(stStatus), gt(stStatus, maxStatus))
+                                )
+                            )
+                        )
+                        if iszero(malformed) {
                             switch eq(gotAppId, expectedAppId)
                             case 1 {
-                                returndatacopy(0x00, 0x140, 0x20)
-                                let gotLastTx := mload(0x00)
-                                if iszero(iszero(gotLastTx)) {
-                                    lastTxId := gotLastTx
-                                    readStatus := 0 // READ_OK
-                                }
+                                stateWord := word
+                                lastTxId := lastTx
+                                readStatus := 0 // READ_OK
                             }
                             default {
                                 readStatus := 1 // READ_INVALID_REF (verified wrong application)
@@ -1070,9 +1143,31 @@ contract AVANoticeObligationExtension {
                         }
                     }
                 }
+                default {
+                    if iszero(lt(returndatasize(), 0x160)) {
+                        returndatacopy(0x00, 0x00, 0x20)
+                        if eq(mload(0x00), stateId) {
+                            returndatacopy(0x00, 0x40, 0x20)
+                            let gotAppId := mload(0x00)
+                            if iszero(iszero(gotAppId)) {
+                                switch eq(gotAppId, expectedAppId)
+                                case 1 {
+                                    returndatacopy(0x00, 0x140, 0x20)
+                                    let gotLastTx := mload(0x00)
+                                    if iszero(iszero(gotLastTx)) {
+                                        lastTxId := gotLastTx
+                                        readStatus := 0 // READ_OK
+                                    }
+                                }
+                                default {
+                                    readStatus := 1 // READ_INVALID_REF (verified wrong application)
+                                }
+                            }
+                        }
+                    }
+                }
             }
             default {
-                readStatus := 2 // READ_FAILED (missing interface / transient / unexpected revert)
                 if eq(returndatasize(), 0x24) {
                     returndatacopy(0x00, 0x00, 0x24)
                     if and(eq(and(mload(0x00), shl(224, 0xffffffff)), unknownRefSel), eq(mload(0x04), stateId)) {
@@ -1105,6 +1200,18 @@ contract AVANoticeObligationExtension {
         );
     }
 
+    function _packNoticeWords(
+        uint256 originStateId,
+        uint256 originTransitionId,
+        uint256 triggerTransitionId,
+        uint48 triggeredAt,
+        uint48 dueAt
+    ) private pure returns (uint256 noticeWord, uint256 provWord0) {
+        noticeWord = uint256(triggeredAt) | (uint256(dueAt) << 48) | (uint256(FLAG_EXISTS) << 192);
+        provWord0 = uint256(uint64(originStateId)) | (uint256(uint64(originTransitionId)) << 64)
+            | (uint256(uint64(triggerTransitionId)) << 128);
+    }
+
     function _writeMaterializedNotice(
         bytes32 obligationId,
         uint256 originStateId,
@@ -1114,19 +1221,26 @@ contract AVANoticeObligationExtension {
         uint48 dueAt,
         bytes32 recipientHash
     ) private {
-        notices[obligationId] = NoticeRecord({
-            triggeredAt: triggeredAt,
-            dueAt: dueAt,
-            actualDeliveredAt: 0,
-            closedAt: 0,
-            flags: FLAG_EXISTS
-        });
-        noticeProvenance[obligationId] = NoticeProvenance({
-            originStateId: uint64(originStateId),
-            originTransitionId: uint64(originTransitionId),
-            triggerTransitionId: uint64(triggerTransitionId),
-            recipientHash: recipientHash
-        });
+        (uint256 noticeWord, uint256 provWord0) =
+            _packNoticeWords(originStateId, originTransitionId, triggerTransitionId, triggeredAt, dueAt);
+        _writePackedNotice(obligationId, triggeredAt, dueAt, noticeWord, provWord0, recipientHash);
+    }
+
+    function _writePackedNotice(
+        bytes32 obligationId,
+        uint48 triggeredAt,
+        uint48 dueAt,
+        uint256 noticeWord,
+        uint256 provWord0,
+        bytes32 recipientHash
+    ) private {
+        NoticeRecord storage rec = notices[obligationId];
+        NoticeProvenance storage prov = noticeProvenance[obligationId];
+        assembly ("memory-safe") {
+            sstore(rec.slot, noticeWord)
+            sstore(prov.slot, provWord0)
+            sstore(add(prov.slot, 1), recipientHash)
+        }
         emit NoticeObligationRecorded(obligationId, triggeredAt, dueAt, recipientHash, msg.sender);
     }
 

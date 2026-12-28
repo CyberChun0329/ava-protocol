@@ -21,6 +21,7 @@ import {
 import {IAVARequestPolicy} from "../src/core/interfaces/IAVARequestPolicy.sol";
 import {
     DefaultAVACorePolicyBundle,
+    DefaultCoreAllocationPolicyModule,
     DefaultCoreExactRequestPolicy
 } from "../src/core/modules/DefaultAVACoreRuleModules.sol";
 import {IAVAApplicationModule} from "../src/interfaces/IAVAApplicationModule.sol";
@@ -2067,11 +2068,12 @@ contract CrossKernelRecognitionTest is CorePackageFixture {
             _createVestedSourceStateOnA(keccak256("source.s1.revoked"));
 
         vm.chainId(CHAIN_B);
-        // Bind the policy as verification, allocation and transition guard to exercise each path through the kernel.
+        // Bind the policy as verification, evidence policy, allocation and transition guard to exercise each path through the kernel.
         bytes32 s1Workflow = keccak256("ava.crosskernel.s1.workflow.v1");
         AVACoreRulePackageRegistry.ModuleBinding[] memory s1Bindings =
             _coreBindings(new PermissiveApplicationModule(APP_B));
         s1Bindings[2] = _coreBinding(AVACapabilityKeys.VERIFICATION, address(policyB));
+        s1Bindings[4] = _coreBinding(AVACapabilityKeys.EVIDENCE_POLICY, address(policyB));
         s1Bindings[9] = _coreBinding(AVACapabilityKeys.ALLOCATION, address(policyB));
         uint256 s1PkgId = stackB.packageRegistry.registerRulePackage(
             _corePackageInput(
@@ -4503,6 +4505,29 @@ contract CrossKernelRecognitionTest is CorePackageFixture {
         stackB.requestAllocation.approve(reqId, ROLE_ALLOCATOR, _auth(APP_B, ROLE_ALLOCATOR));
         executorB.execute(stackB.requestAllocation, reqId, RESPONSE_CLASS, paramsHash);
         require(stackB.requestAllocation.getRequest(reqId).completed, "wrapped AVABoundRequestPolicy must complete");
+        require(
+            policyB.COMBINED_DECISION_VALIDATION() == IAVARequestPolicy.validateRequestAllocation.selector,
+            "standalone cross-kernel policy must opt into combined decision validation"
+        );
+        require(
+            boundWrapper.COMBINED_DECISION_VALIDATION() == IAVARequestPolicy.validateRequestAllocation.selector,
+            "cross-kernel wrapper over opted-in inner policy must opt into combined decision validation"
+        );
+        // Wrapping a custom third-party request policy without COMBINED_DECISION_VALIDATION must NOT opt in.
+        AVACrossKernelEvidencePolicy nonOptedWrapper = new AVACrossKernelEvidencePolicy(
+            anchorB, bytes32(0), true, address(0), address(0), address(new PermissiveApplicationModule(APP_B))
+        );
+        require(
+            nonOptedWrapper.COMBINED_DECISION_VALIDATION() == bytes4(0),
+            "cross-kernel wrapper over non-opted-in inner policy must keep dual-call validation"
+        );
+        AVACrossKernelEvidencePolicy openDefaultWrapper = new AVACrossKernelEvidencePolicy(
+            anchorB, bytes32(0), true, address(0), address(0), address(new DefaultCoreAllocationPolicyModule())
+        );
+        require(
+            openDefaultWrapper.COMBINED_DECISION_VALIDATION() == bytes4(0),
+            "cross-kernel wrapper over open default allocation policy must keep dual-call validation"
+        );
 
         // Direct spoofed calls to AVACrossKernelEvidencePolicy (with INNER_REQUEST_POLICY != 0) must revert
         // BEFORE forwarding to INNER_REQUEST_POLICY.
@@ -4594,6 +4619,10 @@ contract CrossKernelRecognitionTest is CorePackageFixture {
         DefaultAVACorePolicyBundle defaultInner = new DefaultAVACorePolicyBundle();
         AVACrossKernelEvidencePolicy defaultWrapper = new AVACrossKernelEvidencePolicy(
             anchorB, bytes32(0), true, address(0), address(0), address(defaultInner)
+        );
+        require(
+            defaultWrapper.COMBINED_DECISION_VALIDATION() == IAVARequestPolicy.validateRequestAllocation.selector,
+            "cross-kernel wrapper over DefaultAVACorePolicyBundle must opt into combined decision validation"
         );
 
         AVACoreRulePackageRegistry.ModuleBinding[] memory defaultBindings =
@@ -4698,6 +4727,163 @@ contract CrossKernelRecognitionTest is CorePackageFixture {
         require(stackB.requestAllocation.getRequest(reqId2).completed, "wrapped DefaultAVACorePolicyBundle must complete");
     }
 
+    function testDirectValidateTransitionRejectsMismatchedPackageId() public {
+        (, AVACrossKernelAnchor.ForeignRecognitionLeaf memory leaf) =
+            _createVestedSourceStateOnA(keccak256("source.validate-transition.pkg"));
+
+        vm.chainId(CHAIN_B);
+        (bytes32 stateRoot, bytes32[] memory proof) = _buildFourLeafMerkleTree(leaf);
+        uint256 anchorId = _submitDefaultAnchor(990, keccak256("block.990"), stateRoot, BASE_TIME, 1);
+
+        bytes32 commitment = policyB.registerForeignEvidenceProof(APP_B, anchorId, leaf, proof, 600);
+        uint256 evidenceIdB = _registerForeignEvidenceOnB(commitment);
+        uint256 targetStateId = _formAndVestTargetStateOnB(evidenceIdB, keccak256("validate-transition.claim"));
+
+        // Direct calls with canonical packageId succeed for both live-checked and bypass statuses.
+        policyB.validateTransition(
+            stackB.packageId,
+            targetStateId,
+            AVACoreTypes.RecognisedStateStatus.Challengeable,
+            AVACoreTypes.RecognisedStateStatus.Vested,
+            AVACoreTypes.TransitionKind.Generic
+        );
+        policyB.validateTransition(
+            stackB.packageId,
+            targetStateId,
+            AVACoreTypes.RecognisedStateStatus.Vested,
+            AVACoreTypes.RecognisedStateStatus.Frozen,
+            AVACoreTypes.TransitionKind.Generic
+        );
+
+        // Direct calls with mismatched packageId must revert InvalidState(targetStateId) regardless of toStatus.
+        uint256 wrongPackageId = stackB.packageId + 1;
+        vm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, targetStateId));
+        policyB.validateTransition(
+            wrongPackageId,
+            targetStateId,
+            AVACoreTypes.RecognisedStateStatus.Challengeable,
+            AVACoreTypes.RecognisedStateStatus.Vested,
+            AVACoreTypes.TransitionKind.Generic
+        );
+
+        vm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, targetStateId));
+        policyB.validateTransition(
+            wrongPackageId,
+            targetStateId,
+            AVACoreTypes.RecognisedStateStatus.Vested,
+            AVACoreTypes.RecognisedStateStatus.Frozen,
+            AVACoreTypes.TransitionKind.Generic
+        );
+
+        vm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, targetStateId));
+        policyB.validateTransition(
+            wrongPackageId,
+            targetStateId,
+            AVACoreTypes.RecognisedStateStatus.Vested,
+            AVACoreTypes.RecognisedStateStatus.Downgraded,
+            AVACoreTypes.TransitionKind.ChallengeCorrection
+        );
+
+        vm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, targetStateId));
+        policyB.validateTransition(
+            wrongPackageId,
+            targetStateId,
+            AVACoreTypes.RecognisedStateStatus.Vested,
+            AVACoreTypes.RecognisedStateStatus.Voided,
+            AVACoreTypes.TransitionKind.AuthorisedRepair
+        );
+
+        // Direct call for unknown recognisedStateId must revert UnknownReference even on Frozen bypass status.
+        uint256 missingStateId = 999_999;
+        vm.expectRevert(abi.encodeWithSelector(AVACoreTypes.UnknownReference.selector, missingStateId));
+        policyB.validateTransition(
+            stackB.packageId,
+            missingStateId,
+            AVACoreTypes.RecognisedStateStatus.Vested,
+            AVACoreTypes.RecognisedStateStatus.Frozen,
+            AVACoreTypes.TransitionKind.Generic
+        );
+
+        // Kernel-originated calls bypass the redundant source-state packageId check cleanly.
+        vm.prank(address(stackB.kernel));
+        policyB.validateTransition(
+            stackB.packageId,
+            targetStateId,
+            AVACoreTypes.RecognisedStateStatus.Vested,
+            AVACoreTypes.RecognisedStateStatus.Frozen,
+            AVACoreTypes.TransitionKind.Generic
+        );
+    }
+
+    function testDirectValidateEvidenceUseRejectsInactiveForeignReceipt() public {
+        (, AVACrossKernelAnchor.ForeignRecognitionLeaf memory leaf) =
+            _createVestedSourceStateOnA(keccak256("source.validate-evidence-use.inactive"));
+
+        vm.chainId(CHAIN_B);
+        (bytes32 stateRoot, bytes32[] memory proof) = _buildFourLeafMerkleTree(leaf);
+        uint256 anchorId = _submitDefaultAnchor(991, keccak256("block.991"), stateRoot, BASE_TIME, 1);
+
+        bytes32 commitment = policyB.registerForeignEvidenceProof(APP_B, anchorId, leaf, proof, 600);
+        uint256 revokedEvId = _registerForeignEvidenceOnB(commitment);
+        uint256 expiredEvId = _registerForeignEvidenceOnB(commitment);
+
+        stackB.authorityMatrix.setPermission(APP_B, ROLE_SOURCE, AVACoreTypes.ACTION_RECORD_EVIDENCE_LIFECYCLE, true);
+        vm.startPrank(sourceActorB);
+        stackB.evidenceRegistry.recordEvidenceLifecycle(
+            revokedEvId,
+            ROLE_SOURCE,
+            _auth(APP_B, ROLE_SOURCE),
+            AVACoreTypes.EvidenceLifecycleKind.Revoke,
+            0,
+            keccak256("ev.revoked"),
+            "ck:ev-revoked"
+        );
+        stackB.evidenceRegistry.recordEvidenceLifecycle(
+            expiredEvId,
+            ROLE_SOURCE,
+            _auth(APP_B, ROLE_SOURCE),
+            AVACoreTypes.EvidenceLifecycleKind.Expire,
+            0,
+            keccak256("ev.expired"),
+            "ck:ev-expired"
+        );
+        vm.stopPrank();
+
+        bytes32 evType = policyB.FOREIGN_EVIDENCE_TYPE();
+        bytes32 subjectId = _auth(APP_B, ROLE_SOURCE);
+        uint256[2] memory evIds = [revokedEvId, expiredEvId];
+        for (uint256 i; i < evIds.length; ++i) {
+            uint256 evId = evIds[i];
+            IAVAApplicationModule.EvidenceUseContext memory ctx = IAVAApplicationModule.EvidenceUseContext({
+                appId: APP_B,
+                workflowKey: WORKFLOW_B,
+                packageId: stackB.packageId,
+                actionKey: AVACoreTypes.ACTION_REQUIRE_USABLE_EVIDENCE,
+                roleKey: ROLE_SOURCE,
+                stage: AVACoreTypes.Stage.Verification,
+                targetId: 0,
+                objectTypeKey: OBJECT_TYPE_B,
+                subjectId: subjectId,
+                evidenceId: evId,
+                evidenceTypeHash: evType,
+                disclosurePolicyId: stackB.disclosurePolicyId,
+                evidenceStatus: AVACoreTypes.EvidenceStatus.Active,
+                authorityId: subjectId,
+                actor: sourceActorB
+            });
+
+            vm.expectRevert(abi.encodeWithSelector(AVACoreTypes.EvidenceUnavailable.selector, evId));
+            policyB.validateEvidenceUse(ctx);
+
+            ctx.actionKey = AVACoreTypes.ACTION_FORM_RECOGNISED_STATE;
+            vm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, evId));
+            policyB.validateEvidenceUse(ctx);
+
+            ctx.actionKey = AVACoreTypes.ACTION_RESOLVE_CHALLENGE;
+            policyB.validateEvidenceUse(ctx);
+        }
+    }
+
     function _assertFullForeignProof(
         AVACrossKernelEvidencePolicy.ForeignEvidenceProof memory got,
         AVACrossKernelAnchor.ForeignRecognitionLeaf memory leaf,
@@ -4715,5 +4901,42 @@ contract CrossKernelRecognitionTest is CorePackageFixture {
                 && got.expiresAt == expectedExpiresAt && got.attestedAt == BASE_TIME && got.attestedBy == address(this),
             "full foreign evidence proof readback mismatch"
         );
+    }
+
+    function testCompactEip2098AndMalleabilityParityForSubmitAnchor() public {
+        vm.chainId(CHAIN_B);
+        AVACrossKernelAnchor.AnchorInput memory input = AVACrossKernelAnchor.AnchorInput({
+            localAppId: APP_B,
+            sourceChainId: CHAIN_A,
+            sourceKernel: address(stackA.kernel),
+            sourceBlockNumber: 777,
+            sourceBlockHash: keccak256("block.777"),
+            stateRoot: keccak256("root.777"),
+            finalityRuleHash: FINALITY_RULE_QBFT,
+            sourceTimestamp: BASE_TIME,
+            anchorSequence: 77
+        });
+        bytes32 digest = anchorB.anchorDigest(input);
+        (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(ANCHORER_1_PK, digest);
+        (uint8 v3, bytes32 r3, bytes32 s3) = vm.sign(ANCHORER_3_PK, digest);
+        uint256 secp256k1n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+
+        address[] memory signers = new address[](2);
+        signers[0] = anchorer1;
+        signers[1] = anchorer3;
+        bytes[] memory sigs = new bytes[](2);
+        sigs[0] = abi.encodePacked(r1, bytes32(secp256k1n - uint256(s1)), uint8(v1 == 27 ? 28 : 27));
+        sigs[1] = abi.encodePacked(r3, bytes32((uint256(v3 - 27) << 255) | uint256(s3)));
+
+        vm.expectRevert(abi.encodeWithSelector(AVACrossKernelAnchor.InvalidAnchorerSignature.selector, anchorer1));
+        anchorB.submitAnchor(input, signers, sigs);
+
+        sigs[0] = abi.encodePacked(r1, s1, uint8(v1 - 27));
+        vm.expectRevert(abi.encodeWithSelector(AVACrossKernelAnchor.InvalidAnchorerSignature.selector, anchorer1));
+        anchorB.submitAnchor(input, signers, sigs);
+
+        sigs[0] = abi.encodePacked(r1, bytes32((uint256(v1 - 27) << 255) | uint256(s1)));
+        uint256 anchorId = anchorB.submitAnchor(input, signers, sigs);
+        require(anchorId != 0, "compact quorum anchor failed");
     }
 }

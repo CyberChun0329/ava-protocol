@@ -15,15 +15,12 @@ import {
   keccak256,
   multicall3Abi,
   toHex,
-  zeroAddress,
   zeroHash,
   type Abi,
-  type AbiFunction,
-  type AbiParameter,
   type Address,
   type Hex,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import {
   AvaExtensions,
   AvaReadError,
@@ -45,9 +42,10 @@ import { resolveIndexedStateHistory } from '../src/explain-route.ts';
 import { AvaOffchainStore, OffchainReceiptValidationError } from '../src/offchain-store.ts';
 import { AvaQuery, QueryFilterError } from '../src/query.ts';
 import { buildAvaService } from '../src/server.ts';
+import { defaultResult } from './_abi-defaults.ts';
 
 const TOKEN = 'fail-closed-batch-regression-token-32-chars';
-const SIGNER = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+const SIGNER = privateKeyToAccount(generatePrivateKey());
 const GENESIS = `0x${'11'.repeat(32)}` as Hex;
 const BLOCK1 = `0x${'22'.repeat(32)}` as Hex;
 const BLOCK2 = `0x${'33'.repeat(32)}` as Hex;
@@ -59,24 +57,6 @@ const ROLE_KEY = keccak256(toHex('fail-closed-batch.role.v1'));
 const ACTION_KEY = keccak256(toHex('fail-closed-batch.action.v1'));
 
 const addr = (n: number) => `0x${n.toString(16).padStart(40, '0')}` as Address;
-
-function emptyForParam(p: AbiParameter): unknown {
-  if (p.type.endsWith('[]')) return [];
-  if ('components' in p) return Object.fromEntries(p.components.map(c => [c.name, emptyForParam(c)]));
-  if (p.type === 'address') return zeroAddress;
-  if (p.type === 'bool') return false;
-  if (p.type === 'string') return '';
-  if (p.type === 'bytes') return '0x';
-  if (p.type.startsWith('bytes')) return `0x${'00'.repeat(Number(p.type.slice(5)))}`;
-  return 0n;
-}
-
-function defaultResult(abi: Abi, functionName: string): unknown {
-  const item = abi.find((i): i is AbiFunction => i.type === 'function' && i.name === functionName);
-  assert.ok(item, `missing ABI function ${functionName}`);
-  const vals = item.outputs.map(emptyForParam);
-  return vals.length === 1 ? vals[0] : vals;
-}
 
 function makeDeployment() {
   const addresses = Object.fromEntries(
@@ -770,4 +750,109 @@ test('AvaQuery.coreChallengeIdsForStates batches multi-state lookups with maxBlo
   assert.equal(batchedCalls, 1);
   assert.deepEqual(history.coreChallengeIds, [10n, 11n, 12n, 20n, 21n, 22n, 30n]);
   assert.equal(history.truncated, false);
+});
+
+test('non-batched GET /v1/requests decodes all 5 cross-kernel support error names identically to batched mode', async t => {
+  const parent = resolve(process.env.AVA_TEST_OUTPUT_ROOT ?? '.tmp');
+  await mkdir(parent, { recursive: true, mode: 0o700 });
+  const dir = await mkdtemp(resolve(parent, 'non-batched-support-parity-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const dep = makeDeployment();
+  const expectedErrors: readonly { name: string; args: readonly unknown[] }[] = [
+    { name: 'ForeignEvidenceNotLive', args: [7n, 8] },
+    { name: 'ForeignProofNotRegistered', args: [APP_ID, BLOCK1] },
+    { name: 'UnsupportedEvidenceType', args: [keccak256(toHex('unsupported.evidence'))] },
+    { name: 'InvalidRequestPolicyContext', args: [4n] },
+    { name: 'InnerModuleIdentityMismatch', args: [addr(77)] },
+  ];
+  const { requestsSupportAbi } = await import('../src/batch-readers.ts');
+  const reqEvent = requestsAbi.find(i => i.type === 'event' && i.name === 'RequestCreated')!;
+  const block1Logs = expectedErrors.map((_, idx) => ({
+    address: dep.addresses.requests,
+    topics: encodeEventTopics({
+      abi: [reqEvent],
+      eventName: 'RequestCreated',
+      args: { requestId: BigInt(idx + 1), recognisedStateId: 1n, appId: APP_ID },
+    }),
+    data: encodeAbiParameters([{ type: 'address' }], [SIGNER.address]),
+    blockNumber: '0x1',
+    blockHash: BLOCK1,
+    transactionHash: `0x${(idx + 1).toString(16).padStart(64, '0')}` as Hex,
+    transactionIndex: toHex(idx),
+    logIndex: toHex(idx),
+    removed: false,
+  }));
+
+  const client = createPublicClient({
+    cacheTime: 0,
+    // Omit multicall3 on chain and batchOptions so GET /v1/requests takes the non-batched path.
+    transport: custom({
+      async request({ method, params }: { method: string; params?: unknown[] }) {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_blockNumber') return '0x1';
+        if (method === 'eth_getCode') return '0x6000';
+        if (method === 'eth_getBlockByNumber') {
+          const [tag] = params as [string, boolean];
+          if (tag === '0x0') return rpcBlock(0n, GENESIS, zeroHash);
+          if (tag === '0x1' || tag === 'latest') return rpcBlock(1n, BLOCK1, GENESIS);
+          return null;
+        }
+        if (method === 'eth_getLogs') {
+          const [filter] = params as [{ blockHash?: Hex }];
+          return filter.blockHash === BLOCK1 ? block1Logs : [];
+        }
+        if (method === 'eth_call') {
+          const [{ to, data }] = params as [{ to: Address; data: Hex }];
+          const abi = dep.abis[to.toLowerCase()];
+          assert.ok(abi, `unexpected contract ${to}`);
+          const { functionName, args = [] } = decodeFunctionData({ abi, data });
+          if (to.toLowerCase() === dep.addresses.requests.toLowerCase() && functionName === 'validateCurrentSupport') {
+            const idx = Number(args[0] as bigint) - 1;
+            const spec = expectedErrors[idx];
+            assert.ok(spec, `unexpected requestId ${String(args[0])}`);
+            throw {
+              code: 3,
+              message: 'execution reverted',
+              data: encodeErrorResult({ abi: requestsSupportAbi, errorName: spec.name, args: spec.args }),
+            };
+          }
+          if (to.toLowerCase() === dep.addresses.requests.toLowerCase() && functionName === 'getRequest') {
+            const base = defaultResult(abi, 'getRequest') as Record<string, unknown>;
+            return encodeFunctionResult({
+              abi,
+              functionName: 'getRequest',
+              result: { ...base, id: args[0], appId: APP_ID, workflowKey: WORKFLOW_KEY, packageId: 1n },
+            });
+          }
+          const result = functionName in dep.links ? dep.links[functionName] : defaultResult(abi, functionName);
+          return encodeFunctionResult({ abi, functionName, result });
+        }
+        throw new Error(`unexpected RPC method ${method}`);
+      },
+    }, { retryCount: 0 }),
+  });
+
+  const sdk = new AvaSdk({ chainId: 31337, addresses: dep.addresses });
+  const service = await buildAvaService({
+    client,
+    sdk,
+    databasePath: resolve(dir, 'non-batched-requests.sqlite'),
+    token: TOKEN,
+    readFreshness: 'sync',
+  });
+  t.after(() => service.app.close());
+
+  const res = await service.app.inject({ method: 'GET', url: `/v1/requests?appId=${APP_ID}&limit=10` });
+  assert.equal(res.statusCode, 200, res.body);
+  const body = res.json() as { items: { record: { id: string }; support: { usable: boolean; reason?: string; errorName?: string } }[] };
+  assert.equal(body.items.length, expectedErrors.length);
+  for (let i = 0; i < expectedErrors.length; i++) {
+    assert.equal(body.items[i]!.record.id, String(i + 1));
+    assert.deepEqual(body.items[i]!.support, {
+      usable: false,
+      reason: 'contract_reverted',
+      errorName: expectedErrors[i]!.name,
+    });
+  }
 });

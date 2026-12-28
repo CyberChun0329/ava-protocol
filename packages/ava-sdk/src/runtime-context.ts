@@ -51,14 +51,12 @@ export async function readRuntimeContext(client: PublicClient, remote: Pick<AvaS
     let block: Awaited<ReturnType<PublicClient['getBlock']>>;
     if (checkpoint) {
       if (indexed > checkpoint.blockNumber) {
-        const [savedRes, blockRes] = await Promise.allSettled([
-          client.getBlock({ blockNumber: checkpoint.blockNumber }),
-          client.getBlock({ blockNumber: indexed }),
-        ]);
-        if (savedRes.status === 'rejected') throw savedRes.reason;
-        verifyBlock(savedRes.value, checkpoint.blockNumber, checkpoint.blockHash);
-        if (blockRes.status === 'rejected') throw blockRes.reason;
-        block = blockRes.value;
+        // Bracket indexed with sequential checkpoint checks so a single reorg cannot accept a non-ancestor pair.
+        const saved = await client.getBlock({ blockNumber: checkpoint.blockNumber });
+        verifyBlock(saved, checkpoint.blockNumber, checkpoint.blockHash);
+        block = await client.getBlock({ blockNumber: indexed });
+        const rechecked = await client.getBlock({ blockNumber: checkpoint.blockNumber });
+        verifyBlock(rechecked, checkpoint.blockNumber, checkpoint.blockHash);
       } else {
         const saved = await client.getBlock({ blockNumber: checkpoint.blockNumber });
         verifyBlock(saved, checkpoint.blockNumber, checkpoint.blockHash);

@@ -2,14 +2,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ContractFunctionRevertedError, createPublicClient, createWalletClient, custom, encodeErrorResult, HttpRequestError, keccak256, parseAbi, parseTransaction, recoverTransactionAddress, serializeTransaction, toHex, zeroHash,
   type Address, type Hex, type TransactionSerializable } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { foundry } from 'viem/chains';
 import { AvaSdk, AvaSigningError, avaAbis, verifySignedIntent, type CoreAddresses } from '../src/index.ts';
 
 const addresses = Object.fromEntries(Object.keys(avaAbis).map((name, index) =>
   [name, `0x${(index + 1).toString(16).padStart(40, '0')}`])) as CoreAddresses;
-// Public Anvil development account only.
-const account = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+const account = privateKeyToAccount(generatePrivateKey());
 function signRpc(rpc: Record<string, Hex>, signer = account) {
   const fees = rpc.gasPrice ? { type: 'legacy' as const, gasPrice: BigInt(rpc.gasPrice) }
     : { type: 'eip1559' as const, maxFeePerGas: BigInt(rpc.maxFeePerGas), maxPriorityFeePerGas: BigInt(rpc.maxPriorityFeePerGas) };
@@ -108,7 +107,8 @@ test('an explicit fee cap incompatible with automatic tip estimation fails safel
     chain: { ...foundry, fees: { maxPriorityFeePerGas: 2n } },
     transport: custom({ request: args => f.client.request(args as never) }, { retryCount: 0 }) });
   await assert.rejects(f.sdk.sign(f.client, wallet, call, undefined, { maxFeePerGas: 1n }), error =>
-    error instanceof AvaSigningError && error.stage === 'preparation' && error.cause === undefined);
+    error instanceof AvaSigningError && error.stage === 'preparation' && error.code === 'intent_mismatch'
+      && error.cause === undefined);
   const signed = await f.sdk.sign(f.client, wallet, call, undefined,
     { nonce: 0, maxFeePerGas: 20n, maxPriorityFeePerGas: 2n });
   assert.equal(parseTransaction(signed.serializedTransaction).maxFeePerGas, 20n);
@@ -435,7 +435,7 @@ test('a returned transaction cannot silently replace the prepared nonce and fee 
 });
 
 test('changed signed intent or invalid signatures are rejected without exposing calldata', async () => {
-  const f = fixture(undefined, 'none'), otherSigner = privateKeyToAccount(`0x${'22'.repeat(32)}`);
+  const f = fixture(undefined, 'none'), otherSigner = privateKeyToAccount(generatePrivateKey());
   const call = { to: addresses.requests, data: '0x1234', value: 1n } as const;
   for (const variant of ['sender', 'chainId', 'to', 'value', 'data', 'empty data', 'unsigned', 'malformed']) {
     const wallet = createWalletClient({ account: account.address, chain: foundry,
@@ -629,5 +629,108 @@ test('signingStep prioritizes nested ContractFunctionRevertedError over outer wr
   await assert.rejects(
     signingStep('simulation', avaAbis.requests, async () => { throw wrappedExecRevert; }),
     error => error instanceof AvaSigningError && error.code === 'contract_reverted' && error.errorName === undefined,
+  );
+});
+
+test('preparation rejects uint256-overflow fees and maps viem 2.58 fee and chain errors accurately', async () => {
+  const { ChainMismatchError, Eip1559FeesNotSupportedError, FeeCapTooHighError, IntegerOutOfRangeError } = await import('viem');
+  const { signingStep } = await import('../src/signing-errors.ts');
+  const f = fixture(undefined, 'none');
+  const call = { to: addresses.requests, data: '0x' } as const;
+  const overflow = 1n << 256n;
+  for (const fees of [
+    { maxFeePerGas: overflow },
+    { maxPriorityFeePerGas: overflow },
+    { maxFeePerGas: overflow, maxPriorityFeePerGas: 0n },
+  ]) {
+    await assert.rejects(
+      f.sdk.sign(f.client, f.wallet, call, undefined, fees),
+      error => error instanceof AvaSigningError && error.stage === 'preparation' && error.code === 'intent_mismatch',
+    );
+  }
+  for (const err of [
+    new FeeCapTooHighError({ maxFeePerGas: overflow }),
+    new Eip1559FeesNotSupportedError(),
+    new IntegerOutOfRangeError({ value: String(overflow), min: '0', max: String(overflow - 1n) }),
+  ]) {
+    await assert.rejects(
+      signingStep('preparation', avaAbis.requests, async () => { throw err; }),
+      error => error instanceof AvaSigningError && error.stage === 'preparation' && error.code === 'intent_mismatch',
+      err.name,
+    );
+  }
+  for (const stage of ['chain', 'preparation'] as const) {
+    await assert.rejects(
+      signingStep(stage, avaAbis.requests, async () => {
+        throw new ChainMismatchError({ chain: foundry, currentChainId: 1 });
+      }),
+      error => error instanceof AvaSigningError && error.stage === stage && error.code === 'chain_mismatch',
+    );
+  }
+});
+
+test('signingStep classifies non-2xx RpcRequestError and non-BaseError non-2xx status as transport_error', async () => {
+  const { BaseError, RpcRequestError } = await import('viem');
+  const { signingStep } = await import('../src/signing-errors.ts');
+  const revertHex = encodeErrorResult({ abi: avaAbis.requests, errorName: 'InvalidState', args: [9n] });
+
+  // Non-2xx RpcRequestError (code 3 and -32603, direct and wrapped in ContractFunctionRevertedError) -> transport_error.
+  for (const status of [502, 503] as const) {
+    for (const code of [3, -32603] as const) {
+      const rpcErr = new RpcRequestError({
+        body: {},
+        error: { code, message: 'execution reverted', data: revertHex },
+        url: 'https://rpc.invalid',
+      });
+      Object.defineProperty(rpcErr, 'status', { value: status, configurable: true });
+      await assert.rejects(
+        signingStep('simulation', avaAbis.requests, async () => { throw rpcErr; }),
+        error => error instanceof AvaSigningError && error.code === 'transport_error',
+        `direct RpcRequestError status=${status} code=${code}`,
+      );
+
+      const reverted = new ContractFunctionRevertedError({
+        abi: avaAbis.requests,
+        data: revertHex,
+        functionName: 'allocate',
+      });
+      Object.defineProperty(reverted, 'cause', { value: rpcErr, configurable: true });
+      await assert.rejects(
+        signingStep('simulation', avaAbis.requests, async () => { throw new BaseError('call failed', { cause: reverted }); }),
+        error => error instanceof AvaSigningError && error.code === 'transport_error',
+        `wrapped RpcRequestError status=${status} code=${code}`,
+      );
+    }
+  }
+
+  // Non-BaseError objects with non-2xx HTTP status (direct or nested in cause, even with code: 3 revert data) -> transport_error.
+  for (const rawErr of [
+    Object.assign(new Error('bad gateway'), { status: 502, code: 3, data: revertHex }),
+    Object.assign(new Error('wrapped bad gateway'), { code: 3, data: revertHex, cause: { status: 502 } }),
+    { status: 503, code: 3, message: 'execution reverted', data: revertHex },
+    { status: 503, message: 'service unavailable' },
+  ]) {
+    await assert.rejects(
+      signingStep('simulation', avaAbis.requests, async () => { throw rawErr; }),
+      error => error instanceof AvaSigningError && error.code === 'transport_error',
+    );
+  }
+
+  // 200-OK RpcRequestError with code -32603 and revert data wrapped in ContractFunctionRevertedError -> rpc_error (not contract_reverted).
+  const internalRpc = new RpcRequestError({
+    body: {},
+    error: { code: -32603, message: 'internal error', data: revertHex },
+    url: 'https://rpc.invalid',
+  });
+  Object.defineProperty(internalRpc, 'status', { value: 200, configurable: true });
+  const wrappedInternal = new ContractFunctionRevertedError({
+    abi: avaAbis.requests,
+    data: revertHex,
+    functionName: 'allocate',
+  });
+  Object.defineProperty(wrappedInternal, 'cause', { value: internalRpc, configurable: true });
+  await assert.rejects(
+    signingStep('simulation', avaAbis.requests, async () => { throw new BaseError('call failed', { cause: wrappedInternal }); }),
+    error => error instanceof AvaSigningError && error.code === 'rpc_error',
   );
 });

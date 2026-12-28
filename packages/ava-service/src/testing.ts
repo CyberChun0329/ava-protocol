@@ -11,7 +11,7 @@ export {
   type LocalChain,
   type LocalCoreDeployment,
   type LocalWallet,
-} from './local-chain.js';
-export { inspectAnvilState } from './anvil-state.js';
-export { deployDecisionHost, deployDecisionContract } from './decision-host.js';
-export { assertArtifactCapacity, beginTestArtifacts, finishTestArtifacts } from './test-artifacts.js';
+} from './local-chain.ts';
+export { inspectAnvilState } from './anvil-state.ts';
+export { deployDecisionHost, deployDecisionContract } from './decision-host.ts';
+export { assertArtifactCapacity, beginTestArtifacts, finishTestArtifacts } from './test-artifacts.ts';

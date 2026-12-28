@@ -2,11 +2,15 @@
 pragma solidity ^0.8.26;
 
 import {AVACoreTypes} from "../../core/AVACoreTypes.sol";
+import {IAVARequestPolicy} from "../../core/interfaces/IAVARequestPolicy.sol";
 import {DefaultCoreAllocationPolicyModule} from "../../core/modules/DefaultAVACoreRuleModules.sol";
 
 /// @notice Exact-request policy for one configured app response and burden.
 /// @dev The extension supplies canonical source/decision context and enforces actor authority.
 contract AVABoundRequestPolicy is DefaultCoreAllocationPolicyModule {
+    /// @dev Signals AVARequestSupport that validateRequestAllocation already enforces validateResponseSupport.
+    bytes4 public constant COMBINED_DECISION_VALIDATION = IAVARequestPolicy.validateRequestAllocation.selector;
+
     address public immutable REQUEST_ALLOCATION;
     bytes32 public immutable APP_ID;
     bytes32 public immutable WORKFLOW_KEY;

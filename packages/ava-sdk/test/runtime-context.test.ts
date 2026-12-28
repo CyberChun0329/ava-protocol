@@ -85,7 +85,7 @@ test('different checkpoint heights retain independent hash checks and recover af
   const f = fixture();
   const expected = { chainId: 31337, checkpoint: { blockNumber: 7n, blockHash: f.state.previous } };
   assert.equal((await readRuntimeContext(f.client, f.remote, expected)).checkpoint.blockHash, indexed);
-  assert.deepEqual(f.state.blocks.filter(height => height === '0x7' || height === '0x8'), ['0x7', '0x8']);
+  assert.deepEqual(f.state.blocks.filter(height => height === '0x7' || height === '0x8'), ['0x7', '0x8', '0x7']);
   expected.checkpoint.blockHash = hash('4');
   await assert.rejects(readRuntimeContext(f.client, f.remote, expected), rejectsCode('runtime_mismatch'));
   expected.checkpoint.blockHash = f.state.previous;
@@ -160,4 +160,73 @@ test('rejects malformed head block numbers as runtime_unavailable instead of byp
       rejectsCode('runtime_unavailable'),
     );
   }
+});
+
+test('readRuntimeContext brackets indexed > checkpoint sequentially and rejects single-reorg forks', async () => {
+  const f = fixture();
+  const trace: string[] = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const sequentialClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        assert.equal(method, 'eth_getBlockByNumber');
+        const [height] = params as [string, boolean];
+        if (height === 'latest') return { number: '0xa', hash: head };
+        if (height === '0x0') return { number: '0x0', hash: genesis };
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        trace.push(`start:${height}`);
+        try {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          return { number: height, hash: height === '0x7' ? f.state.previous : indexed };
+        } finally {
+          trace.push(`end:${height}`);
+          inFlight -= 1;
+        }
+      },
+    }, { retryCount: 0 }),
+  });
+  const expected = { chainId: 31337, checkpoint: { blockNumber: 7n, blockHash: f.state.previous } };
+  assert.equal((await readRuntimeContext(sequentialClient, f.remote, expected)).checkpoint.blockHash, indexed);
+  assert.equal(maxInFlight, 1);
+  assert.deepEqual(trace, ['start:0x7', 'end:0x7', 'start:0x8', 'end:0x8', 'start:0x7', 'end:0x7']);
+
+  // Single reorg between saved checkpoint (Fork A) and indexed block (Fork B) must fail.
+  let fork: 'A' | 'B' = 'A';
+  const reorgClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        const [height] = params as [string, boolean];
+        if (height === 'latest') return { number: '0xa', hash: head };
+        if (height === '0x0') return { number: '0x0', hash: genesis };
+        if (height === '0x7') return { number: '0x7', hash: fork === 'A' ? f.state.previous : hash('9') };
+        fork = 'B';
+        return { number: '0x8', hash: indexed };
+      },
+    }, { retryCount: 0 }),
+  });
+  await assert.rejects(readRuntimeContext(reorgClient, f.remote, expected), rejectsCode('runtime_mismatch'));
+
+  // Leading checkpoint mismatch rejects without fetching the indexed block.
+  const queried: string[] = [];
+  const mismatchClient = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        const [height] = params as [string, boolean];
+        queried.push(height);
+        if (height === 'latest') return { number: '0xa', hash: head };
+        if (height === '0x0') return { number: '0x0', hash: genesis };
+        return { number: height, hash: hash('9') };
+      },
+    }, { retryCount: 0 }),
+  });
+  await assert.rejects(readRuntimeContext(mismatchClient, f.remote, expected), rejectsCode('runtime_mismatch'));
+  assert.equal(queried.includes('0x8'), false);
 });

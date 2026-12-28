@@ -15,7 +15,7 @@ import {
   type Hex,
   type PublicClient,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import {
   AvaHistoricalVerificationError,
   AvaSdk,
@@ -47,8 +47,8 @@ import {
   type WorkflowSubstratePolicy,
 } from '../src/index.ts';
 
-const TEST_ACCOUNT = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
-const OTHER_ACCOUNT = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
+const TEST_ACCOUNT = privateKeyToAccount(generatePrivateKey());
+const OTHER_ACCOUNT = privateKeyToAccount(generatePrivateKey());
 const ANCHOR_ADDR = '0x0000000000000000000000000000000000000a01' as Address;
 const EVIDENCE_ADDR = '0x0000000000000000000000000000000000000e01' as Address;
 const APP_ID = keccak256(toHex('ava.offchain.sdk.test.app'));
@@ -129,6 +129,32 @@ test('merkle-batch builds deterministic domain-separated proofs across 1..7 leav
     },
   });
   assert.equal(verifyReceiptMerkleProof(d0, poisonedProof65, root65), false);
+
+  const sparse1: Hex[] = [];
+  sparse1.length = 1;
+  assert.throws(() => buildReceiptMerkleBatch(sparse1), /Invalid bytes32 receiptDigests\[0\]/);
+
+  const sparse2: Hex[] = [];
+  sparse2.length = 2;
+  sparse2[1] = d0;
+  assert.throws(() => buildReceiptMerkleBatch(sparse2), /Invalid bytes32 receiptDigests\[0\]/);
+
+  // Sparse proofs must not fall through to prototype slots, and custom iterators must be ignored.
+  const protoProof: Hex[] = [];
+  Object.setPrototypeOf(protoProof, Object.assign(Object.create(Array.prototype), { 0: sibling }));
+  protoProof.length = 1;
+  assert.equal(verifyReceiptMerkleProof(d0, protoProof, hashReceiptNode(hashReceiptLeaf(d0), sibling)), false);
+
+  const iteratorProof: Hex[] = [sibling];
+  let iteratorCalls = 0;
+  Object.defineProperty(iteratorProof, Symbol.iterator, {
+    value() {
+      iteratorCalls += 1;
+      throw new Error('custom Symbol.iterator must not be invoked');
+    },
+  });
+  assert.equal(verifyReceiptMerkleProof(d0, iteratorProof, hashReceiptNode(hashReceiptLeaf(d0), sibling)), true);
+  assert.equal(iteratorCalls, 0);
 });
 
 test('offchain-receipt EIP-712 hashing matches exact Solidity abi.encode formula and verifies signatures', async () => {
@@ -198,18 +224,13 @@ test('offchain-receipt EIP-712 hashing matches exact Solidity abi.encode formula
   } as unknown as PublicClient;
   assert.equal(await verifyOffchainReceiptSignature(mockClient, parsed, checkpoint), true);
 
-  // Verification rejects a receipt signed for a different chain without relying on checkpoint lookups.
-  let wrongChainBlocks = 0;
+  // Verification overlaps getChainId with historical verification and rejects a receipt for a different chain even if checkpoint lookup fails.
   const mainnetClient = {
     getChainId: async () => 1,
-    getBlock: async () => {
-      wrongChainBlocks += 1;
-      return { number: checkpoint.blockNumber, hash: checkpoint.blockHash, timestamp: checkpoint.timestamp };
-    },
+    getBlock: async () => { throw new Error('checkpoint lookup unavailable'); },
     getCode: async () => '0x',
   } as unknown as PublicClient;
   assert.equal(await verifyOffchainReceiptSignature(mainnetClient, parsed, checkpoint), false);
-  assert.equal(wrongChainBlocks, 0);
 
   // Verification returns false cleanly on non-string or missing digest values instead of throwing TypeError.
   for (const badDigest of [undefined, null, 123, {}] as const) {
@@ -534,7 +555,7 @@ test('readCreatedIds and readCanonicalEvents decode multi-event batch receipts i
       logs: [makeLog(12n, 5), makeLog(10n, 1), makeLog(11n, 3)],
     }),
     getBlockNumber: async () => 14n,
-    getBlock: async () => ({ number: 12n, hash: blockHash, transactions: [txHash] }),
+    getBlock: async () => ({ number: 12n, hash: blockHash, timestamp: 1n, transactions: [txHash] }),
   } as unknown as PublicClient;
 
   const ids = await readCreatedIds(batchClient, txHash, {

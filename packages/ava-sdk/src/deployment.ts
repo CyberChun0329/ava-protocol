@@ -140,7 +140,7 @@ export async function exportPublicDeployment({ broadcasts, artifact, authorityCo
   if (chainId === undefined) throw new Error('Invalid deployment chain');
   const verified = verification !== undefined;
   if (verified && !verification?.client) throw new AvaReceiptError('invalid_request');
-  if (verified && primaryWorkflows) primaryWorkflows = { ...primaryWorkflows };
+  if (primaryWorkflows) primaryWorkflows = { ...primaryWorkflows };
   const snapshotRuns = (): FoundryBroadcast[] => supplied.map(run => {
     if (!run || typeof run !== 'object') return run;
     return {
@@ -163,7 +163,12 @@ export async function exportPublicDeployment({ broadcasts, artifact, authorityCo
   const prepared = runs.map(run => {
     if (parseChainId(run.chain) !== chainId) throw new Error('Conflicting deployment chains');
     if (run.pending?.length) throw new Error('Pending deployment transactions');
-    const receipts = new Map(run.receipts.map(receipt => [receipt.transactionHash.toLowerCase(), receipt]));
+    const receipts = new Map<string, BroadcastReceipt>();
+    for (const receipt of run.receipts) {
+      const txHash = receipt.transactionHash.toLowerCase();
+      if (receipts.has(txHash)) throw new Error('Duplicate deployment receipt');
+      receipts.set(txHash, receipt);
+    }
     const created = new Map<string, Address>();
     const remember = (name: string, value: string) => {
       assertContractName(name);
@@ -446,11 +451,14 @@ export async function exportPublicDeployment({ broadcasts, artifact, authorityCo
     ...(multipleWorkflows ? { workflows } : {}) };
 }
 
-/** Load a named contract from an independent Foundry output directory. */
+/**
+ * Load a named contract from an independent Foundry output directory.
+ * Unique positive lookups are cached across calls; misses, ambiguities, and stale moved/deleted files trigger a single rescan.
+ */
 export function foundryArtifactLoader(artifactDirectory: string): (name: string) => Promise<{ abi: Abi; [key: string]: unknown }> {
-  let inFlightIndex: Promise<Map<string, string[]>> | undefined;
-  const indexDirectory = (): Promise<Map<string, string[]>> => {
-    if (inFlightIndex) return inFlightIndex;
+  let cachedIndex: Promise<Map<string, string[]>> | undefined;
+  const indexDirectory = (forceRefresh = false): Promise<Map<string, string[]>> => {
+    if (!forceRefresh && cachedIndex) return cachedIndex;
     const index = new Map<string, string[]>();
     const scan = async (directory: string): Promise<void> => {
       const entries = await readdir(directory, { withFileTypes: true });
@@ -466,17 +474,44 @@ export function foundryArtifactLoader(artifactDirectory: string): (name: string)
       }
       if (subdirs.length > 0) await Promise.all(subdirs);
     };
-    inFlightIndex = scan(artifactDirectory).then(() => index).finally(() => {
-      inFlightIndex = undefined;
+    const pending = scan(artifactDirectory).then(() => index);
+    cachedIndex = pending;
+    pending.catch(() => {
+      if (cachedIndex === pending) cachedIndex = undefined;
     });
-    return inFlightIndex;
+    return pending;
+  };
+  const resolveUniquePath = (matches: string[], name: string): string => {
+    if (matches.length === 0) throw new Error(`Missing contract artifact: ${name}`);
+    if (matches.length > 1) throw new Error(`Ambiguous contract artifact: ${name}`);
+    return matches[0]!;
   };
   return async name => {
     assertContractName(name);
-    const matches = (await indexDirectory()).get(`${name}.json`) ?? [];
-    if (matches.length === 0) throw new Error(`Missing contract artifact: ${name}`);
-    if (matches.length > 1) throw new Error(`Ambiguous contract artifact: ${name}`);
-    const value: unknown = JSON.parse(await readFile(matches[0], 'utf8'));
+    const key = `${name}.json`;
+    const wasCached = cachedIndex !== undefined;
+    let usedIndex = indexDirectory();
+    let rescanned = false;
+    const refreshMatches = async (): Promise<string[]> => {
+      rescanned = true;
+      usedIndex = cachedIndex === usedIndex ? indexDirectory(true) : indexDirectory();
+      return (await usedIndex).get(key) ?? [];
+    };
+    let matches = (await usedIndex).get(key) ?? [];
+    if (wasCached && matches.length !== 1) {
+      matches = await refreshMatches();
+    }
+    let artifactPath = resolveUniquePath(matches, name);
+    let raw: string;
+    try {
+      raw = await readFile(artifactPath, 'utf8');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (rescanned || (code !== 'ENOENT' && code !== 'ENOTDIR')) throw error;
+      artifactPath = resolveUniquePath(await refreshMatches(), name);
+      raw = await readFile(artifactPath, 'utf8');
+    }
+    const value: unknown = JSON.parse(raw);
     if (!value || typeof value !== 'object' || !Array.isArray((value as { abi?: unknown }).abi)) {
       throw new Error(`Invalid contract artifact: ${name}`);
     }

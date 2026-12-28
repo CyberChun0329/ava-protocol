@@ -96,7 +96,7 @@ Consumption also blocks a second request with the same meaning. Within one chain
 
 Ordinary recovery is possible only if the latest report concerns the latest attempt and records `FailedNoEffect`. `authoriseRecovery` requires a reviewer with separate authority, distinct from both allocator and executor, and valid evidence and policy checks. `consumeRecovery` rechecks live eligibility and consumes the authorisation once. See [recovery conditions](external-effects.md).
 
-A `PartialEffect`, `OutcomeUnknown` or `ContradictoryEffect` report, or any report against a completed attempt, MUST freeze the declaration permanently and retire any live attempt. The freeze prevents further retries and completions. It preserves all prior reports and effects.
+A `PartialEffect`, `OutcomeUnknown` or `ContradictoryEffect` report, or any report submitted once the declaration is completed, MUST freeze the declaration permanently and retire any live attempt. The freeze prevents further retries and completions. It preserves all prior reports and effects.
 
 ### 2.4 Correction and independent review
 
@@ -142,7 +142,7 @@ For example, a contract can verify the registered subject and the permissions of
 | `AX1.2` | `Contract-Enforced` | Deactivating a subject or revoking a permission MUST take effect at the next live authority check. Past records MUST retain the original attribution. Each `(appId, roleKey, actionKey)` permission slot MUST pack `allowed` (bit `0`) with a monotonic `uint64 revocationEpoch` (bits `8..71`) that increments strictly on `true -> false` transitions, preserves its epoch across no-op writes and `false -> true` grants or restores, reverts with `InvalidState` instead of wrapping at `type(uint64).max`, and exposes factual state via `permissionState` and `revocationEpochOf` without modifying `PermissionConfigured`. |
 | `AX1.3` | `Deployment-Constraint` | Operators MUST link each root subject to an accountable person or institution and keep execution separate from block production and protocol administration. See [role separation](../trust-tiers.md). |
 
-### 3.3 Axiom 2 — Reflexive Rule-Package Closure
+### 3.3 Axiom 2 — Sealed Rule-Package Versioning
 
 | Clause ID | Layer | Normative Requirement |
 | --- | --- | --- |
@@ -177,7 +177,7 @@ For example, a contract can verify the registered subject and the permissions of
 | `AX5.3` | `Contract-Enforced` | Split execution MUST enforce `SM-SPLIT`. Only `FailedNoEffect` for the latest attempt can support a new recovery authorisation. |
 | `AX5.4` | `Deployment-Constraint` | An external system MUST mediate every path to an effect and prevent duplicate application. See the [external effects specification](external-effects.md). |
 
-### 3.7 Axiom 6 — Corrigible Persistence & Non-Rewriting History
+### 3.7 Axiom 6 — Append-Only Corrections & Immutable History
 
 | Clause ID | Layer | Normative Requirement |
 | --- | --- | --- |

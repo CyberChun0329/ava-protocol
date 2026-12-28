@@ -11,9 +11,17 @@ import { dirname, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { createPublicClient, createWalletClient, defineChain, http, keccak256, stringToHex } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { kernelAbi, requestsAbi } from '@ava-protocol/sdk';
-import { sleepAbortable } from './script-helpers.mjs';
+import {
+  classifyEscalationDelay,
+  createBoundedTextCollector,
+  isChildOpen,
+  signalProcessGroup,
+  sleepAbortable,
+  stopProcessGroupWithEscalation,
+  throwIfAborted,
+} from './script-helpers.mjs';
 
 const HARNESS_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(HARNESS_DIR, '..');
@@ -21,15 +29,45 @@ export const BUILD_OUT = resolve(REPO_ROOT, '.build/out');
 export const EIP_170_LIMIT = 24_576;
 export const idHash = s => keccak256(stringToHex(s));
 
-// Anvil test accounts have publicly known keys. Use them only on a disposable local chain.
+// Disposable per-process local accounts funded on ephemeral Anvil nodes by startEphemeralAnvil.
 export const ANVIL_ACCOUNTS = {
-  rootAdmin: privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80'),
-  appAdmin: privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d'),
-  source: privateKeyToAccount('0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a'),
-  verifier: privateKeyToAccount('0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6'),
-  allocator: privateKeyToAccount('0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a'),
-  trigger: privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba'),
+  rootAdmin: privateKeyToAccount(generatePrivateKey()),
+  appAdmin: privateKeyToAccount(generatePrivateKey()),
+  source: privateKeyToAccount(generatePrivateKey()),
+  verifier: privateKeyToAccount(generatePrivateKey()),
+  allocator: privateKeyToAccount(generatePrivateKey()),
+  trigger: privateKeyToAccount(generatePrivateKey()),
 };
+
+const ANVIL_DEFAULT_BALANCE_HEX = '0x21e19e0c9bab2400000'; // 10,000 ETH
+
+async function fundLocalAnvilAccounts(rpcUrl, { signal, timeoutMs = 15_000 } = {}) {
+  const timeoutSignal = AbortSignal.timeout(Math.max(1, timeoutMs));
+  const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  await Promise.all(
+    Object.values(ANVIL_ACCOUNTS).map(async (account, index) => {
+      const res = await fetch(rpcUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: index + 1,
+          method: 'anvil_setBalance',
+          params: [account.address, ANVIL_DEFAULT_BALANCE_HEX],
+        }),
+        signal: requestSignal,
+      });
+      if (!res.ok) {
+        res.body?.cancel?.().catch(() => {});
+        throw new Error(`Failed to fund local Anvil account ${account.address} (HTTP ${res.status})`);
+      }
+      const body = await res.json();
+      if (body.error) {
+        throw new Error(`Failed to fund local Anvil account ${account.address}: ${body.error.message ?? JSON.stringify(body.error)}`);
+      }
+    }),
+  );
+}
 
 const CORE_ARTIFACT_SPECS = [
   'AVACorrectionDeployment',
@@ -78,101 +116,101 @@ export async function getFreePort() {
 }
 
 async function waitForRpc(rpcUrl, expectedChainId, timeoutMs = 15_000, { signal } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  const throwIfAborted = () => {
-    if (!signal?.aborted) return;
-    throw signal.reason instanceof Error ? signal.reason : new Error(`Aborted waiting for Anvil RPC at ${rpcUrl}`);
-  };
-  while (Date.now() < deadline) {
-    throwIfAborted();
+  const abortMessage = `Aborted waiting for Anvil RPC at ${rpcUrl}`;
+  throwIfAborted(signal, abortMessage);
+  const timeoutSignal = AbortSignal.timeout(Math.max(1, timeoutMs));
+  const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  while (!requestSignal.aborted) {
     try {
       const res = await fetch(rpcUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }),
-        ...(signal ? { signal } : {}),
+        signal: requestSignal,
       });
-      if (res.ok) {
+      if (!res.ok) {
+        res.body?.cancel?.().catch(() => {});
+      } else {
         const body = await res.json();
         if (body.result && Number(BigInt(body.result)) === expectedChainId) return;
       }
     } catch {
-      throwIfAborted();
-      // The node may still be starting.
+      throwIfAborted(signal, abortMessage);
+      // The node may still be starting or the total deadline elapsed.
     }
-    throwIfAborted();
-    await sleepAbortable(25, signal);
+    if (requestSignal.aborted) break;
+    await sleepAbortable(25, requestSignal);
   }
-  throwIfAborted();
+  throwIfAborted(signal, abortMessage);
   throw new Error(`Timed out waiting for Anvil RPC at ${rpcUrl} (chainId ${expectedChainId})`);
 }
 
-export async function stopChild(child) {
-  if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
-  await new Promise(resolveExit => {
+export async function stopChild(child, { escalationMs = 3_000, reapTimeoutMs = 1_000, processGroup = true } = {}) {
+  if (!child?.pid || !isChildOpen(child)) return;
+  await new Promise(resolveClose => {
+    let settled = false;
+    let clearEscalation = () => {};
+    let reapTimer = null;
     const done = () => {
-      clearTimeout(timer);
-      resolveExit();
-    };
-    const timer = setTimeout(() => {
-      child.off?.('exit', done);
-      try { child.kill('SIGKILL'); } catch {}
-      resolveExit();
-    }, 3_000);
-    timer.unref?.();
-    child.once('exit', done);
-    try {
-      if (!child.kill('SIGTERM')) {
-        child.off?.('exit', done);
-        done();
+      if (settled) return;
+      settled = true;
+      clearEscalation();
+      if (reapTimer !== null) {
+        clearTimeout(reapTimer);
+        reapTimer = null;
       }
+      child.off?.('close', done);
+      resolveClose();
+    };
+    const startReapTimer = () => {
+      if (!isChildOpen(child)) {
+        done();
+        return;
+      }
+      if (reapTimer !== null) return;
+      reapTimer = setTimeout(done, reapTimeoutMs);
+      reapTimer.unref?.();
+    };
+    const { isFiniteDelay, immediate } = classifyEscalationDelay(escalationMs);
+    const initialSignal = immediate ? 'SIGKILL' : 'SIGTERM';
+    child.once?.('close', done);
+    try {
+      clearEscalation = stopProcessGroupWithEscalation(child, initialSignal, escalationMs, {
+        onNoTarget: done,
+        onEscalate: startReapTimer,
+        processGroup,
+      });
     } catch {
-      child.off?.('exit', done);
+      done();
+      return;
+    }
+    if (!settled && (initialSignal === 'SIGKILL' || !isFiniteDelay)) {
+      startReapTimer();
+    } else if (!isChildOpen(child)) {
       done();
     }
   });
 }
 
 export async function startEphemeralAnvil(chainId, runDir, spawned, dirPrefix = 'anvil', { signal } = {}) {
-  const throwIfAborted = () => {
-    if (!signal?.aborted) return;
-    throw signal.reason instanceof Error ? signal.reason : new Error('Aborted before starting Anvil');
-  };
-  throwIfAborted();
+  const abortMessage = 'Aborted before starting Anvil';
+  throwIfAborted(signal, abortMessage);
   const port = await getFreePort();
-  throwIfAborted();
+  throwIfAborted(signal, abortMessage);
   const stateDir = resolve(runDir, `${dirPrefix}-${chainId}`);
   await mkdir(stateDir, { recursive: true });
-  throwIfAborted();
+  throwIfAborted(signal, abortMessage);
   const rpcUrl = `http://127.0.0.1:${port}`;
   const child = spawn(
     'anvil',
     ['--host', '127.0.0.1', '--port', String(port), '--chain-id', String(chainId), '--hardfork', 'cancun', '--silent'],
-    { cwd: stateDir, stdio: ['ignore', 'ignore', 'pipe'] },
+    { cwd: stateDir, stdio: ['ignore', 'ignore', 'pipe'], detached: true },
   );
   const instance = { chainId, rpcUrl, child };
   // Track the child before waiting for readiness so cleanup also covers startup failures.
   spawned.push(instance);
-  const MAX_STDERR_BYTES = 16_384;
-  const stderrChunks = [];
-  let stderrBytes = 0;
-  let stderrTruncated = false;
-  const onStderr = chunk => {
-    if (stderrBytes >= MAX_STDERR_BYTES) {
-      stderrTruncated = true;
-      return;
-    }
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    const remaining = MAX_STDERR_BYTES - stderrBytes;
-    if (buf.length <= remaining) {
-      stderrChunks.push(buf);
-      stderrBytes += buf.length;
-    } else {
-      stderrChunks.push(buf.subarray(0, remaining));
-      stderrBytes = MAX_STDERR_BYTES;
-      stderrTruncated = true;
-    }
-  };
+  const stderrCollector = createBoundedTextCollector(16_384);
+  const onStderr = chunk => stderrCollector.push(chunk);
   child.stderr.on('data', onStderr);
   const startupAbort = new AbortController();
   const onExternalAbort = () => {
@@ -197,11 +235,10 @@ export async function startEphemeralAnvil(chainId, runDir, spawned, dirPrefix = 
   child.once('exit', onEarlyExit);
   try {
     await waitForRpc(rpcUrl, chainId, 15_000, { signal: startupAbort.signal });
+    await fundLocalAnvilAccounts(rpcUrl, { signal: startupAbort.signal });
   } catch (err) {
     await stopChild(child);
-    const stderr = stderrChunks.length > 0
-      ? `${Buffer.concat(stderrChunks).toString('utf8')}${stderrTruncated ? '\n...(truncated)' : ''}`
-      : '';
+    const stderr = stderrCollector.text();
     throw new Error(`${err.message}${stderr ? `\nAnvil stderr: ${stderr}` : ''}`);
   } finally {
     signal?.removeEventListener('abort', onExternalAbort);
@@ -209,7 +246,7 @@ export async function startEphemeralAnvil(chainId, runDir, spawned, dirPrefix = 
     child.off('error', onSpawnError);
     child.stderr?.off('data', onStderr);
     child.stderr?.resume();
-    stderrChunks.length = 0;
+    stderrCollector.clear();
   }
   return instance;
 }
@@ -218,6 +255,15 @@ export async function withTempScope(prefix, fn, { removeDir = rm } = {}) {
   await mkdir(dirname(prefix), { recursive: true });
   const runDir = await mkdtemp(`${prefix}-`);
   const spawned = [];
+  const activeCleanupChildren = new Map();
+  const mergeChildProcessGroup = (map, inst) => {
+    const child = inst?.child ?? inst;
+    const processGroup = inst?.processGroup ?? true;
+    if (!child) return { child: null, processGroup };
+    const mergedProcessGroup = map.has(child) ? (map.get(child) && processGroup) : processGroup;
+    map.set(child, mergedProcessGroup);
+    return { child, processGroup: mergedProcessGroup };
+  };
   const abortController = new AbortController();
   let cleanupPromise = null;
   const cleanup = (reason = new Error('Temporary harness scope closed')) => {
@@ -227,7 +273,22 @@ export async function withTempScope(prefix, fn, { removeDir = rm } = {}) {
       for (let pass = 0; pass < MAX_CLEANUP_PASSES; pass++) {
         if (spawned.length > 0) {
           const batch = spawned.splice(0);
-          await Promise.all(batch.map(inst => stopChild(inst?.child ?? inst)));
+          const mergedBatch = new Map();
+          for (const inst of batch) {
+            const { child, processGroup } = mergeChildProcessGroup(activeCleanupChildren, inst);
+            if (child) mergedBatch.set(child, processGroup);
+          }
+          await Promise.all([...mergedBatch.entries()].map(async ([child, processGroup]) => {
+            try {
+              await stopChild(child, { processGroup });
+            } finally {
+              if (!isChildOpen(child)) {
+                activeCleanupChildren.delete(child);
+              } else if (typeof child.once === 'function') {
+                child.once('close', () => activeCleanupChildren.delete(child));
+              }
+            }
+          }));
           if (spawned.length > 0) continue;
         }
         let removeError = null;
@@ -245,9 +306,22 @@ export async function withTempScope(prefix, fn, { removeDir = rm } = {}) {
     })();
     return cleanupPromise;
   };
+  const forceKillAll = () => {
+    const targets = new Map(activeCleanupChildren);
+    for (const inst of spawned) {
+      mergeChildProcessGroup(targets, inst);
+    }
+    for (const [child, processGroup] of targets) {
+      if (!child?.pid || !isChildOpen(child)) continue;
+      try { signalProcessGroup(child, 'SIGKILL', { processGroup }); } catch {}
+    }
+  };
   let exiting = false;
   const onSignal = (sig, exitCode) => {
-    if (exiting) return;
+    if (exiting) {
+      forceKillAll();
+      process.exit(exitCode);
+    }
     exiting = true;
     cleanup(new Error(`Temporary harness scope interrupted (${sig})`))
       .then(() => process.exit(exitCode), () => process.exit(exitCode));
@@ -259,9 +333,12 @@ export async function withTempScope(prefix, fn, { removeDir = rm } = {}) {
   try {
     return await fn(spawned, runDir, abortController.signal);
   } finally {
-    process.off('SIGINT', onSigint);
-    process.off('SIGTERM', onSigterm);
-    await cleanup();
+    try {
+      await cleanup();
+    } finally {
+      process.off('SIGINT', onSigint);
+      process.off('SIGTERM', onSigterm);
+    }
   }
 }
 

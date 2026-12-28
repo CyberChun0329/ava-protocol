@@ -13,9 +13,9 @@ import {AVAIdentityRegistry} from "../../core/AVAIdentityRegistry.sol";
 ///      AVAApplicationRegistry, AVAAuthorityMatrix, and AVAIdentityRegistry without mirroring state.
 library AVACommitmentRuleLib {
     // Authority-configured approval rules.
-    uint8 internal constant RULE_STANDING = 0; // S: Retained formation-time approval
-    uint8 internal constant RULE_LIVE = 1; // L: Live authority required at execution
-    uint8 internal constant RULE_UNINTERRUPTED = 2; // U: Live authority with zero revocations since selection
+    uint8 internal constant RULE_STANDING = 0; // RULE_STANDING: Retained formation-time approval
+    uint8 internal constant RULE_LIVE = 1; // RULE_LIVE: Live authority required at execution
+    uint8 internal constant RULE_UNINTERRUPTED = 2; // RULE_UNINTERRUPTED: Live authority with zero revocations since selection
 
     // Authority-configured assessment rules.
     uint8 internal constant ASSESSMENT_AT_SELECTION = 0;
@@ -32,8 +32,8 @@ library AVACommitmentRuleLib {
         STAY_ACTIVE, // 6: Active stay on obligation, case scope, or enclosing scope
         SUBJECT_MISMATCH, // 7: Missing or mismatched canonical subject binding
         SUBJECT_INACTIVE, // 8: Pinned original subject deactivated or replaced
-        AUTHORITY_REVOKED, // 9: Permission currently disallowed (under L or U)
-        AUTHORITY_INTERRUPTED, // 10: Permission restored after a revocation break (under U)
+        AUTHORITY_REVOKED, // 9: Permission currently disallowed (under RULE_LIVE or RULE_UNINTERRUPTED)
+        AUTHORITY_INTERRUPTED, // 10: Permission restored after a revocation break (under RULE_UNINTERRUPTED)
         ASSESSMENT_INVALID, // 11: Origin assessment no longer Vested at origin transition (under AtExecution)
         INVALID_FORMATION, // 12: Formation flags, temporal bounds, mode, or effect commitment invalid
         EFFECT_UNKNOWN, // 13: External effect state uncertain; refuses duplicate production
@@ -65,7 +65,10 @@ library AVACommitmentRuleLib {
         bool emptyBatch;
     }
 
-    /// @notice Pure canonical 4-bit refusal evaluator for commitment rule v1 (strict priority 1..15).
+    /// @notice Pure canonical 4-bit refusal specification oracle for commitment rule v1 (strict priority 1..15).
+    /// @dev Mirrors `AVABatchCommitmentExtension._enforceAndConsumeSlot` (where `formationValid` includes non-zero
+    ///      `obligationId`, `effectHash`, `actor`, `expectedSubjectId`, `originStateId`, `originTransitionId`,
+    ///      valid `mode`, required `formFlags`, and `isValidTemporalBounds`).
     function evaluateRule(RuleConfig memory cfg, RuleFacts memory facts) internal pure returns (RefusalCode) {
         if (!facts.orderExists) return RefusalCode.NO_ORDER;
         if (facts.consumed) return RefusalCode.CONSUMED;
@@ -94,10 +97,22 @@ library AVACommitmentRuleLib {
     }
 
     /// @notice Canonical domain-separated commitment to a commitment rule v1 configuration.
-    function ruleConfigHash(RuleConfig memory cfg) internal pure returns (bytes32) {
-        return keccak256(
-            abi.encode("commitment.rule-config.v1", cfg.approvalRule, cfg.assessmentRule, cfg.requireActiveSubjectOnS)
-        );
+    function ruleConfigHash(RuleConfig memory cfg) internal pure returns (bytes32 hash) {
+        uint8 approvalRule = cfg.approvalRule;
+        uint8 assessmentRule = cfg.assessmentRule;
+        bool requireActiveSubjectOnS = cfg.requireActiveSubjectOnS;
+        bytes32 domain = bytes32("commitment.rule-config.v1");
+        // Matches keccak256(abi.encode("commitment.rule-config.v1", approvalRule, assessmentRule, requireActiveSubjectOnS)).
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, 0x80)
+            mstore(add(ptr, 0x20), and(approvalRule, 0xff))
+            mstore(add(ptr, 0x40), and(assessmentRule, 0xff))
+            mstore(add(ptr, 0x60), iszero(iszero(requireActiveSubjectOnS)))
+            mstore(add(ptr, 0x80), 0x19)
+            mstore(add(ptr, 0xa0), domain)
+            hash := keccak256(ptr, 0xc0)
+        }
     }
 
     /// @notice Validates finite positive temporal bounds on-chain: 0 < selectedAt <= dueTick.

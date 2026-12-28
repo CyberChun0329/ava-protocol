@@ -4,8 +4,7 @@ import { getAddress, isAddress, keccak256, parseTransaction, recoverTransactionA
   type Address, type Hex, type PublicClient, type TransactionSerialized } from 'viem';
 
 import { classifyReceiptPlacement, hasDeployedContractCode, type TransactionRecord } from '@ava-protocol/sdk';
-import { BYTES32_HEX, HEX_BYTES_RE, normalizeChainPin, parseUint256Hex, sameBlockHash } from './chain-policy.ts';
-import { mapBounded } from './concurrency.ts';
+import { CONTROL_CHAR_RE, HEX_BYTES_RE, MAX_SAFE_BIGINT, isBytes32Hex, normalizeChainPin, parseUint256Hex, sameBlockHash } from './chain-policy.ts';
 import { inImmediateTxn, openWalDatabase } from './sqlite.ts';
 import { WorkQueue } from './work-queue.ts';
 export type { TransactionRecord } from '@ava-protocol/sdk';
@@ -14,10 +13,9 @@ export class TransactionValidationError extends Error {}
 export class TransactionConflictError extends Error {}
 
 const SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const MAX_RAW_TX_HEX_LEN = 2 + 128 * 1024 * 2;
-const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const REPLACEMENT_RECEIPT_CONCURRENCY = 4;
+const MAX_REPLACEMENTS_PER_NONCE = 64;
 
 type StoredTransaction = {
   hash: Hex; raw: Hex; sender: Address; target: Address; nonce: string;
@@ -62,6 +60,7 @@ export class AvaTransactions {
   private readonly stmtInsertKey: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtUpdateKeyHash: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtRootHash: ReturnType<DatabaseSync['prepare']>;
+  private readonly stmtCountSenderNonceOthers: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtSenderNonceHashes: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtBySenderNonce: ReturnType<DatabaseSync['prepare']>;
   private readonly stmtInsertTx: ReturnType<DatabaseSync['prepare']>;
@@ -130,7 +129,8 @@ export class AvaTransactions {
       this.stmtInsertKey = this.db.prepare('INSERT OR IGNORE INTO t_keys (key, hash) VALUES (?, ?)');
       this.stmtUpdateKeyHash = this.db.prepare('UPDATE t_keys SET hash = ? WHERE key = ?');
       this.stmtRootHash = this.db.prepare('SELECT hash FROM t_transactions WHERE sender = ? AND nonce = ? ORDER BY rowid ASC LIMIT 1');
-      this.stmtSenderNonceHashes = this.db.prepare('SELECT hash FROM t_transactions WHERE sender = ? AND nonce = ? ORDER BY rowid DESC');
+      this.stmtCountSenderNonceOthers = this.db.prepare('SELECT COUNT(*) AS count FROM t_transactions WHERE sender = ? AND nonce = ? AND hash != ?');
+      this.stmtSenderNonceHashes = this.db.prepare('SELECT hash FROM t_transactions WHERE sender = ? AND nonce = ? AND hash != ? ORDER BY rowid DESC');
       this.stmtBySenderNonce = this.db.prepare('SELECT * FROM t_transactions WHERE sender = ? AND nonce = ? AND superseded_by IS NULL');
       this.stmtInsertTx = this.db.prepare(`INSERT OR IGNORE INTO t_transactions
         (hash, raw, sender, target, nonce, status, updated_at, superseded_by) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`);
@@ -145,18 +145,7 @@ export class AvaTransactions {
       );
       const context = this.context();
       if (context) {
-        const expectedAnchor = this.chainAnchorBlock === 0n ? undefined : this.chainAnchorBlock.toString();
-        if (context.chainId !== this.chainId
-          || context.anchorBlock !== expectedAnchor
-          || (this.expectedGenesisHash && !sameBlockHash(context.genesisHash, this.expectedGenesisHash))) {
-          throw new TransactionValidationError('Database belongs to a different chain genesis, target set, or confirmation policy');
-        }
-        const targetsMatch = JSON.stringify(context.targets) === JSON.stringify(this.targets);
-        const validExpansion = this.allowSourceExpansion
-          && context.targets.every(target => this.targetSet.has(target));
-        if (context.confirmations !== this.requiredConfirmations || (!targetsMatch && !validExpansion)) {
-          throw new TransactionValidationError('Database target set or confirmation policy does not match');
-        }
+        this.assertContextCompatible(context, this.expectedGenesisHash);
       }
     } catch (error) {
       try { this.db.close(); } catch { /* ignore */ }
@@ -292,6 +281,10 @@ export class AvaTransactions {
           }
           if (this.stmtByHash.get(newHash)) {
             throw new TransactionConflictError('Replacement transaction hash already exists');
+          }
+          const priorCount = Number((this.stmtCountSenderNonceOthers.get(existing.sender, existing.nonce, existing.hash) as { count: number }).count);
+          if (priorCount >= MAX_REPLACEMENTS_PER_NONCE) {
+            throw new TransactionConflictError('Too many replacement transactions for this sender nonce');
           }
           this.stmtInsertTx.run(nextRow.hash, nextRow.raw, nextRow.sender, nextRow.target, nextRow.nonce, nextRow.status, nextRow.updated_at);
           this.promoteActiveHash(newHash, existing.sender, existing.nonce, false);
@@ -545,9 +538,27 @@ export class AvaTransactions {
     return row ? JSON.parse(row.value) as Context : undefined;
   }
 
+  private assertContextCompatible(existing: Context, expectedGenesisHash?: Hex): boolean {
+    const expectedAnchor = this.chainAnchorBlock === 0n ? undefined : this.chainAnchorBlock.toString();
+    if (expectedGenesisHash && !sameBlockHash(existing.genesisHash, expectedGenesisHash)) {
+      throw new TransactionValidationError('Database belongs to a different chain genesis');
+    }
+    if (existing.chainId !== this.chainId || existing.anchorBlock !== expectedAnchor) {
+      throw new TransactionValidationError('Database belongs to a different chain genesis, target set, or confirmation policy');
+    }
+    const targetsMatch = existing.targets.length === this.targets.length
+      && existing.targets.every((target, index) => target === this.targets[index]);
+    const validExpansion = this.allowSourceExpansion
+      && existing.targets.every(target => this.targetSet.has(target));
+    if (existing.confirmations !== this.requiredConfirmations || (!targetsMatch && !validExpansion)) {
+      throw new TransactionValidationError('Database target set or confirmation policy does not match');
+    }
+    return !targetsMatch;
+  }
+
   /** Bind the relay to the chain identity already verified by the service index. */
   bindChain(chainId: number, genesisHash: Hex): void {
-    if (chainId !== this.chainId || !BYTES32_HEX.test(genesisHash)) {
+    if (chainId !== this.chainId || !isBytes32Hex(genesisHash)) {
       throw new TransactionValidationError('Invalid chain identity');
     }
     if (this.expectedGenesisHash && !sameBlockHash(genesisHash, this.expectedGenesisHash)) {
@@ -565,14 +576,10 @@ export class AvaTransactions {
       if (!existing) {
         existing = this.stmtInsertContext.run(serialized).changes ? current : this.context();
       }
-      if (!existing || !sameBlockHash(existing.genesisHash, genesisHash)) {
+      if (!existing) {
         throw new TransactionValidationError('Database belongs to a different chain genesis');
       }
-      if (existing !== current && JSON.stringify({ ...existing, genesisHash }) !== serialized) {
-        if (!this.allowSourceExpansion || existing.chainId !== chainId || existing.anchorBlock !== current.anchorBlock
-          || existing.confirmations !== this.requiredConfirmations || !existing.targets.every(target => this.targetSet.has(target))) {
-          throw new TransactionValidationError('Database belongs to a different chain genesis, target set, or confirmation policy');
-        }
+      if (existing !== current && this.assertContextCompatible(existing, genesisHash)) {
         this.stmtUpdateContext.run(serialized);
       }
     });
@@ -588,13 +595,13 @@ export class AvaTransactions {
     if (chainId !== this.chainId) {
       throw new TransactionValidationError(
         this.chainId === 31337
-          ? 'AvaTransactions only supports local chain 31337'
-          : `AvaTransactions only supports configured chain ${this.chainId}`,
+          ? 'Relay only supports local chain 31337'
+          : `Relay only supports configured chain ${this.chainId}`,
       );
     }
     if (genesisResult.status === 'rejected') throw genesisResult.reason;
     const genesis = genesisResult.value;
-    if (genesis?.number !== this.chainAnchorBlock || !genesis.hash || !BYTES32_HEX.test(genesis.hash)) {
+    if (genesis?.number !== this.chainAnchorBlock || !isBytes32Hex(genesis.hash)) {
       throw new Error('Chain anchor verification unavailable');
     }
     this.bindChain(chainId, genesis.hash);
@@ -646,12 +653,8 @@ export class AvaTransactions {
   }
 
   private replacementHashes(row: StoredTransaction): Hex[] {
-    const rows = this.stmtSenderNonceHashes.all(row.sender, row.nonce) as { hash: Hex }[];
-    const out: Hex[] = [];
-    for (const r of rows) {
-      if (r.hash !== row.hash) out.push(r.hash);
-    }
-    return out;
+    const rows = this.stmtSenderNonceHashes.all(row.sender, row.nonce, row.hash) as { hash: Hex }[];
+    return rows.map(r => r.hash);
   }
 
   private async assertDeployedTarget(address: Address): Promise<void> {
@@ -756,21 +759,16 @@ export class AvaTransactions {
 
     const replacements = this.replacementHashes(row);
     if (replacements.length > 0) {
-      const replacementReceipts = await mapBounded(
-        replacements,
-        REPLACEMENT_RECEIPT_CONCURRENCY,
-        async (hash): Promise<PromiseSettledResult<Awaited<ReturnType<PublicClient['getTransactionReceipt']>>>> => {
-          try {
-            return { status: 'fulfilled', value: await this.client.getTransactionReceipt({ hash }) };
-          } catch (reason) {
-            return { status: 'rejected', reason };
-          }
-        },
-      );
-      for (let i = 0; i < replacements.length; i++) {
-        const outcome = await this.evaluateCandidateReceipt(key, row, replacements[i]!, replacementReceipts[i]!);
-        if (outcome.kind === 'matched') return outcome.observation;
-        if (outcome.kind === 'unavailable') unavailable = true;
+      for (let offset = 0; offset < replacements.length; offset += REPLACEMENT_RECEIPT_CONCURRENCY) {
+        const wave = replacements.slice(offset, offset + REPLACEMENT_RECEIPT_CONCURRENCY);
+        const waveReceipts = await Promise.allSettled(
+          wave.map(async hash => this.client.getTransactionReceipt({ hash })),
+        );
+        for (let i = 0; i < wave.length; i++) {
+          const outcome = await this.evaluateCandidateReceipt(key, row, wave[i]!, waveReceipts[i]!);
+          if (outcome.kind === 'matched') return outcome.observation;
+          if (outcome.kind === 'unavailable') unavailable = true;
+        }
       }
     }
     if (unavailable) return this.unverified(key, row, 'Receipt verification unavailable');
@@ -815,8 +813,15 @@ export class AvaTransactions {
       | Pick<StoredTransaction, 'status' | 'error'>
       | Pick<StoredTransaction, 'status' | 'block_number' | 'block_hash' | 'confirmations' | 'error'>,
   ): StoredTransaction {
-    const now = new Date().toISOString();
     if ('confirmations' in values) {
+      if (row.status === values.status
+        && row.block_number === values.block_number
+        && row.block_hash === values.block_hash
+        && row.confirmations === values.confirmations
+        && row.error === values.error) {
+        return row;
+      }
+      const now = new Date().toISOString();
       this.stmtUpdateFull.run(
         values.status,
         values.block_number,
@@ -828,6 +833,10 @@ export class AvaTransactions {
       );
       return { ...row, ...values, updated_at: now };
     }
+    if (row.status === values.status && row.error === values.error) {
+      return row;
+    }
+    const now = new Date().toISOString();
     this.stmtUpdateStatus.run(values.status, values.error, now, row.hash);
     return { ...row, ...values, updated_at: now };
   }

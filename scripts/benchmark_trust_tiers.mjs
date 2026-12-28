@@ -41,7 +41,8 @@ import {
   stopChild,
   withTempScope,
 } from './local-core-harness.mjs';
-import { createBoundedTextCollector, parseGasSnapshot as parseRawGasSnapshot } from './script-helpers.mjs';
+import { createBoundedTextCollector, parseGasSnapshot as parseRawGasSnapshot, throwIfAborted } from './script-helpers.mjs';
+import { buildDefaultModuleBindings } from '../deploy/trust-tiers/trust-tier-helpers.mjs';
 
 const GAS_SNAPSHOT_PATH = resolve(REPO_ROOT, '.gas-snapshot');
 const TEMP_PREFIX = resolve(REPO_ROOT, '.tmp/benchmark-trust-tiers');
@@ -131,32 +132,6 @@ async function sendAndMeasure(walletClient, publicClient, params) {
   return { hash, receipt, gasUsed: receipt.gasUsed, ms };
 }
 
-const EXTENSION_CAPABILITIES = new Set([
-  'STANDING_COMPUTATION', 'STANDING_CREDENTIAL', 'REWARD', 'PRIORITY', 'PENALTY', 'RESTORATION', 'VALUE_EXECUTION',
-]);
-
-const CAPABILITY_KEYS = [
-  ['APPLICATION', 'application'],
-  ['ATTRIBUTION', 'attribution'],
-  ['VERIFICATION', 'verification'],
-  ['TRANSITION_RULE', 'transition-rule'],
-  ['EVIDENCE_POLICY', 'evidence-policy'],
-  ['DISCLOSURE_POLICY', 'disclosure-policy'],
-  ['CHALLENGE_POLICY', 'challenge-policy'],
-  ['AUTHORITY_POLICY', 'authority-policy'],
-  ['STANDING', 'standing'],
-  ['ALLOCATION', 'allocation'],
-  ['CONSEQUENCE', 'consequence'],
-  ['EVIDENCE_LIFECYCLE', 'evidence-lifecycle'],
-  ['STANDING_COMPUTATION', 'standing-computation'],
-  ['STANDING_CREDENTIAL', 'standing-credential'],
-  ['REWARD', 'reward'],
-  ['PRIORITY', 'administrative-priority'],
-  ['PENALTY', 'penalty'],
-  ['RESTORATION', 'restoration'],
-  ['VALUE_EXECUTION', 'value-execution'],
-].map(([name, slug]) => [name, idHash(`ava.capability.${slug}.v1`)]);
-
 const ACTIONS = Object.fromEntries([
   ['REGISTER_RULE_PACKAGE', 'core.register-rule-package'],
   ['REGISTER_DISCLOSURE_POLICY', 'core.register-disclosure-policy'],
@@ -175,9 +150,7 @@ const executorAbi = parseAbi([
 ]);
 
 async function benchmarkLocalEvm(iterations, runDir, spawned, { signal } = {}) {
-  if (signal?.aborted) {
-    throw signal.reason instanceof Error ? signal.reason : new Error('Aborted before EVM benchmark');
-  }
+  throwIfAborted(signal, 'Aborted before EVM benchmark');
   const [artifacts, anvil] = await Promise.all([
     loadCoreArtifacts(BENCH_EXTRA_ARTIFACTS),
     startEphemeralAnvil(BENCH_CHAIN_ID, runDir, spawned, 'anvil', { signal }),
@@ -213,9 +186,14 @@ async function benchmarkLocalEvm(iterations, runDir, spawned, { signal } = {}) {
   const SUBJ_VERIFIER = benchId('subject.verifier');
   const SUBJ_ALLOCATOR = benchId('subject.allocator');
 
-  const defaultCorePolicy = (await deployContract(wallets.appAdmin, publicClient, artifacts.DefaultAVACorePolicyBundle)).address;
-  const defaultExtensionPolicy = (await deployContract(wallets.appAdmin, publicClient, artifacts.DefaultAVAExtensionPolicyModule)).address;
-  const appModule = (await deployContract(wallets.appAdmin, publicClient, artifacts.PermissiveApplicationModule, [appId])).address;
+  const policyDeploySteps = [];
+  const trackPolicyDeploy = async (label, artifact, args = []) => {
+    const res = await deployContract(wallets.appAdmin, publicClient, artifact, args);
+    policyDeploySteps.push({ label, gasUsed: Number(res.gasUsed), ms: round(res.ms, 2) });
+    return res;
+  };
+  const defaultCorePolicy = (await trackPolicyDeploy('DefaultAVACorePolicyBundle', artifacts.DefaultAVACorePolicyBundle)).address;
+  const defaultExtensionPolicy = (await trackPolicyDeploy('DefaultAVAExtensionPolicyModule', artifacts.DefaultAVAExtensionPolicyModule)).address;
 
   let executorAddress;
   let executorMode;
@@ -239,6 +217,10 @@ async function benchmarkLocalEvm(iterations, runDir, spawned, { signal } = {}) {
     setupSteps.push({ label, gasUsed: Number(res.gasUsed), ms: round(res.ms, 2) });
     return res;
   };
+
+  const appModuleDeploy = await deployContract(wallets.appAdmin, publicClient, artifacts.PermissiveApplicationModule, [appId]);
+  const appModule = appModuleDeploy.address;
+  setupSteps.push({ label: 'deployApplicationModule', gasUsed: Number(appModuleDeploy.gasUsed), ms: round(appModuleDeploy.ms, 2) });
 
   await trackSetup('registerApplication', wallets.rootAdmin, {
     address: applications,
@@ -282,12 +264,7 @@ async function benchmarkLocalEvm(iterations, runDir, spawned, { signal } = {}) {
     ],
   });
 
-  const bindings = CAPABILITY_KEYS.map(([name, capabilityKey]) => ({
-    capabilityKey,
-    module: name === 'APPLICATION'
-      ? appModule
-      : EXTENSION_CAPABILITIES.has(name) ? defaultExtensionPolicy : defaultCorePolicy,
-  }));
+  const bindings = buildDefaultModuleBindings(appModule, defaultCorePolicy, defaultExtensionPolicy);
 
   await trackSetup('registerRulePackage(19 modules)', wallets.appAdmin, {
     address: packages,
@@ -447,6 +424,12 @@ async function benchmarkLocalEvm(iterations, runDir, spawned, { signal } = {}) {
       ),
       runtimeSizes,
     },
+    sharedPolicyDeployment: {
+      txCount: policyDeploySteps.length,
+      totalGas: policyDeploySteps.reduce((acc, s) => acc + s.gasUsed, 0),
+      totalMs: round(policyDeploySteps.reduce((acc, s) => acc + s.ms, 0), 2),
+      steps: policyDeploySteps,
+    },
     applicationSetup: {
       txCount: setupSteps.length,
       totalGas: setupTotalGas,
@@ -465,22 +448,22 @@ async function benchmarkLocalEvm(iterations, runDir, spawned, { signal } = {}) {
 }
 
 const CURATED_GAS_ROWS = [
-  ['Core Event-Time & Authority', 'AVAEventTime same-second shared timeline check', 'AVAEventTimeTest:testSameSecondRequiresSharedTimeline'],
-  ['Core Event-Time & Authority', 'Authority batch grant & revoke', 'AuthorityBatchTest:testBatchGrantAndRevokePreserveCanonicalAuthority'],
-  ['Core Triad (Verification & Dependencies)', 'Compound formation + transition storage cost', 'KernelCompoundTest:testTransitionStorageFormationCost'],
-  ['Core Triad (Verification & Dependencies)', 'Adversarial dependency DAG (fan-out 16)', 'AdversarialDependencyCostTest:testAdversarialCostDistinctFanout16'],
-  ['Decisions (Finite Catalogue & Support Pools)', 'DecisionGas Representative workload', 'DecisionGasRepresentativeTest:testPublicDecisionGasBudgetAndOnceOnlyGates'],
-  ['Decisions (Finite Catalogue & Support Pools)', 'DecisionGas Shared Maximum workload', 'DecisionGasSharedMaximumTest:testPublicDecisionGasBudgetAndOnceOnlyGates'],
-  ['Decisions (Finite Catalogue & Support Pools)', 'DecisionGas Independent Maximum (IndepMax)', 'DecisionGasIndependentMaximumTest:testPublicDecisionGasBudgetAndOnceOnlyGates'],
-  ['Allocation, Split Execution & Corrections', 'Atomic request allocation lifecycle', 'RequestAllocationTest:testSuccessfulAtomicLifecycleStoresOriginalAllocatorAndTrigger'],
-  ['Allocation, Split Execution & Corrections', 'Split execution FailedNoEffect recovery', 'ExecutionRecoveryTest:testNoEffectFailureRecoversOnceAndAppliesOneRealEffect'],
-  ['Allocation, Split Execution & Corrections', 'Independent Core correction review withdrawal', 'CoreCorrectionReviewTest:testIndependentWithdrawalSurvivesOrdinaryVetoAndHistoricalInputLoss'],
+  ['Event-Time & Authority', 'Same-second shared timeline check', 'AVAEventTimeTest:testSameSecondRequiresSharedTimeline'],
+  ['Event-Time & Authority', 'Authority batch grant & revoke', 'AuthorityBatchTest:testBatchGrantAndRevokePreserveCanonicalAuthority'],
+  ['Verification & Dependencies', 'Compound formation + transition storage cost', 'KernelCompoundTest:testTransitionStorageFormationCost'],
+  ['Verification & Dependencies', 'Dependency DAG stress test (fan-out 16)', 'AdversarialDependencyCostTest:testAdversarialCostDistinctFanout16'],
+  ['Decisions & Support Pools', 'Decision gas (representative workload)', 'DecisionGasRepresentativeTest:testPublicDecisionGasBudgetAndOnceOnlyGates'],
+  ['Decisions & Support Pools', 'Decision gas (shared maximum workload)', 'DecisionGasSharedMaximumTest:testPublicDecisionGasBudgetAndOnceOnlyGates'],
+  ['Decisions & Support Pools', 'Decision gas (independent maximum workload)', 'DecisionGasIndependentMaximumTest:testPublicDecisionGasBudgetAndOnceOnlyGates'],
+  ['Allocation, Execution & Corrections', 'Atomic request allocation lifecycle', 'RequestAllocationTest:testSuccessfulAtomicLifecycleStoresOriginalAllocatorAndTrigger'],
+  ['Allocation, Execution & Corrections', 'Split execution recovery after a no-effect failure', 'ExecutionRecoveryTest:testNoEffectFailureRecoversOnceAndAppliesOneRealEffect'],
+  ['Allocation, Execution & Corrections', 'Independent correction review withdrawal', 'CoreCorrectionReviewTest:testIndependentWithdrawalSurvivesOrdinaryVetoAndHistoricalInputLoss'],
   ['Delegation v1 & v2', 'Single-hop L2 scoped execution + quota (v1)', 'AgentDelegationTest:testL2ScopedEvidenceAndGovernedObjectExecutionWithQuotaAndRelayedSignature'],
   ['Delegation v1 & v2', 'Single-hop L1 ERC-1271 off-chain receipt (v1)', 'AgentDelegationTest:testL1DelegatedOffchainReceiptAndSignedEvidenceWithErc1271AndOwnerCompatibility'],
   ['Delegation v1 & v2', 'Multi-hop depth-4 hierarchical execution (v2)', 'HierarchicalDelegationTest:testMaxDelegationDepthFourSucceedsAndDepthFiveReverts'],
   ['Delegation v1 & v2', 'Multi-hop L1 off-chain receipt & signed evidence (v2)', 'HierarchicalDelegationTest:testMultiHopL1OffchainReceiptAndSignedEvidenceVerification'],
   ['Liveness, Lease & Keeper', 'Deadline timeout outcomes & batch sweep', 'LivenessAndLeaseExtensionTest:testAllThreeTimeoutOutcomesAndBatchSweepAfterDeadline'],
-  ['Liveness, Lease & Keeper', 'Operational lease policy over Core authority', 'LivenessAndLeaseExtensionTest:testLeasePolicyCoreAuthorityIntegrationBoundariesRenewalsAndRevocations'],
+  ['Liveness, Lease & Keeper', 'Operational lease policy over authority matrix', 'LivenessAndLeaseExtensionTest:testLeasePolicyCoreAuthorityIntegrationBoundariesRenewalsAndRevocations'],
   ['Cross-Kernel Recognition', 'End-to-end dual-kernel recognition & allocation', 'CrossKernelRecognitionTest:testEndToEndDualKernelRecognitionAndAllocation'],
   ['Cross-Kernel Recognition', 'Upstream correction revocation & downstream invalidation', 'CrossKernelRecognitionTest:testUpstreamCorrectionRevocationInvalidatesDownstreamWhilePreservingHistory'],
   ['Institutional Patterns', 'Separation of duties & conflict recusal', 'SeparationAndRecusalPatternTest:testPositiveSeparationOfDutiesFlow'],
@@ -509,19 +492,15 @@ async function parseGasSnapshot() {
 
 function locateCustodyBinary() {
   const candidates = [
-    { path: resolve(REPO_ROOT, '.build/rust-target/release/ava-custody'), profile: 'release' },
     { path: resolve(REPO_ROOT, 'packages/ava-service/dist/bin/ava-custody'), profile: 'release-bundled' },
+    { path: resolve(REPO_ROOT, '.build/rust-target/release/ava-custody'), profile: 'release' },
     { path: resolve(REPO_ROOT, '.build/rust-target/debug/ava-custody'), profile: 'debug' },
   ];
   return candidates.find(c => existsSync(c.path)) ?? null;
 }
 
 async function benchmarkRustCustody(cryptoIterations, runDir, spawned, { signal } = {}) {
-  const throwIfAborted = () => {
-    if (!signal?.aborted) return;
-    throw signal.reason instanceof Error ? signal.reason : new Error('Aborted Rust custody benchmark');
-  };
-  throwIfAborted();
+  throwIfAborted(signal, 'Aborted Rust custody benchmark');
   const found = locateCustodyBinary();
   if (!found) {
     return {
@@ -541,12 +520,13 @@ async function benchmarkRustCustody(cryptoIterations, runDir, spawned, { signal 
 
   const samplePayload = randomBytes(4096);
   const samplePayloadBase64 = samplePayload.toString('base64');
-  throwIfAborted();
+  throwIfAborted(signal, 'Aborted Rust custody benchmark');
   const started = performance.now();
   const worker = spawn(found.path, ['material-custody', '--worker'], {
     cwd: realCustodyRoot,
     env: { ...process.env, AVA_CUSTODY_ROOT: realCustodyRoot },
     stdio: ['pipe', 'pipe', 'pipe'],
+    detached: true,
   });
   spawned.push({ child: worker });
   const rl = createInterface({ input: worker.stdout });
@@ -636,12 +616,29 @@ async function benchmarkRustCustody(cryptoIterations, runDir, spawned, { signal 
     }
 
     worker.stdin.end();
-    await stopChild(worker);
+    if (worker.exitCode === null && worker.signalCode === null && !signal?.aborted) {
+      await new Promise(resolveExit => {
+        const done = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', done);
+          worker.off('exit', done);
+          resolveExit();
+        };
+        const timer = setTimeout(done, 500);
+        timer.unref?.();
+        signal?.addEventListener('abort', done, { once: true });
+        worker.once('exit', done);
+      });
+    }
+    throwIfAborted(signal, 'Aborted Rust custody benchmark');
 
     return {
       status: 'ok',
       binaryPath: relative(REPO_ROOT, found.path),
       profile: found.profile,
+      ...(found.profile === 'debug'
+        ? { warning: 'Measured with an unoptimized debug binary; run "npm run build:runtime" for representative release latency.' }
+        : {}),
       binarySizeBytes: binInfo.size,
       suite: lastSuite,
       payloadBytes: samplePayload.length,
@@ -665,7 +662,7 @@ async function benchmarkRustCustody(cryptoIterations, runDir, spawned, { signal 
   }
 }
 
-function buildThreeTierProjections(steadyClosedLoopGas, coreDeployTotalGas) {
+function buildThreeTierProjections(steadyClosedLoopGas, coreDeployTotalGas, executorMode) {
   const ethPriceScenarios = [2500, 3500];
   const calcUsd = (gas, gwei, ethUsd) => (gas * gwei * 1e-9) * ethUsd;
   const priceMap = (gas, gwei, digits) => Object.fromEntries(
@@ -683,8 +680,13 @@ function buildThreeTierProjections(steadyClosedLoopGas, coreDeployTotalGas) {
     ['Tier 3: Public L1 Mainnet (30 gwei)', '30 gwei execution gas', l1Finality, 30, 2, 2],
   ];
 
+  const fallbackExecutorWarning = executorMode !== 'PackingExecutorFixture'
+    ? 'Measured with the two-transaction fallback executor (consume + complete) because the single-transaction executor fixture was unavailable, adding base transaction gas (~21,000+ gas) and an extra RPC round trip per workflow.'
+    : null;
+
   return {
     note: 'Fee estimates use local gas measurements and the prices shown. L2 estimates exclude L1 data fees.',
+    ...(fallbackExecutorWarning ? { fallbackExecutorWarning } : {}),
     basisGas: { steadyClosedLoopGas, coreDeployTotalGas },
     ethPriceScenariosUsd: ethPriceScenarios,
     tiers: specs.map(([tier, feeModel, finalityModel, gwei, clDigits, depDigits]) => ({
@@ -712,9 +714,10 @@ function renderMarkdown(report) {
     '## Local EVM measurements on Anvil (Cancun)',
     '',
     `- **Core and extension deployment**: ${report.evm.coreDeployment.txCount} transactions, **${fmtNum(report.evm.coreDeployment.totalGas)} gas**, ${report.evm.coreDeployment.totalMs} ms elapsed`,
+    `- **Shared default policy deployment**: ${report.evm.sharedPolicyDeployment.txCount} transactions, **${fmtNum(report.evm.sharedPolicyDeployment.totalGas)} gas**, ${report.evm.sharedPolicyDeployment.totalMs} ms elapsed`,
     `- **Largest Core or extension contract by runtime size**: \`${report.evm.coreDeployment.maxRuntimeContract.name}\` at **${fmtNum(report.evm.coreDeployment.maxRuntimeContract.bytes)} B** (${fmtNum(report.evm.coreDeployment.maxRuntimeContract.headroomBytes)} B below the EIP-170 limit of 24,576 B)`,
-    `- **Application and rule package setup**: ${report.evm.applicationSetup.txCount} transactions, **${fmtNum(report.evm.applicationSetup.totalGas)} gas**, ${report.evm.applicationSetup.totalMs} ms total`,
-    `- **Executor**: \`${report.evm.executorMode}\``,
+    `- **Application and rule package setup (including application module deployment)**: ${report.evm.applicationSetup.txCount} transactions, **${fmtNum(report.evm.applicationSetup.totalGas)} gas**, ${report.evm.applicationSetup.totalMs} ms total`,
+    `- **Executor**: ${report.evm.executorMode === 'PackingExecutorFixture' ? 'Single-transaction executor contract' : 'Two-transaction fallback executor (`consume` + `complete`; adds base gas and one extra RPC round trip)'}`,
     `- **First run**: ${report.evm.firstLoop.txCount} transactions, ${fmtNum(report.evm.firstLoop.calldataBytes)} B calldata`,
     '',
     `### Workflow gas and latency (${report.evm.iterations} iterations)`,
@@ -728,7 +731,7 @@ function renderMarkdown(report) {
     ['formChallengeableState', 'Form a challengeable state (`formChallengeableState`)'],
     ['vestRecognisedState', 'Vest the recognised state (`vestRecognisedState`)'],
     ['createRequest', 'Create the request (`createRequest`)'],
-    ['approveRequest', 'Approve the Allocation (`approve`)'],
+    ['approveRequest', 'Approve the allocation (`approve`)'],
     ['consumeAndComplete', 'Consume the request and record completion'],
     ['explainRequestOnChain', 'Explain the request (`explainRequestOnChain`)'],
     ['closedLoopEndToEnd', `**Full workflow (${report.evm.firstLoop.txCount} transactions and one SDK query)**`],
@@ -753,6 +756,9 @@ function renderMarkdown(report) {
   } else {
     lines.push(
       `- **Binary**: \`${report.rustCustody.binaryPath}\` (\`${report.rustCustody.profile}\`, **${fmtNum(report.rustCustody.binarySizeBytes)} B** / ${(report.rustCustody.binarySizeBytes / 1024).toFixed(1)} KiB)`,
+      ...(report.rustCustody.profile === 'debug'
+        ? ['', `> **Warning**: ${report.rustCustody.warning}`, '']
+        : []),
       `- **Encryption and payload**: \`${report.rustCustody.suite}\` (\`X25519 + ML-KEM-768\` + AES-256-GCM), ${fmtNum(report.rustCustody.payloadBytes)} B of plaintext, ${fmtNum(report.rustCustody.sealedBundleBytes)} B in the sealed bundle, ${report.rustCustody.iterations} iterations with one persistent \`--worker\` process`,
       `- **First write**: ${report.rustCustody.timeToFirstPutMs} ms from launch to receipt, including ${report.rustCustody.startupAndCheckMs} ms for worker startup and Vault check. The first \`put\` took ${report.rustCustody.firstPutMs} ms and counts in the table.`,
       '',
@@ -774,8 +780,11 @@ function renderMarkdown(report) {
     '## Estimated fees and assumed finality by deployment tier',
     '',
     `> ${report.projections.note}`,
+    ...(report.projections.fallbackExecutorWarning
+      ? ['', `> **Warning**: ${report.projections.fallbackExecutorWarning}`]
+      : []),
     '',
-    `These estimates use **${fmtNum(report.projections.basisGas.steadyClosedLoopGas)}** gas per workflow and **${fmtNum(report.projections.basisGas.coreDeployTotalGas)}** gas for Core and extension deployment. They exclude application setup.`,
+    `These estimates use **${fmtNum(report.projections.basisGas.steadyClosedLoopGas)}** gas per workflow and **${fmtNum(report.projections.basisGas.coreDeployTotalGas)}** gas for Core and extension deployment. They exclude shared default policies and application setup.`,
     '',
     '| Fee scenario | Workflow at $2,500/ETH | Workflow at $3,500/ETH | Deployment at $2,500/ETH | Assumed finality |',
     '| --- | ---: | ---: | ---: | --- |',
@@ -799,6 +808,7 @@ async function main() {
     const projections = buildThreeTierProjections(
       evm.closedLoopStages.closedLoopEndToEnd.gas.steadyP50Gas,
       evm.coreDeployment.totalGas,
+      evm.executorMode,
     );
     const cpuList = cpus();
     const report = {

@@ -6,7 +6,6 @@ import {AVACoreTypes} from "../../core/AVACoreTypes.sol";
 import {AVAEventTime} from "../../core/AVAEventTime.sol";
 import {AVAGovernanceKernel} from "../../core/AVAGovernanceKernel.sol";
 import {RuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
-import {SignatureChecker} from "../../vendor/openzeppelin-v4.9.6/utils/cryptography/SignatureChecker.sol";
 import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
 
 /// @notice Records quorum-signed roots and revocations from source kernels and checks foreign proof validity.
@@ -183,10 +182,7 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
         bytes32 revocationReasonHash;
     }
 
-    bytes32 private constant EIP712_DOMAIN_TYPEHASH =
-        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 private constant EIP712_NAME_HASH = keccak256("AVA Cross-Kernel Anchor");
-    bytes32 private constant EIP712_VERSION_HASH = keccak256("1");
 
     bytes32 public constant STATE_ANCHOR_TYPEHASH = keccak256(
         "CrossKernelStateAnchor(bytes32 localAppId,uint256 sourceChainId,address sourceKernel,uint64 sourceBlockNumber,bytes32 sourceBlockHash,bytes32 stateRoot,bytes32 finalityRuleHash,uint64 sourceTimestamp,uint64 anchorSequence)"
@@ -311,7 +307,7 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
     }
 
     function domainSeparator() public view returns (bytes32) {
-        return AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
+        return AVAExtensionHelpers.buildDomainSeparator(EIP712_NAME_HASH);
     }
 
     /// @notice ERC-5267 EIP-712 domain introspection for wallets and external verifiers.
@@ -381,32 +377,12 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
 
     /// @notice Domain-separated Merkle leaf node (`0x01 || leafHash`) matching verifyMerkleProof.
     function computeMerkleLeafNode(ForeignRecognitionLeaf calldata leaf) external pure returns (bytes32) {
-        return _merkleLeafNode(computeLeafHash(leaf));
+        return AVAExtensionHelpers.merkleLeafNode(computeLeafHash(leaf));
     }
 
     /// @notice Verifies a sorted-pair Merkle proof using distinct prefixes for leaves and internal nodes.
     function verifyMerkleProof(bytes32 leafHash, bytes32[] calldata proof, bytes32 root) public pure returns (bool) {
-        bytes32 computed = _merkleLeafNode(leafHash);
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore8(ptr, 0x02)
-            let p := proof.offset
-            let end := add(p, shl(5, proof.length))
-            for {} lt(p, end) { p := add(p, 0x20) } {
-                let sibling := calldataload(p)
-                switch iszero(gt(computed, sibling))
-                case 1 {
-                    mstore(add(ptr, 1), computed)
-                    mstore(add(ptr, 33), sibling)
-                }
-                default {
-                    mstore(add(ptr, 1), sibling)
-                    mstore(add(ptr, 33), computed)
-                }
-                computed := keccak256(ptr, 65)
-            }
-        }
-        return computed == root;
+        return AVAExtensionHelpers.verifySortedMerkleProof(leafHash, proof, root);
     }
 
     function anchorDigest(AnchorInput calldata input) public view returns (bytes32) {
@@ -1015,7 +991,7 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
             );
         }
 
-        bytes32 sourceKey = computeSourceKey(localAppId, leaf.sourceChainId, leaf.sourceKernel);
+        bytes32 sourceKey = identity.sourceKey;
         StoredSourceConfig storage cfg = sources[sourceKey];
         if (!cfg.enabled) revert SourceNotActive(sourceKey);
         uint32 anchorRuleId = anchor.finalityRuleId;
@@ -1208,7 +1184,7 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
                     ++j;
                 }
             }
-            if (!SignatureChecker.isValidSignatureNow(signer, digest, signatures[i])) {
+            if (!AVAExtensionHelpers.isValidSignatureNow(signer, digest, signatures[i])) {
                 revert InvalidAnchorerSignature(signer);
             }
             unchecked {
@@ -1230,15 +1206,6 @@ contract AVACrossKernelAnchor is RuleModuleIdentity {
             mstore(add(ptr, 0x40), sourceRecognisedStateId)
             mstore(add(ptr, 0x60), sourceTransitionId)
             key := keccak256(ptr, 0x80)
-        }
-    }
-
-    function _merkleLeafNode(bytes32 leafHash) private pure returns (bytes32 node) {
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore8(ptr, 0x01)
-            mstore(add(ptr, 1), leafHash)
-            node := keccak256(ptr, 33)
         }
     }
 }

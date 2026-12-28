@@ -7,7 +7,6 @@ import {AVAGovernanceKernel} from "../../core/AVAGovernanceKernel.sol";
 import {AVACoreRulePackageRegistry} from "../../core/AVACoreRulePackageRegistry.sol";
 import {AVAIdentityRegistry} from "../../core/AVAIdentityRegistry.sol";
 import {RuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
-import {SignatureChecker} from "../../vendor/openzeppelin-v4.9.6/utils/cryptography/SignatureChecker.sol";
 import {AVAExtensionHelpers} from "../shared/AVAExtensionHelpers.sol";
 
 /// @notice Anchor a batch of signed receipts and record individual receipts on demand.
@@ -93,10 +92,7 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
     bytes32 public constant ACTION_ANCHOR_OFFCHAIN_BATCH = keccak256("ava.extension.offchain.anchor-batch.v1");
     bytes32 public constant ACTION_REVOKE_OFFCHAIN_RECEIPT = keccak256("ava.extension.offchain.revoke-receipt.v1");
 
-    bytes32 private constant EIP712_DOMAIN_TYPEHASH =
-        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 private constant EIP712_NAME_HASH = keccak256("AVA Offchain Receipt");
-    bytes32 private constant EIP712_VERSION_HASH = keccak256("1");
     bytes32 private constant OFFCHAIN_RECEIPT_TYPEHASH = keccak256(
         "OffchainReceipt(uint8 kind,bytes32 appId,bytes32 workflowKey,uint256 packageId,bytes32 roleKey,bytes32 actionKey,bytes32 authorityId,address signer,bytes32 subjectId,bytes32 commitment,bytes32 scopeHash,bytes32 parentReceiptHash,uint64 issuedAt,uint64 expiresAt,bytes32 nonce,string uri)"
     );
@@ -194,7 +190,7 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
     }
 
     function domainSeparator() public view returns (bytes32) {
-        return AVAExtensionHelpers.buildDomainSeparator(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH);
+        return AVAExtensionHelpers.buildDomainSeparator(EIP712_NAME_HASH);
     }
 
     /// @notice Expose the signing domain to wallets and independent verifiers (ERC-5267).
@@ -345,10 +341,10 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
         if (revokedByApp[appId][digest] || revokedBySigner[signer][digest]) {
             revert AVACoreTypes.InvalidState(batchId);
         }
-        if (leafCount == 1 ? proof.length != 0 : (proof.length == 0 || proof.length > _ceilLog2(leafCount))) {
+        if (leafCount == 1 ? proof.length != 0 : (proof.length == 0 || proof.length > AVAExtensionHelpers.ceilLog2(leafCount))) {
             revert AVACoreTypes.InvalidState(batchId);
         }
-        if (!_verifyMerkleProof(digest, proof, batch.batchRoot)) {
+        if (!AVAExtensionHelpers.verifySortedMerkleProof(digest, proof, batch.batchRoot)) {
             revert AVACoreTypes.InvalidState(batchId);
         }
         if (!AUTHORITY_MATRIX.isAuthorisedSubject(signer, appId, receipt.roleKey, receipt.actionKey, receipt.authorityId))
@@ -358,7 +354,7 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
         if (receipt.subjectId != receipt.authorityId) {
             IDENTITY_REGISTRY.requireActiveSubjectReference(receipt.subjectId, appId);
         }
-        if (!SignatureChecker.isValidSignatureNow(signer, digest, signature)) {
+        if (!AVAExtensionHelpers.isValidSignatureNow(signer, digest, signature)) {
             revert AVACoreTypes.NotAuthorised(signer, receipt.actionKey);
         }
     }
@@ -500,58 +496,5 @@ contract AVAOffchainAnchorExtension is RuleModuleIdentity {
             materializedAt: stored.materializedAt,
             uri: stored.uri
         });
-    }
-
-    function _ceilLog2(uint32 n) private pure returns (uint256 r) {
-        uint256 x = uint256(n) - 1;
-        r = 1;
-        if (x >= 1 << 16) {
-            x >>= 16;
-            r += 16;
-        }
-        if (x >= 1 << 8) {
-            x >>= 8;
-            r += 8;
-        }
-        if (x >= 1 << 4) {
-            x >>= 4;
-            r += 4;
-        }
-        if (x >= 1 << 2) {
-            x >>= 2;
-            r += 2;
-        }
-        if (x >= 1 << 1) {
-            r += 1;
-        }
-    }
-
-    function _verifyMerkleProof(bytes32 digest, bytes32[] calldata proof, bytes32 root) private pure returns (bool) {
-        bytes32 computed;
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore8(ptr, 0x01)
-            mstore(add(ptr, 1), digest)
-            computed := keccak256(ptr, 33)
-            mstore8(ptr, 0x02)
-            let p1 := add(ptr, 1)
-            let p33 := add(ptr, 33)
-            let off := proof.offset
-            let end := add(off, shl(5, proof.length))
-            for {} lt(off, end) { off := add(off, 0x20) } {
-                let sibling := calldataload(off)
-                switch iszero(gt(computed, sibling))
-                case 1 {
-                    mstore(p1, computed)
-                    mstore(p33, sibling)
-                }
-                default {
-                    mstore(p1, sibling)
-                    mstore(p33, computed)
-                }
-                computed := keccak256(ptr, 65)
-            }
-        }
-        return computed == root;
     }
 }

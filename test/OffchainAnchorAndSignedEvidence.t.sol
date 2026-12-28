@@ -766,4 +766,131 @@ contract OffchainAnchorAndSignedEvidenceTest is RequestAllocationFixture {
         signVm.expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, batchId));
         anchor.verifyAnchoredReceipt(batchId, rLate, proofLate, _signEoa(SIGNER_PK, dLate));
     }
+
+    function testSignedEvidenceSupportsCompact2098RejectsMalleableSAndHandlesErc1271Fallback() public {
+        uint64 deadline = uint64(block.timestamp + 1 hours);
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory input = AVAEvidenceRegistry.EvidenceRegistrationInput({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: requestPackageId,
+            roleKey: ROLE_SIGNER,
+            subjectId: _authority(ROLE_SIGNER),
+            commitment: keccak256("signed.ev.compact.commitment"),
+            evidenceTypeHash: EVIDENCE_TYPE,
+            disclosurePolicyId: requestPolicyId,
+            authorityId: _authority(ROLE_SIGNER),
+            uri: "ava://signed-evidence/compact"
+        });
+
+        // 1. 64-byte EIP-2098 compact signature succeeds.
+        bytes32 nonceCompact = keccak256("signed.ev.nonce.compact");
+        bytes32 digestCompact = evidenceRegistry.signedEvidenceDigest(input, signerAddr, deadline, nonceCompact);
+        (uint8 v, bytes32 r, bytes32 s) = signVm.sign(SIGNER_PK, digestCompact);
+        bytes32 vs = bytes32((uint256(v - 27) << 255) | uint256(s));
+        bytes memory compactSig = abi.encodePacked(r, vs);
+        require(compactSig.length == 64, "expected 64-byte EIP-2098 sig");
+        requestVm.prank(RELAYER);
+        uint256 compactId =
+            evidenceRegistry.registerSignedEvidence(input, signerAddr, deadline, nonceCompact, compactSig);
+        require(evidenceRegistry.getEvidence(compactId).registeredBy == signerAddr, "compact sig registeredBy");
+
+        // 2. Malleable high-s 65-byte signature is rejected.
+        bytes32 nonceHighS = keccak256("signed.ev.nonce.high-s");
+        bytes32 digestHighS = evidenceRegistry.signedEvidenceDigest(input, signerAddr, deadline, nonceHighS);
+        (uint8 v2, bytes32 r2, bytes32 s2) = signVm.sign(SIGNER_PK, digestHighS);
+        uint256 secp256k1n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+        bytes32 malleableS = bytes32(secp256k1n - uint256(s2));
+        uint8 flippedV = v2 == 27 ? 28 : 27;
+        bytes memory highSSig = abi.encodePacked(r2, malleableS, flippedV);
+        requestVm.prank(RELAYER);
+        signVm.expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.NotAuthorised.selector, signerAddr, AVACoreTypes.ACTION_REGISTER_EVIDENCE)
+        );
+        evidenceRegistry.registerSignedEvidence(input, signerAddr, deadline, nonceHighS, highSSig);
+
+        // 3. Invalid v (0/1) is rejected.
+        bytes memory badVSig = abi.encodePacked(r2, s2, uint8(v2 - 27));
+        requestVm.prank(RELAYER);
+        signVm.expectRevert(
+            abi.encodeWithSelector(AVACoreTypes.NotAuthorised.selector, signerAddr, AVACoreTypes.ACTION_REGISTER_EVIDENCE)
+        );
+        evidenceRegistry.registerSignedEvidence(input, signerAddr, deadline, nonceHighS, badVSig);
+
+        // 4. ERC-1271 wallet with 65-byte EOA-shaped signature falls through to ERC-1271 and succeeds when approved.
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory smartInput = AVAEvidenceRegistry.EvidenceRegistrationInput({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: requestPackageId,
+            roleKey: ROLE_VERIFIER,
+            subjectId: keccak256("smart.signer.auth"),
+            commitment: keccak256("signed.ev.smart.65.commitment"),
+            evidenceTypeHash: EVIDENCE_TYPE,
+            disclosurePolicyId: requestPolicyId,
+            authorityId: keccak256("smart.signer.auth"),
+            uri: "ava://signed-evidence/smart-65"
+        });
+        bytes32 smartNonce = keccak256("signed.ev.smart.65.nonce");
+        bytes32 smartDigest =
+            evidenceRegistry.signedEvidenceDigest(smartInput, address(smartSigner), deadline, smartNonce);
+        bytes memory eoaShaped = _signEoa(SIGNER_PK, smartDigest);
+        // Unapproved -> rejected.
+        requestVm.prank(RELAYER);
+        signVm.expectRevert(
+            abi.encodeWithSelector(
+                AVACoreTypes.NotAuthorised.selector, address(smartSigner), AVACoreTypes.ACTION_REGISTER_EVIDENCE
+            )
+        );
+        evidenceRegistry.registerSignedEvidence(smartInput, address(smartSigner), deadline, smartNonce, eoaShaped);
+        // Approved -> succeeds even with 65-byte signature.
+        smartSigner.approve(smartDigest);
+        requestVm.prank(RELAYER);
+        uint256 smartEvId =
+            evidenceRegistry.registerSignedEvidence(smartInput, address(smartSigner), deadline, smartNonce, eoaShaped);
+        require(evidenceRegistry.getEvidence(smartEvId).registeredBy == address(smartSigner), "smart 65-byte sig");
+    }
+
+    function testCompactEip2098AndMalleabilityParityForOffchainAnchor() public {
+        AVAOffchainAnchorExtension.OffchainReceiptData memory r = _sampleReceipt(
+            signerAddr, ROLE_SIGNER, _authority(ROLE_SIGNER), keccak256("anchor.compact.1"), uint64(block.timestamp + 1 days)
+        );
+        bytes32 d = anchor.receiptDigest(r);
+        bytes32 root = _leaf(d);
+
+        requestVm.prank(ANCHOR_ACTOR);
+        uint256 batchId = anchor.anchorBatch(
+            AVAOffchainAnchorExtension.AnchorBatchInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_ANCHOR,
+                authorityId: _authority(ROLE_ANCHOR),
+                batchRoot: root,
+                leafCount: 1,
+                windowStart: uint64(block.timestamp),
+                windowEnd: uint64(block.timestamp + 60),
+                batchURI: "ava://batch/compact"
+            })
+        );
+
+        (uint8 v, bytes32 rv, bytes32 s) = signVm.sign(SIGNER_PK, d);
+        bytes memory compactSig = abi.encodePacked(rv, bytes32((uint256(v - 27) << 255) | uint256(s)));
+        bytes32[] memory emptyProof = new bytes32[](0);
+
+        require(anchor.verifyAnchoredReceipt(batchId, r, emptyProof, compactSig) == d, "compact anchor verify");
+
+        // High-s malleable 65-byte signature must fail.
+        uint256 secp256k1n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+        bytes memory highSSig = abi.encodePacked(rv, bytes32(secp256k1n - uint256(s)), uint8(v == 27 ? 28 : 27));
+        signVm.expectRevert(abi.encodeWithSelector(AVACoreTypes.NotAuthorised.selector, signerAddr, ACTION_ATTEST));
+        anchor.verifyAnchoredReceipt(batchId, r, emptyProof, highSSig);
+
+        // Bad v (0/1) 65-byte signature must fail.
+        bytes memory badVSig = abi.encodePacked(rv, s, uint8(v - 27));
+        signVm.expectRevert(abi.encodeWithSelector(AVACoreTypes.NotAuthorised.selector, signerAddr, ACTION_ATTEST));
+        anchor.verifyAnchoredReceipt(batchId, r, emptyProof, badVSig);
+
+        requestVm.prank(RELAYER);
+        uint256 matId = anchor.materializeAnchoredReceipt(batchId, r, emptyProof, compactSig);
+        require(anchor.getMaterializedReceipt(matId).signer == signerAddr, "compact anchor materialize");
+    }
 }

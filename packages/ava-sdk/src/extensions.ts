@@ -4,11 +4,11 @@ import { AbiDecodingDataSizeTooSmallError, BaseError, ContractFunctionZeroDataEr
 import { coreErrorsAbi, correctionsAbi, requestsAbi, decisionsAbi, procedureAbi, ruleGovernanceAbi, privacyAbi,
   governedDisclosureAbi, evidenceBindingsAbi, offchainAnchorAbi, delegationAbi, avaExtensionAbis } from './abi.js';
 import { readCreatedId, type CreatedIdEvent } from './receipts.js';
-import { CanonicalSnapshotChanged, toReadBlockParams, withPinnedReadPoint, withResolvedReadPoint } from './read-point.js';
+import { CanonicalSnapshotChanged, runPinnedRead, withResolvedReadPoint } from './read-point.js';
 import { readContractsCanonical, readContractsCanonicalSettled, unwrapCanonicalResult, type CanonicalReadCall, type CanonicalSettledReadResult } from './canonical-batch.js';
 import { ensurePinnedHelperPoint, hasMulticallSupport, memoizeInFlight, peekScopedHelper, readPair, storeScopedHelper, unwrapSettled } from './helper-scope.js';
 import { AvaReadError, readRejection } from './read-errors.js';
-import { hasDeployedContractCode, isNonZeroAddress } from './validation.js';
+import { hasDeployedContractCode, isNonZeroAddress, readBlockParams } from './validation.js';
 import { readCoreCorrectionCase } from './correction-case.js';
 import type { AvaSdk, AvaCall, Authority, ReadPoint, RequestInput } from './index.js';
 import { verifyInstallation, type InstallationExpectations } from './installation.js';
@@ -29,6 +29,10 @@ const packagesProposalAbi = /*#__PURE__*/ parseAbi([
 
 const kernelCorrectionsAbi = /*#__PURE__*/ parseAbi([
   'function CORRECTIONS() view returns (address)',
+]);
+
+const moduleIdentityHashAbi = /*#__PURE__*/ parseAbi([
+  'function moduleIdentityHash() view returns (bytes32)',
 ]);
 
 export interface AvaExtensionAddresses {
@@ -135,7 +139,7 @@ export class AvaExtensions {
   /** Check deployed extension code and Core addresses at the supplied read point. */
   async verify(client: PublicClient, point?: ReadPoint) {
     return withResolvedReadPoint(client, point, async resolvedPoint => {
-      const a = this.sdk.deployment.addresses, at = toReadBlockParams(resolvedPoint);
+      const a = this.sdk.deployment.addresses, at = readBlockParams(resolvedPoint);
       const verifiedDecisions = new Map<string, Promise<void>>();
       const verifiedPrivacies = new Map<string, Promise<void>>();
       const verifiedBindings = new Map<string, Promise<Address>>();
@@ -263,7 +267,7 @@ export class AvaExtensions {
         const policyChecks = policyAddress !== undefined
           ? Promise.allSettled([
               code(policyAddress, 'procedure REVIEW_POLICY'),
-              (async () => client.readContract({ address: policyAddress, abi: decisionsAbi, functionName: 'moduleIdentityHash', ...at }))(),
+              (async () => client.readContract({ address: policyAddress, abi: moduleIdentityHashAbi, functionName: 'moduleIdentityHash', ...at }))(),
             ])
           : undefined;
         // Let both checks finish and report linked Decision errors first.
@@ -430,8 +434,9 @@ export class AvaExtensions {
   }
 
   async decisionRequest(client: PublicClient, id: bigint, point?: ReadPoint) {
-    return withResolvedReadPoint(client, point, async readPoint => {
-      const address = this.address('decisions'), c = this.decisions(client), at = toReadBlockParams(readPoint);
+    return withResolvedReadPoint(client, point, async resolvedPoint => {
+      const readPoint = ensurePinnedHelperPoint(resolvedPoint);
+      const address = this.address('decisions'), c = this.decisions(client), at = readBlockParams(readPoint);
       type R = typeof c.read;
       const record = await c.read.getRequest([id], at);
       const hasSupport = record.supportRevision !== 0n;
@@ -447,10 +452,13 @@ export class AvaExtensions {
       if (hasDistinctAllocation) calls.push(...this.decisionReadCalls(address, record.allocationDecisionId));
       const wave2 = calls.length > 0 ? await readContractsCanonical(client, calls, readPoint, this.sdk.batchOptions) : [];
       const support = hasSupport ? wave2[supportIdx] as Awaited<ReturnType<R['getSupportRevision']>> : null;
-      const latestDecisionRead = hasLatest ? this.finishDecision(client, wave2, latestOffset, readPoint) : null;
+      const executionReads = hasLatest && hasDistinctAllocation
+        ? new Map<bigint, ReturnType<AvaSdk['request']>>()
+        : undefined;
+      const latestDecisionRead = hasLatest ? this.finishDecision(client, wave2, latestOffset, readPoint, executionReads) : null;
       // Reuse the latest decision read when it is also the retained Allocation decision.
       const allocationDecisionRead = sameDecision ? latestDecisionRead
-        : hasDistinctAllocation ? this.finishDecision(client, wave2, allocationOffset, readPoint) : null;
+        : hasDistinctAllocation ? this.finishDecision(client, wave2, allocationOffset, readPoint, executionReads) : null;
       const [latestDecision, allocationDecision] = await readPair(
         latestDecisionRead, allocationDecisionRead,
       );
@@ -458,15 +466,15 @@ export class AvaExtensions {
     });
   }
   async decisionSupport(client: PublicClient, requestId: bigint, revision: bigint, point?: ReadPoint) {
-    return this.decisions(client).read.getSupportRevision([requestId, revision], toReadBlockParams(point));
+    return this.decisions(client).read.getSupportRevision([requestId, revision], readBlockParams(point));
   }
   async eligibleDecisionWitnesses(client: PublicClient, requestId: bigint, point?: ReadPoint) {
-    return this.decisions(client).read.getEligibleWitnesses([requestId], toReadBlockParams(point));
+    return this.decisions(client).read.getEligibleWitnesses([requestId], readBlockParams(point));
   }
   async admissibleDecisions(client: PublicClient, requestId: bigint, actor: Address,
       authority: Authority, point?: ReadPoint) {
     return this.decisions(client).read.getAdmissibleDecisions([
-      requestId, actor, authority.roleKey, authority.authorityId], toReadBlockParams(point));
+      requestId, actor, authority.roleKey, authority.authorityId], readBlockParams(point));
   }
   /** Reads a decision record with its procedure disposition, review links, and linked execution request. */
   async decision(client: PublicClient, id: bigint, point?: ReadPoint) {
@@ -485,14 +493,20 @@ export class AvaExtensions {
     results: readonly unknown[],
     offset: number,
     point: ReadPoint,
+    executionReads?: Map<bigint, ReturnType<AvaSdk['request']>>,
   ) {
     type R = ReturnType<AvaExtensions['decisions']>['read'];
     const record = results[offset] as Awaited<ReturnType<R['getDecision']>>;
     const procedureDispositionId = results[offset + 1] as Awaited<ReturnType<R['procedureDisposition']>>;
     const procedureReviewId = results[offset + 2] as Awaited<ReturnType<R['procedureReviewIdByDecision']>>;
     const constitutionalReviewId = results[offset + 3] as Awaited<ReturnType<R['constitutionalReviewIdByDecision']>>;
-    const execution = record.executionRequestId === 0n ? null
-      : await this.sdk.request(client, record.executionRequestId, point);
+    const execId = record.executionRequestId;
+    let executionRead = execId === 0n ? null : executionReads?.get(execId);
+    if (executionRead === undefined) {
+      executionRead = this.sdk.request(client, execId, point);
+      executionReads?.set(execId, executionRead);
+    }
+    const execution = executionRead === null ? null : await executionRead;
     return { record, procedureDispositionId, procedureReviewId, constitutionalReviewId, execution };
   }
   private async readDecision(client: PublicClient, address: Address, id: bigint, point?: ReadPoint) {
@@ -548,7 +562,7 @@ export class AvaExtensions {
         record = unwrapCanonicalResult<Awaited<ReturnType<R['getChallenge']>>>(recordRes!);
         caseId = unwrapCanonicalResult<Awaited<ReturnType<R['correctionReviewCaseIdByChallenge']>>>(caseIdRes!);
         registry = unwrapCanonicalResult<Awaited<ReturnType<R['DECISION_REGISTRY']>>>(registryRes!);
-        if (caseId !== 0n && correctionsRes?.status === 'success' && isNonZeroAddress(correctionsRes.result)) {
+        if (correctionsRes?.status === 'success' && isNonZeroAddress(correctionsRes.result)) {
           storeScopedHelper(scopedPoint, client, 'corrections', kernelAddress, correctionsRes.result);
         }
       } else {
@@ -571,7 +585,7 @@ export class AvaExtensions {
     });
   }
   async procedureResolution(client: PublicClient, id: bigint, point?: ReadPoint) {
-    return this.procedure(client).read.getResolution([id], toReadBlockParams(point));
+    return this.procedure(client).read.getResolution([id], readBlockParams(point));
   }
   /** Extends core correctionCase with procedural challenge origin details when applicable. */
   async correctionCase(client: PublicClient, id: bigint, point?: ReadPoint) {
@@ -598,7 +612,7 @@ export class AvaExtensions {
   }
   async ruleProposal(client: PublicClient, id: bigint, point?: ReadPoint) {
     return withResolvedReadPoint(client, point, async resolvedPoint => {
-      const address = this.address('ruleGovernance'), c = this.ruleGovernance(client), at = toReadBlockParams(resolvedPoint);
+      const address = this.address('ruleGovernance'), c = this.ruleGovernance(client), at = readBlockParams(resolvedPoint);
       type R = typeof c.read;
       const record = await c.read.getProposal([id], at);
       if (record.ratificationId !== 0n && record.activationId !== 0n) {
@@ -629,8 +643,8 @@ export class AvaExtensions {
     const governor = this.ruleGovernance(client), packagesAddress = this.sdk.deployment.addresses.packages;
     const chainId = this.sdk.deployment.chainId;
     try {
-      return await withPinnedReadPoint(client, chainId, requestedPoint, async snapshot => {
-        const at = toReadBlockParams(snapshot);
+      return await runPinnedRead(client, chainId, requestedPoint, async snapshot => {
+        const at = readBlockParams(snapshot);
         const proposal = await governor.read.getProposal([id], at);
         const [sealed, identity, revisionCommitment] = (await readContractsCanonical(client, [
           readCall(packagesAddress, packagesProposalAbi, 'getGovernanceBinding', [proposal.appId, proposal.targetWorkflowKey]),
@@ -652,10 +666,10 @@ export class AvaExtensions {
     }
   }
   async ruleRatification(client: PublicClient, id: bigint, point?: ReadPoint) {
-    return this.ruleGovernance(client).read.getRatification([id], toReadBlockParams(point));
+    return this.ruleGovernance(client).read.getRatification([id], readBlockParams(point));
   }
   async ruleActivation(client: PublicClient, id: bigint, point?: ReadPoint) {
-    return this.ruleGovernance(client).read.getActivation([id], toReadBlockParams(point));
+    return this.ruleGovernance(client).read.getActivation([id], readBlockParams(point));
   }
   async privacyPolicy(client: PublicClient, id: bigint, point?: ReadPoint) {
     return withResolvedReadPoint(client, point, async resolvedPoint => {
@@ -672,12 +686,12 @@ export class AvaExtensions {
     });
   }
   async privacyCase(client: PublicClient, caseId: Hex, point?: ReadPoint) {
-    const [appId, policyId, phase] = await this.privacy(client).read.caseContext([caseId], toReadBlockParams(point));
+    const [appId, policyId, phase] = await this.privacy(client).read.caseContext([caseId], readBlockParams(point));
     return { appId, policyId, phase };
   }
   async privacyResource(client: PublicClient, resourceId: Hex, point?: ReadPoint) {
     const [appId, caseId, policyId, materialClass, ciphertextHash, active] =
-      await this.privacy(client).read.resourceContext([resourceId], toReadBlockParams(point));
+      await this.privacy(client).read.resourceContext([resourceId], readBlockParams(point));
     return { appId, caseId, policyId, materialClass, ciphertextHash, active };
   }
   async privacyMembership(client: PublicClient, caseId: Hex, persona: Hex, readerRole: Hex, point?: ReadPoint) {
@@ -717,7 +731,7 @@ export class AvaExtensions {
   }
   async privateEvidence(client: PublicClient, evidenceId: bigint, point?: ReadPoint) {
     return withResolvedReadPoint(client, point, async resolvedPoint => {
-      const c = this.evidenceBindings(client), at = toReadBlockParams(resolvedPoint);
+      const c = this.evidenceBindings(client), at = readBlockParams(resolvedPoint);
       const binding = await c.read.getBinding([evidenceId], at);
       const [, , , , usable] = await c.read.resourceBinding([binding.resourceId], at);
       return { binding, usable };
@@ -742,10 +756,10 @@ export class AvaExtensions {
     });
   }
   async offchainBatch(client: PublicClient, batchId: bigint, point?: ReadPoint) {
-    return this.offchainAnchor(client).read.getBatch([batchId], toReadBlockParams(point));
+    return this.offchainAnchor(client).read.getBatch([batchId], readBlockParams(point));
   }
   async materializedOffchainReceipt(client: PublicClient, materializedId: bigint, point?: ReadPoint) {
-    return this.offchainAnchor(client).read.getMaterializedReceipt([materializedId], toReadBlockParams(point));
+    return this.offchainAnchor(client).read.getMaterializedReceipt([materializedId], readBlockParams(point));
   }
   async verifyAnchoredOffchainReceipt(
     client: PublicClient,
@@ -755,19 +769,19 @@ export class AvaExtensions {
     signature: Hex,
     point?: ReadPoint,
   ) {
-    return this.offchainAnchor(client).read.verifyAnchoredReceipt([batchId, receipt, proof, signature], toReadBlockParams(point));
+    return this.offchainAnchor(client).read.verifyAnchoredReceipt([batchId, receipt, proof, signature], readBlockParams(point));
   }
   async isOffchainReceiptRevoked(client: PublicClient, appId: Hex, signer: Address, digest: Hex, point?: ReadPoint) {
-    return this.offchainAnchor(client).read.isReceiptRevoked([appId, signer, digest], toReadBlockParams(point));
+    return this.offchainAnchor(client).read.isReceiptRevoked([appId, signer, digest], readBlockParams(point));
   }
   async materializedOffchainReceiptId(client: PublicClient, digest: Hex, point?: ReadPoint) {
-    return this.offchainAnchor(client).read.materializedIdByDigest([digest], toReadBlockParams(point));
+    return this.offchainAnchor(client).read.materializedIdByDigest([digest], readBlockParams(point));
   }
   async offchainBatchIdByRootKey(client: PublicClient, rootKey: Hex, point?: ReadPoint) {
-    return this.offchainAnchor(client).read.batchIdByRootKey([rootKey], toReadBlockParams(point));
+    return this.offchainAnchor(client).read.batchIdByRootKey([rootKey], readBlockParams(point));
   }
   async offchainReceiptDigest(client: PublicClient, receipt: OffchainAnchorReceiptInput, point?: ReadPoint) {
-    return this.offchainAnchor(client).read.receiptDigest([receipt], toReadBlockParams(point));
+    return this.offchainAnchor(client).read.receiptDigest([receipt], readBlockParams(point));
   }
   configureDelegatableAction(input: DelegatableActionConfigInput): AvaCall {
     return this.encode('delegation', 'configureDelegatableAction', [input]);
@@ -786,16 +800,16 @@ export class AvaExtensions {
   ) {
     return this.delegation(client).read.getDelegatableAction(
       [appId, roleKey, actionKey, target, selector],
-      toReadBlockParams(point),
+      readBlockParams(point),
     );
   }
   async mandate(client: PublicClient, mandateId: bigint, point?: ReadPoint) {
-    return this.delegation(client).read.getMandate([mandateId], toReadBlockParams(point));
+    return this.delegation(client).read.getMandate([mandateId], readBlockParams(point));
   }
   async isMandateActive(client: PublicClient, mandateId: bigint, point?: ReadPoint) {
-    return this.delegation(client).read.isMandateActive([mandateId], toReadBlockParams(point));
+    return this.delegation(client).read.isMandateActive([mandateId], readBlockParams(point));
   }
   async principalEpoch(client: PublicClient, principalAccount: Address, point?: ReadPoint) {
-    return this.delegation(client).read.principalEpoch([principalAccount], toReadBlockParams(point));
+    return this.delegation(client).read.principalEpoch([principalAccount], readBlockParams(point));
   }
 }

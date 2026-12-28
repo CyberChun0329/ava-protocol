@@ -27,12 +27,14 @@ import {
 } from './history.js';
 import {
   BYTES32_HEX,
+  MAX_UINT256,
   VALID_PROVIDER_ABSTENTION_REASONS,
   assertValidOptionalMeta,
   computeTopMargin,
   configError,
   countTraceDegradation,
   emitSafeTelemetry,
+  evaluatePolicyAbstention,
   evaluateSingleChoiceBatch,
   invalidAdvice,
   invalidResponse,
@@ -43,7 +45,9 @@ import {
   isPlainObject,
   isValidConfidence,
   normalizeCommittedDecisionInput,
+  nowMs,
   raceWithAbort,
+  remainingBudgetMs,
   runWithAgentTelemetry,
   runWithTimeout,
   skipReasonForProvider,
@@ -170,27 +174,18 @@ export class AvaDecisionAgent {
         withCanonicalSnapshot(client, async ({ point, blockNumber, blockHash }) => {
           active(signal);
           const contract = this.extensions.decisions(client);
-          const batchOptions = this.extensions.sdk.batchOptions;
-          const canBatchReads = batchOptions?.multicallAddress !== undefined
-            || batchOptions?.deployless === true
-            || client.chain?.contracts?.multicall3?.address !== undefined;
-          const [record, options] = canBatchReads
-            ? (await readContractsCanonical(client, [
-                { address: contract.address, abi: decisionsAbi, functionName: 'getRequest', args: [requestId] },
-                {
-                  address: contract.address,
-                  abi: decisionsAbi,
-                  functionName: 'getAdmissibleDecisions',
-                  args: [requestId, this.actor.account, this.actor.roleKey, this.actor.authorityId],
-                },
-              ], point, batchOptions)) as [
-                Awaited<ReturnType<typeof contract.read.getRequest>>,
-                Awaited<ReturnType<typeof contract.read.getAdmissibleDecisions>>,
-              ]
-            : await Promise.all([
-                contract.read.getRequest([requestId], point),
-                this.extensions.admissibleDecisions(client, requestId, this.actor.account, this.actor, point),
-              ]);
+          const [record, options] = (await readContractsCanonical(client, [
+            { address: contract.address, abi: decisionsAbi, functionName: 'getRequest', args: [requestId] },
+            {
+              address: contract.address,
+              abi: decisionsAbi,
+              functionName: 'getAdmissibleDecisions',
+              args: [requestId, this.actor.account, this.actor.roleKey, this.actor.authorityId],
+            },
+          ], point, this.extensions.sdk.batchOptions)) as [
+            Awaited<ReturnType<typeof contract.read.getRequest>>,
+            Awaited<ReturnType<typeof contract.read.getAdmissibleDecisions>>,
+          ];
           return { chainId: expectedChainId, registry: contract.address, requestId, appId: record.input.appId,
             workflowKey: record.input.workflowKey, packageId: record.input.packageId,
             actor: { ...this.actor }, blockNumber, blockHash,
@@ -211,9 +206,11 @@ export class AvaDecisionAgent {
     client: PublicClient,
     requestId: bigint,
     provider: TProvider,
-    input: [TProvider] extends [DecisionProvider]
-      ? AgentInput<DecisionInput>
-      : Omit<AgentInput<string>, 'systemInstructions'>,
+    input: [TProvider] extends [ChoiceProvider]
+      ? Omit<AgentInput<string>, 'systemInstructions'>
+      : [TProvider] extends [DecisionProvider]
+        ? AgentInput<DecisionInput>
+        : Omit<AgentInput<string>, 'systemInstructions'>,
   ): Promise<DecisionAdvice> {
     return runWithAgentTelemetry(
       provider,
@@ -233,6 +230,9 @@ export class AvaDecisionAgent {
         adviceVersion = 'ava.agent-advice.v1',
       } = safeInput as unknown as AgentInput<DecisionInput>;
       active(signal);
+      if (typeof requestId !== 'bigint' || requestId < 0n || requestId > MAX_UINT256) {
+        configError('Invalid requestId');
+      }
       if (!isNonEmptyString(configurationId) || !isNonEmptyString(instructions)
         || !isNonEmptyString(providerId) || !isNonEmptyString(model)
         || !isPlainObject(safeInput.descriptions)
@@ -276,10 +276,10 @@ export class AvaDecisionAgent {
         committedMaterial = material;
       }
 
-      const deadline = validatedTimeout !== undefined ? Date.now() + validatedTimeout : undefined;
+      const deadline = validatedTimeout !== undefined ? nowMs() + validatedTimeout : undefined;
       const remainingTimeout = (): number | undefined => {
-        if (deadline === undefined) return undefined;
-        const remaining = deadline - Date.now();
+        if (deadline === undefined || validatedTimeout === undefined) return undefined;
+        const remaining = remainingBudgetMs(deadline, validatedTimeout);
         if (remaining <= 0) throw new AvaAgentError('timeout', 'Agent operation timed out');
         return remaining;
       };
@@ -394,11 +394,15 @@ export class AvaDecisionAgent {
         }
       }
       const margin = answer.kind === 'choice' ? computeTopMargin(probabilities, snapshot.options.length) : undefined;
-      const abstentionReason = answer.kind === 'abstain' ? answer.reason ?? 'provider_abstained'
-        : minimumConfidence !== undefined && answer.confidence === undefined ? 'missing_confidence'
-          : minimumConfidence !== undefined && answer.confidence! < minimumConfidence ? 'low_confidence'
-            : minimumMargin !== undefined && margin === undefined ? 'missing_probabilities'
-              : minimumMargin !== undefined && margin! < minimumMargin ? 'low_margin' : undefined;
+      const abstentionReason = answer.kind === 'abstain'
+        ? answer.reason ?? 'provider_abstained'
+        : evaluatePolicyAbstention({
+            kind: 'choice',
+            confidence: answer.confidence,
+            margin,
+            minimumConfidence,
+            minimumMargin,
+          }).abstentionReason;
       const status = abstentionReason === undefined ? 'recommended' : 'abstained';
       const receipt: AdviceReceipt = { version: adviceVersion, provider: providerId,
         model: resolvedModel, configurationId,
@@ -445,7 +449,9 @@ export class AvaDecisionAgent {
     options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
   ): Promise<AvaCall> {
     if (options !== undefined && !isPlainObject(options)) configError('Invalid buildCommand options');
-    if (typeof executionRequestId !== 'bigint') configError('Invalid executionRequestId');
+    if (typeof executionRequestId !== 'bigint' || executionRequestId < 0n || executionRequestId > MAX_UINT256) {
+      configError('Invalid executionRequestId');
+    }
     const signal = options?.signal;
     const validatedTimeout = validateTimeoutMs(options?.timeoutMs);
     active(signal);
@@ -471,7 +477,17 @@ export class AvaDecisionAgent {
       throw error;
     }
     if (validated.status !== 'recommended') invalidAdvice('Agent advice has no actionable choice');
-    const { requestId, contextHash } = validated.snapshot;
+    const { chainId, registry, actor: snapActor, requestId, contextHash } = validated.snapshot;
+    const expectedRegistry = this.extensions.addresses?.decisions;
+    if (
+      chainId !== this.extensions.sdk.deployment.chainId
+      || (expectedRegistry !== undefined && registry.toLowerCase() !== expectedRegistry.toLowerCase())
+      || snapActor.account.toLowerCase() !== this.actor.account.toLowerCase()
+      || snapActor.roleKey !== this.actor.roleKey
+      || snapActor.authorityId !== this.actor.authorityId
+    ) {
+      invalidAdvice('Stale or modified agent advice');
+    }
     const { choice } = validated.receipt;
     const { reasonHash } = validated;
     const current = await runWithTimeout(

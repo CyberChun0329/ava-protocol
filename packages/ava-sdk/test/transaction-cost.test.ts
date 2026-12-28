@@ -90,8 +90,8 @@ test('cap violations and oracle failures cannot become an apparently payable zer
 });
 
 test('transactionSample compares transaction hashes case-insensitively', async () => {
-  const { privateKeyToAccount } = await import('viem/accounts');
-  const acc = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+  const { generatePrivateKey, privateKeyToAccount } = await import('viem/accounts');
+  const acc = privateKeyToAccount(generatePrivateKey());
   const raw = await acc.signTransaction({
     type: 'eip1559', chainId: 31337, to: acc.address, value: 1n, nonce: 0, gas: 30_000n,
     maxFeePerGas: 20n, maxPriorityFeePerGas: 1n,

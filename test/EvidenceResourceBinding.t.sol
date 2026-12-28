@@ -5,7 +5,7 @@ import {AVACoreTypes} from "../src/core/AVACoreTypes.sol";
 import {AVACapabilityKeys} from "../src/core/AVACapabilityKeys.sol";
 import {AVACoreRulePackageRegistry} from "../src/core/AVACoreRulePackageRegistry.sol";
 import {AVAEvidenceRegistry} from "../src/core/AVAEvidenceRegistry.sol";
-import {IAVAEvidencePolicyModule} from "../src/core/interfaces/IAVACoreRuleModules.sol";
+import {IAVADisclosurePolicyModule, IAVAEvidencePolicyModule} from "../src/core/interfaces/IAVACoreRuleModules.sol";
 import {IAVAApplicationModule} from "../src/interfaces/IAVAApplicationModule.sol";
 import {RuleModuleIdentity} from "../src/interfaces/IRuleModuleIdentity.sol";
 import {RequestAllocationFixture} from "./helpers/RequestAllocationFixture.sol";
@@ -311,6 +311,63 @@ contract EvidenceResourceBindingTest is RequestAllocationFixture {
         evidenceRegistry.isEvidenceAvailableForPackage(id, requestPackageId);
     }
 
+    function testPackageIdentityDriftIsNotMaskedByInactiveResourcePolicyEvidenceOrSubject() public {
+        _boundSetup();
+        uint256 idRes = _register(_input());
+        _bind(idRes, RESOURCE);
+        requestVm.prank(SOURCE_ACTOR);
+        privacy.deactivateResource(RESOURCE, ROLE_SOURCE, _authority(ROLE_SOURCE));
+
+        bytes32 evResource = 0x4444444444444444444444444444444444444444444444444444444444444444;
+        _registerResource(evResource, CASE_ID, DIGEST);
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory evInput = _input();
+        evInput.uri = bindings.uriFor(evResource);
+        uint256 idRevoked = _register(evInput);
+        _bind(idRevoked, evResource);
+        _lifecycle(idRevoked, AVACoreTypes.EvidenceLifecycleKind.Revoke, 0);
+
+        bytes32 polCase = keccak256("evidence.binding.drift-pol-case");
+        bytes32 polResource = 0x5555555555555555555555555555555555555555555555555555555555555555;
+        uint256 secondPolicy = _publishPrivacyPolicy(APP);
+        requestVm.prank(SOURCE_ACTOR);
+        privacy.openCase(polCase, APP, secondPolicy, ROLE_SOURCE, _authority(ROLE_SOURCE));
+        _registerResource(polResource, polCase, DIGEST);
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory polInput = _input();
+        polInput.uri = bindings.uriFor(polResource);
+        uint256 idPol = _register(polInput);
+        _bind(idPol, polResource);
+        requestVm.prank(SOURCE_ACTOR);
+        privacy.deactivatePolicy(secondPolicy, ROLE_SOURCE, _authority(ROLE_SOURCE));
+
+        bytes32 subjRole = keccak256("evidence.binding.drift-subj.role");
+        bytes32 subjId = keccak256("evidence.binding.drift-subj");
+        bytes32 subjResource = 0x6666666666666666666666666666666666666666666666666666666666666666;
+        identityRegistry.assignSubject(SOURCE_ACTOR, APP, subjRole, subjId, "test:drift-subj");
+        authorityMatrix.setPermission(APP, subjRole, AVACoreTypes.ACTION_REGISTER_EVIDENCE, true);
+        _registerResource(subjResource, CASE_ID, DIGEST);
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory subjInput = _input();
+        subjInput.roleKey = subjRole;
+        subjInput.subjectId = subjId;
+        subjInput.authorityId = subjId;
+        subjInput.uri = bindings.uriFor(subjResource);
+        uint256 idSubj = _register(subjInput);
+        _bind(idSubj, subjResource);
+        identityRegistry.deactivateSubject(subjId);
+
+        requestVm.etch(address(application), hex"600160005260206000f3");
+
+        uint256[4] memory ids = [idRes, idRevoked, idPol, idSubj];
+        bytes32[4] memory resources = [RESOURCE, evResource, polResource, subjResource];
+        for (uint256 i; i < 4; ++i) {
+            _expectInvalidState(requestPackageId);
+            bindings.bindingStatus(ids[i]);
+            _expectInvalidState(requestPackageId);
+            bindings.requireUsableBinding(ids[i]);
+            _expectInvalidState(requestPackageId);
+            bindings.resourceBinding(resources[i]);
+        }
+    }
+
     function testBindingRequiresCurrentAuthorisedSubject() public {
         _boundSetup();
         uint256 id = _register(_input());
@@ -477,6 +534,228 @@ contract EvidenceResourceBindingTest is RequestAllocationFixture {
         requestVm.prank(SOURCE_ACTOR);
         privacy.deactivatePolicy(privacyPolicyId, ROLE_SOURCE, _authority(ROLE_SOURCE));
         _assertUnavailable(id);
+    }
+
+    function testBoundPolicyDirectValidateChecksResourcePolicyAndEvidenceStatus() public {
+        _boundSetup();
+        uint256 id = _register(_input());
+        _bind(id, RESOURCE);
+
+        bytes32 reqAction = evidenceRegistry.ACTION_REQUIRE_USABLE_EVIDENCE();
+        bytes32 histAction = AVACoreTypes.ACTION_RESOLVE_CHALLENGE;
+
+        IAVAApplicationModule.EvidenceUseContext memory useCtx = IAVAApplicationModule.EvidenceUseContext({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: requestPackageId,
+            actionKey: reqAction,
+            roleKey: bytes32(0),
+            stage: AVACoreTypes.Stage.None,
+            targetId: 0,
+            objectTypeKey: bytes32(0),
+            subjectId: _authority(ROLE_SOURCE),
+            evidenceId: id,
+            evidenceTypeHash: ENVELOPE,
+            disclosurePolicyId: requestPolicyId,
+            evidenceStatus: AVACoreTypes.EvidenceStatus.Active,
+            authorityId: bytes32(0),
+            actor: address(0)
+        });
+        boundPolicy.validateEvidenceUse(useCtx);
+
+        // Inactive evidenceStatus in direct validateEvidenceUse reverts EvidenceUnavailable on current use.
+        useCtx.evidenceStatus = AVACoreTypes.EvidenceStatus.Revoked;
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.EvidenceUnavailable.selector, id));
+        boundPolicy.validateEvidenceUse(useCtx);
+
+        // Wrong scope still takes precedence over inactive evidenceStatus.
+        useCtx.subjectId = _authority(ROLE_VERIFIER);
+        _expectInvalidState(id);
+        boundPolicy.validateEvidenceUse(useCtx);
+        useCtx.subjectId = _authority(ROLE_SOURCE);
+
+        // Historical (non-current) action allows inactive evidenceStatus when scope matches.
+        useCtx.actionKey = histAction;
+        boundPolicy.validateEvidenceUse(useCtx);
+        useCtx.actionKey = reqAction;
+        useCtx.evidenceStatus = AVACoreTypes.EvidenceStatus.Active;
+
+        // Deactivating the privacy policy blocks direct current validateEvidenceUse and validateDisclosure,
+        // while preserving scope-first ordering and historical actions.
+        requestVm.prank(SOURCE_ACTOR);
+        privacy.deactivatePolicy(privacyPolicyId, ROLE_SOURCE, _authority(ROLE_SOURCE));
+
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.EvidenceUnavailable.selector, id));
+        boundPolicy.validateEvidenceUse(useCtx);
+
+        useCtx.packageId = requestPackageId + 1;
+        _expectInvalidState(id);
+        boundPolicy.validateEvidenceUse(useCtx);
+        useCtx.packageId = requestPackageId;
+
+        useCtx.actionKey = histAction;
+        boundPolicy.validateEvidenceUse(useCtx);
+
+        // Validate disclosure path with active/inactive policy.
+        boundPolicy.validateDisclosure(
+            IAVADisclosurePolicyModule.DisclosureContext({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                actionKey: histAction,
+                roleKey: ROLE_SOURCE,
+                stage: AVACoreTypes.Stage.Verification,
+                objectTypeKey: bytes32(0),
+                targetId: id,
+                subjectId: _authority(ROLE_SOURCE),
+                evidenceId: id,
+                evidenceTypeHash: ENVELOPE,
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                actor: SOURCE_ACTOR
+            })
+        );
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.EvidenceUnavailable.selector, id));
+        boundPolicy.validateDisclosure(
+            IAVADisclosurePolicyModule.DisclosureContext({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                actionKey: reqAction,
+                roleKey: ROLE_SOURCE,
+                stage: AVACoreTypes.Stage.Verification,
+                objectTypeKey: bytes32(0),
+                targetId: id,
+                subjectId: _authority(ROLE_SOURCE),
+                evidenceId: id,
+                evidenceTypeHash: ENVELOPE,
+                disclosurePolicyId: requestPolicyId,
+                authorityId: _authority(ROLE_SOURCE),
+                actor: SOURCE_ACTOR
+            })
+        );
+    }
+
+    function testBoundPolicyDirectAndDisclosureEnforceCanonicalStatusSubjectAndPackageDrift() public {
+        _boundSetup();
+        uint256 id = _register(_input());
+        _bind(id, RESOURCE);
+
+        bytes32 reqAction = evidenceRegistry.ACTION_REQUIRE_USABLE_EVIDENCE();
+        IAVAApplicationModule.EvidenceUseContext memory useCtx = IAVAApplicationModule.EvidenceUseContext({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: requestPackageId,
+            actionKey: reqAction,
+            roleKey: bytes32(0),
+            stage: AVACoreTypes.Stage.None,
+            targetId: 0,
+            objectTypeKey: bytes32(0),
+            subjectId: _authority(ROLE_SOURCE),
+            evidenceId: id,
+            evidenceTypeHash: ENVELOPE,
+            disclosurePolicyId: requestPolicyId,
+            evidenceStatus: AVACoreTypes.EvidenceStatus.Active,
+            authorityId: bytes32(0),
+            actor: address(0)
+        });
+        IAVADisclosurePolicyModule.DisclosureContext memory discCtx = IAVADisclosurePolicyModule.DisclosureContext({
+            appId: APP,
+            workflowKey: REQUEST_WORKFLOW,
+            packageId: requestPackageId,
+            actionKey: reqAction,
+            roleKey: ROLE_SOURCE,
+            stage: AVACoreTypes.Stage.Verification,
+            objectTypeKey: bytes32(0),
+            targetId: id,
+            subjectId: _authority(ROLE_SOURCE),
+            evidenceId: id,
+            evidenceTypeHash: ENVELOPE,
+            disclosurePolicyId: requestPolicyId,
+            authorityId: _authority(ROLE_SOURCE),
+            actor: SOURCE_ACTOR
+        });
+
+        // Healthy baseline succeeds across Core registry, direct validateEvidenceUse, and validateDisclosure.
+        evidenceRegistry.requireUsableEvidenceReferenceForPackage(id, requestPackageId);
+        boundPolicy.validateEvidenceUse(useCtx);
+        boundPolicy.validateDisclosure(discCtx);
+
+        // 1. On-chain revoked evidence: direct validateEvidenceUse (even with spoofed Active status)
+        //    and validateDisclosure must both revert EvidenceUnavailable(id).
+        _lifecycle(id, AVACoreTypes.EvidenceLifecycleKind.Revoke, 0);
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.EvidenceUnavailable.selector, id));
+        boundPolicy.validateEvidenceUse(useCtx);
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.EvidenceUnavailable.selector, id));
+        boundPolicy.validateDisclosure(discCtx);
+
+        // 2. Fresh bound evidence with deactivated subject: direct validateEvidenceUse and validateDisclosure
+        //    must both revert EvidenceUnavailable(id2).
+        _registerResource(SECOND_RESOURCE, CASE_ID, DIGEST);
+        AVAEvidenceRegistry.EvidenceRegistrationInput memory fresh = _input();
+        fresh.uri = SECOND_RESOURCE_URI;
+        uint256 id2 = _register(fresh);
+        _bind(id2, SECOND_RESOURCE);
+        useCtx.evidenceId = id2;
+        discCtx.targetId = id2;
+        discCtx.evidenceId = id2;
+        evidenceRegistry.requireUsableEvidenceReferenceForPackage(id2, requestPackageId);
+        boundPolicy.validateEvidenceUse(useCtx);
+        boundPolicy.validateDisclosure(discCtx);
+
+        identityRegistry.deactivateSubject(_authority(ROLE_SOURCE));
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.EvidenceUnavailable.selector, id2));
+        boundPolicy.validateEvidenceUse(useCtx);
+        EvidenceBindingVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.EvidenceUnavailable.selector, id2));
+        boundPolicy.validateDisclosure(discCtx);
+
+        // 3. Fresh active subject & evidence with drifted package module: direct validateEvidenceUse
+        //    and validateDisclosure must both revert on package drift.
+        bytes32 thirdResource = 0x3333333333333333333333333333333333333333333333333333333333333333;
+        bytes32 successor = keccak256("evidence.binding.drift.subject");
+        identityRegistry.assignSubject(SOURCE_ACTOR, APP, ROLE_SOURCE, successor, "test:drift-subject");
+        requestVm.startPrank(SOURCE_ACTOR);
+        privacy.registerResource(thirdResource, CASE_ID, MATERIAL, DIGEST, ROLE_SOURCE, successor);
+        uint256 id3 = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput({
+                appId: APP,
+                workflowKey: REQUEST_WORKFLOW,
+                packageId: requestPackageId,
+                roleKey: ROLE_SOURCE,
+                subjectId: successor,
+                commitment: DIGEST,
+                evidenceTypeHash: ENVELOPE,
+                disclosurePolicyId: requestPolicyId,
+                authorityId: successor,
+                uri: bindings.uriFor(thirdResource)
+            })
+        );
+        bindings.bindEvidence(id3, thirdResource, ROLE_SOURCE, successor);
+        requestVm.stopPrank();
+
+        useCtx.evidenceId = id3;
+        useCtx.subjectId = successor;
+        discCtx.targetId = id3;
+        discCtx.evidenceId = id3;
+        discCtx.subjectId = successor;
+        evidenceRegistry.requireUsableEvidenceReferenceForPackage(id3, requestPackageId);
+        boundPolicy.validateEvidenceUse(useCtx);
+        boundPolicy.validateDisclosure(discCtx);
+
+        requestVm.etch(address(application), hex"00");
+        requestVm.expectRevert();
+        boundPolicy.validateEvidenceUse(useCtx);
+        requestVm.expectRevert();
+        boundPolicy.validateDisclosure(discCtx);
+        requestVm.expectRevert();
+        evidenceRegistry.isEvidenceAvailableForPackage(id3, requestPackageId);
     }
 
     function testBoundProfileRejectsDifferentPrivacyPolicy() public {

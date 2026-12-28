@@ -23,63 +23,27 @@ library AVACoreTypes {
     bytes32 internal constant ACTION_REGISTER_DISCLOSURE_POLICY = keccak256("ava.core.register-disclosure-policy.v1");
     bytes32 internal constant ACTION_REGISTER_EVIDENCE = keccak256("ava.core.register-evidence.v1");
     bytes32 internal constant ACTION_RECORD_EVIDENCE_LIFECYCLE = keccak256("ava.core.record-evidence-lifecycle.v1");
+    bytes32 internal constant ACTION_REQUIRE_USABLE_EVIDENCE = keccak256("ava.core.require-usable-evidence.v1");
     bytes32 internal constant ACTION_RECORD_STANDING_UPDATE = keccak256("ava.extension.standing.record-update.v1");
-    bytes32 internal constant ACTION_RECORD_ALLOCATION = keccak256("ava.extension.allocation.record.v1");
-    bytes32 internal constant ACTION_RECORD_CONSEQUENCE = keccak256("ava.extension.consequence.record.v1");
-    bytes32 internal constant ACTION_REGISTER_RULE_PACKAGE = keccak256("ava.core.register-rule-package.v1");
+    bytes32 internal constant ACTION_REGISTER_STANDING_FORMULA = keccak256("ava.extension.standing.register-formula.v1");
     bytes32 internal constant ACTION_RECORD_STANDING_COMPUTATION =
         keccak256("ava.extension.standing.record-computation.v1");
-    bytes32 internal constant ACTION_ISSUE_STANDING_CREDENTIAL =
-        keccak256("ava.extension.standing.issue-credential.v1");
-    bytes32 internal constant ACTION_REVOKE_STANDING_CREDENTIAL =
-        keccak256("ava.extension.standing.revoke-credential.v1");
-    bytes32 internal constant ACTION_SUPERSEDE_STANDING_CREDENTIAL =
-        keccak256("ava.extension.standing.supersede-credential.v1");
-    bytes32 internal constant ACTION_RECORD_PRIVACY_PROOF = keccak256("ava.extension.privacy.record-proof.v1");
-    bytes32 internal constant ACTION_RECORD_DISCLOSURE_RECEIPT =
-        keccak256("ava.extension.disclosure.record-receipt.v1");
-    bytes32 internal constant ACTION_RECORD_AUDIT_RECEIPT = keccak256("ava.extension.audit.record-receipt.v1");
-    bytes32 internal constant ACTION_RECORD_SETTLEMENT_RECEIPT =
-        keccak256("ava.extension.settlement.record-receipt.v1");
-    bytes32 internal constant ACTION_RECORD_EXTERNAL_OPERATION =
-        keccak256("ava.extension.external-operation.record.v1");
-    bytes32 internal constant ACTION_RECORD_EXTERNAL_OPERATION_OUTCOME =
-        keccak256("ava.extension.external-operation.record-outcome.v1");
-    bytes32 internal constant ACTION_RECORD_PACKAGE_LIFECYCLE = keccak256("ava.extension.package-lifecycle.record.v1");
-    bytes32 internal constant ACTION_RECORD_APPROVAL_RECEIPT = keccak256("ava.extension.authority.record-approval.v1");
-    bytes32 internal constant ACTION_RECORD_OBJECT_MIGRATION_READINESS =
-        keccak256("ava.extension.package-lifecycle.object-migration-readiness.v1");
-    bytes32 internal constant ACTION_RECORD_DISCLOSURE_LIFECYCLE_READINESS =
-        keccak256("ava.extension.package-lifecycle.disclosure-readiness.v1");
-    bytes32 internal constant ACTION_RECORD_REWARD = keccak256("ava.extension.reward.record.v1");
-    bytes32 internal constant ACTION_RECORD_ADMINISTRATIVE_PRIORITY =
-        keccak256("ava.extension.administrative-priority.record.v1");
-    bytes32 internal constant ACTION_RECORD_PENALTY = keccak256("ava.extension.penalty.record.v1");
-    bytes32 internal constant ACTION_RECORD_STANDING_PENALTY_INPUT =
-        keccak256("ava.extension.penalty.record-standing-input.v1");
-    bytes32 internal constant ACTION_RECORD_ELIGIBILITY_RESTRICTION =
-        keccak256("ava.extension.penalty.record-eligibility-restriction.v1");
-    bytes32 internal constant ACTION_RECORD_RESTORATION = keccak256("ava.extension.restoration.record.v1");
-    bytes32 internal constant ACTION_RECORD_REWARD_LIFECYCLE =
-        keccak256("ava.extension.value.record-reward-lifecycle.v1");
-    bytes32 internal constant ACTION_RECORD_VALUE_SETTLEMENT = keccak256("ava.extension.value.record-settlement.v1");
-    bytes32 internal constant ACTION_RECORD_REPAYMENT_OBLIGATION =
-        keccak256("ava.extension.value.record-repayment-obligation.v1");
-    bytes32 internal constant ACTION_RECORD_RECOVERY_OUTCOME =
-        keccak256("ava.extension.value.record-recovery-outcome.v1");
-    bytes32 internal constant ACTION_REGISTER_STANDING_FORMULA =
-        keccak256("ava.extension.standing.register-formula.v1");
     bytes32 internal constant ACTION_REGISTER_STANDING_SOURCE_SET =
         keccak256("ava.extension.standing.register-source-set.v1");
     bytes32 internal constant ACTION_ATTEST_STANDING_SOURCE_SET =
         keccak256("ava.extension.standing.attest-source-set.v1");
     bytes32 internal constant ACTION_RECORD_STANDING_COMPUTATION_STATEMENT =
         keccak256("ava.extension.standing.record-computation-statement.v1");
-    bytes32 internal constant ACTION_SUPERSEDE_STANDING_COMPUTATION_STATEMENT =
-        keccak256("ava.extension.standing.supersede-computation-statement.v1");
     bytes32 internal constant ACTION_INVALIDATE_STANDING_COMPUTATION_STATEMENT =
         keccak256("ava.extension.standing.invalidate-computation-statement.v1");
-    bytes32 internal constant ACTION_RECORD_STANDING_ZK_PROOF = keccak256("ava.extension.standing.record-zk-proof.v1");
+    bytes32 internal constant ACTION_SUPERSEDE_STANDING_COMPUTATION_STATEMENT =
+        keccak256("ava.extension.standing.supersede-computation-statement.v1");
+    bytes32 internal constant ACTION_ISSUE_STANDING_CREDENTIAL =
+        keccak256("ava.extension.standing.issue-credential.v1");
+    bytes32 internal constant ACTION_REVOKE_STANDING_CREDENTIAL =
+        keccak256("ava.extension.standing.revoke-credential.v1");
+    bytes32 internal constant ACTION_SUPERSEDE_STANDING_CREDENTIAL =
+        keccak256("ava.extension.standing.supersede-credential.v1");
     bytes32 internal constant ACTION_ISSUE_STANDING_ZK_CREDENTIAL =
         keccak256("ava.extension.standing.issue-zk-credential.v1");
     bytes32 internal constant ACTION_REVOKE_STANDING_ZK_CREDENTIAL =
@@ -88,6 +52,42 @@ library AVACoreTypes {
         keccak256("ava.extension.standing.supersede-zk-credential.v1");
     bytes32 internal constant ACTION_USE_STANDING_ZK_CREDENTIAL =
         keccak256("ava.extension.standing.use-zk-credential.v1");
+    bytes32 internal constant ACTION_RECORD_STANDING_ZK_PROOF = keccak256("ava.extension.standing.record-zk-proof.v1");
+    bytes32 internal constant ACTION_RECORD_ALLOCATION = keccak256("ava.extension.allocation.record.v1");
+    bytes32 internal constant ACTION_RECORD_CONSEQUENCE = keccak256("ava.extension.consequence.record.v1");
+    bytes32 internal constant ACTION_RECORD_REWARD = keccak256("ava.extension.reward.record.v1");
+    bytes32 internal constant ACTION_RECORD_ADMINISTRATIVE_PRIORITY =
+        keccak256("ava.extension.administrative-priority.record.v1");
+    bytes32 internal constant ACTION_RECORD_PENALTY = keccak256("ava.extension.penalty.record.v1");
+    bytes32 internal constant ACTION_RECORD_ELIGIBILITY_RESTRICTION =
+        keccak256("ava.extension.penalty.record-eligibility-restriction.v1");
+    bytes32 internal constant ACTION_RECORD_STANDING_PENALTY_INPUT =
+        keccak256("ava.extension.penalty.record-standing-input.v1");
+    bytes32 internal constant ACTION_RECORD_RESTORATION = keccak256("ava.extension.restoration.record.v1");
+    bytes32 internal constant ACTION_RECORD_VALUE_SETTLEMENT = keccak256("ava.extension.value.record-settlement.v1");
+    bytes32 internal constant ACTION_RECORD_REWARD_LIFECYCLE =
+        keccak256("ava.extension.value.record-reward-lifecycle.v1");
+    bytes32 internal constant ACTION_RECORD_REPAYMENT_OBLIGATION =
+        keccak256("ava.extension.value.record-repayment-obligation.v1");
+    bytes32 internal constant ACTION_RECORD_RECOVERY_OUTCOME =
+        keccak256("ava.extension.value.record-recovery-outcome.v1");
+    bytes32 internal constant ACTION_RECORD_SETTLEMENT_RECEIPT =
+        keccak256("ava.extension.settlement.record-receipt.v1");
+    bytes32 internal constant ACTION_RECORD_AUDIT_RECEIPT = keccak256("ava.extension.audit.record-receipt.v1");
+    bytes32 internal constant ACTION_RECORD_DISCLOSURE_RECEIPT =
+        keccak256("ava.extension.disclosure.record-receipt.v1");
+    bytes32 internal constant ACTION_RECORD_APPROVAL_RECEIPT = keccak256("ava.extension.authority.record-approval.v1");
+    bytes32 internal constant ACTION_RECORD_PRIVACY_PROOF = keccak256("ava.extension.privacy.record-proof.v1");
+    bytes32 internal constant ACTION_RECORD_EXTERNAL_OPERATION =
+        keccak256("ava.extension.external-operation.record.v1");
+    bytes32 internal constant ACTION_RECORD_EXTERNAL_OPERATION_OUTCOME =
+        keccak256("ava.extension.external-operation.record-outcome.v1");
+    bytes32 internal constant ACTION_RECORD_PACKAGE_LIFECYCLE = keccak256("ava.extension.package-lifecycle.record.v1");
+    bytes32 internal constant ACTION_RECORD_DISCLOSURE_LIFECYCLE_READINESS =
+        keccak256("ava.extension.package-lifecycle.disclosure-readiness.v1");
+    bytes32 internal constant ACTION_RECORD_OBJECT_MIGRATION_READINESS =
+        keccak256("ava.extension.package-lifecycle.object-migration-readiness.v1");
+    bytes32 internal constant ACTION_REGISTER_RULE_PACKAGE = keccak256("ava.core.register-rule-package.v1");
 
     enum Stage {
         None,

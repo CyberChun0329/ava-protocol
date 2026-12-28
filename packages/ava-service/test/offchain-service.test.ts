@@ -19,7 +19,7 @@ import {
   type Hex,
   type PublicClient,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import {
   AvaExtensions,
   AvaSdk,
@@ -40,9 +40,10 @@ import {
   type OffchainReceipt,
   type OffchainReceiptDomain,
 } from '@ava-protocol/sdk';
-import { AvaOffchainStore } from '../src/offchain-store.ts';
+import { AvaOffchainStore, OffchainReceiptValidationError } from '../src/offchain-store.ts';
 import { buildAvaService } from '../src/server.ts';
 import { AvaTransactions } from '../src/transactions.ts';
+import { WorkQueueCancelledError } from '../src/work-queue.ts';
 import { bootstrapLocalApp, deployLocalCore, localChain } from '../src/testing.ts';
 import {
   AvaDecisionEvaluator,
@@ -50,8 +51,8 @@ import {
   prepareDecisionOffchainReceipt,
 } from '../../ava-agent-sdk/src/index.ts';
 
-const SIGNER = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
-const OTHER_SIGNER = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
+const SIGNER = privateKeyToAccount(generatePrivateKey());
+const OTHER_SIGNER = privateKeyToAccount(generatePrivateKey());
 const TOKEN = 'offchain-service-bearer-token-32-chars-minimum';
 const ZERO_BLOOM = `0x${'00'.repeat(256)}` as Hex;
 const APP_ID = keccak256(toHex('ava.service.offchain.test.app'));
@@ -1612,6 +1613,746 @@ test('AvaOffchainStore.submit skips redundant checkpoint RPCs for ERC-1271, ERC-
     assert.equal(store.get(dReorg), undefined);
   } finally {
     store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('AvaOffchainStore enforces uri and signature length bounds on both object and string envelopes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-bounds-'));
+  const dbPath = join(dir, 'offchain.sqlite');
+  const authorityAddr = '0x00000000000000000000000000000000000000a1' as Address;
+  const anchorAddr = '0x00000000000000000000000000000000000000a2' as Address;
+  let rpcCalled = false;
+  const mockClient = {
+    getChainId: async () => { rpcCalled = true; return 31337; },
+    getBlock: async () => { rpcCalled = true; return fakeBlock(1n); },
+    call: async () => { rpcCalled = true; throw new Error('unexpected rpc'); },
+  } as unknown as PublicClient;
+
+  const store = new AvaOffchainStore({
+    client: mockClient,
+    databasePath: dbPath,
+    chainId: 31337,
+    authorityMatrixAddress: authorityAddr,
+    anchorAddress: anchorAddr,
+  });
+  try {
+    const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: anchorAddr };
+    const overUriReceipt = makeReceipt('over-uri', { uri: `ava://${'a'.repeat(2043)}` });
+    const overUriDigest = offchainReceiptHash(domain, overUriReceipt);
+    await assert.rejects(
+      () => store.submit({ domain, receipt: overUriReceipt, digest: overUriDigest, signature: '0x1234' }),
+      OffchainReceiptValidationError,
+    );
+    await assert.rejects(
+      () => store.submit(serializeSignedOffchainReceipt({
+        domain, receipt: overUriReceipt, digest: overUriDigest, signature: '0x1234',
+      })),
+      OffchainReceiptValidationError,
+    );
+
+    const normalReceipt = makeReceipt('over-sig');
+    const normalDigest = offchainReceiptHash(domain, normalReceipt);
+    const overSig = `0x${'ab'.repeat(32_769)}` as Hex; // length 65_540 > 65_538
+    await assert.rejects(
+      () => store.submit({ domain, receipt: normalReceipt, digest: normalDigest, signature: overSig }),
+      OffchainReceiptValidationError,
+    );
+    await assert.rejects(
+      () => store.submit(serializeSignedOffchainReceipt({
+        domain, receipt: normalReceipt, digest: normalDigest, signature: overSig,
+      })),
+      OffchainReceiptValidationError,
+    );
+    assert.equal(rpcCalled, false, 'oversized uri/signature must reject before any RPC call');
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('post-submit offchain reconciliation failure marks checkpoint dirty and replays on next sync', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-postsubmit-dirty-'));
+  const databasePath = join(dir, 'service.sqlite');
+  const addresses = Object.fromEntries(
+    Object.keys(avaAbis).map((name, i) => [name, `0x${(i + 1).toString(16).padStart(40, '0')}`]),
+  ) as CoreAddresses;
+  const correctionAddr = '0x000000000000000000000000000000000000000a' as Address;
+  const executionAddr = '0x000000000000000000000000000000000000000b' as Address;
+  const anchorAddr = '0x000000000000000000000000000000000000000c' as Address;
+  const links: Record<string, Address> = {
+    APPLICATION_REGISTRY: addresses.applications,
+    IDENTITY_REGISTRY: addresses.identities,
+    AUTHORITY_MATRIX: addresses.authority,
+    RULE_PACKAGE_REGISTRY: addresses.packages,
+    EVIDENCE_REGISTRY: addresses.evidence,
+    DISCLOSURE_REGISTRY: addresses.disclosure,
+    GOVERNANCE_KERNEL: addresses.kernel,
+    REQUEST_ALLOCATION: addresses.requests,
+    CORRECTIONS: correctionAddr,
+    EXECUTION: executionAddr,
+  };
+  const revEvent = offchainAnchorAbi.find(e => e.type === 'event' && e.name === 'OffchainReceiptRevoked')!;
+  let head = 2n;
+  let verifyAtBlock1 = false;
+  const logsByBlockHash = new Map<string, unknown[]>();
+  const client = {
+    getChainId: async () => 31337,
+    getBlockNumber: async () => head,
+    getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) =>
+      fakeBlock(args.blockTag === 'latest' && verifyAtBlock1 ? 1n : (args.blockNumber ?? head)),
+    getCode: async (args: { address: Address }) =>
+      args.address.toLowerCase() === SIGNER.address.toLowerCase() ? '0x' : '0x6001',
+    getLogs: async (args: { blockHash?: Hex }) => logsByBlockHash.get((args.blockHash ?? '').toLowerCase()) ?? [],
+    readContract: async (args: { functionName: string }) => {
+      if (args.functionName === 'isAuthorisedSubject') return true;
+      if (args.functionName === 'isReceiptRevoked') return false;
+      if (args.functionName === 'materializedIdByDigest') return 0n;
+      if (args.functionName === 'requireActiveSubjectReference') return undefined;
+      if (args.functionName === 'getVerifiedPackageContext') {
+        return { packageId: 1n, appId: APP_ID, workflowKey: WORKFLOW_KEY, version: 1n, compatibilityKey: zeroHash, authorityId: zeroHash };
+      }
+      const target = links[args.functionName];
+      if (!target) throw new Error(`Unexpected readContract ${args.functionName}`);
+      return target;
+    },
+    call: async (args: { to: Address; data: Hex }) => {
+      for (const abi of [...Object.values(avaAbis), correctionsAbi, executionAbi, offchainAnchorAbi] as Abi[]) {
+        let decoded: { functionName: string; args?: readonly unknown[] };
+        try { decoded = decodeFunctionData({ abi, data: args.data }); } catch { continue; }
+        const result = await client.readContract({ address: args.to, abi, functionName: decoded.functionName, args: decoded.args } as Parameters<PublicClient['readContract']>[0]);
+        return { data: result === undefined ? ('0x' as Hex) : encodeFunctionResult({ abi, functionName: decoded.functionName, result }) };
+      }
+      throw new Error(`Unexpected call to ${args.to}`);
+    },
+  } as unknown as PublicClient;
+
+  const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: anchorAddr };
+  const signed = await signOffchainReceipt(
+    { signTypedData: a => SIGNER.signTypedData(a as Parameters<typeof SIGNER.signTypedData>[0]) },
+    domain,
+    makeReceipt('post-submit-dirty'),
+  );
+  const b2 = fakeBlock(2n);
+  logsByBlockHash.set(b2.hash.toLowerCase(), [{
+    address: anchorAddr,
+    topics: encodeEventTopics({
+      abi: [revEvent],
+      eventName: 'OffchainReceiptRevoked',
+      args: { appId: APP_ID, receiptDigest: signed.digest, actor: SIGNER.address },
+    }),
+    data: encodeAbiParameters([{ type: 'bytes32' }], [keccak256(toHex('reason'))]),
+    blockNumber: 2n,
+    blockHash: b2.hash,
+    transactionHash: `0x${'c1'.repeat(32)}`,
+    transactionIndex: 0,
+    logIndex: 0,
+    removed: false,
+  }]);
+
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const service = await buildAvaService({
+    client,
+    sdk,
+    extensions: new AvaExtensions(sdk, { offchainAnchor: anchorAddr }),
+    databasePath,
+    token: TOKEN,
+    enableOffchainReceipts: true,
+  });
+  try {
+    assert.ok(service.offchainStore!.getReconcileCheckpoint());
+    const originalReconcile = service.offchainStore!.reconcileEvents.bind(service.offchainStore!);
+    service.offchainStore!.reconcileEvents = () => {
+      throw new Error('simulated SQLITE_BUSY');
+    };
+    verifyAtBlock1 = true;
+    const failedRes = await service.app.inject({
+      method: 'POST',
+      url: '/v1/offchain/receipts',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+      payload: { receipt: serializeSignedOffchainReceipt(signed) },
+    });
+    verifyAtBlock1 = false;
+    assert.equal(failedRes.statusCode, 503);
+    assert.equal(service.offchainStore!.getReconcileCheckpoint(), undefined, 'failed post-submit reconcile must clear checkpoint');
+    assert.equal(service.offchainStore!.get(signed.digest)?.substrate, 'signed-receipt');
+
+    service.offchainStore!.reconcileEvents = originalReconcile;
+    await service.sync();
+    assert.equal(service.offchainStore!.get(signed.digest)?.substrate, 'revoked', 'next sync must replay and revoke receipt');
+  } finally {
+    await service.app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('service.sync rejects immediately once app.close begins so shutdown cannot race closeStores', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-service-close-race-'));
+  const databasePath = join(dir, 'service.sqlite');
+  const addresses = Object.fromEntries(
+    Object.keys(avaAbis).map((name, i) => [name, `0x${(i + 1).toString(16).padStart(40, '0')}`]),
+  ) as CoreAddresses;
+  const correctionAddr = '0x000000000000000000000000000000000000000a' as Address;
+  const executionAddr = '0x000000000000000000000000000000000000000b' as Address;
+  const links: Record<string, Address> = {
+    APPLICATION_REGISTRY: addresses.applications,
+    IDENTITY_REGISTRY: addresses.identities,
+    AUTHORITY_MATRIX: addresses.authority,
+    RULE_PACKAGE_REGISTRY: addresses.packages,
+    EVIDENCE_REGISTRY: addresses.evidence,
+    DISCLOSURE_REGISTRY: addresses.disclosure,
+    GOVERNANCE_KERNEL: addresses.kernel,
+    REQUEST_ALLOCATION: addresses.requests,
+    CORRECTIONS: correctionAddr,
+    EXECUTION: executionAddr,
+  };
+  let blockNumberGate: Promise<void> | undefined;
+  let releaseGate: (() => void) | undefined;
+  let enteredGate: (() => void) | undefined;
+  let gateEntered: Promise<void> | undefined;
+  const client = {
+    getChainId: async () => 31337,
+    getBlockNumber: async () => {
+      if (blockNumberGate) {
+        enteredGate?.();
+        await blockNumberGate;
+      }
+      return 1n;
+    },
+    getBlock: async (args: { blockNumber?: bigint }) => fakeBlock(args.blockNumber ?? 1n),
+    getCode: async () => '0x6001',
+    getLogs: async () => [],
+    readContract: async (args: { functionName: string }) => {
+      const target = links[args.functionName];
+      if (!target) throw new Error(`Unexpected readContract ${args.functionName}`);
+      return target;
+    },
+    call: async (args: { to: Address; data: Hex }) => {
+      for (const abi of [...Object.values(avaAbis), correctionsAbi, executionAbi] as Abi[]) {
+        let decoded: { functionName: string; args?: readonly unknown[] };
+        try { decoded = decodeFunctionData({ abi, data: args.data }); } catch { continue; }
+        const result = await client.readContract({
+          address: args.to,
+          abi,
+          functionName: decoded.functionName,
+          args: decoded.args,
+        } as Parameters<PublicClient['readContract']>[0]);
+        return { data: result === undefined ? ('0x' as Hex) : encodeFunctionResult({ abi, functionName: decoded.functionName, result }) };
+      }
+      throw new Error(`Unexpected call to ${args.to}`);
+    },
+  } as unknown as PublicClient;
+
+  const service = await buildAvaService({
+    client,
+    sdk: new AvaSdk({ chainId: 31337, addresses }),
+    databasePath,
+    token: TOKEN,
+  });
+  try {
+    gateEntered = new Promise<void>(resolve => { enteredGate = resolve; });
+    blockNumberGate = new Promise<void>(resolve => { releaseGate = resolve; });
+    const inFlightSync = service.sync();
+    await gateEntered;
+
+    const closePromise = service.app.close();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await assert.rejects(() => service.sync(), WorkQueueCancelledError);
+
+    releaseGate?.();
+    await inFlightSync;
+    await closePromise;
+    await service.app.close(); // idempotent closeStores
+  } finally {
+    releaseGate?.();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('AvaOffchainStore.submit rejects a wrong-chain RPC client concurrently with snapshot fetch', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-wrong-chain-'));
+  const databasePath = join(dir, 'offchain.sqlite');
+  const authorityAddr = '0x00000000000000000000000000000000000000a1' as Address;
+  const anchorAddr = '0x00000000000000000000000000000000000000a2' as Address;
+  const b1 = fakeBlock(1n);
+  let chainIdCalls = 0;
+  const wrongChainClient = {
+    getChainId: async () => {
+      chainIdCalls += 1;
+      return 1; // Mismatch vs configured chainId 31337
+    },
+    getBlock: async () => b1,
+    call: async (args: { to: Address; data: Hex }) => {
+      if (args.to.toLowerCase() === authorityAddr.toLowerCase()) {
+        const decoded = decodeFunctionData({ abi: avaAbis.authority, data: args.data });
+        return { data: encodeFunctionResult({ abi: avaAbis.authority, functionName: decoded.functionName, result: true }) };
+      }
+      if (args.to.toLowerCase() === anchorAddr.toLowerCase()) {
+        const decoded = decodeFunctionData({ abi: offchainAnchorAbi, data: args.data });
+        const result = decoded.functionName === 'isReceiptRevoked' ? false : 0n;
+        return { data: encodeFunctionResult({ abi: offchainAnchorAbi, functionName: decoded.functionName, result }) };
+      }
+      throw new Error(`Unexpected call to ${args.to}`);
+    },
+  } as unknown as PublicClient;
+
+  const store = new AvaOffchainStore({
+    client: wrongChainClient,
+    databasePath,
+    chainId: 31337,
+    authorityMatrixAddress: authorityAddr,
+    anchorAddress: anchorAddr,
+  });
+  try {
+    const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: anchorAddr };
+    const signed = await signOffchainReceipt(
+      { signTypedData: a => SIGNER.signTypedData(a as Parameters<typeof SIGNER.signTypedData>[0]) },
+      domain,
+      makeReceipt('wrong-chain-reject'),
+    );
+    await assert.rejects(
+      () => store.submit(signed),
+      (err: unknown) => err instanceof Error && err.name === 'AvaReadError',
+    );
+    assert.equal(chainIdCalls, 1);
+    assert.equal(store.get(signed.digest), undefined);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('POST /v1/offchain/batches/prepare reconciles an already-indexed OffchainBatchAnchored event immediately', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-reprepare-anchored-'));
+  const databasePath = join(dir, 'service.sqlite');
+  const addresses = Object.fromEntries(
+    Object.keys(avaAbis).map((name, i) => [name, `0x${(i + 1).toString(16).padStart(40, '0')}`]),
+  ) as CoreAddresses;
+  const correctionAddr = '0x000000000000000000000000000000000000000a' as Address;
+  const executionAddr = '0x000000000000000000000000000000000000000b' as Address;
+  const anchorAddr = '0x000000000000000000000000000000000000000c' as Address;
+  const links: Record<string, Address> = {
+    APPLICATION_REGISTRY: addresses.applications,
+    IDENTITY_REGISTRY: addresses.identities,
+    AUTHORITY_MATRIX: addresses.authority,
+    RULE_PACKAGE_REGISTRY: addresses.packages,
+    EVIDENCE_REGISTRY: addresses.evidence,
+    DISCLOSURE_REGISTRY: addresses.disclosure,
+    GOVERNANCE_KERNEL: addresses.kernel,
+    REQUEST_ALLOCATION: addresses.requests,
+    CORRECTIONS: correctionAddr,
+    EXECUTION: executionAddr,
+  };
+  const anchoredEvent = offchainAnchorAbi.find(e => e.type === 'event' && e.name === 'OffchainBatchAnchored')!;
+  let head = 1n;
+  const logsByBlockHash = new Map<string, unknown[]>();
+  const client = {
+    getChainId: async () => 31337,
+    getBlockNumber: async () => head,
+    getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) => fakeBlock(args.blockNumber ?? head),
+    getCode: async (args: { address: Address }) =>
+      args.address.toLowerCase() === SIGNER.address.toLowerCase() ? '0x' : '0x6001',
+    getLogs: async (args: { blockHash?: Hex }) => logsByBlockHash.get((args.blockHash ?? '').toLowerCase()) ?? [],
+    readContract: async (args: { functionName: string }) => {
+      if (args.functionName === 'isAuthorisedSubject') return true;
+      if (args.functionName === 'isReceiptRevoked') return false;
+      if (args.functionName === 'materializedIdByDigest') return 0n;
+      if (args.functionName === 'requireActiveSubjectReference') return undefined;
+      if (args.functionName === 'getVerifiedPackageContext') {
+        return { packageId: 1n, appId: APP_ID, workflowKey: WORKFLOW_KEY, version: 1n, compatibilityKey: zeroHash, authorityId: zeroHash };
+      }
+      const target = links[args.functionName];
+      if (!target) throw new Error(`Unexpected readContract ${args.functionName}`);
+      return target;
+    },
+    call: async (args: { to: Address; data: Hex }) => {
+      for (const abi of [...Object.values(avaAbis), correctionsAbi, executionAbi, offchainAnchorAbi] as Abi[]) {
+        let decoded: { functionName: string; args?: readonly unknown[] };
+        try { decoded = decodeFunctionData({ abi, data: args.data }); } catch { continue; }
+        const result = await client.readContract({ address: args.to, abi, functionName: decoded.functionName, args: decoded.args } as Parameters<PublicClient['readContract']>[0]);
+        return { data: result === undefined ? ('0x' as Hex) : encodeFunctionResult({ abi, functionName: decoded.functionName, result }) };
+      }
+      throw new Error(`Unexpected call to ${args.to}`);
+    },
+  } as unknown as PublicClient;
+
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const service = await buildAvaService({
+    client,
+    sdk,
+    extensions: new AvaExtensions(sdk, { offchainAnchor: anchorAddr }),
+    databasePath,
+    token: TOKEN,
+    enableOffchainReceipts: true,
+  });
+  try {
+    const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: anchorAddr };
+    const signed = await signOffchainReceipt(
+      { signTypedData: a => SIGNER.signTypedData(a as Parameters<typeof SIGNER.signTypedData>[0]) },
+      domain,
+      makeReceipt('reprepare-anchored'),
+    );
+    const submitRes = await service.app.inject({
+      method: 'POST',
+      url: '/v1/offchain/receipts',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+      payload: { receipt: serializeSignedOffchainReceipt(signed) },
+    });
+    assert.equal(submitRes.statusCode, 200);
+
+    const prepBody = {
+      appId: APP_ID,
+      workflowKey: WORKFLOW_KEY,
+      packageId: '1',
+      roleKey: ROLE_ANCHOR,
+      authorityId: keccak256(toHex('auth.anchor')),
+    };
+    const b1Res = await service.app.inject({
+      method: 'POST',
+      url: '/v1/offchain/batches/prepare',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+      payload: prepBody,
+    });
+    assert.equal(b1Res.statusCode, 200);
+    const b1 = b1Res.json() as { batchId: string; merkleRoot: Hex };
+
+    // Caller releases B1 before the anchor transaction in block 2 is synced.
+    const relRes = await service.app.inject({
+      method: 'POST',
+      url: `/v1/offchain/batches/${b1.batchId}/release`,
+      headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(relRes.statusCode, 200);
+
+    // Block 2 indexes OffchainBatchAnchored for the same root while no row exists in o_batches.
+    head = 2n;
+    const b2Block = fakeBlock(2n);
+    logsByBlockHash.set(b2Block.hash.toLowerCase(), [{
+      address: anchorAddr,
+      topics: encodeEventTopics({
+        abi: [anchoredEvent],
+        eventName: 'OffchainBatchAnchored',
+        args: { batchId: 42n, appId: APP_ID, workflowKey: WORKFLOW_KEY },
+      }),
+      data: encodeAbiParameters(
+        [{ type: 'uint256' }, { type: 'bytes32' }, { type: 'uint32' }, { type: 'address' }],
+        [1n, b1.merkleRoot, 1, SIGNER.address],
+      ),
+      blockNumber: 2n,
+      blockHash: b2Block.hash,
+      transactionHash: `0x${'e1'.repeat(32)}`,
+      transactionIndex: 0,
+      logIndex: 0,
+      removed: false,
+    }]);
+    await service.sync();
+
+    // Re-preparing the same root must reconcile immediately to anchored instead of stranding in prepared.
+    const b2Res = await service.app.inject({
+      method: 'POST',
+      url: '/v1/offchain/batches/prepare',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+      payload: prepBody,
+    });
+    assert.equal(b2Res.statusCode, 200);
+    const b2 = b2Res.json() as { batchId: string; merkleRoot: Hex };
+    assert.equal(b2.merkleRoot, b1.merkleRoot);
+    const storedBatch = service.offchainStore!.getBatch(b2.batchId);
+    assert.equal(storedBatch?.status, 'anchored');
+    assert.equal(storedBatch?.chainBatchId, '42');
+    const storedReceipt = service.offchainStore!.get(signed.digest);
+    assert.equal(storedReceipt?.substrate, 'anchored-receipt');
+    assert.equal(storedReceipt?.chainBatchId, '42');
+  } finally {
+    await service.app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('POST /v1/offchain/receipts returns fresh anchored state when idempotent resubmit triggers waitForSync', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-resubmit-sync-'));
+  const databasePath = join(dir, 'service.sqlite');
+  const addresses = Object.fromEntries(
+    Object.keys(avaAbis).map((name, i) => [name, `0x${(i + 1).toString(16).padStart(40, '0')}`]),
+  ) as CoreAddresses;
+  const correctionAddr = '0x000000000000000000000000000000000000000a' as Address;
+  const executionAddr = '0x000000000000000000000000000000000000000b' as Address;
+  const anchorAddr = '0x000000000000000000000000000000000000000c' as Address;
+  const links: Record<string, Address> = {
+    APPLICATION_REGISTRY: addresses.applications,
+    IDENTITY_REGISTRY: addresses.identities,
+    AUTHORITY_MATRIX: addresses.authority,
+    RULE_PACKAGE_REGISTRY: addresses.packages,
+    EVIDENCE_REGISTRY: addresses.evidence,
+    DISCLOSURE_REGISTRY: addresses.disclosure,
+    GOVERNANCE_KERNEL: addresses.kernel,
+    REQUEST_ALLOCATION: addresses.requests,
+    CORRECTIONS: correctionAddr,
+    EXECUTION: executionAddr,
+  };
+  const anchoredEvent = offchainAnchorAbi.find(e => e.type === 'event' && e.name === 'OffchainBatchAnchored')!;
+  let head = 1n;
+  const logsByBlockHash = new Map<string, unknown[]>();
+  const client = {
+    getChainId: async () => 31337,
+    getBlockNumber: async () => head,
+    getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) => fakeBlock(args.blockNumber ?? head),
+    getCode: async (args: { address: Address }) =>
+      args.address.toLowerCase() === SIGNER.address.toLowerCase() ? '0x' : '0x6001',
+    getLogs: async (args: { blockHash?: Hex }) => logsByBlockHash.get((args.blockHash ?? '').toLowerCase()) ?? [],
+    readContract: async (args: { functionName: string }) => {
+      if (args.functionName === 'isAuthorisedSubject') return true;
+      if (args.functionName === 'isReceiptRevoked') return false;
+      if (args.functionName === 'materializedIdByDigest') return 0n;
+      if (args.functionName === 'requireActiveSubjectReference') return undefined;
+      if (args.functionName === 'getVerifiedPackageContext') {
+        return { packageId: 1n, appId: APP_ID, workflowKey: WORKFLOW_KEY, version: 1n, compatibilityKey: zeroHash, authorityId: zeroHash };
+      }
+      const target = links[args.functionName];
+      if (!target) throw new Error(`Unexpected readContract ${args.functionName}`);
+      return target;
+    },
+    call: async (args: { to: Address; data: Hex }) => {
+      for (const abi of [...Object.values(avaAbis), correctionsAbi, executionAbi, offchainAnchorAbi] as Abi[]) {
+        let decoded: { functionName: string; args?: readonly unknown[] };
+        try { decoded = decodeFunctionData({ abi, data: args.data }); } catch { continue; }
+        const result = await client.readContract({ address: args.to, abi, functionName: decoded.functionName, args: decoded.args } as Parameters<PublicClient['readContract']>[0]);
+        return { data: result === undefined ? ('0x' as Hex) : encodeFunctionResult({ abi, functionName: decoded.functionName, result }) };
+      }
+      throw new Error(`Unexpected call to ${args.to}`);
+    },
+  } as unknown as PublicClient;
+
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const service = await buildAvaService({
+    client,
+    sdk,
+    extensions: new AvaExtensions(sdk, { offchainAnchor: anchorAddr }),
+    databasePath,
+    token: TOKEN,
+    enableOffchainReceipts: true,
+  });
+  try {
+    const domain: OffchainReceiptDomain = { chainId: 31337, verifyingContract: anchorAddr };
+    const signed = await signOffchainReceipt(
+      { signTypedData: a => SIGNER.signTypedData(a as Parameters<typeof SIGNER.signTypedData>[0]) },
+      domain,
+      makeReceipt('resubmit-sync-fresh'),
+    );
+    const submitRes = await service.app.inject({
+      method: 'POST',
+      url: '/v1/offchain/receipts',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+      payload: { receipt: serializeSignedOffchainReceipt(signed) },
+    });
+    assert.equal(submitRes.statusCode, 200);
+
+    const prepared = service.offchainStore!.prepareBatch({
+      appId: APP_ID,
+      workflowKey: WORKFLOW_KEY,
+      packageId: 1n,
+      roleKey: ROLE_ANCHOR,
+      authorityId: keccak256(toHex('auth.anchor')),
+    });
+    // Mark verified snapshot as an orphaned block 1 hash so idempotent resubmit triggers waitForSync(signal).
+    service.offchainStore!.setVerifiedSnapshot(signed.digest, {
+      blockNumber: 1n,
+      blockHash: `0x${'ff'.repeat(32)}` as Hex,
+    });
+
+    // Block 2 anchors the batch (no receiptDigest in OffchainBatchAnchored, so eventsByReceiptDigest returns []).
+    head = 2n;
+    const b2Block = fakeBlock(2n);
+    logsByBlockHash.set(b2Block.hash.toLowerCase(), [{
+      address: anchorAddr,
+      topics: encodeEventTopics({
+        abi: [anchoredEvent],
+        eventName: 'OffchainBatchAnchored',
+        args: { batchId: 77n, appId: APP_ID, workflowKey: WORKFLOW_KEY },
+      }),
+      data: encodeAbiParameters(
+        [{ type: 'uint256' }, { type: 'bytes32' }, { type: 'uint32' }, { type: 'address' }],
+        [1n, prepared.merkleRoot, 1, SIGNER.address],
+      ),
+      blockNumber: 2n,
+      blockHash: b2Block.hash,
+      transactionHash: `0x${'f1'.repeat(32)}`,
+      transactionIndex: 0,
+      logIndex: 0,
+      removed: false,
+    }]);
+
+    const resubmitRes = await service.app.inject({
+      method: 'POST',
+      url: '/v1/offchain/receipts',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+      payload: { receipt: serializeSignedOffchainReceipt(signed) },
+    });
+    assert.equal(resubmitRes.statusCode, 200);
+    const body = resubmitRes.json() as { substrate: string; chainBatchId?: string };
+    assert.equal(body.substrate, 'anchored-receipt');
+    assert.equal(body.chainBatchId, '77');
+  } finally {
+    await service.app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('POST /v1/offchain/batches/prepare reconciles a pre-anchored batch via indexed root lookup', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-prep-reconcile-'));
+  const databasePath = join(dir, 'service.sqlite');
+  const addresses = Object.fromEntries(
+    Object.keys(avaAbis).map((name, i) => [name, `0x${(i + 1).toString(16).padStart(40, '0')}`]),
+  ) as CoreAddresses;
+  const correctionAddr = '0x000000000000000000000000000000000000000a' as Address;
+  const executionAddr = '0x000000000000000000000000000000000000000b' as Address;
+  const anchorAddr = '0x000000000000000000000000000000000000000c' as Address;
+  const links: Record<string, Address> = {
+    APPLICATION_REGISTRY: addresses.applications,
+    IDENTITY_REGISTRY: addresses.identities,
+    AUTHORITY_MATRIX: addresses.authority,
+    RULE_PACKAGE_REGISTRY: addresses.packages,
+    EVIDENCE_REGISTRY: addresses.evidence,
+    DISCLOSURE_REGISTRY: addresses.disclosure,
+    GOVERNANCE_KERNEL: addresses.kernel,
+    REQUEST_ALLOCATION: addresses.requests,
+    CORRECTIONS: correctionAddr,
+    EXECUTION: executionAddr,
+  };
+  const anchoredEvent = offchainAnchorAbi.find(e => e.type === 'event' && e.name === 'OffchainBatchAnchored')!;
+  let head = 1n;
+  const logsByBlockHash = new Map<string, unknown[]>();
+  const client = {
+    getChainId: async () => 31337,
+    getBlockNumber: async () => head,
+    getBlock: async (args: { blockNumber?: bigint; blockTag?: string }) => fakeBlock(args.blockNumber ?? head),
+    getCode: async (args: { address: Address }) => (args.address.toLowerCase() === SIGNER.address.toLowerCase() ? '0x' : '0x6001'),
+    getLogs: async (args: { blockHash?: Hex }) => logsByBlockHash.get((args.blockHash ?? '').toLowerCase()) ?? [],
+    readContract: async (args: { functionName: string }) => {
+      if (args.functionName === 'isAuthorisedSubject') return true;
+      if (args.functionName === 'isReceiptRevoked') return false;
+      if (args.functionName === 'materializedIdByDigest') return 0n;
+      if (args.functionName === 'requireActiveSubjectReference') return undefined;
+      if (args.functionName === 'getVerifiedPackageContext') {
+        return { packageId: 1n, appId: APP_ID, workflowKey: WORKFLOW_KEY, version: 1n, compatibilityKey: zeroHash, authorityId: zeroHash };
+      }
+      const target = links[args.functionName];
+      if (!target) throw new Error(`Unexpected readContract ${args.functionName}`);
+      return target;
+    },
+    call: async (args: { to: Address; data: Hex }) => {
+      const abiList: Abi[] = [...Object.values(avaAbis), correctionsAbi, executionAbi, offchainAnchorAbi];
+      for (const abi of abiList) {
+        let decoded: { functionName: string; args?: readonly unknown[] };
+        try {
+          decoded = decodeFunctionData({ abi, data: args.data });
+        } catch { continue; }
+        const result = await client.readContract({
+          address: args.to, abi, functionName: decoded.functionName, args: decoded.args,
+        } as Parameters<PublicClient['readContract']>[0]);
+        return {
+          data: result === undefined
+            ? ('0x' as Hex)
+            : encodeFunctionResult({ abi, functionName: decoded.functionName, result }),
+        };
+      }
+      throw new Error(`Unexpected call to ${args.to}`);
+    },
+  } as unknown as PublicClient;
+
+  const sdk = new AvaSdk({ chainId: 31337, addresses });
+  const extensions = new AvaExtensions(sdk, { offchainAnchor: anchorAddr });
+  const service = await buildAvaService({
+    client, sdk, extensions, databasePath, token: TOKEN, enableOffchainReceipts: true,
+  });
+  try {
+    const signed = await signOffchainReceipt(
+      { signTypedData: a => SIGNER.signTypedData(a as Parameters<typeof SIGNER.signTypedData>[0]) },
+      { chainId: 31337, verifyingContract: anchorAddr },
+      makeReceipt('prep-reconcile'),
+    );
+    const submitRes = await service.app.inject({
+      method: 'POST', url: '/v1/offchain/receipts',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+      payload: { receipt: serializeSignedOffchainReceipt(signed) },
+    });
+    assert.equal(submitRes.statusCode, 200);
+
+    const firstPrep = await service.app.inject({
+      method: 'POST', url: '/v1/offchain/batches/prepare',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+      payload: { appId: APP_ID, workflowKey: WORKFLOW_KEY, packageId: '1', roleKey: ROLE_ANCHOR, authorityId: keccak256(toHex('auth.anchor')) },
+    });
+    assert.equal(firstPrep.statusCode, 200);
+    const firstBody = firstPrep.json() as { batchId: string; merkleRoot: Hex };
+    const releaseRes = await service.app.inject({
+      method: 'POST', url: `/v1/offchain/batches/${firstBody.batchId}/release`,
+      headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(releaseRes.statusCode, 200);
+
+    // Index unrelated batches plus an exact match and a newer mismatched leafCount sharing the same root.
+    head = 2n;
+    const b2 = fakeBlock(2n);
+    const anchorLogs: unknown[] = [];
+    for (let i = 1; i <= 25; i += 1) {
+      anchorLogs.push({
+        address: anchorAddr,
+        topics: encodeEventTopics({
+          abi: [anchoredEvent], eventName: 'OffchainBatchAnchored',
+          args: { batchId: BigInt(i), appId: APP_ID, workflowKey: WORKFLOW_KEY },
+        }),
+        data: encodeAbiParameters(
+          [{ type: 'uint256' }, { type: 'bytes32' }, { type: 'uint32' }, { type: 'address' }],
+          [1n, keccak256(toHex(`unrelated-batch-${i}`)), 1, SIGNER.address],
+        ),
+        blockNumber: 2n, blockHash: b2.hash, transactionHash: `0x${i.toString(16).padStart(64, 'a')}` as Hex,
+        transactionIndex: i, logIndex: i - 1, removed: false,
+      });
+    }
+    anchorLogs.push(
+      {
+        address: anchorAddr,
+        topics: encodeEventTopics({
+          abi: [anchoredEvent], eventName: 'OffchainBatchAnchored',
+          args: { batchId: 88n, appId: APP_ID, workflowKey: WORKFLOW_KEY },
+        }),
+        data: encodeAbiParameters(
+          [{ type: 'uint256' }, { type: 'bytes32' }, { type: 'uint32' }, { type: 'address' }],
+          [1n, firstBody.merkleRoot, 1, SIGNER.address],
+        ),
+        blockNumber: 2n, blockHash: b2.hash, transactionHash: `0x${'c1'.repeat(32)}` as Hex,
+        transactionIndex: 30, logIndex: 30, removed: false,
+      },
+      {
+        address: anchorAddr,
+        topics: encodeEventTopics({
+          abi: [anchoredEvent], eventName: 'OffchainBatchAnchored',
+          args: { batchId: 89n, appId: APP_ID, workflowKey: WORKFLOW_KEY },
+        }),
+        data: encodeAbiParameters(
+          [{ type: 'uint256' }, { type: 'bytes32' }, { type: 'uint32' }, { type: 'address' }],
+          [1n, firstBody.merkleRoot, 2, SIGNER.address],
+        ),
+        blockNumber: 2n, blockHash: b2.hash, transactionHash: `0x${'c2'.repeat(32)}` as Hex,
+        transactionIndex: 31, logIndex: 31, removed: false,
+      },
+    );
+    logsByBlockHash.set(b2.hash.toLowerCase(), anchorLogs);
+    await service.sync();
+
+    const rePrep = await service.app.inject({
+      method: 'POST', url: '/v1/offchain/batches/prepare',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${TOKEN}` },
+      payload: { appId: APP_ID, workflowKey: WORKFLOW_KEY, packageId: '1', roleKey: ROLE_ANCHOR, authorityId: keccak256(toHex('auth.anchor')) },
+    });
+    assert.equal(rePrep.statusCode, 200);
+    const rePrepBody = rePrep.json() as { batchId: string };
+    const storedBatch = service.offchainStore!.getBatch(rePrepBody.batchId);
+    assert.equal(storedBatch?.status, 'anchored');
+    assert.equal(storedBatch?.chainBatchId, '88');
+  } finally {
+    await service.app.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

@@ -1,14 +1,16 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { chmod, copyFile, lstat, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, dirname, join, resolve, sep } from 'node:path';
+import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
   installSignalAbort,
+  isMainModule,
   isPathWithin,
+  runParallelFailFast,
   signalProcessGroup,
   sleepAbortable,
   stopProcessGroupWithEscalation,
@@ -25,10 +27,14 @@ export const custodyBinaryOutput = 'packages/ava-service/dist/bin/ava-custody';
 const LOCK_TIMEOUT_MS = 5 * 60_000;
 const STALE_EMPTY_LOCK_MS = 5_000;
 const TS_INPUT_SCHEMA = 4;
-const RUST_INPUT_SCHEMA = 10;
-const INPUT_HASH_SCHEMA = 10;
+const RUST_INPUT_SCHEMA = 11;
+const INPUT_HASH_SCHEMA = 11;
 const ROOT_PACKAGE_HASH_FIELDS = ['type', 'engines', 'workspaces', 'dependencies', 'devDependencies'];
 const activeToolChildren = new Set();
+
+export function killActiveToolChildren(signal = 'SIGKILL') {
+  for (const child of activeToolChildren) signalProcessGroup(child, signal);
+}
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
@@ -53,13 +59,20 @@ function hashInputBytes(path, bytes) {
   return hash(JSON.stringify(relevant));
 }
 
+const MISSING_PATH_CODES = new Set(['ENOENT', 'ENOTDIR', 'ELOOP']);
+const UNREADABLE_FILE_CODES = new Set(['ENOENT', 'ENOTDIR', 'EISDIR', 'ELOOP']);
+const SKIPPABLE_EXEC_CODES = new Set(['ENOENT', 'ENOTDIR', 'EACCES', 'ELOOP']);
+const UNSIGNED_INT_RE = /^\d+$/;
+const hasPathSeparator = (value) => value.includes('/') || value.includes('\\');
+const isExecutableFile = (info) => info.isFile() && (info.mode & 0o111) !== 0;
+
 async function filesUnder(root, directory) {
   const files = [];
   const seenDirs = new Set();
-  async function visit(dir) {
+  async function visit(dir, knownInfo = null) {
     let entries;
     try {
-      const info = await stat(join(root, dir));
+      const info = knownInfo ?? await stat(join(root, dir));
       const key = `${info.dev}:${info.ino}`;
       if (seenDirs.has(key)) return;
       seenDirs.add(key);
@@ -70,13 +83,13 @@ async function filesUnder(root, directory) {
       if (entry.isDirectory()) {
         await visit(path);
       } else if (entry.isSymbolicLink()) {
-        let isDir = false;
+        let targetInfo = null;
         try {
-          isDir = (await stat(join(root, path))).isDirectory();
+          targetInfo = await stat(join(root, path));
         } catch (error) {
-          if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR' && error.code !== 'ELOOP') throw error;
+          if (!MISSING_PATH_CODES.has(error.code)) throw error;
         }
-        if (isDir) await visit(path);
+        if (targetInfo?.isDirectory()) await visit(path, targetInfo);
         else files.push(path);
       } else {
         files.push(path);
@@ -90,6 +103,12 @@ async function filesUnder(root, directory) {
 const equalStringLists = (a, b) => Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
 const equalTuples = (a, b) => Array.isArray(b) && a.length === b.length && a.every((row, i) => equalStringLists(row, b[i]));
 const formatStat = (key, info) => [key, String(info.size), String(info.mtimeNs), String(info.ctimeNs), String(info.ino), String(info.mode)];
+const isMissingStat = (row) => Array.isArray(row) && row.length === 2 && row[1] === 'missing';
+const isExecutableStat = (row) => {
+  if (!Array.isArray(row) || row.length !== 6) return false;
+  const [, , , , , mode] = row;
+  return (BigInt(mode) & 0o111n) !== 0n;
+};
 
 async function statRecords(root, filePaths) {
   return Promise.all(filePaths.map(async (path) => formatStat(path, await stat(join(root, path), { bigint: true }))));
@@ -99,7 +118,7 @@ async function statOptional(absPath) {
   try {
     return formatStat(absPath, await stat(absPath, { bigint: true }));
   } catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'ELOOP') return [absPath, 'missing'];
+    if (MISSING_PATH_CODES.has(error.code)) return [absPath, 'missing'];
     throw error;
   }
 }
@@ -187,19 +206,31 @@ export async function withBuildLock(root, fn, { signal } = {}) {
   }
 }
 
-async function resolveExecutable(name, pathEnv = process.env.PATH ?? '', { cwd = process.cwd(), fallbackToName = true } = {}) {
+function pathCandidates(name, pathEnv = process.env.PATH ?? '', cwd = process.cwd()) {
+  const candidates = [];
   for (const dir of pathEnv.split(delimiter)) {
     if (!dir) continue;
-    const candidate = resolve(cwd, dir, name);
+    candidates.push(resolve(cwd, dir, name));
+  }
+  return candidates;
+}
+
+async function resolveExecutable(name, pathEnv = process.env.PATH ?? '', { cwd = process.cwd(), fallbackToName = true } = {}) {
+  for (const candidate of pathCandidates(name, pathEnv, cwd)) {
     try {
       const info = await stat(candidate);
-      if (info.isFile() && (info.mode & 0o111) !== 0) return candidate;
+      if (isExecutableFile(info)) return candidate;
     } catch (error) {
-      if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'EACCES' || error.code === 'ELOOP') continue;
+      if (SKIPPABLE_EXEC_CODES.has(error?.code)) continue;
       throw error;
     }
   }
   return fallbackToName ? name : null;
+}
+
+async function resolveCommandPath(value, { baseDir, pathEnv = process.env.PATH ?? '', cwd = baseDir } = {}) {
+  if (hasPathSeparator(value)) return resolve(baseDir, value);
+  return resolveExecutable(value, pathEnv, { cwd, fallbackToName: false });
 }
 
 async function runTool(command, args, { capture = false, signal, ...options } = {}) {
@@ -249,7 +280,7 @@ async function hashOptionalFile(absPath) {
   try {
     return hash(await readFile(absPath));
   } catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'EISDIR' || error.code === 'ELOOP') return 'missing';
+    if (UNREADABLE_FILE_CODES.has(error.code)) return 'missing';
     throw error;
   }
 }
@@ -263,11 +294,23 @@ function canonicalPathVariants(targetPath, baseDir = process.cwd()) {
     const canonical = realpathSync(resolved);
     if (canonical && canonical !== resolved) variants.push(canonical);
   } catch (error) {
-    if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR' && error?.code !== 'EACCES' && error?.code !== 'ELOOP') {
+    if (!SKIPPABLE_EXEC_CODES.has(error?.code)) {
       throw error;
     }
   }
   return variants;
+}
+
+function walkAncestors(startDir) {
+  const dirs = [];
+  let cur = resolve(startDir);
+  while (true) {
+    dirs.push(cur);
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return dirs;
 }
 
 function discoverCargoConfigFiles(root, baseEnv = process.env) {
@@ -285,28 +328,43 @@ function discoverCargoConfigFiles(root, baseEnv = process.env) {
     }
   };
   // Cargo invoked from `cwd = resolvedRoot` with `--manifest-path` walks upward from `cwd`, then `$CARGO_HOME`.
-  let cur = resolvedRoot;
-  while (true) {
-    addConfigDir(join(cur, '.cargo'));
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
+  for (const dir of walkAncestors(resolvedRoot)) addConfigDir(join(dir, '.cargo'));
   const homeDir = resolve(resolvedRoot, baseEnv.HOME?.trim() || homedir());
   const cargoHome = baseEnv.CARGO_HOME?.trim() ? resolve(resolvedRoot, baseEnv.CARGO_HOME.trim()) : join(homeDir, '.cargo');
   addConfigDir(cargoHome);
   return paths;
 }
 
+function discoverRustToolchainFiles(root) {
+  const resolvedRoot = resolve(root);
+  const paths = [];
+  for (const dir of walkAncestors(join(resolvedRoot, rustCustodyDir))) {
+    paths.push(join(dir, 'rust-toolchain.toml'), join(dir, 'rust-toolchain'));
+  }
+  return paths;
+}
+
+const VALID_CARGO_TARGET_TRIPLE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function cargoReleaseBinaryPath(rustTargetDir, buildTarget = '') {
+  if (!buildTarget) return join(rustTargetDir, 'release', rustCustodyBinName);
+  if (
+    buildTarget.includes('..')
+    || buildTarget.endsWith('.json')
+    || !VALID_CARGO_TARGET_TRIPLE_RE.test(buildTarget)
+  ) {
+    throw new Error(`Unsupported CARGO_BUILD_TARGET value: ${buildTarget}`);
+  }
+  return join(rustTargetDir, buildTarget, 'release', rustCustodyBinName);
+}
+
 function resolveExecutableSync(name, pathEnv = process.env.PATH ?? '', cwd = process.cwd()) {
-  for (const dir of pathEnv.split(delimiter)) {
-    if (!dir) continue;
-    const candidate = resolve(cwd, dir, name);
+  for (const candidate of pathCandidates(name, pathEnv, cwd)) {
     try {
       const info = statSync(candidate);
-      if (info.isFile() && (info.mode & 0o111) !== 0) return candidate;
+      if (isExecutableFile(info)) return candidate;
     } catch (error) {
-      if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'EACCES' || error.code === 'ELOOP') continue;
+      if (SKIPPABLE_EXEC_CODES.has(error?.code)) continue;
       throw error;
     }
   }
@@ -553,7 +611,7 @@ function extractCargoBuildSettings(configPath) {
   try {
     text = readFileSync(configPath, 'utf8');
   } catch (error) {
-    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR' || error?.code === 'EISDIR' || error?.code === 'ELOOP') {
+    if (UNREADABLE_FILE_CODES.has(error?.code)) {
       return null;
     }
     throw error;
@@ -742,7 +800,7 @@ export function buildRustCargoEnv(root, baseEnv = process.env, { realRustc, buil
   const buildRustcEnv = baseEnv.CARGO_BUILD_RUSTC?.trim() || '';
   if (!rustcEnv && !buildRustcEnv) {
     const effectiveConfig = buildConfig ?? readEffectiveCargoBuildConfig(resolvedRoot, baseEnv);
-    const build = effectiveConfig.build ?? effectiveConfig;
+    const build = effectiveConfig.build;
     if (build.rustc && (build.rustc.ambiguous || build.rustc.value.trim() !== '')) {
       throw new Error(
         `Cargo config ${build.rustc.configPath} sets [build].rustc, which cannot be composed with build_runtime path remapping; set RUSTC in the environment instead`,
@@ -756,7 +814,7 @@ export function buildRustCargoEnv(root, baseEnv = process.env, { realRustc, buil
   }
 
   const resolveRustcCandidate = (value) => (
-    value && (value.includes('/') || value.includes('\\')) ? resolve(resolvedRoot, value) : value
+    value && hasPathSeparator(value) ? resolve(resolvedRoot, value) : value
   );
   const resolvedRustcEnv = resolveRustcCandidate(rustcEnv);
   const resolvedBuildRustcEnv = resolveRustcCandidate(buildRustcEnv);
@@ -788,7 +846,6 @@ export function buildRustCargoEnv(root, baseEnv = process.env, { realRustc, buil
     AVA_RUST_REMAP_ARGS: effectiveRemapArgs,
   };
   delete env.CARGO_BUILD_RUSTC;
-  delete env.AVA_RUSTC_CHAIN_WRAPPER;
   return { env, effectiveRemapArgs };
 }
 
@@ -815,40 +872,32 @@ async function resolveActiveWrapperIdentities(root, baseEnv, buildConfig) {
     ['rustc-workspace-wrapper', selectWrapper('RUSTC_WORKSPACE_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER', 'rustc-workspace-wrapper')],
   ];
 
-  const records = [];
+  const entries = [];
   const paths = [];
   let cacheable = true;
   for (const [kind, spec] of specs) {
     if (!spec) continue;
     if (spec.ambiguous) {
       cacheable = false;
-      records.push([kind, 'ambiguous', '', '', '']);
+      entries.push({ kind, value: 'ambiguous', absPath: '', canonical: '', missing: false, ambiguous: true });
       continue;
     }
     if (!spec.value) continue;
-    const absPath = spec.value.includes('/') || spec.value.includes('\\')
-      ? resolve(spec.baseDir, spec.value)
-      : await resolveExecutable(spec.value, pathEnv, { cwd: resolvedRoot, fallbackToName: false });
+    const absPath = await resolveCommandPath(spec.value, { baseDir: spec.baseDir, pathEnv, cwd: resolvedRoot });
     if (!absPath) {
       cacheable = false;
-      records.push([kind, spec.value, '', '', 'missing']);
-      continue;
-    }
-    const contentHash = await hashOptionalFile(absPath);
-    if (contentHash === 'missing') {
-      cacheable = false;
-      records.push([kind, spec.value, absPath, '', 'missing']);
+      entries.push({ kind, value: spec.value, absPath: '', canonical: '', missing: true, ambiguous: false });
       continue;
     }
     let canonical = absPath;
     try { canonical = realpathSync(absPath); } catch {}
     paths.push(absPath);
-    records.push([kind, spec.value, absPath, canonical, contentHash]);
+    entries.push({ kind, value: spec.value, absPath, canonical, missing: false, ambiguous: false });
   }
-  return { records, paths, cacheable };
+  return { entries, paths, cacheable };
 }
 
-async function rustCompilerIdentity(root, cachedRust, signal) {
+async function rustCompilerIdentity(root, cachedRust, signal, stampStat = null) {
   const effectiveConfig = readEffectiveCargoBuildConfig(root, process.env);
   const {
     files: cargoConfigFiles,
@@ -857,18 +906,18 @@ async function rustCompilerIdentity(root, cachedRust, signal) {
     hasIncludeDirective,
     includeDirectivePath,
   } = effectiveConfig;
-  const rustcEnv = process.env.RUSTC?.trim() || process.env.CARGO_BUILD_RUSTC?.trim() || '';
-  const [cargoPathResolved, rustcPath] = await Promise.all([
+  const rawRustcEnv = process.env.RUSTC?.trim() || process.env.CARGO_BUILD_RUSTC?.trim() || '';
+  const resolveEnvPath = (value) => resolveCommandPath(value, { baseDir: root, pathEnv: process.env.PATH ?? '', cwd: root });
+  const [cargoPathResolved, resolvedRawRustc] = await Promise.all([
     resolveExecutable('cargo', process.env.PATH ?? '', { cwd: root, fallbackToName: false }),
-    rustcEnv
-      ? (rustcEnv.includes('/') || rustcEnv.includes('\\')
-        ? Promise.resolve(resolve(root, rustcEnv))
-        : resolveExecutable(rustcEnv, process.env.PATH ?? '', { cwd: root }))
-      : resolveExecutable('rustc', process.env.PATH ?? '', { cwd: root }),
+    rawRustcEnv && rawRustcEnv !== rustcRemapWrapperPath
+      ? resolveEnvPath(rawRustcEnv)
+      : resolveExecutable('rustc', process.env.PATH ?? '', { cwd: root, fallbackToName: false }),
   ]);
   const cargoPathForRun = cargoPathResolved || 'cargo';
+  const rustcPathForBuild = resolvedRawRustc || (rawRustcEnv && rawRustcEnv !== rustcRemapWrapperPath ? rawRustcEnv : 'rustc');
   const { env: rustCargoEnv, effectiveRemapArgs } = buildRustCargoEnv(root, process.env, {
-    realRustc: rustcPath,
+    realRustc: rustcPathForBuild,
     buildConfig: effectiveConfig,
   });
   const cargoBuildEnv = { ...rustCargoEnv, CARGO_TARGET_DIR: join(root, '.build/rust-target') };
@@ -886,28 +935,22 @@ async function rustCompilerIdentity(root, cachedRust, signal) {
   const homeDir = resolve(root, process.env.HOME?.trim() || homedir());
   const rustupHome = resolve(root, process.env.RUSTUP_HOME?.trim() || join(homeDir, '.rustup'));
   const rustupSettings = join(rustupHome, 'settings.toml');
-  const toolchainFiles = [
-    join(root, 'rust-toolchain.toml'),
-    join(root, 'rust-toolchain'),
-    join(root, rustCustodyDir, 'rust-toolchain.toml'),
-    join(root, rustCustodyDir, 'rust-toolchain'),
-  ];
-  const effectiveRealRustc = rustCargoEnv.AVA_REAL_RUSTC || rustcPath;
-  const effectiveRustcPath = effectiveRealRustc.includes('/') || effectiveRealRustc.includes('\\')
-    ? resolve(root, effectiveRealRustc)
-    : await resolveExecutable(effectiveRealRustc, process.env.PATH ?? '', { cwd: root, fallbackToName: false });
+  const toolchainFiles = discoverRustToolchainFiles(root);
+  const effectiveRealRustc = rustCargoEnv.AVA_REAL_RUSTC || rustcPathForBuild;
+  const effectiveRustcPath = (
+    effectiveRealRustc === rustcPathForBuild
+    || effectiveRealRustc === resolvedRawRustc
+    || (rawRustcEnv && effectiveRealRustc === rawRustcEnv)
+  )
+    ? resolvedRawRustc
+    : await resolveEnvPath(effectiveRealRustc);
   const activeWrappers = await resolveActiveWrapperIdentities(root, process.env, buildConfig);
-  const customRustcHash = rustcEnv
-    ? (effectiveRustcPath ? await hashOptionalFile(effectiveRustcPath) : 'missing')
-    : null;
-  const cacheable = !hasAmbiguousInclude
-    && Boolean(cargoPathResolved)
-    && Boolean(effectiveRustcPath)
-    && activeWrappers.cacheable
-    && (customRustcHash === null || customRustcHash !== 'missing');
   const rustcPathForRun = effectiveRustcPath || effectiveRealRustc;
-  const targetRustflags = Object.keys(process.env)
-    .filter((key) => /^CARGO_TARGET_.*_RUSTFLAGS$/.test(key))
+  const trackedCargoEnv = Object.keys(process.env)
+    .filter((key) => (
+      /^CARGO_TARGET_.*_(?:RUSTFLAGS|LINKER)$/.test(key)
+      || /^CARGO_PROFILE_RELEASE_/.test(key)
+    ))
     .sort()
     .map((key) => `${key}=${envStateToken(process.env, key)}`);
   const flags = [
@@ -915,7 +958,9 @@ async function rustCompilerIdentity(root, cachedRust, signal) {
     envStateToken(process.env, 'RUSTFLAGS'),
     envStateToken(process.env, 'CARGO_ENCODED_RUSTFLAGS'),
     envStateToken(process.env, 'CARGO_BUILD_RUSTFLAGS'),
-    ...targetRustflags,
+    envStateToken(process.env, 'CARGO_BUILD_TARGET'),
+    envStateToken(process.env, 'RUSTC_BOOTSTRAP'),
+    ...trackedCargoEnv,
     envStateToken(process.env, 'RUSTC'),
     envStateToken(process.env, 'CARGO_BUILD_RUSTC'),
     envStateToken(process.env, 'RUSTC_WRAPPER'),
@@ -923,27 +968,53 @@ async function rustCompilerIdentity(root, cachedRust, signal) {
     envStateToken(process.env, 'RUSTC_WORKSPACE_WRAPPER'),
     envStateToken(process.env, 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER'),
   ];
-  const env = [rustcEnv, process.env.RUSTUP_TOOLCHAIN ?? '', rustupHome, process.env.CARGO_HOME ?? '', ...flags];
+  const env = [process.env.RUSTUP_TOOLCHAIN ?? '', rustupHome, process.env.CARGO_HOME ?? '', ...flags];
   const basePaths = [cargoPathForRun, rustcPathForRun, ...activeWrappers.paths, rustupSettings, ...toolchainFiles, ...cargoConfigFiles];
   const cachedSysroot = typeof cachedRust?.sysrootRustc === 'string' && cachedRust.sysrootRustc ? cachedRust.sysrootRustc : null;
   const probePaths = cachedSysroot ? [...basePaths, cachedSysroot] : basePaths;
   const probeStats = await Promise.all(probePaths.map(statOptional));
+  const probeStatByPath = new Map(probeStats.map((row) => [row[0], row]));
+  const wrapperPathMissing = activeWrappers.entries.some((entry) => (
+    entry.absPath && isMissingStat(probeStatByPath.get(entry.absPath))
+  ));
+  const rustcPathMissing = !effectiveRustcPath || isMissingStat(probeStatByPath.get(rustcPathForRun));
+  const cacheable = !hasAmbiguousInclude
+    && Boolean(cargoPathResolved)
+    && !rustcPathMissing
+    && activeWrappers.cacheable
+    && !wrapperPathMissing;
+  const activeWrappersMatchCache = Array.isArray(cachedRust?.activeWrappers)
+    && cachedRust.activeWrappers.length === activeWrappers.entries.length
+    && activeWrappers.entries.every((entry, i) => {
+      const prev = cachedRust.activeWrappers[i];
+      if (!Array.isArray(prev) || prev.length !== 5) return false;
+      const [kind, value, absPath, canonical, contentHash] = prev;
+      return kind === entry.kind
+        && value === entry.value
+        && absPath === entry.absPath
+        && canonical === entry.canonical
+        && typeof contentHash === 'string'
+        && contentHash !== 'missing';
+    });
   if (
     cacheable
     && cachedRust
     && cachedRust.cacheable === true
     && typeof cachedRust.version === 'string'
     && typeof cachedRust.rustcHash === 'string'
-    && (cachedSysroot === null || typeof cachedRust.sysrootRustcHash === 'string')
+    && cachedRust.rustcHash !== 'missing'
+    && cachedSysroot
+    && typeof cachedRust.sysrootRustcHash === 'string'
+    && cachedRust.sysrootRustcHash !== 'missing'
     && cachedRust.cargoPath === cargoPathForRun
     && cachedRust.cargoVersion === cargoVersion
     && cachedRust.rustcPath === rustcPathForRun
     && cachedRust.remapArgs === effectiveRemapArgs
     && Array.isArray(cachedRust.cargoConfigs)
-    && equalTuples(activeWrappers.records, cachedRust.activeWrappers)
-    && (customRustcHash === null || cachedRust.rustcHash === customRustcHash)
+    && activeWrappersMatchCache
     && equalStringLists(env, cachedRust.env)
     && equalTuples(probeStats, cachedRust.stats)
+    && isNotRacyClean(probeStats, stampStat, { allowMissing: true })
   ) {
     return {
       cargoPath: cargoPathForRun,
@@ -953,23 +1024,35 @@ async function rustCompilerIdentity(root, cachedRust, signal) {
       rustcPath: rustcPathForRun,
       rustcHash: cachedRust.rustcHash,
       sysrootRustc: cachedSysroot,
-      sysrootRustcHash: cachedSysroot ? cachedRust.sysrootRustcHash : null,
+      sysrootRustcHash: cachedRust.sysrootRustcHash,
       remapArgs: effectiveRemapArgs,
       env,
       flags,
       cargoConfigs: cachedRust.cargoConfigs,
-      activeWrappers: activeWrappers.records,
+      activeWrappers: cachedRust.activeWrappers,
       cacheable: true,
       stats: probeStats,
     };
   }
-  const [version, sysroot, cargoConfigs, rustcHash] = await Promise.all([
-    runTool(rustcPathForRun, ['--version'], { cwd: root, capture: true, signal }),
-    runTool(rustcPathForRun, ['--print', 'sysroot'], { cwd: root, capture: true, signal }).catch(() => ''),
+  const rustCustodyAbsDir = join(root, rustCustodyDir);
+  const rustcProbeCwd = existsSync(rustCustodyAbsDir) ? rustCustodyAbsDir : root;
+  const sysrootPromise = runTool(rustcPathForRun, ['--print', 'sysroot'], { cwd: rustcProbeCwd, capture: true, signal }).catch((error) => {
+    if (signal?.aborted) throw signal.reason ?? error;
+    return '';
+  });
+  const wrapperRecordsPromise = Promise.all(activeWrappers.entries.map(async (entry) => {
+    if (entry.ambiguous) return [entry.kind, 'ambiguous', '', '', ''];
+    if (entry.missing || !entry.absPath) return [entry.kind, entry.value, '', '', 'missing'];
+    const contentHash = await hashOptionalFile(entry.absPath);
+    if (contentHash === 'missing') return [entry.kind, entry.value, entry.absPath, '', 'missing'];
+    return [entry.kind, entry.value, entry.absPath, entry.canonical, contentHash];
+  }));
+  const [version, sysroot, cargoConfigs, rustcHash, wrapperRecords] = await Promise.all([
+    runTool(rustcPathForRun, ['--version'], { cwd: rustcProbeCwd, capture: true, signal }),
+    sysrootPromise,
     Promise.all(cargoConfigFiles.map(async (filePath) => [filePath, await hashOptionalFile(filePath)])),
-    customRustcHash !== null
-      ? Promise.resolve(customRustcHash)
-      : (effectiveRustcPath ? hashOptionalFile(effectiveRustcPath) : Promise.resolve('missing')),
+    effectiveRustcPath ? hashOptionalFile(effectiveRustcPath) : Promise.resolve('missing'),
+    wrapperRecordsPromise,
   ]);
   const sysrootRustc = sysroot ? join(sysroot, 'bin', 'rustc') : null;
   const [sysrootRustcHash, sysrootStat] = sysrootRustc
@@ -980,6 +1063,8 @@ async function rustCompilerIdentity(root, cachedRust, signal) {
     : [null, null];
   const baseStats = probeStats.slice(0, basePaths.length);
   const stats = sysrootRustc ? [...baseStats, sysrootStat] : baseStats;
+  const wrappersCacheable = activeWrappers.cacheable
+    && wrapperRecords.every(([, value, , , contentHash]) => value !== 'ambiguous' && contentHash !== 'missing');
   return {
     cargoPath: cargoPathForRun,
     cargoVersion,
@@ -993,16 +1078,16 @@ async function rustCompilerIdentity(root, cachedRust, signal) {
     env,
     flags,
     cargoConfigs,
-    activeWrappers: activeWrappers.records,
-    cacheable: cacheable && rustcHash !== 'missing',
+    activeWrappers: wrapperRecords,
+    cacheable: cacheable && wrappersCacheable && rustcHash !== 'missing' && Boolean(sysrootRustc && sysrootRustcHash !== 'missing'),
     stats,
   };
 }
 
-async function discoverInputPaths(root) {
+async function discoverInputPaths(root, { tsOnly = false } = {}) {
   const [tsSourcesNested, rustSrcFiles, compilerFilesNested] = await Promise.all([
     Promise.all(packages.map((name) => filesUnder(root, `packages/${name}/src`))),
-    filesUnder(root, `${rustCustodyDir}/src`),
+    tsOnly ? Promise.resolve([]) : filesUnder(root, `${rustCustodyDir}/src`),
     Promise.all(['bin', 'lib'].map((directory) => filesUnder(root, `node_modules/typescript/${directory}`))),
   ]);
   const sources = tsSourcesNested.flat().filter((p) => p.endsWith('.ts')).sort();
@@ -1017,33 +1102,40 @@ async function discoverInputPaths(root) {
     ...packages.flatMap((name) => [`packages/${name}/package.json`, `packages/${name}/tsconfig.build.json`]),
     ...sources,
   ].sort();
-  const rustPaths = [
-    rustCustodyManifest,
-    rustCustodyLock,
-    ...rustSources,
-  ].sort();
+  const rustPaths = tsOnly
+    ? []
+    : [
+      rustCustodyManifest,
+      rustCustodyLock,
+      ...rustSources,
+    ].sort();
   return { sources, rustSources, compilerFiles, tsPkgPath, tsPaths, rustPaths };
 }
 
-function isNotRacyClean(statRows, stampStat) {
+function isNotRacyClean(statRows, stampStat, { allowMissing = false } = {}) {
   if (!stampStat || !Array.isArray(statRows)) return false;
-  return statRows.every((row) => (
-    Array.isArray(row)
-    && row.length === 6
-    && BigInt(row[2]) < stampStat.mtimeNs
-    && BigInt(row[3]) < stampStat.ctimeNs
-  ));
+  return statRows.every((row) => {
+    if (allowMissing && isMissingStat(row)) return true;
+    if (!Array.isArray(row) || row.length !== 6) return false;
+    const [, , mtimeNs, ctimeNs] = row;
+    return typeof mtimeNs === 'string'
+      && typeof ctimeNs === 'string'
+      && UNSIGNED_INT_RE.test(mtimeNs)
+      && UNSIGNED_INT_RE.test(ctimeNs)
+      && BigInt(mtimeNs) < stampStat.mtimeNs
+      && BigInt(ctimeNs) < stampStat.ctimeNs;
+  });
 }
 
-async function inputs(root, cachedCompiler, cachedRust, signal, cachedStamp = null, stampStat = null) {
-  const discovered = await discoverInputPaths(root);
+async function inputs(root, cachedCompiler, cachedRust, signal, cachedStamp = null, stampStat = null, { tsOnly = false } = {}) {
+  const discovered = await discoverInputPaths(root, { tsOnly });
   const { sources, compilerFiles, tsPkgPath, tsPaths, rustPaths } = discovered;
   const builderPath = fileURLToPath(import.meta.url);
   const [tsStats, rustStats, compilerStats, rust, builderStat, wrapperStat] = await Promise.all([
     statRecords(root, tsPaths),
-    statRecords(root, rustPaths),
+    tsOnly ? Promise.resolve([]) : statRecords(root, rustPaths),
     statRecords(root, compilerFiles),
-    rustCompilerIdentity(root, cachedRust, signal),
+    tsOnly ? Promise.resolve(null) : rustCompilerIdentity(root, cachedRust, signal, stampStat),
     statOptional(builderPath),
     statOptional(rustcRemapWrapperPath),
   ]);
@@ -1085,7 +1177,7 @@ async function inputs(root, cachedCompiler, cachedRust, signal, cachedStamp = nu
     && equalTuples(tsStats, cachedStamp.tsStats)
     && isNotRacyClean(tsStats, stampStat),
   );
-  const rustMeta = {
+  const rustMeta = tsOnly ? null : {
     schema: RUST_INPUT_SCHEMA,
     builder,
     cargo: rust.cargoVersion,
@@ -1099,9 +1191,10 @@ async function inputs(root, cachedCompiler, cachedRust, signal, cachedStamp = nu
     cargoConfigs: rust.cargoConfigs,
     activeWrappers: rust.activeWrappers,
   };
-  const rustMetaHash = hash(JSON.stringify(rustMeta));
+  const rustMetaHash = rustMeta ? hash(JSON.stringify(rustMeta)) : null;
   const rustFastHit = Boolean(
-    cachedStamp
+    !tsOnly
+    && cachedStamp
     && cachedStamp.rustMetaHash === rustMetaHash
     && typeof cachedStamp.rustInputHash === 'string'
     && equalTuples(rustStats, cachedStamp.rustStats)
@@ -1111,7 +1204,7 @@ async function inputs(root, cachedCompiler, cachedRust, signal, cachedStamp = nu
   let version;
   let compilerHash;
   let tsInputHash;
-  let rustInputHash;
+  let rustInputHash = null;
   const computeTs = async () => {
     if (tsFastHit) {
       version = cachedCompiler.version;
@@ -1142,6 +1235,7 @@ async function inputs(root, cachedCompiler, cachedRust, signal, cachedStamp = nu
     }));
   };
   const computeRust = async () => {
+    if (tsOnly) return;
     if (rustFastHit) {
       rustInputHash = cachedStamp.rustInputHash;
       return;
@@ -1151,7 +1245,9 @@ async function inputs(root, cachedCompiler, cachedRust, signal, cachedStamp = nu
   };
   await Promise.all([computeTs(), computeRust()]);
 
-  const inputHash = hash(JSON.stringify({ schema: INPUT_HASH_SCHEMA, tsInputHash, rustInputHash }));
+  const inputHash = tsOnly
+    ? null
+    : hash(JSON.stringify({ schema: INPUT_HASH_SCHEMA, tsInputHash, rustInputHash }));
   return {
     sources,
     compilerFiles,
@@ -1171,45 +1267,68 @@ async function inputs(root, cachedCompiler, cachedRust, signal, cachedStamp = nu
   };
 }
 
-async function verifyInputsUnchanged(root, before, signal) {
-  const discovered = await discoverInputPaths(root);
+async function verifyInputsUnchanged(root, before, signal, { tsOnly = false } = {}) {
+  const discovered = await discoverInputPaths(root, { tsOnly });
   const builderPath = fileURLToPath(import.meta.url);
   if (
     equalStringLists(discovered.tsPaths, before.tsPaths)
-    && equalStringLists(discovered.rustPaths, before.rustPaths)
+    && (tsOnly || equalStringLists(discovered.rustPaths, before.rustPaths))
     && equalStringLists(discovered.compilerFiles, before.compilerFiles)
   ) {
     try {
       const [tsStats, rustStats, compilerStats, builderStat, wrapperStat, rustStatsAfter] = await Promise.all([
         statRecords(root, discovered.tsPaths),
-        statRecords(root, discovered.rustPaths),
+        tsOnly ? Promise.resolve([]) : statRecords(root, discovered.rustPaths),
         statRecords(root, discovered.compilerFiles),
         statOptional(builderPath),
         statOptional(rustcRemapWrapperPath),
-        Promise.all(before.rust.stats.map(([absPath]) => statOptional(absPath))),
+        tsOnly ? Promise.resolve([]) : Promise.all(before.rust.stats.map(([absPath]) => statOptional(absPath))),
       ]);
       if (
         equalTuples(tsStats, before.tsStats)
-        && equalTuples(rustStats, before.rustStats)
+        && (tsOnly || equalTuples(rustStats, before.rustStats))
         && equalTuples(compilerStats, before.compiler.stats)
         && equalTuples([builderStat, wrapperStat], before.builderStat)
-        && equalTuples(rustStatsAfter, before.rust.stats)
+        && (tsOnly || equalTuples(rustStatsAfter, before.rust.stats))
       ) {
         return before;
       }
     } catch (error) {
-      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR' && error.code !== 'ELOOP') throw error;
+      if (!MISSING_PATH_CODES.has(error.code)) throw error;
     }
   }
   // Fall back to full content hashing only when a file list or stat tuple changed during compilation.
-  const after = await inputs(root, before.compiler, before.rust, signal, null);
-  if (before.inputHash !== after.inputHash) {
+  const after = await inputs(root, before.compiler, before.rust, signal, null, null, { tsOnly });
+  if (tsOnly ? before.tsInputHash !== after.tsInputHash : before.inputHash !== after.inputHash) {
     throw new Error('Runtime build inputs changed during compilation');
   }
   return after;
 }
 
-async function tsOutputIdentity(root, sources, cachedOutputs, cachedOutputStats) {
+async function verifyOutputIdentity(root, actual, cachedOutputs, cachedOutputStats, stampStat = null, { requireExecutable = false } = {}) {
+  let stats;
+  try {
+    stats = await statRecords(root, actual);
+  } catch (error) {
+    if (MISSING_PATH_CODES.has(error.code)) return null;
+    throw error;
+  }
+  if (requireExecutable && (stats.length === 0 || stats.some((row) => !isExecutableStat(row)))) return null;
+  if (
+    Array.isArray(cachedOutputs)
+    && cachedOutputs.length === actual.length
+    && cachedOutputs.every((item, i) => Array.isArray(item) && item.length === 2 && item[0] === actual[i] && typeof item[1] === 'string')
+    && cachedOutputStats
+    && equalTuples(stats, cachedOutputStats)
+    && isNotRacyClean(stats, stampStat)
+  ) {
+    return { outputs: cachedOutputs, outputStats: stats };
+  }
+  const outputs = await Promise.all(actual.map(async (path) => [path, hash(await readFile(join(root, path)))]));
+  return { outputs, outputStats: stats };
+}
+
+async function tsOutputIdentity(root, sources, cachedOutputs, cachedOutputStats, stampStat = null) {
   const expected = sources.filter((p) => !p.endsWith('.d.ts')).flatMap((p) => {
     const stem = p.replace('/src/', '/dist/').slice(0, -3);
     return [`${stem}.js`, `${stem}.d.ts`];
@@ -1219,56 +1338,43 @@ async function tsOutputIdentity(root, sources, cachedOutputs, cachedOutputStats)
     .filter((p) => p !== custodyBinaryOutput)
     .sort();
   if (!equalStringLists(expected, actual)) return null;
-  let stats;
-  try {
-    stats = await statRecords(root, actual);
-  } catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'ELOOP') return null;
-    throw error;
-  }
-  if (
-    Array.isArray(cachedOutputs)
-    && cachedOutputs.length === actual.length
-    && cachedOutputs.every((item, i) => Array.isArray(item) && item.length === 2 && item[0] === actual[i] && typeof item[1] === 'string')
-    && cachedOutputStats
-    && equalTuples(stats, cachedOutputStats)
-  ) {
-    return { outputs: cachedOutputs, outputStats: stats };
-  }
-  const outputs = await Promise.all(actual.map(async (path) => [path, hash(await readFile(join(root, path)))]));
-  return { outputs, outputStats: stats };
+  return verifyOutputIdentity(root, actual, cachedOutputs, cachedOutputStats, stampStat);
 }
 
-async function rustOutputIdentity(root, cachedOutputs, cachedOutputStats) {
-  const actual = [custodyBinaryOutput];
-  let stats;
-  try {
-    stats = await statRecords(root, actual);
-  } catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'ELOOP') return null;
-    throw error;
-  }
-  const binMode = BigInt(stats[0][5]);
-  if ((binMode & 0o111n) === 0n) return null;
-  if (
-    Array.isArray(cachedOutputs)
-    && cachedOutputs.length === 1
-    && Array.isArray(cachedOutputs[0])
-    && cachedOutputs[0].length === 2
-    && cachedOutputs[0][0] === custodyBinaryOutput
-    && typeof cachedOutputs[0][1] === 'string'
-    && cachedOutputStats
-    && equalTuples(stats, cachedOutputStats)
-  ) {
-    return { outputs: cachedOutputs, outputStats: stats };
-  }
-  const outputs = [[custodyBinaryOutput, hash(await readFile(join(root, custodyBinaryOutput)))]];
-  return { outputs, outputStats: stats };
+async function rustOutputIdentity(root, cachedOutputs, cachedOutputStats, stampStat = null) {
+  return verifyOutputIdentity(root, [custodyBinaryOutput], cachedOutputs, cachedOutputStats, stampStat, { requireExecutable: true });
 }
 
-export async function buildRuntimeUnlocked(root, { force = false, signal } = {}) {
+export async function publishBinaryAtomic(
+  srcPath,
+  targetPath,
+  { copyFileFn = copyFile, chmodFn = chmod, renameFn = rename, rmFn = rm } = {},
+) {
+  await mkdir(dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await copyFileFn(srcPath, tmpPath);
+    await chmodFn(tmpPath, 0o755);
+    await renameFn(tmpPath, targetPath);
+  } finally {
+    await rmFn(tmpPath, { force: true }).catch(() => {});
+  }
+}
+
+async function writeWrapperState(wrapperStatePath, wrapperStateMap) {
+  const updatedState = { byOutputDir: wrapperStateMap };
+  if (typeof wrapperStateMap.release === 'string') updatedState.wrapperFingerprint = wrapperStateMap.release;
+  await writeFileAtomic(wrapperStatePath, JSON.stringify(updatedState) + '\n');
+}
+
+export async function buildRuntimeUnlocked(root, { force = false, tsOnly = false, signal } = {}) {
   root = resolve(root);
   if (signal?.aborted) throw signal.reason ?? new Error('Runtime build aborted');
+  const rustTargetDir = join(root, '.build/rust-target');
+  // Validate target triple upfront before probing tools or mutating any build stamp/outputs.
+  const requestedCargoOutputBinary = tsOnly
+    ? null
+    : cargoReleaseBinaryPath(rustTargetDir, process.env.CARGO_BUILD_TARGET?.trim() || '');
   const stamp = join(root, '.build/runtime-build.json');
   let cached;
   let stampStat = null;
@@ -1284,40 +1390,44 @@ export async function buildRuntimeUnlocked(root, { force = false, signal } = {})
       stampStat = null;
     }
   }
-  const before = await inputs(root, cached?.compiler, cached?.rust, signal, cached ?? null, stampStat);
+  const before = await inputs(root, cached?.compiler, cached?.rust, signal, cached ?? null, stampStat, { tsOnly });
   const [cachedTsIdentity, cachedRustIdentity] = await Promise.all([
     !force && cached?.tsInputHash === before.tsInputHash
-      ? tsOutputIdentity(root, before.sources, cached.tsOutputs, cached.tsOutputStats)
+      ? tsOutputIdentity(root, before.sources, cached.tsOutputs, cached.tsOutputStats, stampStat)
       : Promise.resolve(null),
-    !force && before.rust.cacheable && cached?.rust?.cacheable === true && cached?.rustInputHash === before.rustInputHash
-      ? rustOutputIdentity(root, cached.rustOutputs, cached.rustOutputStats)
+    !tsOnly && !force && before.rust.cacheable && cached?.rust?.cacheable === true && cached?.rustInputHash === before.rustInputHash
+      ? rustOutputIdentity(root, cached.rustOutputs, cached.rustOutputStats, stampStat)
       : Promise.resolve(null),
   ]);
   const tsReady = Boolean(cachedTsIdentity && equalTuples(cachedTsIdentity.outputs, cached?.tsOutputs));
-  const rustReady = Boolean(cachedRustIdentity && equalTuples(cachedRustIdentity.outputs, cached?.rustOutputs));
+  const rustReady = tsOnly ? true : Boolean(cachedRustIdentity && equalTuples(cachedRustIdentity.outputs, cached?.rustOutputs));
 
   if (tsReady && rustReady) {
-    return { status: 'cached', inputHash: before.inputHash };
+    return { status: 'cached', inputHash: tsOnly ? before.tsInputHash : before.inputHash };
   }
   if (signal?.aborted) throw signal.reason ?? new Error('Runtime build aborted');
 
   const stagedBinary = join(root, custodyBinaryOutput);
   const preservedBinary = join(root, `.build/ava-custody.keep.${process.pid}`);
   const compiler = join(root, 'node_modules/typescript/bin/tsc');
-  const rustTargetDir = join(root, '.build/rust-target');
   const wrapperStatePath = join(rustTargetDir, '.ava-wrapper-state.json');
+  const cargoOutputBinary = rustReady ? null : requestedCargoOutputBinary;
   let nextWrapperFingerprint = null;
-  const controller = new AbortController();
-  const onExternalAbort = () => controller.abort(signal.reason);
+  let wrapperOutputKey = null;
+  const wrapperStateMap = Object.create(null);
   let binaryPreserved = false;
-  let firstError;
-  const runStep = (command, args, options) => runTool(command, args, { ...options, signal: controller.signal })
-    .catch((err) => { firstError ??= err; controller.abort(); throw err; });
+  let hasExistingBinary = false;
 
   try {
     await rm(stamp, { force: true });
     if (!tsReady) {
-      if (rustReady) {
+      hasExistingBinary = tsOnly
+        ? await lstat(stagedBinary).then(() => true, (error) => {
+          if (error.code === 'ENOENT') return false;
+          throw error;
+        })
+        : false;
+      if (rustReady && (!tsOnly || hasExistingBinary)) {
         await mkdir(join(root, '.build'), { recursive: true });
         await rename(stagedBinary, preservedBinary);
         binaryPreserved = true;
@@ -1331,18 +1441,11 @@ export async function buildRuntimeUnlocked(root, { force = false, signal } = {})
       await rm(stagedBinary, { force: true });
     }
 
-    signal?.addEventListener('abort', onExternalAbort, { once: true });
-    if (signal?.aborted) onExternalAbort();
-    if (signal?.aborted) throw signal.reason ?? new Error('Runtime build aborted');
-    const steps = [];
-    if (!tsReady) {
-      steps.push(runStep(
-        process.execPath,
-        [compiler, '-b', ...packages.map((name) => `packages/${name}/tsconfig.build.json`), '--force'],
-        { cwd: root, stdio: 'inherit' },
-      ));
-    }
+    // Prepare Rust wrapper state and invalidate stale release outputs BEFORE spawning detached tsc
+    // so a failure in prep can never leave a tsc child running past the build lock.
     if (!rustReady) {
+      const cargoOutputDir = dirname(cargoOutputBinary);
+      wrapperOutputKey = relative(rustTargetDir, cargoOutputDir).split(sep).join('/');
       nextWrapperFingerprint = before.rust.cacheable
         ? hash(JSON.stringify({
           wrapperHash: before.wrapperHash,
@@ -1361,37 +1464,63 @@ export async function buildRuntimeUnlocked(root, { force = false, signal } = {})
           activeWrappers: before.rust.activeWrappers,
         }))
         : null;
-      let prevWrapperFingerprint = null;
+      let prevState = null;
       try {
-        prevWrapperFingerprint = JSON.parse(await readFile(wrapperStatePath, 'utf8'))?.wrapperFingerprint ?? null;
+        prevState = JSON.parse(await readFile(wrapperStatePath, 'utf8'));
       } catch (error) {
         if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
       }
-      if (force || !before.rust.cacheable || prevWrapperFingerprint !== nextWrapperFingerprint) {
-        await rm(join(rustTargetDir, 'release'), { recursive: true, force: true });
-        await rm(wrapperStatePath, { force: true });
+      if (prevState && typeof prevState === 'object' && !Array.isArray(prevState)) {
+        if (prevState.byOutputDir && typeof prevState.byOutputDir === 'object' && !Array.isArray(prevState.byOutputDir)) {
+          for (const [key, value] of Object.entries(prevState.byOutputDir)) {
+            if (typeof value === 'string') wrapperStateMap[key] = value;
+          }
+        } else if (typeof prevState.wrapperFingerprint === 'string') {
+          wrapperStateMap.release = prevState.wrapperFingerprint;
+        }
       }
-      steps.push(runStep(
-        before.rust.cargoPath,
-        ['build', '--manifest-path', join(root, rustCustodyManifest), '--release', '--locked', '--bin', rustCustodyBinName],
-        { cwd: root, stdio: 'inherit', env: before.rust.cargoBuildEnv },
+      const prevWrapperFingerprint = wrapperStateMap[wrapperOutputKey] ?? null;
+      if (force || !before.rust.cacheable || prevWrapperFingerprint !== nextWrapperFingerprint) {
+        await rm(cargoOutputDir, { recursive: true, force: true });
+        delete wrapperStateMap[wrapperOutputKey];
+        const remainingKeys = Object.keys(wrapperStateMap);
+        if (remainingKeys.length === 0) {
+          await rm(wrapperStatePath, { force: true });
+        } else {
+          await writeWrapperState(wrapperStatePath, wrapperStateMap);
+        }
+      }
+    }
+
+    if (signal?.aborted) throw signal.reason ?? new Error('Runtime build aborted');
+    const stepFactories = [];
+    if (!tsReady) {
+      stepFactories.push((stepSignal) => runTool(
+        process.execPath,
+        [compiler, '-b', ...packages.map((name) => `packages/${name}/tsconfig.build.json`), '--force'],
+        { cwd: root, stdio: 'inherit', signal: stepSignal },
       ));
     }
-    await Promise.allSettled(steps);
-    if (firstError) throw firstError;
+    if (!rustReady) {
+      stepFactories.push((stepSignal) => runTool(
+        before.rust.cargoPath,
+        ['build', '--manifest-path', join(root, rustCustodyManifest), '--release', '--locked', '--bin', rustCustodyBinName],
+        { cwd: root, stdio: 'inherit', env: before.rust.cargoBuildEnv, signal: stepSignal },
+      ));
+    }
+    if (stepFactories.length > 0) {
+      await runParallelFailFast(stepFactories, { signal });
+    }
     if (signal?.aborted) throw signal.reason ?? new Error('Runtime build aborted');
 
     if (!rustReady) {
-      await mkdir(dirname(stagedBinary), { recursive: true });
-      await copyFile(join(rustTargetDir, 'release', rustCustodyBinName), stagedBinary);
-      await chmod(stagedBinary, 0o755);
+      await publishBinaryAtomic(cargoOutputBinary, stagedBinary);
     } else if (binaryPreserved) {
       await mkdir(dirname(stagedBinary), { recursive: true });
       await rename(preservedBinary, stagedBinary);
       binaryPreserved = false;
     }
   } finally {
-    signal?.removeEventListener('abort', onExternalAbort);
     if (binaryPreserved) {
       await mkdir(dirname(stagedBinary), { recursive: true }).catch(() => {});
       await rename(preservedBinary, stagedBinary).catch(() => rm(preservedBinary, { force: true }));
@@ -1399,55 +1528,94 @@ export async function buildRuntimeUnlocked(root, { force = false, signal } = {})
   }
 
   const [after, tsIdentity, rustIdentity] = await Promise.all([
-    verifyInputsUnchanged(root, before, signal),
+    verifyInputsUnchanged(root, before, signal, { tsOnly }),
     tsReady ? Promise.resolve(cachedTsIdentity) : tsOutputIdentity(root, before.sources),
-    rustReady ? rustOutputIdentity(root, cachedRustIdentity.outputs, cachedRustIdentity.outputStats) : rustOutputIdentity(root),
+    tsOnly
+      ? (hasExistingBinary && cached?.rustInputHash && cached?.rustOutputs && cached?.rustOutputStats && cached?.rust
+        ? rustOutputIdentity(root, cached.rustOutputs, cached.rustOutputStats, stampStat)
+        : Promise.resolve(null))
+      : (rustReady ? rustOutputIdentity(root, cachedRustIdentity.outputs, cachedRustIdentity.outputStats, stampStat) : rustOutputIdentity(root)),
   ]);
-  if (!tsIdentity || !rustIdentity) throw new Error('Runtime build produced unexpected outputs');
+  if (!tsIdentity || (!tsOnly && !rustIdentity)) throw new Error('Runtime build produced unexpected outputs');
 
-  if (!rustReady && nextWrapperFingerprint !== null) {
-    await writeFileAtomic(wrapperStatePath, JSON.stringify({ wrapperFingerprint: nextWrapperFingerprint }) + '\n');
+  if (!rustReady && nextWrapperFingerprint !== null && wrapperOutputKey !== null) {
+    wrapperStateMap[wrapperOutputKey] = nextWrapperFingerprint;
+    await writeWrapperState(wrapperStatePath, wrapperStateMap);
   }
 
-  const { cargoBuildEnv: _ignoredCargoBuildEnv, ...persistedRust } = after.rust;
-  await writeFileAtomic(stamp, JSON.stringify({
-    inputHash: after.inputHash,
+  const carryRust = Boolean(
+    tsOnly
+    && rustIdentity
+    && cached?.rustInputHash
+    && cached?.rustOutputs
+    && equalTuples(rustIdentity.outputs, cached.rustOutputs)
+    && cached?.rust,
+  );
+  const stampPayload = {
+    inputHash: tsOnly
+      ? (carryRust
+        ? hash(JSON.stringify({ schema: INPUT_HASH_SCHEMA, tsInputHash: after.tsInputHash, rustInputHash: cached.rustInputHash }))
+        : null)
+      : after.inputHash,
     tsInputHash: after.tsInputHash,
-    rustInputHash: after.rustInputHash,
     tsSchema: TS_INPUT_SCHEMA,
     node: process.version,
     tsStats: after.tsStats,
-    rustStats: after.rustStats,
     builderStat: after.builderStat,
     builder: after.builder,
     wrapperHash: after.wrapperHash,
-    rustMetaHash: after.rustMetaHash,
     tsOutputs: tsIdentity.outputs,
     tsOutputStats: tsIdentity.outputStats,
-    rustOutputs: rustIdentity.outputs,
-    rustOutputStats: rustIdentity.outputStats,
     compiler: after.compiler,
-    rust: persistedRust,
-  }) + '\n');
-  return { status: 'built', inputHash: after.inputHash };
+  };
+  if (!tsOnly) {
+    const { cargoBuildEnv: _ignoredCargoBuildEnv, ...persistedRust } = after.rust;
+    Object.assign(stampPayload, {
+      rustInputHash: after.rustInputHash,
+      rustStats: after.rustStats,
+      rustMetaHash: after.rustMetaHash,
+      rustOutputs: rustIdentity.outputs,
+      rustOutputStats: rustIdentity.outputStats,
+      rust: persistedRust,
+    });
+  } else if (carryRust) {
+    const carryRustStats = isNotRacyClean(cached.rustStats, stampStat);
+    const carryRustCompilerStats = isNotRacyClean(cached.rust.stats, stampStat, { allowMissing: true });
+    const { stats: _omittedStats, ...rustWithoutStats } = cached.rust;
+    Object.assign(stampPayload, {
+      rustInputHash: cached.rustInputHash,
+      ...(carryRustStats ? { rustStats: cached.rustStats } : {}),
+      rustMetaHash: cached.rustMetaHash,
+      rustOutputs: rustIdentity.outputs,
+      rustOutputStats: rustIdentity.outputStats,
+      rust: carryRustCompilerStats ? cached.rust : rustWithoutStats,
+    });
+  }
+  await writeFileAtomic(stamp, JSON.stringify(stampPayload) + '\n');
+  return { status: 'built', inputHash: tsOnly ? after.tsInputHash : after.inputHash };
 }
 
-export async function buildRuntime(root, { force = false, signal } = {}) {
+export async function buildRuntime(root, { force = false, tsOnly = false, signal } = {}) {
   root = resolve(root);
-  return withBuildLock(root, () => buildRuntimeUnlocked(root, { force, signal }), { signal });
+  return withBuildLock(root, () => buildRuntimeUnlocked(root, { force, tsOnly, signal }), { signal });
 }
 
-if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv.slice(2).some((arg) => arg !== '--force')) throw new Error('Usage: build_runtime.mjs [--force]');
+if (isMainModule(import.meta.url)) {
+  const args = process.argv.slice(2);
+  if (args.some((arg) => arg !== '--force' && arg !== '--ts-only')) {
+    throw new Error('Usage: build_runtime.mjs [--force] [--ts-only]');
+  }
   const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
   const controller = new AbortController();
   const signals = installSignalAbort(controller, (_sig, isFirst) => {
-    if (!isFirst) {
-      for (const child of activeToolChildren) signalProcessGroup(child, 'SIGKILL');
-    }
+    if (!isFirst) killActiveToolChildren('SIGKILL');
   });
   try {
-    const result = await buildRuntime(root, { force: process.argv.includes('--force'), signal: controller.signal });
+    const result = await buildRuntime(root, {
+      force: args.includes('--force'),
+      tsOnly: args.includes('--ts-only'),
+      signal: controller.signal,
+    });
     console.log(`Runtime ${result.status}: ${result.inputHash}`);
   } catch (error) {
     if (signals.signal) {

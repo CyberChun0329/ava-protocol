@@ -777,6 +777,122 @@ fn test_portable_install_selector_failure_after_managed_resumes_and_rejects_tamp
 }
 
 #[test]
+fn test_portable_install_stale_temp_unlink_failure_aborts_before_managed() {
+    let ws = TempWorkspace::new("portable-stale-unlink");
+    let fx = setup_rotated_portable_fixture(&ws, &[b"stale-unlink-payload"]);
+    let res_id = fx.resource_ids[0].as_str();
+    let (vault_dir, old, new, gen_id, portable) = (
+        &fx.vault_dir,
+        &fx.old,
+        &fx.new,
+        fx.gen_id.as_str(),
+        &fx.portable,
+    );
+
+    let dest = ws.dir.join("dest-stale-unlink");
+    fs::create_dir(&dest).unwrap();
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o700)).unwrap();
+    let rec_name = format!("{}.json", &res_id[2..]);
+    fs::write(
+        dest.join(&rec_name),
+        fs::read(vault_dir.join(&rec_name)).unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(dest.join(&rec_name), fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Pre-stage a PreManaged directory containing only a stale `.ava-gen-*` temp file.
+    let gens_dir = dest.join(GENERATIONS);
+    let gen_dir = gens_dir.join(gen_id);
+    fs::create_dir_all(&gen_dir).unwrap();
+    fs::set_permissions(&gens_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let stale_name = format!(".ava-gen-{}", "a".repeat(32));
+    let stale_path = gen_dir.join(&stale_name);
+    fs::write(&stale_path, b"partial").unwrap();
+    fs::set_permissions(&stale_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Replace the stale temp file with a directory during `sync_key` (after
+    // `inspect_staged_portable_install_at` validates it and before `unlinkat(..., false)` runs).
+    // `unlinkat` with `remove_dir = false` fails with EPERM (macOS) or EISDIR (Linux) even as root.
+    let new_key_ino = fs::metadata(new).unwrap().ino();
+    let swapped = Rc::new(Cell::new(false));
+    let swapped_c = swapped.clone();
+    let stale_hook = stale_path.clone();
+    pf_hooks::set_fsync_hook(Some(Box::new(move |fd| {
+        if !swapped_c.get() {
+            if let Ok(info) = fstat(fd) {
+                if (info.st_mode & libc::S_IFMT) == libc::S_IFREG && info.st_ino == new_key_ino {
+                    swapped_c.set(true);
+                    fs::remove_file(&stale_hook).unwrap();
+                    fs::create_dir(&stale_hook).unwrap();
+                    fs::set_permissions(&stale_hook, fs::Permissions::from_mode(0o700)).unwrap();
+                }
+            }
+        }
+        None
+    })));
+    // Also fail SELECTOR rename so ignoring the unlinkat failure would brick in PostManaged.
+    pf_hooks::set_rename_hook(Some(Box::new(|_, new_name| {
+        if new_name == SELECTOR {
+            Some(Err(io::Error::other("simulated selector rename failure")))
+        } else {
+            None
+        }
+    })));
+
+    let err = install_portable_profile(&ws.root, &dest, portable, new).unwrap_err();
+    pf_hooks::clear_all();
+    assert!(swapped.get());
+    assert_eq!(err, CustodyError::vault("Credential write failed"));
+    assert!(
+        !dest.join(MANAGED).exists(),
+        "PreManaged unlinkat failure must abort before publishing MANAGED"
+    );
+    assert!(!dest.join(SELECTOR).exists());
+    assert_eq!(
+        inspect_credentials(&ws.root, &dest)
+            .unwrap()
+            .as_object()
+            .unwrap()["mode"]
+            .as_str(),
+        Some("legacy")
+    );
+
+    // Legacy access still works and removing the obstructing entry makes install recoverable.
+    let legacy = open_vault(
+        &ws.root,
+        &dest,
+        Box::new(|_, _, _, _| Ok(true)),
+        Some(CredentialSource::MasterKeyFile(old)),
+    )
+    .unwrap();
+    assert_eq!(
+        legacy.read(res_id, &id(4), &id(5), &id(6)).unwrap().0,
+        b"stale-unlink-payload"
+    );
+    drop(legacy);
+
+    fs::remove_dir(&stale_path).unwrap();
+    let installed = install_portable_profile(&ws.root, &dest, portable, new).unwrap();
+    assert_eq!(
+        installed.as_object().unwrap()["generationId"].as_str(),
+        Some(gen_id)
+    );
+    let dest_sel = dest.join(SELECTOR);
+    let opened = open_vault(
+        &ws.root,
+        &dest,
+        Box::new(|_, _, _, _| Ok(true)),
+        Some(CredentialSource::CredentialProfileFile(&dest_sel)),
+    )
+    .unwrap();
+    assert_eq!(
+        opened.read(res_id, &id(4), &id(5), &id(6)).unwrap().0,
+        b"stale-unlink-payload"
+    );
+}
+
+#[test]
 fn test_write_unlinks_partial_file_on_write_error_and_private_bytes_uses_dir_fd() {
     let ws = TempWorkspace::new("write-unlink");
     let old = ws.write_key("old");
@@ -1572,7 +1688,7 @@ fn vault_and_evidence_strip_sgid_on_newly_created_dirs() {
 }
 
 #[test]
-fn backup_restore_verifies_in_memory_before_writing_records_and_fsyncs_rollback() {
+fn backup_restore_verifies_in_memory_before_staging_or_mutating_parents() {
     let ws = TempWorkspace::new("backup-mem-verify");
     let src_vault_dir = ws.dir.join("src-vault");
     let key = random_bytes::<32>().unwrap();
@@ -1593,16 +1709,26 @@ fn backup_restore_verifies_in_memory_before_writing_records_and_fsyncs_rollback(
     )
     .unwrap();
 
-    // Count fsync calls during a wrong-key restore: zero record files should be written/fsynced
-    // because in-memory verification rejects the archive before writing records to disk.
+    let expected_err = CustodyError::backup("Restore rejected; no destination was accepted");
+
+    // 1. Wrong-key restore into an empty writable parent creates zero staging dirs and zero fsyncs.
+    let parent = ws.dir.join("restore-parent");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
     let fsync_count = Rc::new(Cell::new(0usize));
-    let count_clone = fsync_count.clone();
+    let fsync_clone = fsync_count.clone();
     pf_hooks::set_fsync_hook(Some(Box::new(move |_fd| {
-        count_clone.set(count_clone.get() + 1);
+        fsync_clone.set(fsync_clone.get() + 1);
         None
     })));
-    let dest = ws.dir.join("restored-wrong-key");
-    let res = restore_backup(
+    let fchmod_count = Rc::new(Cell::new(0usize));
+    let fchmod_clone = fchmod_count.clone();
+    pf_hooks::set_fchmod_hook(Some(Box::new(move |_fd, _mode| {
+        fchmod_clone.set(fchmod_clone.get() + 1);
+        None
+    })));
+    let dest = parent.join("restored-wrong-key");
+    let err = restore_backup(
         &ws.root,
         &archive,
         &dest,
@@ -1610,17 +1736,57 @@ fn backup_restore_verifies_in_memory_before_writing_records_and_fsyncs_rollback(
         &wrong_key,
         None,
         None,
-    );
-    pf_hooks::set_fsync_hook(None);
-    assert!(res.is_err());
+    )
+    .unwrap_err();
+    assert_eq!(err, expected_err);
     assert!(!dest.exists());
-    // Only the rollback parent_fd fsync (1 call) should run — no per-record file fsyncs!
-    assert_eq!(
-        fsync_count.get(),
-        1,
-        "expected only 1 rollback parent fsync (0 record writes), got {}",
-        fsync_count.get()
-    );
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+    assert_eq!(fsync_count.get(), 0);
+    assert_eq!(fchmod_count.get(), 0);
+
+    // 2. Wrong-key restore into an unwritable (0o500) parent also rejects cleanly without staging.
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+    let unwritable_dest = parent.join("restored-unwritable");
+    let err = restore_backup(
+        &ws.root,
+        &archive,
+        &unwritable_dest,
+        &backup_key,
+        &wrong_key,
+        None,
+        None,
+    )
+    .unwrap_err();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(err, expected_err);
+    assert!(!unwritable_dest.exists());
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+    assert_eq!(fsync_count.get(), 0);
+    assert_eq!(fchmod_count.get(), 0);
+
+    // 3. Existing destination fast-fails before creating staging dirs or calling fsync.
+    let existing = parent.join("existing");
+    fs::create_dir(&existing).unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o700)).unwrap();
+    let sentinel = existing.join("keep.txt");
+    fs::write(&sentinel, b"untouched").unwrap();
+    let err = restore_backup(
+        &ws.root,
+        &archive,
+        &existing,
+        &backup_key,
+        &key,
+        None,
+        None,
+    )
+    .unwrap_err();
+    pf_hooks::clear_all();
+    assert_eq!(err, expected_err);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+    assert!(no_restore_residue(&parent));
+    assert_eq!(fsync_count.get(), 0);
+    assert_eq!(fchmod_count.get(), 0);
 }
 
 #[test]
@@ -2507,4 +2673,391 @@ fn write_private_and_ensure_dir_verify_inode_before_fchmod_error_rollback() {
     let expected_ino = replacement_ino.get().expect("fchmod hook must swap dir");
     assert!(target_dir.exists());
     assert_eq!(fs::metadata(&target_dir).unwrap().ino(), expected_ino);
+}
+
+#[test]
+fn open_dir_fd_parts_anchors_project_root_against_post_startup_symlink_toctou() {
+    use crate::private_files::open_dir_fd_parts;
+    use std::ffi::OsString;
+    use std::os::unix::fs::symlink;
+
+    let ws = TempWorkspace::new("root-symlink-toctou");
+    let parent = ws.dir.join("parent");
+    let proj = parent.join("proj");
+    let sub = proj.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+
+    let outside_parent = ws.dir.join("outside-parent");
+    let outside_proj = outside_parent.join("proj");
+    fs::create_dir_all(outside_proj.join("sub")).unwrap();
+
+    let root = ProjectRoot::new(&proj).unwrap();
+    assert!(open_dir_fd_parts(&root, &[OsString::from("sub")]).is_ok());
+
+    // Replace the ProjectRoot leaf directory with a symlink after startup.
+    fs::remove_dir_all(&proj).unwrap();
+    symlink(&outside_proj, &proj).unwrap();
+
+    let leaf_err = open_dir_fd_parts(&root, &[]).unwrap_err();
+    assert_eq!(
+        leaf_err.raw_os_error(),
+        Some(libc::ELOOP),
+        "open_dir_fd_parts must reject ProjectRoot replaced by symlink with ELOOP, got {leaf_err:?}"
+    );
+    let sub_err = open_dir_fd_parts(&root, &[OsString::from("sub")]).unwrap_err();
+    assert_eq!(
+        sub_err.raw_os_error(),
+        Some(libc::ELOOP),
+        "open_dir_fd_parts(sub) must reject ProjectRoot replaced by symlink with ELOOP, got {sub_err:?}"
+    );
+
+    // Replace an ancestor of ProjectRoot with a symlink after startup.
+    fs::remove_dir_all(&parent).unwrap();
+    symlink(&outside_parent, &parent).unwrap();
+    let ancestor_err = open_dir_fd_parts(&root, &[OsString::from("sub")]).unwrap_err();
+    assert_eq!(
+        ancestor_err.raw_os_error(),
+        Some(libc::ELOOP),
+        "open_dir_fd_parts must reject ProjectRoot ancestor replaced by symlink with ELOOP, got {ancestor_err:?}"
+    );
+
+    // Root "/" itself must remain openable via open_dir_path("/", true).
+    let fs_root = ProjectRoot::new("/").unwrap();
+    assert!(open_dir_fd_parts(&fs_root, &[]).is_ok());
+}
+
+#[test]
+fn project_parts_no_symlinks_walks_top_down_and_fails_closed() {
+    use crate::private_files::{project_parts_no_symlinks, PrivateFileError};
+    use std::os::unix::fs::symlink;
+
+    let ws = TempWorkspace::new("top-down-no-symlinks");
+    let outside = ws.dir.join("outside-target");
+    fs::create_dir(&outside).unwrap();
+    let link = ws.dir.join("link");
+    symlink(&outside, &link).unwrap();
+
+    // Intermediate symlink pointing outside root is rejected without following it.
+    assert_eq!(
+        project_parts_no_symlinks(&ws.root, "link/sub/leaf"),
+        Err(PrivateFileError::SymlinkForbidden)
+    );
+
+    // Dangling symlink is rejected on the first symlink component.
+    let dangling = ws.dir.join("dangling");
+    symlink(ws.dir.join("does-not-exist"), &dangling).unwrap();
+    assert_eq!(
+        project_parts_no_symlinks(&ws.root, "dangling/child/file"),
+        Err(PrivateFileError::SymlinkForbidden)
+    );
+
+    // Non-existent intermediate directory breaks early and succeeds lexically.
+    let (resolved, parts) = project_parts_no_symlinks(&ws.root, "absent/deep/leaf").unwrap();
+    assert_eq!(resolved, ws.root.as_path().join("absent/deep/leaf"));
+    assert_eq!(parts.len(), 3);
+
+    // Unsearchable intermediate directory concealing a symlink must fail closed rather than
+    // silently ignoring the lstat error during a bottom-up walk.
+    let locked = ws.dir.join("locked");
+    fs::create_dir(&locked).unwrap();
+    symlink(&outside, locked.join("hidden-link")).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let res = project_parts_no_symlinks(&ws.root, "locked/hidden-link");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        res.is_err(),
+        "project_parts_no_symlinks must fail closed when an intermediate directory is unsearchable, got {res:?}"
+    );
+}
+
+#[test]
+fn write_private_verifies_post_fchmod_mode_and_nlink_before_writing_data() {
+    use crate::private_files::{open_dir_path, write_private_at, PrivateFileError};
+    use std::ffi::OsStr;
+
+    let ws = TempWorkspace::new("post-fchmod-verify");
+    let dir_fd = open_dir_path(&ws.dir, true).unwrap();
+
+    // 1. If mode after fchmod is not 0o600, fail with PermissionDenied before writing and roll back.
+    let bad_mode = ws.dir.join("bad-mode.bin");
+    pf_hooks::set_fchmod_hook(Some(Box::new(move |fd, mode| {
+        if mode == 0o600 {
+            let rc = unsafe { libc::fchmod(fd, 0o644) };
+            assert_eq!(rc, 0);
+            return Some(Ok(()));
+        }
+        None
+    })));
+    let err = write_private_at(
+        dir_fd.as_raw_fd(),
+        OsStr::new("bad-mode.bin"),
+        b"secret-must-not-be-written",
+        true,
+    )
+    .unwrap_err();
+    pf_hooks::clear_all();
+    assert_eq!(err, PrivateFileError::Io(io::ErrorKind::PermissionDenied));
+    assert!(!bad_mode.exists());
+
+    // 2. If a second hard link is added before write_all_fd, fail before writing any secret bytes.
+    let target = ws.dir.join("linked-target.bin");
+    let target_hook = target.clone();
+    let extra_link = ws.dir.join("attacker-hardlink.bin");
+    let extra_hook = extra_link.clone();
+    pf_hooks::set_fchmod_hook(Some(Box::new(move |fd, mode| {
+        if mode == 0o600 {
+            let rc = unsafe { libc::fchmod(fd, 0o600) };
+            assert_eq!(rc, 0);
+            fs::hard_link(&target_hook, &extra_hook).unwrap();
+            return Some(Ok(()));
+        }
+        None
+    })));
+    let err = write_private_at(
+        dir_fd.as_raw_fd(),
+        OsStr::new("linked-target.bin"),
+        b"secret-must-not-leak-to-hardlink",
+        true,
+    )
+    .unwrap_err();
+    pf_hooks::clear_all();
+    assert_eq!(err, PrivateFileError::Io(io::ErrorKind::PermissionDenied));
+    assert!(!target.exists());
+    assert_eq!(
+        fs::read(&extra_link).unwrap(),
+        b"",
+        "secret bytes must never be written before post-fchmod verification succeeds"
+    );
+}
+
+#[test]
+fn trailing_slash_rejected_on_regular_file_paths_and_profile_file() {
+    use crate::private_files::{open_dir_fd, open_parent_dir_fd, PrivateFileError};
+    use crate::vault::deny_all;
+
+    let ws = TempWorkspace::new("trailing-slash-files");
+    let key1 = ws.write_key("master1.key");
+    let key2 = ws.write_key("master2.key");
+    let vault_dir = ws.dir.join("vault");
+
+    // Set up a managed vault with a credential profile selector.
+    let v = open_vault(
+        &ws.root,
+        &vault_dir,
+        deny_all(),
+        Some(CredentialSource::MasterKeyFile(&key1)),
+    )
+    .unwrap();
+    drop(v);
+    let prep = prepare_rotation(
+        &ws.root,
+        &vault_dir,
+        &key2,
+        &JsonValue::Array(Vec::new()),
+        Some(CredentialSource::MasterKeyFile(&key1)),
+    )
+    .unwrap();
+    let gen_id = prep.as_object().unwrap()["generationId"].as_str().unwrap();
+    activate_rotation(&ws.root, &vault_dir, gen_id).unwrap();
+
+    // Directory path with trailing slash remains valid.
+    assert!(open_dir_fd(&ws.root, "vault/").is_ok());
+
+    // Regular file paths with trailing slash or `/.` must be rejected by open_parent_dir_fd.
+    for bad in [
+        "master1.key/".to_string(),
+        "master1.key/.".to_string(),
+        format!("{}/", key1.display()),
+        format!("{}/.", key1.display()),
+    ] {
+        assert!(
+            matches!(
+                open_parent_dir_fd(&ws.root, &bad),
+                Err(PrivateFileError::InvalidPath(_))
+            ),
+            "open_parent_dir_fd must reject {bad:?}"
+        );
+    }
+
+    // CredentialSource::MasterKeyFile with trailing slash or `/.` must fail.
+    for bad in ["master1.key/", "master1.key/."] {
+        assert!(
+            open_vault(
+                &ws.root,
+                &vault_dir,
+                deny_all(),
+                Some(CredentialSource::MasterKeyFile(Path::new(bad))),
+            )
+            .is_err(),
+            "MasterKeyFile must reject {bad:?}"
+        );
+    }
+
+    // CredentialSource::CredentialProfileFile with trailing slash or `/.` must fail (relative and abs).
+    for bad in [
+        format!("vault/{SELECTOR}/"),
+        format!("vault/{SELECTOR}/."),
+        format!("{}/", vault_dir.join(SELECTOR).display()),
+        format!("{}/.", vault_dir.join(SELECTOR).display()),
+    ] {
+        assert!(
+            open_vault(
+                &ws.root,
+                &vault_dir,
+                deny_all(),
+                Some(CredentialSource::CredentialProfileFile(Path::new(&bad))),
+            )
+            .is_err(),
+            "CredentialProfileFile must reject {bad:?}"
+        );
+    }
+
+    // Sanity check: without trailing slash, profile file opens cleanly.
+    let selector_abs = vault_dir.join(SELECTOR);
+    assert!(open_vault(
+        &ws.root,
+        &vault_dir,
+        deny_all(),
+        Some(CredentialSource::CredentialProfileFile(&selector_abs)),
+    )
+    .is_ok());
+
+    // Backup archive paths (regular files) reject trailing `/` and `/.`, while restore_backup
+    // accepts a trailing `/` on its target Vault directory `destination`.
+    let legacy_vault_dir = ws.dir.join("legacy-vault");
+    let master_key = fs::read(&key1).unwrap();
+    let backup_key = random_bytes::<32>().unwrap();
+    let legacy_vault =
+        Vault::new(&legacy_vault_dir, &master_key, Box::new(|_, _, _, _| Ok(true))).unwrap();
+    let rec = legacy_vault
+        .put(
+            &format!("0x{:064x}", 1u64),
+            &format!("0x{:064x}", 2u64),
+            JsonValue::int_u64(1),
+            &format!("0x{:064x}", 3u64),
+            b"backup-payload",
+            &JsonValue::Object(BTreeMap::new()),
+            None,
+        )
+        .unwrap();
+    let actor = format!("0x{:064x}", 4u64);
+    let archive_path = ws.dir.join("archive.bak");
+    for bad_archive in [
+        format!("{}/", archive_path.display()),
+        format!("{}/.", archive_path.display()),
+    ] {
+        assert!(create_backup(
+            &legacy_vault,
+            std::slice::from_ref(&rec),
+            &bad_archive,
+            &backup_key,
+            &actor,
+            &actor,
+            &actor,
+        )
+        .is_err());
+    }
+    create_backup(
+        &legacy_vault,
+        std::slice::from_ref(&rec),
+        &archive_path,
+        &backup_key,
+        &actor,
+        &actor,
+        &actor,
+    )
+    .unwrap();
+    let restore_dir = ws.dir.join("restored-dest");
+    for bad_archive in [
+        format!("{}/", archive_path.display()),
+        format!("{}/.", archive_path.display()),
+    ] {
+        assert!(restore_backup(
+            &ws.root,
+            &bad_archive,
+            &restore_dir,
+            &backup_key,
+            &master_key,
+            None,
+            None,
+        )
+        .is_err());
+    }
+    let restore_dir_slash = format!("{}/", restore_dir.display());
+    let restored = restore_backup(
+        &ws.root,
+        &archive_path,
+        &restore_dir_slash,
+        &backup_key,
+        &master_key,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(restored, vec![rec]);
+    assert!(restore_dir.is_dir());
+}
+
+#[test]
+fn vault_put_explicit_resource_id_fast_fails_before_temp_file_and_fsync() {
+    let ws = TempWorkspace::new("put-fast-fail");
+    let vault_dir = ws.dir.join("vault");
+    let key = random_bytes::<32>().unwrap();
+    let vault = Vault::new(&vault_dir, &key, Box::new(|_, _, _, _| Ok(true))).unwrap();
+    let res_id = format!("0x{:064x}", 0xBEEFu64);
+    let app_id = format!("0x{:064x}", 1u64);
+    let case_id = format!("0x{:064x}", 2u64);
+    let mat_class = format!("0x{:064x}", 3u64);
+
+    vault
+        .put(
+            &app_id,
+            &case_id,
+            JsonValue::int_u64(1),
+            &mat_class,
+            b"initial-payload",
+            &JsonValue::Object(BTreeMap::new()),
+            Some(&res_id),
+        )
+        .unwrap();
+
+    let fchmod_calls = Rc::new(Cell::new(0usize));
+    let fsync_calls = Rc::new(Cell::new(0usize));
+    let rename_calls = Rc::new(Cell::new(0usize));
+    let fc = fchmod_calls.clone();
+    let fs_c = fsync_calls.clone();
+    let rc = rename_calls.clone();
+    pf_hooks::set_fchmod_hook(Some(Box::new(move |_, _| {
+        fc.set(fc.get() + 1);
+        None
+    })));
+    pf_hooks::set_fsync_hook(Some(Box::new(move |_| {
+        fs_c.set(fs_c.get() + 1);
+        None
+    })));
+    pf_hooks::set_rename_hook(Some(Box::new(move |_, _| {
+        rc.set(rc.get() + 1);
+        None
+    })));
+
+    let err = vault
+        .put(
+            &app_id,
+            &case_id,
+            JsonValue::int_u64(1),
+            &mat_class,
+            b"duplicate-payload",
+            &JsonValue::Object(BTreeMap::new()),
+            Some(&res_id),
+        )
+        .unwrap_err();
+    pf_hooks::clear_all();
+
+    assert_eq!(
+        err,
+        CustodyError::vault("Cannot create a new encrypted record")
+    );
+    assert_eq!(fchmod_calls.get(), 0, "fast-fail must not fchmod a temp file");
+    assert_eq!(fsync_calls.get(), 0, "fast-fail must not fsync a temp file");
+    assert_eq!(rename_calls.get(), 0, "fast-fail must not attempt renameat_excl");
 }

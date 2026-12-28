@@ -33,7 +33,9 @@ At either time cutoff, [`AVAEventTime.compareSeconds`](../src/core/AVAEventTime.
 3. **Prove an occurrence.** Build a `ForeignRecognitionLeaf` from the source chain, kernel, application, recognised state, transition, governed object, status, state commitment and rule-package hash. The source status must be `Vested` or `Restored`. Supply the leaf's Merkle path and the requested freshness window to `registerForeignEvidenceProof`. To register signed evidence in the same transaction, use `registerSignedForeignEvidence`, which can also refresh an existing proof under the renewal rules below.
 4. **Require live evidence in the receiving workflow.** Bind the policy to the receiving package's evidence and other applicable rule interfaces before relying on foreign evidence. A stale or revoked proof produces `EvidenceUnavailable` in the evidence-availability check, so `AVAEvidenceRegistry.isEvidenceAvailableForPackage` returns `false`. Vesting, restoration and request or allocation checks that require live evidence then fail.
 
-Invalidation and authorised repair follow their own rules after expiry or revocation. The challenge-resolution evidence path checks the scope and existence of the original proof.
+**Can a reviewer still freeze the case?** Yes. Expired or revoked foreign evidence alone does not block a protective `Challengeable → Frozen` transition. This includes timeout freezes through `AVALivenessGuard` and `AVAKeeperGateway`. Authority, deadlines, transition guards and other applicable rules still apply.
+
+Unfreezing, vesting, restoration and other positive actions require live foreign evidence. Invalidation and authorised repair follow their own rules. Challenge resolution checks the scope and existence of the original proof.
 
 ### Renew a proof or reset a checkpoint
 

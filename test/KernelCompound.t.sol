@@ -21,6 +21,23 @@ interface CompoundVm {
     function getRecordedLogs() external returns (Log[] memory);
     function snapshotState() external returns (uint256);
     function revertToState(uint256) external returns (bool);
+    function expectRevert(bytes calldata revertData) external;
+}
+
+contract DirectSourceBoundRequester {
+    AVAGovernanceKernel private immutable kernel;
+
+    constructor(AVAGovernanceKernel kernel_) {
+        kernel = kernel_;
+    }
+
+    function moduleIdentityHash() external view returns (bytes32) {
+        return keccak256(abi.encode(address(this).codehash));
+    }
+
+    function request(AVAGovernanceKernel.SourceBoundTransitionInput calldata input) external returns (uint256) {
+        return kernel.requestSourceBoundTransition(input);
+    }
 }
 
 contract CompoundTimeGuard is IAVATransitionGuard {
@@ -471,6 +488,70 @@ contract KernelCompoundTest is RequestAllocationFixture {
             kernel.getRecognisedStateReference(earlier).status == AVACoreTypes.RecognisedStateStatus.Provisional,
             "other history untouched"
         );
+    }
+
+    function testSourceBoundTransitionRejectsDecisionEvidenceFromDeactivatedSubject() public {
+        DirectSourceBoundRequester requester = new DirectSourceBoundRequester(kernel);
+        kernel.bindSourceBoundTransitionRequester(requestPackageId, address(requester));
+        authorityMatrix.setPermission(requestAppId, ROLE_VERIFIER, AVACoreTypes.ACTION_RESOLVE_CHALLENGE, true);
+        authorityMatrix.setPermission(requestAppId, ROLE_VERIFIER, AVACoreTypes.ACTION_APPLY_RESTORATION, true);
+
+        // Register a distinct third subject who authors decision evidence.
+        address thirdActor = address(0xD3);
+        bytes32 thirdSubject = keccak256("compound.deactivated.decision.subject");
+        identityRegistry.assignSubject(thirdActor, requestAppId, ROLE_SOURCE, thirdSubject, "test:third-subject");
+
+        AVAGovernanceKernel.RecognisedStateFormationInput memory input = _newInput();
+        requestVm.prank(VERIFIER_ACTOR);
+        uint256 stateId = kernel.formChallengeableState(input, keccak256("challengeable"), "test:challengeable");
+        uint256 headTx = kernel.getRecognisedStateReference(stateId).lastTransitionId;
+
+        requestVm.prank(thirdActor);
+        uint256 decisionEvidenceId = evidenceRegistry.registerEvidence(
+            AVAEvidenceRegistry.EvidenceRegistrationInput(
+                requestAppId,
+                REQUEST_WORKFLOW,
+                requestPackageId,
+                ROLE_SOURCE,
+                thirdSubject,
+                keccak256("third.subject.decision.evidence"),
+                keccak256("compound evidence"),
+                requestPolicyId,
+                thirdSubject,
+                "test:third-decision-ev"
+            )
+        );
+
+        // Deactivate the third subject; Core policy router must reject the decision evidence.
+        identityRegistry.deactivateSubject(thirdSubject);
+
+        AVAGovernanceKernel.SourceBoundTransitionInput memory txInput = AVAGovernanceKernel.SourceBoundTransitionInput({
+            recognisedStateId: stateId,
+            expectedTransitionId: headTx,
+            decisionPackageId: requestPackageId,
+            sourceRecordId: 1,
+            decisionEvidenceReceiptId: decisionEvidenceId,
+            disclosureTargetId: 1,
+            roleKey: ROLE_VERIFIER,
+            authorityId: _authority(ROLE_VERIFIER),
+            actionKey: AVACoreTypes.ACTION_RESOLVE_CHALLENGE,
+            decisionHash: keccak256("deactivated.decision.hash"),
+            toStatus: AVACoreTypes.RecognisedStateStatus.Voided,
+            kind: AVACoreTypes.TransitionKind.ChallengeCorrection,
+            reasonHash: keccak256("deactivated.decision.reason"),
+            reasonURI: "test:deactivated-decision"
+        });
+
+        vm.expectRevert(abi.encodeWithSelector(AVACoreTypes.UnknownReference.selector, uint256(thirdSubject)));
+        requester.request(txInput);
+
+        // Even when evSubjectId == object's subjectId, ChallengeCorrection (allowInactiveEvidence) must reject it if deactivated.
+        uint256 objEvId = kernel.getRecognisedStateReference(stateId).evidenceReceiptId;
+        bytes32 objSubject = _authority(ROLE_SOURCE);
+        identityRegistry.deactivateSubject(objSubject);
+        txInput.decisionEvidenceReceiptId = objEvId;
+        vm.expectRevert(abi.encodeWithSelector(AVACoreTypes.UnknownReference.selector, uint256(objSubject)));
+        requester.request(txInput);
     }
 
     function _newInput() private returns (AVAGovernanceKernel.RecognisedStateFormationInput memory input) {

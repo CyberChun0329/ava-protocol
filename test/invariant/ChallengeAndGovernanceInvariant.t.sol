@@ -26,6 +26,15 @@ contract ChallengeAndGovernanceHandler is RequestAllocationFixture {
     uint256[] private packageHistory;
     mapping(uint256 => bytes32) private resolvedDigest;
     mapping(uint256 => uint256) private observedReviewByCase;
+    mapping(uint256 => uint256) private initialTargetTransition;
+    mapping(uint256 => uint256) private lastSeenTargetTransition;
+    mapping(uint256 => AVACoreTypes.RecognisedStateStatus) private lastSeenTargetStatus;
+    mapping(uint256 => uint256) private resolutionTargetTx;
+    mapping(uint256 => bool) private resolutionUpheld;
+    mapping(uint256 => uint256) private restoredTargetTx;
+    mapping(uint256 => AVACoreTypes.RecognisedStateStatus) private restoredTargetStatus;
+    mapping(uint256 => uint256) private reviewedTargetTx;
+    mapping(uint256 => bool) private reviewedWithdrawn;
     uint64 private packageVersion = 1;
     uint256 private nonce;
     bool public invalidSuccess;
@@ -56,6 +65,16 @@ contract ChallengeAndGovernanceHandler is RequestAllocationFixture {
     function createTarget() public {
         if (targetStateIds.length >= MAX_TARGETS) return;
         uint256 stateId = _createStateForCommitment(keccak256(abi.encode("target", ++nonce)));
+        AVAGovernanceKernel.RecognisedStateReference memory state = kernel.getRecognisedStateReference(stateId);
+        uint256 rootTx = state.lastTransitionId;
+        while (true) {
+            (, uint256 prevTx,,,) = kernel.getRecognisedStateTransitionLink(rootTx);
+            if (prevTx == 0) break;
+            rootTx = prevTx;
+        }
+        initialTargetTransition[stateId] = rootTx;
+        lastSeenTargetTransition[stateId] = state.lastTransitionId;
+        lastSeenTargetStatus[stateId] = state.status;
         targetStateIds.push(stateId);
     }
 
@@ -149,8 +168,9 @@ contract ChallengeAndGovernanceHandler is RequestAllocationFixture {
             : AVAChallengeExtension.ChallengeOutcome.RejectedGoodFaith;
         bytes32 reason = keccak256(abi.encode("res", id, ++nonce));
         AVAChallengeExtension.ChallengeRecord memory beforeRec = challenges.getChallenge(id);
-        AVACoreTypes.RecognisedStateStatus targetStatus =
-            kernel.getRecognisedStateReference(beforeRec.challengedRecognisedStateId).status;
+        AVAGovernanceKernel.RecognisedStateReference memory targetBefore =
+            kernel.getRecognisedStateReference(beforeRec.challengedRecognisedStateId);
+        AVACoreTypes.RecognisedStateStatus targetStatus = targetBefore.status;
         requestVm.prank(VERIFIER_ACTOR);
         (bool ok,) = address(challenges)
             .call(
@@ -174,7 +194,27 @@ contract ChallengeAndGovernanceHandler is RequestAllocationFixture {
             );
         if (ok) {
             if (alreadyResolved) invalidSuccess = true;
-            resolvedDigest[id] = _challengeDigest(challenges.getChallenge(id));
+            AVAChallengeExtension.ChallengeRecord memory afterRec = challenges.getChallenge(id);
+            AVAGovernanceKernel.RecognisedStateReference memory targetAfter =
+                kernel.getRecognisedStateReference(afterRec.challengedRecognisedStateId);
+            if (uphold) {
+                if (
+                    targetAfter.status != AVACoreTypes.RecognisedStateStatus.Voided
+                        || targetAfter.lastTransitionId <= targetBefore.lastTransitionId
+                        || afterRec.targetTransitionIdAfterResolution != targetAfter.lastTransitionId
+                ) {
+                    invalidSuccess = true;
+                }
+            } else if (
+                targetAfter.status != targetStatus || targetAfter.lastTransitionId != targetBefore.lastTransitionId
+                    || afterRec.targetTransitionIdAfterResolution != targetAfter.lastTransitionId
+            ) {
+                invalidSuccess = true;
+            }
+            resolutionTargetTx[id] = afterRec.targetTransitionIdAfterResolution;
+            resolutionUpheld[id] = uphold;
+            _observeTarget(afterRec.challengedRecognisedStateId, targetAfter);
+            resolvedDigest[id] = _challengeDigest(afterRec);
         }
     }
 
@@ -209,7 +249,8 @@ contract ChallengeAndGovernanceHandler is RequestAllocationFixture {
     function applyRestoration(uint256 seed) public {
         if (challengeIds.length == 0) return;
         uint256 id = challengeIds[seed % challengeIds.length];
-        AVAChallengeExtension.ChallengeStatus beforeStatus = challenges.getChallenge(id).status;
+        AVAChallengeExtension.ChallengeRecord memory chBefore = challenges.getChallenge(id);
+        AVAChallengeExtension.ChallengeStatus beforeStatus = chBefore.status;
         requestVm.prank(VERIFIER_ACTOR);
         (bool ok,) = address(challenges)
             .call(
@@ -218,8 +259,20 @@ contract ChallengeAndGovernanceHandler is RequestAllocationFixture {
                     (id, ROLE_VERIFIER, _authority(ROLE_VERIFIER), keccak256(abi.encode("rest-apply", id)), "test:ar")
                 )
             );
-        if (ok && beforeStatus != AVAChallengeExtension.ChallengeStatus.RestorationAvailable) {
-            invalidSuccess = true;
+        if (ok) {
+            if (beforeStatus != AVAChallengeExtension.ChallengeStatus.RestorationAvailable) {
+                invalidSuccess = true;
+            }
+            AVAGovernanceKernel.RecognisedStateReference memory targetAfter =
+                kernel.getRecognisedStateReference(chBefore.challengedRecognisedStateId);
+            AVACoreTypes.RecognisedStateStatus expectedRestored =
+                chBefore.targetStatusAtFiling == AVACoreTypes.RecognisedStateStatus.Challengeable
+                    ? AVACoreTypes.RecognisedStateStatus.Challengeable
+                    : AVACoreTypes.RecognisedStateStatus.Restored;
+            if (targetAfter.status != expectedRestored) invalidSuccess = true;
+            restoredTargetTx[id] = targetAfter.lastTransitionId;
+            restoredTargetStatus[id] = targetAfter.status;
+            _observeTarget(chBefore.challengedRecognisedStateId, targetAfter);
         }
     }
 
@@ -296,9 +349,84 @@ contract ChallengeAndGovernanceHandler is RequestAllocationFixture {
             );
         if (ok) {
             uint256 revId = abi.decode(revRet, (uint256));
-            if (prevReview != 0) invalidSuccess = true;
+            if (prevReview != 0 || resolvedDigest[chId] != bytes32(0)) invalidSuccess = true;
+            AVAChallengeExtension.ChallengeRecord memory afterRec = challenges.getChallenge(chId);
+            AVAGovernanceKernel.RecognisedStateReference memory targetAfter =
+                kernel.getRecognisedStateReference(record.input.targetId);
+            if (withdraw) {
+                if (
+                    targetAfter.status != AVACoreTypes.RecognisedStateStatus.Voided
+                        || targetAfter.lastTransitionId <= targetVer
+                        || afterRec.targetTransitionIdAfterResolution != targetAfter.lastTransitionId
+                ) {
+                    invalidSuccess = true;
+                }
+            } else if (
+                targetAfter.lastTransitionId != targetVer || afterRec.targetTransitionIdAfterResolution != targetVer
+            ) {
+                invalidSuccess = true;
+            }
             observedReviewByCase[caseId] = revId;
+            reviewedTargetTx[chId] = targetAfter.lastTransitionId;
+            reviewedWithdrawn[chId] = withdraw;
+            _observeTarget(record.input.targetId, targetAfter);
+            resolvedDigest[chId] = _challengeDigest(afterRec);
         }
+    }
+
+    function _observeTarget(uint256 targetId, AVAGovernanceKernel.RecognisedStateReference memory targetRef) private {
+        if (targetRef.lastTransitionId < lastSeenTargetTransition[targetId]) {
+            invalidSuccess = true;
+        }
+        lastSeenTargetTransition[targetId] = targetRef.lastTransitionId;
+        lastSeenTargetStatus[targetId] = targetRef.status;
+    }
+
+    function _assertTargetHistory(uint256 targetId) private view returns (uint256 head) {
+        AVAGovernanceKernel.RecognisedStateReference memory state = kernel.getRecognisedStateReference(targetId);
+        head = state.lastTransitionId;
+        require(head != 0 && head >= lastSeenTargetTransition[targetId], "target lastTransitionId regressed");
+        if (head == lastSeenTargetTransition[targetId]) {
+            require(state.status == lastSeenTargetStatus[targetId], "target status drifted without transition");
+        }
+        uint256 cur = head;
+        AVACoreTypes.RecognisedStateStatus expectedTo = state.status;
+        uint64 nextTimestamp = type(uint64).max;
+        bool sawLastSeen;
+        uint256 rootTx = initialTargetTransition[targetId];
+        while (true) {
+            (
+                uint256 recStateId,
+                uint256 prevTx,
+                AVACoreTypes.RecognisedStateStatus fromStatus,
+                AVACoreTypes.RecognisedStateStatus toStatus,
+                uint64 createdAt
+            ) = kernel.getRecognisedStateTransitionLink(cur);
+            require(recStateId == targetId, "transition link target mismatch");
+            require(toStatus == expectedTo, "transition link status discontinuity");
+            require(createdAt <= nextTimestamp, "transition timestamp regressed");
+            if (cur == lastSeenTargetTransition[targetId]) sawLastSeen = true;
+            if (prevTx == 0) {
+                require(cur == rootTx, "initial target transition replaced");
+                break;
+            }
+            require(prevTx < cur, "transition history non-monotonic");
+            expectedTo = fromStatus;
+            nextTimestamp = createdAt;
+            cur = prevTx;
+        }
+        require(sawLastSeen, "previously observed target transition missing from history");
+    }
+
+    function _isTxInTargetHistory(uint256 head, uint256 needle) private view returns (bool) {
+        uint256 cur = head;
+        while (cur != 0) {
+            if (cur == needle) return true;
+            (, uint256 prevTx,,,) = kernel.getRecognisedStateTransitionLink(cur);
+            if (prevTx >= cur) return false;
+            cur = prevTx;
+        }
+        return false;
     }
 
     function _challengeDigest(AVAChallengeExtension.ChallengeRecord memory c) private pure returns (bytes32) {
@@ -339,7 +467,71 @@ contract ChallengeAndGovernanceHandler is RequestAllocationFixture {
                     kernel.CORRECTIONS().getCase(caseId).reviewId == observedReviewByCase[caseId],
                     "correction case review mutated"
                 );
+                require(rec.status == AVAChallengeExtension.ChallengeStatus.Closed, "reviewed challenge not closed");
             }
+            uint256 targetHead = kernel.getRecognisedStateReference(rec.challengedRecognisedStateId).lastTransitionId;
+            if (resolutionTargetTx[id] != 0) {
+                require(
+                    resolutionTargetTx[id] == rec.targetTransitionIdAfterResolution
+                        && _isTxInTargetHistory(targetHead, resolutionTargetTx[id]),
+                    "resolution target transition missing"
+                );
+                if (resolutionUpheld[id]) {
+                    (,,, AVACoreTypes.RecognisedStateStatus toStatus,) =
+                        kernel.getRecognisedStateTransitionLink(resolutionTargetTx[id]);
+                    require(
+                        toStatus == AVACoreTypes.RecognisedStateStatus.Voided
+                            && rec.outcome == AVAChallengeExtension.ChallengeOutcome.Upheld,
+                        "upheld resolution status mismatch"
+                    );
+                }
+            }
+            if (restoredTargetTx[id] != 0) {
+                require(_isTxInTargetHistory(targetHead, restoredTargetTx[id]), "restored target transition missing");
+                (,,, AVACoreTypes.RecognisedStateStatus toStatus,) =
+                    kernel.getRecognisedStateTransitionLink(restoredTargetTx[id]);
+                require(toStatus == restoredTargetStatus[id], "restored target status mismatch");
+                require(rec.status == AVAChallengeExtension.ChallengeStatus.Closed, "restored challenge not closed");
+            }
+            if (reviewedTargetTx[id] != 0) {
+                require(
+                    reviewedTargetTx[id] == rec.targetTransitionIdAfterResolution
+                        && _isTxInTargetHistory(targetHead, reviewedTargetTx[id]),
+                    "reviewed target transition missing"
+                );
+                if (reviewedWithdrawn[id]) {
+                    (,,, AVACoreTypes.RecognisedStateStatus toStatus,) =
+                        kernel.getRecognisedStateTransitionLink(reviewedTargetTx[id]);
+                    require(
+                        toStatus == AVACoreTypes.RecognisedStateStatus.Voided
+                            && rec.outcome == AVAChallengeExtension.ChallengeOutcome.Upheld,
+                        "independent withdraw status mismatch"
+                    );
+                } else {
+                    require(
+                        rec.outcome == AVAChallengeExtension.ChallengeOutcome.ReviewAffirmed,
+                        "independent affirm outcome mismatch"
+                    );
+                }
+            }
+        }
+        for (uint256 t; t < targetStateIds.length; ++t) {
+            uint256 targetId = targetStateIds[t];
+            _assertTargetHistory(targetId);
+            uint256 expectedOpen;
+            for (uint256 i; i < challengeIds.length; ++i) {
+                AVAChallengeExtension.ChallengeRecord memory rec = challenges.getChallenge(challengeIds[i]);
+                if (
+                    rec.challengedRecognisedStateId == targetId
+                        && rec.status != AVAChallengeExtension.ChallengeStatus.Closed
+                ) {
+                    ++expectedOpen;
+                }
+            }
+            require(
+                challenges.openChallengeCountByRecognisedState(targetId) == expectedOpen,
+                "open challenge count mismatch"
+            );
         }
     }
 }

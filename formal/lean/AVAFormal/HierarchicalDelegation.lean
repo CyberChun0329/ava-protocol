@@ -131,7 +131,8 @@ def isChainActive (st : DelegationState) (startId : Nat) : Bool :=
       checkChainActive st first.allowOffchainReceipts (MAX_DELEGATION_DEPTH + 1) startId
 
 /-- Reject a proposed delegate who already appears as a delegate or granter on the
-    ancestor chain. See `forbidDelegate` in `AVAHierarchicalDelegation._isChainActive`. -/
+    ancestor chain. In `AVAHierarchicalDelegation`, this is enforced by
+    `_isAncestorGranter` together with `input.delegate == msg.sender` (not via `_isChainActive`). -/
 def delegateUnusedOnChain (st : DelegationState) (forbid : Nat) : Nat → Nat → Bool
   | 0, _ => false
   | fuel + 1, currId =>
@@ -762,6 +763,16 @@ private theorem wellFormed_of_insert_fresh
         · injection hm with hm; subst hm; exact hepoch
         · exact wf.epoch_monotone id m hm }
 
+private theorem offchain_quota_bounds
+    {allowOffchain : Bool} {maxUses exactCallHash : Nat}
+    (hoff : if allowOffchain then maxUses = 0 ∧ exactCallHash = 0 else 0 < maxUses) :
+    (allowOffchain = true → maxUses = 0) ∧ (allowOffchain = false → 0 < maxUses) := by
+  cases allowOffchain
+  · simp only [Bool.false_eq_true, ↓reduceIte] at hoff
+    exact ⟨fun h => Bool.noConfusion h, fun _ => hoff⟩
+  · simp only [↓reduceIte] at hoff
+    exact ⟨fun _ => hoff.1, fun h => Bool.noConfusion h⟩
+
 /-- Every valid `DelegStep` preserves `WellFormed`. -/
 theorem delegStep_preserves_wellFormed
     {st st' : DelegationState} {act : DelegAction}
@@ -777,8 +788,8 @@ theorem delegStep_preserves_wellFormed
         · exact hsub.2
         · rw [hsub]; exact Nat.zero_le _
       · intro hne; exact absurd rfl hne
-      · intro hl1; dsimp only at hl1; simp only [hl1, ↓reduceIte] at hoff; exact hoff.1
-      · intro hl2; dsimp only at hl2; simp only [hl2, Bool.false_eq_true, ↓reduceIte] at hoff; exact hoff
+      · exact (offchain_quota_bounds hoff).1
+      · exact (offchain_quota_bounds hoff).2
   | @subDelegate caller parentId input parent hparNe hpar _ _ _ hmaxSubLt happ hsubj
       hwf hscope hexact hoffMono hva hvu hdepthLe hquota _ _ _ _ _ hoff _ _ =>
       have hparLt : parentId < st.nextMandateId := (wf.ids_bounded parentId parent hpar).2.1
@@ -795,8 +806,8 @@ theorem delegStep_preserves_wellFormed
       · intro _
         exact ⟨parent, hpar, hparLt, rfl, hdepthLe, hmaxSubLt, rfl, rfl, rfl, rfl, rfl,
           hva, hvu, hwf, hscope, hexact, hoffMono, hquotaNarrow⟩
-      · intro hl1; dsimp only at hl1; simp only [hl1, ↓reduceIte] at hoff; exact hoff.1
-      · intro hl2; dsimp only at hl2; simp only [hl2, Bool.false_eq_true, ↓reduceIte] at hoff; exact hoff
+      · exact (offchain_quota_bounds hoff).1
+      · exact (offchain_quota_bounds hoff).2
   | @executeDelegated leafId callHash leaf hleaf hl2 hact _ =>
       let st' : DelegationState :=
         { st with
@@ -822,12 +833,7 @@ theorem delegStep_preserves_wellFormed
         | none => simp [h0] at hm
         | some m₀ =>
             simp only [h0] at hm
-            if hin : id ∈ chainIds st leafId then
-              simp only [hin, ↓reduceIte] at hm
-              injection hm with heq; subst heq; exact ⟨m₀, rfl, by simp [hin]⟩
-            else
-              simp only [hin, ↓reduceIte] at hm
-              injection hm with heq; subst heq; exact ⟨m₀, rfl, by simp [hin]⟩
+            split at hm <;> (rename_i hin; injection hm with heq; subst heq; exact ⟨m₀, rfl, by simp [hin]⟩)
       have hmemAct := checkChainActive_mem_valid (MAX_DELEGATION_DEPTH + 1) leafId
         (by simpa [isChainActive, hleaf, hl2] using hact)
       refine
@@ -1050,6 +1056,23 @@ theorem subtree_quota_conservation
   have hacc := wf.exec_log_accounting a ma hma hl2
   exact ⟨hacc, hacc ▸ wf.quota_bound a ma hma hl2⟩
 
+private theorem ancestor_active_of_isChainActive
+    {st : DelegationState} (wf : WellFormed st) {a d : Nat} {ma md : Mandate}
+    (hma : st.mandates a = some ma)
+    (hmd : st.mandates d = some md)
+    (hanc : AncestorOf st a d)
+    (hact : isChainActive st d = true) :
+    ma.revoked = false ∧
+    ma.frozen = false ∧
+    (ma.allowOffchainReceipts = false → ma.usedCount < ma.maxUses) ∧
+    (ma.parentMandateId = 0 → ma.principalEpoch = st.principalEpoch ma.rootPrincipalAccount) := by
+  have hmem : a ∈ chainIds st d := (ancestor_iff_mem_chainIds wf hmd).mp hanc
+  simp only [isChainActive, hmd] at hact
+  rcases checkChainActive_mem_valid (MAX_DELEGATION_DEPTH + 1) d hact a hmem with
+    ⟨ma', hma', hrev, hfrz, hoff, _, _, hlt, hrootCheck⟩
+  rw [hma] at hma'; injection hma' with heq; subst heq
+  exact ⟨hrev, hfrz, fun hl2 => hlt (by rw [← hoff, hl2]), fun hpar0 => (hrootCheck hpar0).2⟩
+
 /-- In a well-formed state, an L2 ancestor with `ma.maxUses ≤ ma.usedCount` makes
     `isChainActive st d = false` for its descendants and blocks execution and sub-delegation. -/
 theorem exhausted_ancestor_blocks_descendant_execution
@@ -1067,12 +1090,7 @@ theorem exhausted_ancestor_blocks_descendant_execution
   | false => rfl
   | true =>
       exfalso
-      have hmem : a ∈ chainIds st d := (ancestor_iff_mem_chainIds wf hmd).mp hanc
-      simp only [isChainActive, hmd] at hact
-      rcases checkChainActive_mem_valid (MAX_DELEGATION_DEPTH + 1) d hact a hmem with
-        ⟨ma', hma', _, _, hoff, _, _, hlt, _⟩
-      rw [hma] at hma'; injection hma' with heq; subst heq
-      have := hlt (by rw [← hoff, hl2])
+      have hlt := (ancestor_active_of_isChainActive wf hma hmd hanc hact).2.2.1 hl2
       omega
 
 /-! ### 5. Persistent mandate invalidation -/
@@ -1193,11 +1211,8 @@ theorem revoked_or_frozen_ancestor_permanently_blocks_subtree
   | false => rfl
   | true =>
       exfalso
-      have hmem : a ∈ chainIds st₂ d := (ancestor_iff_mem_chainIds wf₂ hmd₂).mp (hancPres a d hanc)
-      simp only [isChainActive, hmd₂] at hact
-      rcases checkChainActive_mem_valid (MAX_DELEGATION_DEPTH + 1) d hact a hmem with
-        ⟨ma', hma', hrFalse, hfFalse, _⟩
-      rw [hma₂] at hma'; injection hma' with heq; subst heq
+      rcases ancestor_active_of_isChainActive wf₂ hma₂ hmd₂ (hancPres a d hanc) hact with
+        ⟨hrFalse, hfFalse, _⟩
       rcases hinv with hr | hf
       · rw [hrev₂ hr] at hrFalse; cases hrFalse
       · rw [hfrz₂ hf] at hfFalse; cases hfFalse
@@ -1222,13 +1237,7 @@ theorem epoch_bump_permanently_blocks_subtree
       exfalso
       rcases root_is_ancestor wf₂ md₂.depth d md₂ hmd₂ rfl with
         ⟨hrootAnc, r, hr, hrPar0, hrAcc, hrEp⟩
-      have hmem : md₂.rootMandateId ∈ chainIds st₂ d :=
-        (ancestor_iff_mem_chainIds wf₂ hmd₂).mp hrootAnc
-      simp only [isChainActive, hmd₂] at hact
-      rcases checkChainActive_mem_valid (MAX_DELEGATION_DEPTH + 1) d hact md₂.rootMandateId hmem with
-        ⟨r', hr', _, _, _, _, _, _, hrootCheck⟩
-      rw [hr] at hr'; injection hr' with heq; subst heq
-      have hmatch := (hrootCheck hrPar0).2
+      have hmatch := (ancestor_active_of_isChainActive wf₂ hr hmd₂ hrootAnc hact).2.2.2 hrPar0
       have hge := hep md.rootPrincipalAccount
       rw [hrEp, hepEq, hrAcc, hrootAccEq] at hmatch
       omega

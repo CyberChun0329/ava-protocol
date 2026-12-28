@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer as createHttpServer } from 'node:http';
@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
 import {
   createPublicClient,
   custom,
@@ -23,16 +23,14 @@ import {
   toFunctionSelector,
   toHex,
   toRlp,
-  zeroAddress,
   zeroHash,
   type Abi,
   type AbiFunction,
-  type AbiParameter,
   type Address,
   type Hex,
   type PublicClient,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import {
   AvaExtensions,
   AvaReadError,
@@ -70,10 +68,13 @@ import { resolveSettledRead } from '../src/settled-read.ts';
 import { createSigningReadDispatcher } from '../src/signing-read.ts';
 import { assertArtifactCapacity, beginTestArtifacts } from '../src/test-artifacts.ts';
 import { AvaTransactions, TransactionConflictError, TransactionValidationError } from '../src/transactions.ts';
+import { defaultResult } from './_abi-defaults.ts';
+import { execNode } from './_node-exec.ts';
 
 const cliPath = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 const TOKEN = 'hardening-regression-token-at-least-32-chars';
-const SIGNER = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80');
+const SIGNER = privateKeyToAccount(generatePrivateKey());
+
 const GENESIS = `0x${'11'.repeat(32)}` as Hex;
 const BLOCK1 = `0x${'22'.repeat(32)}` as Hex;
 const ZERO_BLOOM = `0x${'00'.repeat(256)}` as Hex;
@@ -84,24 +85,6 @@ const ROLE_KEY = keccak256(toHex('hardening.regressions.role.v1'));
 const ACTION_KEY = keccak256(toHex('hardening.regressions.action.v1'));
 
 const addr = (n: number) => `0x${n.toString(16).padStart(40, '0')}` as Address;
-
-function emptyForParam(p: AbiParameter): unknown {
-  if (p.type.endsWith('[]')) return [];
-  if ('components' in p) return Object.fromEntries(p.components.map(c => [c.name, emptyForParam(c)]));
-  if (p.type === 'address') return zeroAddress;
-  if (p.type === 'bool') return false;
-  if (p.type === 'string') return '';
-  if (p.type === 'bytes') return '0x';
-  if (p.type.startsWith('bytes')) return `0x${'00'.repeat(Number(p.type.slice(5)))}`;
-  return 0n;
-}
-
-function defaultResult(abi: Abi, functionName: string): unknown {
-  const item = abi.find((i): i is AbiFunction => i.type === 'function' && i.name === functionName);
-  assert.ok(item, `missing function ${functionName}`);
-  const vals = item.outputs.map(emptyForParam);
-  return vals.length === 1 ? vals[0] : vals;
-}
 
 function fnSelector(abi: Abi, name: string): Hex {
   const item = abi.find((entry): entry is AbiFunction => entry.type === 'function' && entry.name === name);
@@ -148,6 +131,7 @@ function makeCoreDeployment() {
   return { addresses, corrections, execution, dependencies, delegation, decisions, offchainAnchor, multicall3, links, abis };
 }
 
+describe('hardening regressions (isolated batch 1)', { concurrency: 4 }, () => {
 test('/v1/requests/:id/explain flags ambiguity and refuses misattribution when multiple DecisionChosen logs follow delegated choose', async t => {
   const dir = await mkdtemp(resolve(tmpdir(), 'ava-explain-ambig-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -353,6 +337,206 @@ test('/v1/requests/:id/explain flags ambiguity and refuses misattribution when m
     `expected RequestApproved ambiguity limitation, got: ${JSON.stringify(body.limitations)}`,
   );
 });
+});
+
+test('/v1/requests/:id/explain fails closed instead of returning 503 for malformed or zero mandateId values', async t => {
+  const dir = await mkdtemp(resolve(tmpdir(), 'ava-explain-mandate-id-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const dep = makeCoreDeployment();
+  const txHash = `0x${'cd'.repeat(32)}` as Hex;
+  const delEvent = avaExtensionAbis.delegation.find(i => i.type === 'event' && i.name === 'DelegatedActionExecuted')!;
+  const reqCreatedEv = requestsAbi.find(i => i.type === 'event' && i.name === 'RequestCreated')!;
+  const createSelector = fnSelector(requestsAbi, 'createRequest');
+
+  const block1Logs = [
+    {
+      address: dep.delegation,
+      topics: encodeEventTopics({
+        abi: [delEvent],
+        eventName: 'DelegatedActionExecuted',
+        args: { mandateId: 42n, appId: APP_ID, principalSubjectId: AUTH_ID },
+      }),
+      data: encodeAbiParameters(
+        [
+          { type: 'address' }, { type: 'address' }, { type: 'address' }, { type: 'bytes4' },
+          { type: 'bytes32' }, { type: 'uint32' },
+        ],
+        [SIGNER.address, addr(50), dep.addresses.requests, createSelector, zeroHash, 1],
+      ),
+      blockNumber: '0x1', blockHash: BLOCK1, transactionHash: txHash, transactionIndex: '0x0', logIndex: '0x0', removed: false,
+    },
+    {
+      address: dep.addresses.requests,
+      topics: encodeEventTopics({ abi: [reqCreatedEv], eventName: 'RequestCreated', args: { requestId: 7n, recognisedStateId: 1n, appId: APP_ID } }),
+      data: encodeAbiParameters([{ type: 'address' }], [SIGNER.address]),
+      blockNumber: '0x1', blockHash: BLOCK1, transactionHash: txHash, transactionIndex: '0x0', logIndex: '0x1', removed: false,
+    },
+  ];
+
+  const client = createPublicClient({
+    cacheTime: 0,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        if (method === 'eth_getCode') {
+          const [target] = params as [Address];
+          return target.toLowerCase() === SIGNER.address.toLowerCase() ? '0x' : '0x6000';
+        }
+        if (method === 'eth_blockNumber') return '0x1';
+        if (method === 'eth_getBlockByNumber') {
+          const tag = (params as [string])[0];
+          const isZero = tag === '0x0';
+          return {
+            number: isZero ? '0x0' : '0x1',
+            hash: isZero ? GENESIS : BLOCK1,
+            parentHash: isZero ? zeroHash : GENESIS,
+            timestamp: isZero ? '0x3e8' : '0x3e9',
+            logsBloom: ZERO_BLOOM,
+            transactions: [],
+          };
+        }
+        if (method === 'eth_getLogs') {
+          const [filter] = params as [{ blockHash?: Hex }];
+          return filter.blockHash?.toLowerCase() === BLOCK1.toLowerCase() ? block1Logs : [];
+        }
+        if (method === 'eth_call') {
+          const [{ to, data }] = params as [{ to: Address; data: Hex }];
+          const abi = dep.abis[to.toLowerCase()];
+          assert.ok(abi, `unexpected call target ${to}`);
+          const { functionName, args = [] } = decodeFunctionData({ abi, data });
+          if (functionName in dep.links) {
+            return encodeFunctionResult({ abi, functionName, result: dep.links[functionName]! });
+          }
+          const base = defaultResult(abi, functionName);
+          let res: unknown = base;
+          if (functionName === 'getRequest' && to.toLowerCase() === dep.addresses.requests.toLowerCase()) {
+            res = {
+              ...(base as Record<string, unknown>),
+              id: 7n,
+              appId: APP_ID,
+              workflowKey: WORKFLOW_KEY,
+              packageId: 1n,
+              creator: SIGNER.address,
+              creatorAuthorityId: AUTH_ID,
+              input: {
+                ...((base as Record<string, Record<string, unknown>>).input),
+                recognisedStateId: 1n,
+              },
+            };
+          } else if (functionName === 'getRecognisedState') {
+            res = {
+              ...(base as Record<string, unknown>),
+              id: 1n,
+              governedObjectId: 1n,
+              appId: APP_ID,
+              workflowKey: WORKFLOW_KEY,
+              packageId: 1n,
+              lastTransitionId: 1n,
+            };
+          } else if (functionName === 'getGovernedObject') {
+            res = { ...(base as Record<string, unknown>), id: 1n, appId: APP_ID, workflowKey: WORKFLOW_KEY, packageId: 1n };
+          } else if (functionName === 'getRecognisedStateTransition') {
+            res = { ...(base as Record<string, unknown>), id: 1n, recognisedStateId: 1n };
+          } else if (functionName === 'getApplication') {
+            res = { ...(base as Record<string, unknown>), id: APP_ID, active: true };
+          } else if (functionName === 'getRulePackage') {
+            res = { ...(base as Record<string, unknown>), id: 1n, appId: APP_ID, workflowKey: WORKFLOW_KEY };
+          } else if (functionName === 'getMandate') {
+            res = {
+              ...(base as Record<string, unknown>),
+              id: args[0],
+              appId: APP_ID,
+              workflowKey: WORKFLOW_KEY,
+              principalSubjectId: AUTH_ID,
+              principalAccount: SIGNER.address,
+              delegate: SIGNER.address,
+              target: dep.addresses.requests,
+              maxUses: 1,
+              usedCount: 1,
+              allowOffchainReceipts: false,
+            };
+          } else if (functionName === 'isMandateActive') {
+            res = true;
+          } else if (functionName === 'validateCurrentSupport') {
+            return '0x';
+          }
+          return encodeFunctionResult({ abi, functionName, result: res });
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+    }, { retryCount: 0 }),
+  });
+
+  const sdk = new AvaSdk({ chainId: 31337, addresses: dep.addresses });
+  const extensions = new AvaExtensions(sdk, { delegation: dep.delegation, decisions: dep.decisions });
+  const service = await buildAvaService({
+    client,
+    sdk,
+    extensions,
+    databasePath: join(dir, 'explain-mandate-id.sqlite'),
+    token: TOKEN,
+  });
+  t.after(() => service.app.close());
+
+  const originalSourceEventsAtBlock = AvaQuery.prototype.sourceEventsAtBlock;
+  let injectedMandateId: unknown = 42n;
+  AvaQuery.prototype.sourceEventsAtBlock = function patched(source, event, blockNumber, limit, transactionHash) {
+    const res = originalSourceEventsAtBlock.call(this, source, event, blockNumber, limit, transactionHash);
+    if (source === 'delegation' && event === 'DelegatedActionExecuted') {
+      return {
+        ...res,
+        items: res.items.map(item => ({
+          ...item,
+          args: { ...item.args, mandateId: injectedMandateId },
+        })),
+      };
+    }
+    return res;
+  };
+  t.after(() => { AvaQuery.prototype.sourceEventsAtBlock = originalSourceEventsAtBlock; });
+
+  for (const [label, value, expectedMandateId] of [
+    ['positive bigint', 42n, '42'],
+    ['positive safe integer', 42, '42'],
+    ['null', null, undefined],
+    ['non-decimal string', 'abc', undefined],
+    ['empty string', '', undefined],
+    ['zero string', '0', undefined],
+    ['leading-zero string', '01', undefined],
+    ['zero number', 0, undefined],
+    ['negative number', -1, undefined],
+    ['float number', 1.5, undefined],
+    ['unsafe integer', Number.MAX_SAFE_INTEGER + 1, undefined],
+    ['zero bigint', 0n, undefined],
+    ['negative bigint', -1n, undefined],
+    ['overflow bigint', MAX_UINT256 + 1n, undefined],
+  ] as const) {
+    injectedMandateId = value;
+    const res = await service.app.inject({
+      method: 'GET',
+      url: '/v1/requests/7/explain',
+      headers: { host: '127.0.0.1' },
+    });
+    assert.equal(res.statusCode, 200, `${label}: ${res.body}`);
+    const body = res.json() as {
+      authorityChain: Array<{ role: string; delegation?: { mandateId?: string } }>;
+      limitations: string[];
+    };
+    const creator = body.authorityChain.find(entry => entry.role === 'creator');
+    if (expectedMandateId !== undefined) {
+      assert.equal(creator?.delegation?.mandateId, expectedMandateId, label);
+    } else {
+      assert.equal(creator?.delegation, undefined, label);
+      assert.ok(
+        body.limitations.some(l => l.includes('Delegated execution attribution for RequestCreated at block 1 could not be uniquely determined from logs.')),
+        `${label}: expected fail-closed limitation, got ${JSON.stringify(body.limitations)}`,
+      );
+    }
+  }
+});
+
+describe('hardening regressions (isolated batch 1b)', { concurrency: 4 }, () => {
 
 test('AvaQuery.sync skips LOG0 logs with empty topics when ABI defines no anonymous events', async t => {
   const dir = await mkdtemp(resolve(tmpdir(), 'ava-log0-sync-'));
@@ -933,33 +1117,31 @@ test('CLI startup errors before buildAvaService redact tokenPath and malformed r
   const dep = makeCoreDeployment();
   const secretTokenName = 'super-secret-token-path-xyz987.tok';
   const cfgMissingToken = resolve(dir, 'missing-token.json');
-  await writeFile(cfgMissingToken, JSON.stringify({
-    rpcUrl: 'http://127.0.0.1:8545',
-    tokenPath: resolve(dir, secretTokenName),
-    databasePath: resolve(dir, 'a.sqlite'),
-    deployment: { chainId: 31337, addresses: dep.addresses },
-  }));
-  const res1 = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), cliPath, 'missing-token.json'], {
-    cwd: dir,
-    encoding: 'utf8',
-  });
+  const validTokenPath = resolve(dir, 'ok.token');
+  const cfgBadRpc = resolve(dir, 'bad-rpc.json');
+  await Promise.all([
+    writeFile(cfgMissingToken, JSON.stringify({
+      rpcUrl: 'http://127.0.0.1:8545',
+      tokenPath: resolve(dir, secretTokenName),
+      databasePath: resolve(dir, 'a.sqlite'),
+      deployment: { chainId: 31337, addresses: dep.addresses },
+    })),
+    writeFile(validTokenPath, `${TOKEN}\n`),
+    writeFile(cfgBadRpc, JSON.stringify({
+      rpcUrl: 'https://user:topSecretRpcPass42@bad host',
+      tokenPath: validTokenPath,
+      databasePath: resolve(dir, 'b.sqlite'),
+      deployment: { chainId: 31337, addresses: dep.addresses },
+    })),
+  ]);
+  const tsxImport = import.meta.resolve('tsx');
+  const [res1, res2] = await Promise.all([
+    execNode(['--import', tsxImport, cliPath, 'missing-token.json'], { cwd: dir }),
+    execNode(['--import', tsxImport, cliPath, 'bad-rpc.json'], { cwd: dir }),
+  ]);
   assert.notEqual(res1.status, 0);
   assert.match(res1.stderr, /ava_service_startup_error/);
   assert.doesNotMatch(res1.stderr, new RegExp(secretTokenName));
-
-  const validTokenPath = resolve(dir, 'ok.token');
-  await writeFile(validTokenPath, `${TOKEN}\n`);
-  const cfgBadRpc = resolve(dir, 'bad-rpc.json');
-  await writeFile(cfgBadRpc, JSON.stringify({
-    rpcUrl: 'https://user:topSecretRpcPass42@bad host',
-    tokenPath: validTokenPath,
-    databasePath: resolve(dir, 'b.sqlite'),
-    deployment: { chainId: 31337, addresses: dep.addresses },
-  }));
-  const res2 = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), cliPath, 'bad-rpc.json'], {
-    cwd: dir,
-    encoding: 'utf8',
-  });
   assert.notEqual(res2.status, 0);
   assert.match(res2.stderr, /ava_service_startup_error/);
   assert.doesNotMatch(res2.stderr, /topSecretRpcPass42/);
@@ -980,8 +1162,7 @@ test('resolveContainedProjectPath fails closed with errorMessage on non-ENOENT l
     await rm(dir, { recursive: true, force: true });
   });
 
-  const probe = spawnSync(
-    process.execPath,
+  const probe = await execNode(
     [
       '--import', import.meta.resolve('tsx'),
       '--input-type=module',
@@ -993,7 +1174,7 @@ test('resolveContainedProjectPath fails closed with errorMessage on non-ENOENT l
          err => err instanceof Error && err.message === 'CONTAINMENT_FAILED',
        );`,
     ],
-    { cwd: dir, encoding: 'utf8' },
+    { cwd: dir },
   );
   assert.equal(probe.status, 0, probe.stderr);
 });
@@ -1228,6 +1409,7 @@ test('resolveSettledRead returns value on success and retries direct on undecode
   assert.equal(retried, 1);
   assert.deepEqual(recovered, { ok: true, value: 'recovered' });
 });
+});
 
 test('beginTestArtifacts removes empty failed run directories while retaining non-empty diagnostic artifacts up to the 3-run cap', async t => {
   const projectRoot = await mkdtemp(resolve(tmpdir(), 'ava-test-artifacts-'));
@@ -1271,6 +1453,7 @@ test('beginTestArtifacts removes empty failed run directories while retaining no
   );
 });
 
+describe('hardening regressions (isolated batch 2)', { concurrency: 4 }, () => {
 test('POST /v1/offchain/receipts rejects oversized decimal strings immediately without quadratic BigInt parsing', async t => {
   const dir = await mkdtemp(resolve(tmpdir(), 'ava-offchain-bigint-cap-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -2204,7 +2387,6 @@ test('batch-readers chunks large multicalls at MULTICALL_CHUNK (128)', async () 
   const readers = createBatchReaders({
     client,
     sdk,
-    coreContracts: sdk.contracts(client),
     correctionsAddress: dep.corrections,
     executionAddress: dep.execution,
   });
@@ -2420,6 +2602,243 @@ test('source-expansion backfill after tip rollback forces full offchainAnchor re
   assert.equal(anchoredAfter?.chainBatchId, '5');
   assert.equal(revokedAfter?.substrate, 'revoked', 'backfilled OffchainReceiptRevoked must be reconciled after tip rollback');
 });
+});
+
+test('failed backfill offchain reconciliation clears persisted checkpoint and retries full reset across restart', async t => {
+  for (const restartHead of [10n, 11n]) {
+    const dir = await mkdtemp(join(tmpdir(), `ava-backfill-fail-retry-${restartHead}-`));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, 'service.sqlite');
+
+    const dep = makeCoreDeployment();
+    const bh = (n: bigint) => (n === 0n ? GENESIS : keccak256(toHex(`backfill-retry:${n}`)));
+    const anchoredEv = offchainAnchorAbi.find(e => e.type === 'event' && e.name === 'OffchainBatchAnchored')!;
+    const revokedEv = offchainAnchorAbi.find(e => e.type === 'event' && e.name === 'OffchainReceiptRevoked')!;
+    let head = 10n;
+    let block2AnchorLogs: Record<string, unknown>[] = [];
+
+    const client = createPublicClient({
+      cacheTime: 0,
+      transport: custom({
+        request: async ({ method, params }) => {
+          if (method === 'eth_chainId') return '0x7a69';
+          if (method === 'eth_blockNumber') return toHex(head);
+          if (method === 'eth_getCode') {
+            const [target] = params as [Address];
+            return target.toLowerCase() === SIGNER.address.toLowerCase() ? '0x' : '0x6000';
+          }
+          if (method === 'eth_getBlockByNumber') {
+            const [tag] = params as [string];
+            const n = tag === 'latest' ? head : BigInt(tag);
+            return {
+              number: toHex(n),
+              hash: bh(n),
+              parentHash: n === 0n ? zeroHash : bh(n - 1n),
+              timestamp: toHex(1_700_000_000n + n),
+              logsBloom: ZERO_BLOOM,
+              transactions: [],
+            };
+          }
+          if (method === 'eth_getLogs') {
+            const [filter] = params as [{ address?: Address | Address[]; blockHash?: Hex }];
+            const allowed = filter.address
+              ? new Set((Array.isArray(filter.address) ? filter.address : [filter.address]).map(a => a.toLowerCase()))
+              : undefined;
+            if (filter.blockHash?.toLowerCase() === bh(2n).toLowerCase()) {
+              return allowed
+                ? block2AnchorLogs.filter(l => allowed.has(String(l.address).toLowerCase()))
+                : block2AnchorLogs;
+            }
+            return [];
+          }
+          if (method === 'eth_call') {
+            const [{ to, data }] = params as [{ to: Address; data: Hex }];
+            const abi = dep.abis[to.toLowerCase()]!;
+            const { functionName } = decodeFunctionData({ abi, data });
+            if (functionName in dep.links) {
+              return encodeFunctionResult({ abi, functionName, result: dep.links[functionName]! });
+            }
+            if (functionName === 'isAuthorisedSubject') {
+              return encodeFunctionResult({ abi, functionName, result: true });
+            }
+            if (functionName === 'isReceiptRevoked') {
+              return encodeFunctionResult({ abi, functionName, result: false });
+            }
+            if (functionName === 'materializedIdByDigest') {
+              return encodeFunctionResult({ abi, functionName, result: 0n });
+            }
+            if (functionName === 'getVerifiedPackageContext') {
+              return encodeFunctionResult({
+                abi,
+                functionName,
+                result: {
+                  packageId: 1n,
+                  appId: APP_ID,
+                  workflowKey: WORKFLOW_KEY,
+                  version: 1n,
+                  compatibilityKey: zeroHash,
+                  authorityId: AUTH_ID,
+                },
+              });
+            }
+            return encodeFunctionResult({ abi, functionName, result: defaultResult(abi, functionName) });
+          }
+          throw new Error(`Unexpected RPC ${method}`);
+        },
+      }, { retryCount: 0 }),
+    });
+
+    const sdk = new AvaSdk({ chainId: 31337, addresses: dep.addresses });
+    const initialService = await buildAvaService({
+      client,
+      sdk,
+      databasePath: dbPath,
+      token: TOKEN,
+    });
+    await initialService.app.close();
+
+    const preStore = new AvaOffchainStore({
+      client,
+      databasePath: dbPath,
+      chainId: 31337,
+      authorityMatrixAddress: dep.addresses.authority,
+      identityRegistryAddress: dep.addresses.identities,
+      rulePackageRegistryAddress: dep.addresses.packages,
+      anchorAddress: dep.offchainAnchor,
+    });
+    const domain = { chainId: 31337, verifyingContract: dep.offchainAnchor };
+    const makeRec = (label: string): OffchainReceipt => ({
+      version: 'ava.offchain-receipt.v1',
+      kind: OffchainReceiptKind.Attestation,
+      appId: APP_ID,
+      workflowKey: WORKFLOW_KEY,
+      packageId: 1n,
+      roleKey: ROLE_KEY,
+      actionKey: ACTION_KEY,
+      authorityId: AUTH_ID,
+      signer: SIGNER.address,
+      subjectId: AUTH_ID,
+      commitment: keccak256(toHex(`backfill-retry-commit:${label}`)),
+      scopeHash: keccak256(toHex(`backfill-retry-scope:${label}`)),
+      parentReceiptHash: zeroHash,
+      issuedAt: 1_700_000_000n,
+      expiresAt: 1_700_086_400n,
+      nonce: keccak256(toHex(`backfill-retry-nonce:${label}`)),
+      uri: `ava://backfill-retry/${label}`,
+    });
+    const rAnchored = await signOffchainReceipt(SIGNER, domain, makeRec('r1'));
+    const rRevoked = await signOffchainReceipt(SIGNER, domain, makeRec('r2'));
+    let preparedRoot: Hex;
+    try {
+      await preStore.submit(rAnchored);
+      await preStore.submit(rRevoked);
+      preparedRoot = preStore.prepareBatch({
+        appId: APP_ID,
+        workflowKey: WORKFLOW_KEY,
+        packageId: 1n,
+        roleKey: ROLE_KEY,
+        authorityId: AUTH_ID,
+      }).merkleRoot;
+      preStore.setReconcileCheckpoint({ block: 10n, hash: bh(10n) });
+    } finally {
+      preStore.close();
+    }
+
+    block2AnchorLogs = [
+      {
+        address: dep.offchainAnchor,
+        topics: encodeEventTopics({
+          abi: [anchoredEv],
+          eventName: 'OffchainBatchAnchored',
+          args: { batchId: 5n, appId: APP_ID, workflowKey: WORKFLOW_KEY },
+        }),
+        data: encodeAbiParameters(
+          [{ type: 'uint256' }, { type: 'bytes32' }, { type: 'uint32' }, { type: 'address' }],
+          [1n, preparedRoot, 2, SIGNER.address],
+        ),
+        blockNumber: '0x2',
+        blockHash: bh(2n),
+        transactionHash: `0x${'b1'.repeat(32)}`,
+        transactionIndex: '0x0',
+        logIndex: '0x0',
+        removed: false,
+      },
+      {
+        address: dep.offchainAnchor,
+        topics: encodeEventTopics({
+          abi: [revokedEv],
+          eventName: 'OffchainReceiptRevoked',
+          args: { appId: zeroHash, receiptDigest: rRevoked.digest, actor: SIGNER.address },
+        }),
+        data: encodeAbiParameters([{ type: 'bytes32' }], [keccak256(toHex('backfill-retry-revoked'))]),
+        blockNumber: '0x2',
+        blockHash: bh(2n),
+        transactionHash: `0x${'b2'.repeat(32)}`,
+        transactionIndex: '0x1',
+        logIndex: '0x1',
+        removed: false,
+      },
+    ];
+
+    const originalReconcile = AvaOffchainStore.prototype.reconcileEvents;
+    let injectedOnce = false;
+    AvaOffchainStore.prototype.reconcileEvents = function patched(events, options) {
+      if (!injectedOnce && options?.fullReset === true && options.checkpoint && this.get(rAnchored.digest) !== undefined) {
+        injectedOnce = true;
+        throw new Error('injected transient backfill reconcile failure');
+      }
+      return originalReconcile.call(this, events, options);
+    };
+    try {
+      await assert.rejects(
+        () => buildAvaService({
+          client,
+          sdk,
+          databasePath: dbPath,
+          token: TOKEN,
+          enableOffchainReceipts: true,
+          offchainAnchorAddress: dep.offchainAnchor,
+          allowSourceExpansion: true,
+        }),
+        /injected transient backfill reconcile failure/,
+      );
+    } finally {
+      AvaOffchainStore.prototype.reconcileEvents = originalReconcile;
+    }
+    assert.equal(injectedOnce, true, `head=${restartHead}: backfill must invoke fullReset reconcileEvents`);
+
+    const db = new DatabaseSync(dbPath);
+    try {
+      const pending = db.prepare("SELECT value FROM q_meta WHERE key = 'pending_backfill'").get();
+      const checkpoint = db.prepare("SELECT value FROM o_meta WHERE key = 'reconcile_checkpoint'").get() as { value?: string } | undefined;
+      assert.equal(pending, undefined);
+      assert.equal(checkpoint?.value ?? '', '', `head=${restartHead}: failed backfill reconcile must clear persisted checkpoint`);
+    } finally {
+      db.close();
+    }
+
+    head = restartHead;
+    const restarted = await buildAvaService({
+      client,
+      sdk,
+      databasePath: dbPath,
+      token: TOKEN,
+      enableOffchainReceipts: true,
+      offchainAnchorAddress: dep.offchainAnchor,
+    });
+    try {
+      const anchoredAfter = restarted.offchainStore!.get(rAnchored.digest);
+      const revokedAfter = restarted.offchainStore!.get(rRevoked.digest);
+      assert.equal(anchoredAfter?.substrate, 'anchored-receipt', `head=${restartHead}: backfilled OffchainBatchAnchored must reconcile on restart`);
+      assert.equal(anchoredAfter?.chainBatchId, '5');
+      assert.equal(revokedAfter?.substrate, 'revoked', `head=${restartHead}: backfilled OffchainReceiptRevoked must reconcile on restart`);
+    } finally {
+      await restarted.app.close();
+    }
+  }
+});
+
+describe('hardening regressions (isolated batch 2b)', { concurrency: 4 }, () => {
 
 test('POST /v1/offchain/receipts reconciles canonical revocation when verifiedAt snapshot is orphaned by a concurrent reorg', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'ava-offchain-orphan-reorg-'));
@@ -2665,6 +3084,7 @@ test('HTTP transaction routes accept ~80 KiB raw payloads up to 128 KiB while ke
   assert.equal(oversizeOtherRes.statusCode, 400);
   assert.deepEqual(oversizeOtherRes.json(), { error: 'invalid_request' });
 });
+});
 
 test('beginTestArtifacts creates AVA_TEST_OUTPUT_ROOT with 0o700 and checks artifact capacity only inside .local or .tmp', async t => {
   const projectRoot = await mkdtemp(resolve(tmpdir(), 'ava-test-artifacts-env-'));
@@ -2708,6 +3128,7 @@ test('beginTestArtifacts creates AVA_TEST_OUTPUT_ROOT with 0o700 and checks arti
   assert.equal((await stat(outsideTarget)).mode & 0o777, 0o700);
 });
 
+describe('hardening regressions (isolated batch 3)', { concurrency: 4 }, () => {
 test('AvaQuery batched state history, q_events_event_order index plans, and rollback sync without redundant getBlock', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'ava-query-batch-opt-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -2926,8 +3347,7 @@ test('custodyOperatorMain sanitizes malformed JSON errors to E_CUSTODY without l
   const badCfg = join(dir, 'bad.json');
   await writeFile(badCfg, '{"vaultPath": SYNTHETIC_CONFIG_SECRET_TOKEN}');
   const custodyOperatorUrl = new URL('../src/custody-operator.ts', import.meta.url).href;
-  const probe = spawnSync(
-    process.execPath,
+  const probe = await execNode(
     [
       '--import', import.meta.resolve('tsx'),
       '--input-type=module',
@@ -2939,7 +3359,7 @@ test('custodyOperatorMain sanitizes malformed JSON errors to E_CUSTODY without l
          err => err instanceof Error && err.message === 'E_CUSTODY',
        );`,
     ],
-    { cwd: dir, encoding: 'utf8' },
+    { cwd: dir },
   );
   assert.equal(probe.status, 0, probe.stderr);
   assert.doesNotMatch(probe.stderr + probe.stdout, /SYNTHETIC_CONFIG_SECRET_TOKEN/);
@@ -3121,16 +3541,18 @@ test('bounded uint256 parsers reject oversized and out-of-range inputs across CL
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   // 2. CLI rejects oversized / >uint256 startBlock and chainAnchorBlock before BigInt parsing.
-  for (const [name, payload, expected] of [
+  const cliCases = [
     ['huge-start.json', { startBlock: `1${'0'.repeat(200_000)}` }, /startBlock must be a nonnegative decimal string/],
     ['overflow-start.json', { startBlock: (MAX_UINT256 + 1n).toString() }, /startBlock must be a nonnegative decimal string/],
     ['huge-anchor.json', { chainPolicy: { chainAnchorBlock: `1${'0'.repeat(200_000)}` } }, /chainPolicy\.chainAnchorBlock must be a nonnegative decimal string/],
-  ] as const) {
-    await writeFile(resolve(dir, name), JSON.stringify(payload));
-    const proc = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), cliPath, name], { cwd: dir, encoding: 'utf8' });
+  ] as const;
+  const tsxImport = import.meta.resolve('tsx');
+  await Promise.all(cliCases.map(([name, payload]) => writeFile(resolve(dir, name), JSON.stringify(payload))));
+  await Promise.all(cliCases.map(async ([name, , expected]) => {
+    const proc = await execNode(['--import', tsxImport, cliPath, name], { cwd: dir });
     assert.equal(proc.status, 1, proc.stderr);
     assert.match(proc.stderr, expected);
-  }
+  }));
 
   // 3. AvaQuery.events rejects crafted cursors whose block number exceeds uint256 or has leading zeros.
   const targetAddr = addr(44);
@@ -3286,4 +3708,5 @@ test('bounded uint256 parsers reject oversized and out-of-range inputs across CL
   assert.equal(inspected.bestBlockNumber, undefined);
   assert.equal(inspected.genesisTimestamp, undefined);
   assert.equal(inspected.containsHead, true);
+});
 });

@@ -1,4 +1,5 @@
-import { lstat, readlink, realpath } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, open, readlink, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const MAX_SYMLINK_HOPS = 64;
@@ -108,4 +109,57 @@ export async function resolveContainedProjectPath(
     throw new Error(errorMessage);
   }
   return { rootDirectory, target };
+}
+
+export class BoundedFileReadError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'BoundedFileReadError';
+  }
+}
+
+/** Open and read a regular UTF-8 file with O_NONBLOCK (and optional O_NOFOLLOW) up to maxBytes. */
+export async function readBoundedRegularFile(
+  filePath: string,
+  maxBytes: number,
+  options: { readonly noFollow?: boolean; readonly errorMessage?: string } = {},
+): Promise<string> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new RangeError('maxBytes must be a nonnegative safe integer');
+  }
+  const flags = fsConstants.O_RDONLY
+    | (options.noFollow ? (fsConstants.O_NOFOLLOW ?? 0) : 0)
+    | (fsConstants.O_NONBLOCK ?? 0);
+  const rejectMessage = options.errorMessage ?? 'Path must be a regular file within size limit';
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(filePath, flags);
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === 'ELOOP' || code === 'EISDIR' || code === 'ENXIO' || code === 'EOPNOTSUPP') {
+      throw new BoundedFileReadError(rejectMessage, { cause: error });
+    }
+    throw error;
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > maxBytes) {
+      throw new BoundedFileReadError(rejectMessage);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const scratch = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes + 1));
+    while (true) {
+      const { bytesRead } = await handle.read(scratch, 0, scratch.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new BoundedFileReadError(rejectMessage);
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    await handle.close();
+  }
 }

@@ -9,6 +9,7 @@ import type {
   TransferCipherSuite,
   TransferRecipientPublicKey,
 } from "@ava-protocol/sdk";
+import { isObjectRecord, isPlainObject } from "./chain-policy.ts";
 
 export type {
   SealedTransferBundle,
@@ -19,9 +20,12 @@ export type {
 const MAX_WIRE_BYTES = 4 * 1024 * 1024;
 const MAX_PLAINTEXT_BYTES = 2 * 1024 * 1024;
 const MAX_RECORD_BYTES = 2_800_320;
+const MAX_ENVELOPE_B64_LEN = Math.ceil(MAX_RECORD_BYTES / 3) * 4;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_PENDING = 64;
 const WORKER_IDLE_MS = 3_000;
+const MIN_WORKER_IDLE_MS = 50;
+const MAX_WORKER_IDLE_MS = 2_147_483_647;
 const WORKER_EXIT_GRACE_MS = 250;
 const HEX32 = /^0x[0-9a-f]{64}$/;
 const ZERO_HEX32 = `0x${"0".repeat(64)}`;
@@ -81,6 +85,8 @@ export type LocalCustodyOptions = {
   rootDirectory?: string;
   /** Maximum number of queued worker requests while one request is in flight (default 64). */
   maxPending?: number;
+  /** Idle shutdown delay in milliseconds for the worker process (default 3000, range 50..2147483647). */
+  workerIdleMs?: number;
 } & CustodyCredentials;
 export type CustodyOperatorRequest = ({ operation: "prepare"; newMasterKeyFile: string;
   expectedReceipts: readonly MaterialReceipt[] } & CustodyCredentials)
@@ -98,29 +104,48 @@ export interface CustodyStatus { mode: "legacy" | "profile" | "prepared" | "acti
   generationId?: string; keyCount?: number; recordCount?: number; expectedReceiptCount?: number;
   candidateGenerationIds?: string[]; profile?: CustodyPortableProfile; writeVaultVersion?: number }
 
-/** Resolve the explicit binary path, environment override, or bundled ava-custody binary. */
-export function resolveCustodyBinary(explicitBin?: string): string {
+interface ResolvedCustodyBinary {
+  readonly binaryPath: string;
+  readonly isBundled: boolean;
+}
+
+interface BinaryFingerprint {
+  readonly binaryPath: string;
+  readonly isBundled: boolean;
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+}
+
+function resolveCustodyBinaryInfo(explicitBin?: string): ResolvedCustodyBinary {
   if (explicitBin !== undefined) {
     if (typeof explicitBin !== "string") throw custodyError();
     const trimmed = explicitBin.trim();
     if (trimmed.length === 0) throw custodyError();
     const candidate = resolve(trimmed);
     if (!isExecutableFile(candidate)) throw custodyError();
-    return candidate;
+    return { binaryPath: candidate, isBundled: false };
   }
   const envBin = process.env.AVA_CUSTODY_BIN;
   if (envBin !== undefined && envBin.trim().length > 0) {
     const candidate = resolve(envBin.trim());
     if (!isExecutableFile(candidate)) throw custodyError();
-    return candidate;
+    return { binaryPath: candidate, isBundled: false };
   }
   const bundled = fileURLToPath(new URL("./bin/ava-custody", import.meta.url));
-  if (isExecutableFile(bundled)) return bundled;
+  if (isExecutableFile(bundled)) return { binaryPath: bundled, isBundled: true };
   if (import.meta.url.endsWith(".ts")) {
     const devFallback = fileURLToPath(new URL("../dist/bin/ava-custody", import.meta.url));
-    if (isExecutableFile(devFallback)) return devFallback;
+    if (isExecutableFile(devFallback)) return { binaryPath: devFallback, isBundled: true };
   }
   throw custodyError();
+}
+
+/** Resolve the explicit binary path, environment override, or bundled ava-custody binary. */
+export function resolveCustodyBinary(explicitBin?: string): string {
+  return resolveCustodyBinaryInfo(explicitBin).binaryPath;
 }
 
 /** Local stopped-operator custody command runner. */
@@ -129,6 +154,14 @@ export async function runCustodyOperator(options: {
   custodyBin?: string;
   rootDirectory?: string;
 }, operation: CustodyOperatorRequest): Promise<CustodyStatus> {
+  if (!isObjectRecord(options)
+    || typeof options.vaultPath !== "string" || options.vaultPath.length === 0
+    || (options.custodyBin !== undefined && typeof options.custodyBin !== "string")
+    || (options.rootDirectory !== undefined && typeof options.rootDirectory !== "string")
+    || !isObjectRecord(operation)
+    || typeof operation.operation !== "string" || operation.operation.length === 0) {
+    throw custodyError();
+  }
   const result = await callCustody(["custody-operator"], { ...operation, vaultPath: options.vaultPath },
     options.custodyBin, resolve(options.rootDirectory ?? process.cwd()), 300_000);
   if (typeof result.mode !== "string" || !CUSTODY_MODES.has(result.mode)) throw custodyError();
@@ -136,7 +169,7 @@ export async function runCustodyOperator(options: {
 }
 
 function isValidTransferHostOptions(options: unknown): options is TransferHostOptions & { recipientKeyFile: string } {
-  return isRecord(options) && typeof options.recipientKeyFile === "string" && options.recipientKeyFile.length > 0
+  return isObjectRecord(options) && typeof options.recipientKeyFile === "string" && options.recipientKeyFile.length > 0
     && (options.custodyBin === undefined || typeof options.custodyBin === "string")
     && (options.rootDirectory === undefined || typeof options.rootDirectory === "string");
 }
@@ -173,23 +206,23 @@ export async function openSealedTransfer(
   } catch {
     throw custodyError();
   }
-  if (!isSealedTransferBundleValues(transferSnapshot)) {
+  const binaryInfo = resolveCustodyBinaryInfo(options.custodyBin);
+  if (!isSealedTransferBundleValues(transferSnapshot, binaryInfo.isBundled)) {
     throw custodyError();
   }
   const expectedReceipt = transferSnapshot.receipt;
   const recipientKeyFile = options.recipientKeyFile;
   const allowLegacyV1 = options.allowLegacyV1 === true;
-  const custodyBin = options.custodyBin;
   const rootDirectory = resolve(options.rootDirectory ?? process.cwd());
-  const result = await callCustody(
+  const result = await callCustodyWithBinary(
     ["material-custody"],
+    binaryInfo.binaryPath,
     {
       operation: "open-transfer",
       recipientKeyFile,
       transfer: transferSnapshot,
       allowLegacyV1,
     },
-    custodyBin,
     rootDirectory,
     DEFAULT_CALL_TIMEOUT_MS,
   );
@@ -201,7 +234,7 @@ export async function openSealedTransfer(
     throw custodyError();
   }
   // The custody kernel checks the four-byte prefix, metadata, and payload against the plaintext limit.
-  const payload = decodeCanonicalBase64(result.payloadBase64, MAX_PLAINTEXT_BYTES);
+  const payload = decodeBase64(result.payloadBase64, MAX_PLAINTEXT_BYTES, binaryInfo.isBundled);
   return { receipt: result.receipt, payload, metadata: result.metadata };
 }
 
@@ -218,11 +251,15 @@ export class LocalMaterialCustody implements MaterialCustody {
   private readonly custodyBin?: string;
   private readonly rootDirectory: string;
   private readonly worker: CustodyWorker;
-  private verifiedWriteGeneration = 0;
   private pendingWriteCheck?: Promise<number>;
 
   constructor(options: LocalCustodyOptions) {
-    if (!isHex32(options.appId)) throw custodyError();
+    if (!isObjectRecord(options)
+      || !isHex32(options.appId)
+      || typeof options.vaultPath !== "string" || options.vaultPath.length === 0
+      || (options.rootDirectory !== undefined && typeof options.rootDirectory !== "string")) {
+      throw custodyError();
+    }
     this.appId = options.appId;
     this.vaultPath = options.vaultPath;
     const legacy = typeof options.masterKeyFile === "string" && options.masterKeyFile.length > 0;
@@ -233,17 +270,29 @@ export class LocalMaterialCustody implements MaterialCustody {
     if (options.maxPending !== undefined && (!Number.isSafeInteger(options.maxPending) || options.maxPending < 1)) {
       throw custodyError();
     }
+    if (options.workerIdleMs !== undefined && (
+      !Number.isSafeInteger(options.workerIdleMs)
+      || options.workerIdleMs < MIN_WORKER_IDLE_MS
+      || options.workerIdleMs > MAX_WORKER_IDLE_MS
+    )) {
+      throw custodyError();
+    }
     this.credentials = legacy ? { masterKeyFile: options.masterKeyFile! }
       : { credentialProfileFile: options.credentialProfileFile! };
     this.custodyBin = options.custodyBin;
     this.rootDirectory = resolve(options.rootDirectory ?? process.cwd());
-    this.worker = new CustodyWorker(this.custodyBin, this.rootDirectory, options.maxPending ?? DEFAULT_MAX_PENDING);
+    this.worker = new CustodyWorker(
+      this.custodyBin,
+      this.rootDirectory,
+      options.maxPending ?? DEFAULT_MAX_PENDING,
+      options.workerIdleMs ?? WORKER_IDLE_MS,
+    );
   }
 
   async stage(caseId: Hex, materialClass: Hex, payload: Buffer,
               metadata: Record<string, unknown>): Promise<MaterialReceipt> {
     if (!isHex32(caseId) || !isHex32(materialClass) || !Buffer.isBuffer(payload)
-        || payload.length > MAX_PLAINTEXT_BYTES || !isRecord(metadata)) throw custodyError();
+        || payload.length > MAX_PLAINTEXT_BYTES || !isPlainObject(metadata)) throw custodyError();
     const putFrame = encodeWorkerFrame({
       operation: "put", vaultPath: this.vaultPath, ...this.credentials,
       appId: this.appId, caseId, materialClass,
@@ -280,14 +329,14 @@ export class LocalMaterialCustody implements MaterialCustody {
       throw custodyError();
     }
     if (!isReceiptValues(receiptSnapshot, this.appId)) throw custodyError();
-    const result = await this.call({
+    const { result, isBundled } = await this.worker.requestWithGeneration({
       operation: "read", vaultPath: this.vaultPath, ...this.credentials, receipt: receiptSnapshot,
     });
-    if (typeof result.payloadBase64 !== "string" || !isRecord(result.metadata)) {
+    if (typeof result.payloadBase64 !== "string" || !isPlainObject(result.metadata)) {
       throw custodyError();
     }
     // The custody kernel checks the four-byte prefix, metadata, and payload against the plaintext limit.
-    const payload = decodeCanonicalBase64(result.payloadBase64, MAX_PLAINTEXT_BYTES);
+    const payload = decodeBase64(result.payloadBase64, MAX_PLAINTEXT_BYTES, isBundled);
     return { payload, metadata: result.metadata };
   }
 
@@ -307,14 +356,14 @@ export class LocalMaterialCustody implements MaterialCustody {
       throw custodyError();
     }
     const expectedRecipientKeyId = recipientPublicKeySnapshot.recipientKeyId;
-    const result = await this.call({
+    const { result, isBundled } = await this.worker.requestWithGeneration({
       operation: "seal-transfer",
       vaultPath: this.vaultPath,
       ...this.credentials,
       receipt: expectedReceipt,
       recipientPublicKey: recipientPublicKeySnapshot,
     });
-    if (!isSealedTransferBundle(result)
+    if (!isSealedTransferBundle(result, isBundled)
         || result.recipientKeyId !== expectedRecipientKeyId
         || !receiptsEqual(result.receipt, expectedReceipt)) {
       throw custodyError();
@@ -328,22 +377,29 @@ export class LocalMaterialCustody implements MaterialCustody {
   }
 
   private async verifyConfigurationWithGeneration(): Promise<{ status: CustodyStatus; generation: number }> {
-    const { result, generation } = await this.worker.requestWithGeneration({
-      operation: "check",
-      vaultPath: this.vaultPath,
-      ...this.credentials,
-    });
+    let result: Record<string, unknown>;
+    let generation: number;
+    try {
+      ({ result, generation } = await this.worker.requestWithGeneration({
+        operation: "check",
+        vaultPath: this.vaultPath,
+        ...this.credentials,
+      }));
+    } catch (error) {
+      this.worker.clearWriteVaultV2();
+      throw error;
+    }
     if ((result.mode !== "legacy" && result.mode !== "profile") || result.writeVaultVersion !== 2) {
-      if (this.verifiedWriteGeneration === generation) this.verifiedWriteGeneration = 0;
+      this.worker.clearWriteVaultV2();
       throw custodyError();
     }
-    this.verifiedWriteGeneration = generation;
+    this.worker.markWriteVaultV2(generation);
     return { status: result as unknown as CustodyStatus, generation };
   }
 
   private ensureWriteVaultV2(): Promise<number> {
-    const generation = this.worker.activeGeneration();
-    if (generation > 0 && this.verifiedWriteGeneration === generation) {
+    const generation = this.worker.ensureVerifiedWriteGeneration();
+    if (generation > 0) {
       return Promise.resolve(generation);
     }
     if (this.pendingWriteCheck) return this.pendingWriteCheck;
@@ -359,8 +415,8 @@ export class LocalMaterialCustody implements MaterialCustody {
     return check;
   }
 
-  private call(request: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.worker.request(request);
+  close(): void {
+    this.worker.close();
   }
 }
 
@@ -372,6 +428,7 @@ interface Refable {
 interface WorkerResponse {
   readonly result: Record<string, unknown>;
   readonly generation: number;
+  readonly isBundled: boolean;
 }
 
 class WorkerGenerationMismatchError extends Error {}
@@ -432,6 +489,7 @@ class CustodyWorker {
   private readonly custodyBin?: string;
   private readonly rootDirectory: string;
   private readonly maxPending: number;
+  private readonly workerIdleMs: number;
   private queue: (PendingWorkerRequest | undefined)[] = [];
   private queueHead = 0;
   private child?: ChildProcessByStdio<Writable, Readable, null>;
@@ -441,11 +499,22 @@ class CustodyWorker {
   private idleTimer?: ReturnType<typeof setTimeout>;
   private chunks: Buffer[] = [];
   private bufferedBytes = 0;
+  private closed = false;
+  private activeBinaryIsBundled = false;
+  private activeBinaryFingerprint?: BinaryFingerprint;
+  private verifiedWriteGeneration = 0;
+  private verifiedWriteFingerprint?: BinaryFingerprint;
 
-  constructor(custodyBin: string | undefined, rootDirectory: string, maxPending = DEFAULT_MAX_PENDING) {
+  constructor(
+    custodyBin: string | undefined,
+    rootDirectory: string,
+    maxPending = DEFAULT_MAX_PENDING,
+    workerIdleMs = WORKER_IDLE_MS,
+  ) {
     this.custodyBin = custodyBin;
     this.rootDirectory = rootDirectory;
     this.maxPending = maxPending;
+    this.workerIdleMs = workerIdleMs;
   }
 
   activeGeneration(): number {
@@ -457,9 +526,51 @@ class CustodyWorker {
     return this.generation;
   }
 
-  async request(payload: Record<string, unknown>, timeoutMs = DEFAULT_CALL_TIMEOUT_MS): Promise<Record<string, unknown>> {
-    const { result } = await this.requestWithGeneration(payload, { timeoutMs });
-    return result;
+  markWriteVaultV2(generation: number): void {
+    if (this.activeGeneration() === generation && this.activeBinaryFingerprint !== undefined) {
+      this.verifiedWriteGeneration = generation;
+      this.verifiedWriteFingerprint = this.activeBinaryFingerprint;
+    }
+  }
+
+  clearWriteVaultV2(): void {
+    this.verifiedWriteGeneration = 0;
+    this.verifiedWriteFingerprint = undefined;
+  }
+
+  /**
+   * Reuse a live verified worker generation, or respawn directly across a clean idle
+   * shutdown when the binary's path, type, inode, size, and timestamps are unchanged.
+   * Any worker fault, kill, close, or failed check clears the cached fingerprint so
+   * crash respawns always execute a fresh live `check`.
+   */
+  ensureVerifiedWriteGeneration(): number {
+    const live = this.activeGeneration();
+    if (live > 0 && this.verifiedWriteGeneration === live) return live;
+    if (this.child || this.active || this.closed || this.queueHead < this.queue.length
+        || this.verifiedWriteFingerprint === undefined) {
+      return 0;
+    }
+    let binaryInfo: ResolvedCustodyBinary;
+    try {
+      binaryInfo = resolveCustodyBinaryInfo(this.custodyBin);
+    } catch {
+      this.clearWriteVaultV2();
+      return 0;
+    }
+    const currentFingerprint = statBinaryFingerprint(binaryInfo);
+    if (!currentFingerprint || !binaryFingerprintsEqual(this.verifiedWriteFingerprint, currentFingerprint)) {
+      this.clearWriteVaultV2();
+      return 0;
+    }
+    try {
+      this.spawnWorker(binaryInfo, currentFingerprint);
+      this.enterIdle();
+      return this.verifiedWriteGeneration;
+    } catch {
+      this.clearWriteVaultV2();
+      return 0;
+    }
   }
 
   requestWithGeneration(
@@ -479,6 +590,10 @@ class CustodyWorker {
     input: Buffer,
     options: { timeoutMs?: number; requiredGeneration?: number; retryableGenerationMismatch?: boolean } = {},
   ): Promise<WorkerResponse> {
+    if (this.closed) {
+      zeroBuffer(input);
+      return Promise.reject(custodyError());
+    }
     if (this.active !== undefined && this.queue.length - this.queueHead >= this.maxPending) {
       zeroBuffer(input);
       return Promise.reject(custodyError());
@@ -497,6 +612,40 @@ class CustodyWorker {
       });
       if (!this.active) this.pump();
     });
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    const active = this.active;
+    this.active = undefined;
+    if (this.activeTimer !== undefined) {
+      clearTimeout(this.activeTimer);
+      this.activeTimer = undefined;
+    }
+    this.clearIdleTimer();
+    this.clearWriteVaultV2();
+    this.activeBinaryFingerprint = undefined;
+    const pending: PendingWorkerRequest[] = [];
+    if (active) pending.push(active);
+    for (let i = this.queueHead; i < this.queue.length; i += 1) {
+      const item = this.queue[i];
+      if (item) pending.push(item);
+      this.queue[i] = undefined;
+    }
+    this.queue.length = 0;
+    this.queueHead = 0;
+    const proc = this.child;
+    if (proc) {
+      this.killWorker(proc);
+    } else {
+      clearChunks(this.chunks);
+      this.bufferedBytes = 0;
+    }
+    for (const item of pending) {
+      zeroBuffer(item.input);
+      item.reject(custodyError());
+    }
   }
 
   private dequeue(): PendingWorkerRequest | undefined {
@@ -579,14 +728,27 @@ class CustodyWorker {
     }
   }
 
-  private spawnWorker(): ChildProcessByStdio<Writable, Readable, null> {
-    const binaryPath = resolveCustodyBinary(this.custodyBin);
-    const proc = spawn(binaryPath, ["material-custody", "--worker"], {
+  private spawnWorker(
+    preResolved?: ResolvedCustodyBinary,
+    preStat?: BinaryFingerprint,
+  ): ChildProcessByStdio<Writable, Readable, null> {
+    const binaryInfo = preResolved ?? resolveCustodyBinaryInfo(this.custodyBin);
+    const fingerprint = preStat ?? statBinaryFingerprint(binaryInfo);
+    const proc = spawn(binaryInfo.binaryPath, ["material-custody", "--worker"], {
       cwd: this.rootDirectory, stdio: ["pipe", "pipe", "ignore"], shell: false,
       env: { ...process.env, AVA_CUSTODY_ROOT: this.rootDirectory },
     });
     this.generation += 1;
     this.child = proc;
+    this.activeBinaryIsBundled = binaryInfo.isBundled;
+    this.activeBinaryFingerprint = fingerprint;
+    if (this.verifiedWriteFingerprint !== undefined
+        && fingerprint !== undefined
+        && binaryFingerprintsEqual(this.verifiedWriteFingerprint, fingerprint)) {
+      this.verifiedWriteGeneration = this.generation;
+    } else {
+      this.clearWriteVaultV2();
+    }
     proc.stdout.on("data", (chunk: Buffer) => this.onStdoutData(proc, chunk));
     proc.stdin.on("error", () => this.onWorkerFault(proc));
     proc.stdout.on("error", () => this.onWorkerFault(proc));
@@ -637,12 +799,15 @@ class CustodyWorker {
       zeroBuffer(lineBuffer);
       zeroBuffer(chunk);
     }
-    if (!isRecord(parsed)) {
+    if (!isObjectRecord(parsed)) {
       this.failActiveAndKill(proc);
       return;
     }
-    if (parsed.ok === true && isRecord(parsed.result) && Object.keys(parsed).length === 2) {
-      this.settleActive({ result: parsed.result, generation: this.generation }, undefined);
+    if (parsed.ok === true && isObjectRecord(parsed.result) && Object.keys(parsed).length === 2) {
+      this.settleActive(
+        { result: parsed.result, generation: this.generation, isBundled: this.activeBinaryIsBundled },
+        undefined,
+      );
       return;
     }
     if (parsed.ok === false && Object.keys(parsed).length === 1) {
@@ -685,6 +850,8 @@ class CustodyWorker {
   private killWorker(proc: ChildProcessByStdio<Writable, Readable, null>): void {
     if (this.child === proc) {
       this.child = undefined;
+      this.activeBinaryFingerprint = undefined;
+      this.clearWriteVaultV2();
       this.clearIdleTimer();
       clearChunks(this.chunks);
       this.bufferedBytes = 0;
@@ -705,7 +872,7 @@ class CustodyWorker {
     if (!proc) return;
     this.setWorkerRef(proc, false);
     this.clearIdleTimer();
-    this.idleTimer = setTimeout(() => this.shutdownIdle(proc), WORKER_IDLE_MS);
+    this.idleTimer = setTimeout(() => this.shutdownIdle(proc), this.workerIdleMs);
     this.idleTimer.unref();
   }
 
@@ -713,6 +880,8 @@ class CustodyWorker {
     this.idleTimer = undefined;
     if (this.child !== proc || this.active || this.queueHead < this.queue.length) return;
     this.child = undefined;
+    this.activeBinaryFingerprint = undefined;
+    this.verifiedWriteGeneration = 0;
     clearChunks(this.chunks);
     this.bufferedBytes = 0;
     this.setWorkerRef(proc, false);
@@ -746,6 +915,11 @@ function callCustody(args: readonly string[], request: Record<string, unknown>, 
     } catch {
       return Promise.reject(custodyError());
     }
+    return callCustodyWithBinary(args, binaryPath, request, rootDirectory, timeoutMs);
+}
+
+function callCustodyWithBinary(args: readonly string[], binaryPath: string, request: Record<string, unknown>,
+  rootDirectory: string, timeoutMs = DEFAULT_CALL_TIMEOUT_MS): Promise<Record<string, unknown>> {
     let input: Buffer;
     try {
       input = Buffer.from(JSON.stringify(request), "utf8");
@@ -818,12 +992,13 @@ function callCustody(args: readonly string[], request: Record<string, unknown>, 
             ? chunks[0]!.toString("utf8")
             : (combined = Buffer.concat(chunks)).toString("utf8");
           const result = JSON.parse(text);
-          if (!isRecord(result)) return reject();
+          if (!isObjectRecord(result)) return reject();
           settled = true;
           resolveResult(result);
         } catch {
           reject();
         } finally {
+          zeroBuffer(input);
           zeroBuffer(combined);
           clearChunks(chunks);
         }
@@ -851,18 +1026,36 @@ function isExecutableFile(candidate: string): boolean {
   }
 }
 
+function statBinaryFingerprint(binaryInfo: ResolvedCustodyBinary): BinaryFingerprint | undefined {
+  try {
+    const info = statSync(binaryInfo.binaryPath, { bigint: true });
+    if (!info.isFile()) return undefined;
+    return {
+      binaryPath: binaryInfo.binaryPath,
+      isBundled: binaryInfo.isBundled,
+      dev: info.dev,
+      ino: info.ino,
+      size: info.size,
+      mtimeNs: info.mtimeNs,
+      ctimeNs: info.ctimeNs,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function binaryFingerprintsEqual(a: BinaryFingerprint, b: BinaryFingerprint): boolean {
+  return a.binaryPath === b.binaryPath
+    && a.isBundled === b.isBundled
+    && a.dev === b.dev
+    && a.ino === b.ino
+    && a.size === b.size
+    && a.mtimeNs === b.mtimeNs
+    && a.ctimeNs === b.ctimeNs;
+}
+
 function isHex32(value: unknown): value is Hex {
   return typeof value === "string" && HEX32.test(value) && value !== ZERO_HEX32;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (!isRecord(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
@@ -991,7 +1184,14 @@ function isTransferRecipientPublicKey(value: unknown): value is TransferRecipien
   return hasRecipientPublicKeyShape(value) && isTransferRecipientPublicKeyValues(value);
 }
 
-function isSealedTransferBundleValues(value: SealedTransferBundle): boolean {
+function isValidEnvelopeBase64(value: unknown, isBundled: boolean): boolean {
+  if (typeof value !== "string") return false;
+  if (!isBundled) return canonicalBase64DecodedLength(value, MAX_RECORD_BYTES) > 0;
+  const len = value.length;
+  return len >= 4 && (len & 3) === 0 && len <= MAX_ENVELOPE_B64_LEN;
+}
+
+function isSealedTransferBundleValues(value: SealedTransferBundle, isBundled = false): boolean {
   if (value.version !== 1
       || value.suite !== TRANSFER_SUITE
       || !isHex32(value.recipientKeyId)
@@ -1002,16 +1202,29 @@ function isSealedTransferBundleValues(value: SealedTransferBundle): boolean {
       || !hasCanonicalBase64Length(value.wrappedContentKeyBase64, WRAPPED_CONTENT_KEY_BYTES)) {
     return false;
   }
-  return canonicalBase64DecodedLength(value.envelopeBase64, MAX_RECORD_BYTES) > 0;
+  return isValidEnvelopeBase64(value.envelopeBase64, isBundled);
 }
 
-function isSealedTransferBundle(value: unknown): value is SealedTransferBundle {
+function isSealedTransferBundle(value: unknown, isBundled = false): value is SealedTransferBundle {
   if (!isPlainObject(value) || !hasExactKeys(value, SEALED_TRANSFER_BUNDLE_KEYS)) return false;
   const bundle = value as unknown as SealedTransferBundle;
-  return hasReceiptShape(bundle.receipt) && isSealedTransferBundleValues(bundle);
+  return hasReceiptShape(bundle.receipt) && isSealedTransferBundleValues(bundle, isBundled);
 }
 
 function decodeCanonicalBase64(value: string, maxDecodedBytes?: number): Buffer {
   if (canonicalBase64DecodedLength(value, maxDecodedBytes) < 0) throw custodyError();
   return Buffer.from(value, "base64");
+}
+
+function decodeBase64(value: string, maxDecodedBytes: number, isBundled: boolean): Buffer {
+  if (!isBundled) return decodeCanonicalBase64(value, maxDecodedBytes);
+  const len = value.length;
+  if ((len & 3) !== 0) throw custodyError();
+  if (len === 0) return Buffer.alloc(0);
+  const pad = value.charCodeAt(len - 1) === 61 ? (value.charCodeAt(len - 2) === 61 ? 2 : 1) : 0;
+  const decodedBytes = (len / 4) * 3 - pad;
+  if (decodedBytes > maxDecodedBytes) throw custodyError();
+  const decoded = Buffer.from(value, "base64");
+  if (decoded.length !== decodedBytes) throw custodyError();
+  return decoded;
 }

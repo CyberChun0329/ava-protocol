@@ -730,6 +730,54 @@ test('oversized service responses cancel the stream and fail with malformed_resp
       && err.status === 200,
   );
   assert.equal(mockCalls, 1);
+  t.mock.restoreAll();
+
+  // Stalled ReadableStream whose cancel() never settles read() must still abort promptly on timeoutMs.
+  let stalledCancelCalled = false;
+  t.mock.method(globalThis, 'fetch', async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    body: {
+      getReader: () => ({
+        read: () => new Promise<ReadableStreamReadResult<Uint8Array>>(() => {}),
+        cancel: () => { stalledCancelCalled = true; return new Promise<void>(() => {}); },
+        releaseLock: () => {},
+      }),
+    },
+  } as unknown as Response));
+  const t0 = Date.now();
+  await assert.rejects(
+    () => client.health({ timeoutMs: 40 }),
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'cancelled' && err.code === 'request_timeout',
+  );
+  assert.equal(stalledCancelCalled, true);
+  assert.ok(Date.now() - t0 < 500, 'stalled reader must time out promptly');
+  t.mock.restoreAll();
+
+  // Stalled response.text() fallback must abort promptly on timeoutMs and caller AbortSignal.
+  t.mock.method(globalThis, 'fetch', async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    body: null,
+    text: () => new Promise<string>(() => {}),
+  } as unknown as Response));
+  const t1 = Date.now();
+  await assert.rejects(
+    () => client.health({ timeoutMs: 40 }),
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'cancelled' && err.code === 'request_timeout',
+  );
+  assert.ok(Date.now() - t1 < 500, 'stalled response.text() must time out promptly');
+  const ac = new AbortController();
+  const pending = client.health({ signal: ac.signal });
+  setTimeout(() => ac.abort(), 15);
+  const t2 = Date.now();
+  await assert.rejects(
+    () => pending,
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'cancelled' && err.code === 'request_cancelled',
+  );
+  assert.ok(Date.now() - t2 < 500, 'stalled response.text() must cancel promptly on AbortSignal');
 });
 
 test('service client releases response body locks and rejects uppercase 0X hex prefixes', async t => {
@@ -1176,4 +1224,613 @@ test('service client cancels stalled response bodies on timeout/abort instead of
       && err.code === 'request_timeout' && err.status === 503,
   );
   assert.equal(attempts, 1);
+
+  // Total timeoutMs bounds retries and backoff sleep instead of resetting per attempt.
+  let retryAttempts = 0;
+  const startedAt = Date.now();
+  t.mock.method(globalThis, 'fetch', async () => {
+    retryAttempts += 1;
+    await new Promise(resolve => setTimeout(resolve, 10));
+    return Response.json({ error: 'chain_or_query_unavailable' }, { status: 503 });
+  });
+  await assert.rejects(
+    () => client.health({ timeoutMs: 35, maxRetries: 5, retryBaseDelayMs: 80 }),
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'cancelled' && err.code === 'request_timeout',
+  );
+  const elapsed = Date.now() - startedAt;
+  assert.equal(retryAttempts, 1, 'timeoutMs must interrupt retry backoff before a second attempt');
+  assert.ok(elapsed < 120, `expected bounded retry timeout, got ${elapsed}ms`);
+});
+
+test('service client rejects IDs above MAX_UINT256 and malformed non-buffer stream chunks', async t => {
+  const client = new AvaServiceClient('http://localhost:3000');
+  const h = `0x${'ab'.repeat(32)}` as const;
+  const maxUint256 = (1n << 256n) - 1n;
+  const overMaxBigInt = 1n << 256n;
+  const overMaxString = '9'.repeat(78);
+
+  let fetchCalls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    fetchCalls += 1;
+    return Response.json({ status: 'synced', confirmations: 1 });
+  });
+  for (const badId of [overMaxBigInt, overMaxString]) {
+    await assert.rejects(() => client.delegationMandate(badId), TypeError);
+    await assert.rejects(() => client.delegationExecutions({ mandateId: badId }), TypeError);
+    await assert.rejects(() => client.explainRequest(badId), TypeError);
+    await assert.rejects(() => client.impactOfCorrection(badId), TypeError);
+    await assert.rejects(
+      () => client.prepareOffchainBatch({ appId: h, workflowKey: h, packageId: badId, roleKey: h, authorityId: h }),
+      TypeError,
+    );
+  }
+  assert.equal(fetchCalls, 0);
+
+  // Confirm MAX_UINT256 itself remains accepted.
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'mandate_not_found' }, { status: 404 }));
+  await assert.rejects(
+    () => client.delegationMandate(maxUint256),
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'http' && err.code === 'mandate_not_found',
+  );
+
+  // Valid non-Uint8Array ArrayBufferView (non-zero byteOffset) and ArrayBuffer chunks decode accurately.
+  const payloadBytes = new TextEncoder().encode(JSON.stringify({ status: 'ok', indexedBlock: '1' }));
+  const padded = new Uint8Array(payloadBytes.length + 5);
+  padded.set(payloadBytes, 3);
+  const offsetView = new DataView(padded.buffer, 3, payloadBytes.length);
+  for (const validChunk of [offsetView, payloadBytes.buffer.slice(0)]) {
+    t.mock.method(globalThis, 'fetch', async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: {
+        getReader() {
+          let read = false;
+          return {
+            async read() {
+              if (!read) { read = true; return { done: false, value: validChunk }; }
+              return { done: true, value: undefined };
+            },
+            async cancel() {},
+            releaseLock() {},
+          };
+        },
+      },
+    } as unknown as Response));
+    assert.deepEqual(await client.health(), { status: 'ok', indexedBlock: '1' });
+  }
+
+  // Non-buffer chunks (including falsy values) in response streams cancel the reader and fail with malformed_response.
+  for (const badChunk of ['not-bytes', '', 0, false, null, { byteLength: 4 }, 123]) {
+    let cancelled = false;
+    t.mock.method(globalThis, 'fetch', async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: {
+        getReader() {
+          let read = false;
+          return {
+            async read() {
+              if (!read) { read = true; return { done: false, value: badChunk }; }
+              return { done: true, value: undefined };
+            },
+            async cancel() { cancelled = true; },
+            releaseLock() {},
+          };
+        },
+      },
+    } as unknown as Response));
+    await assert.rejects(
+      () => client.health(),
+      (err: unknown) => err instanceof AvaServiceError && err.kind === 'malformed_response' && err.status === 200,
+    );
+    assert.equal(cancelled, true);
+  }
+});
+
+test('service client rejects redirected and opaqueredirect responses from custom fetch wrappers and cancels their bodies', async t => {
+  const client = new AvaServiceClient('http://localhost:3000');
+  for (const caseSpec of [
+    { name: 'redirected', redirected: true, type: 'basic' as ResponseType, ok: true, status: 200 },
+    { name: 'opaqueredirect', redirected: false, type: 'opaqueredirect' as ResponseType, ok: false, status: 0 },
+  ]) {
+    let fetchCalls = 0;
+    let cancelled = false;
+    let textCalled = false;
+    t.mock.method(globalThis, 'fetch', async () => {
+      fetchCalls += 1;
+      return {
+        ok: caseSpec.ok,
+        status: caseSpec.status,
+        type: caseSpec.type,
+        redirected: caseSpec.redirected,
+        headers: new Headers(),
+        body: {
+          async cancel() { cancelled = true; },
+          getReader() {
+            textCalled = true;
+            throw new Error('must not read redirected body');
+          },
+        },
+        async text() {
+          textCalled = true;
+          return JSON.stringify({ status: 'synced', confirmations: 1 });
+        },
+      } as unknown as Response;
+    });
+    await assert.rejects(
+      () => client.health({ maxRetries: 2, retryBaseDelayMs: 1 }),
+      (err: unknown) => err instanceof AvaServiceError
+        && err.kind === 'transport'
+        && err.code === 'transport_error'
+        && err.status === caseSpec.status,
+      caseSpec.name,
+    );
+    assert.equal(fetchCalls, 1, caseSpec.name);
+    assert.equal(cancelled, true, caseSpec.name);
+    assert.equal(textCalled, false, caseSpec.name);
+    t.mock.restoreAll();
+  }
+});
+
+test('service client handles throwing response.body getters and rejecting cancel() without retrying or unhandled rejections', async t => {
+  const client = new AvaServiceClient('http://localhost:3000');
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    // Throwing response.body getter on redirected response must NOT retry and must preserve transport_error.
+    for (const caseSpec of [
+      { name: 'redirected', redirected: true, type: 'basic' as ResponseType, ok: true, status: 200 },
+      { name: 'opaqueredirect', redirected: false, type: 'opaqueredirect' as ResponseType, ok: false, status: 0 },
+    ]) {
+      let fetchCalls = 0;
+      t.mock.method(globalThis, 'fetch', async () => {
+        fetchCalls += 1;
+        return {
+          ok: caseSpec.ok,
+          status: caseSpec.status,
+          type: caseSpec.type,
+          redirected: caseSpec.redirected,
+          headers: new Headers(),
+          get body() { throw new Error('boom-redirect-body'); },
+          async text() { throw new Error('must not read redirected body'); },
+        } as unknown as Response;
+      });
+      await assert.rejects(
+        () => client.health({ maxRetries: 2, retryBaseDelayMs: 1 }),
+        (err: unknown) => err instanceof AvaServiceError
+          && err.kind === 'transport'
+          && err.code === 'transport_error'
+          && err.status === caseSpec.status,
+        caseSpec.name,
+      );
+      assert.equal(fetchCalls, 1, caseSpec.name);
+      t.mock.restoreAll();
+    }
+
+    // Throwing response.body getter on oversized content-length must NOT retry and must preserve malformed_response.
+    let oversizedCalls = 0;
+    t.mock.method(globalThis, 'fetch', async () => {
+      oversizedCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': String(8_388_608 + 1) }),
+        get body() { throw new Error('boom-oversized-body'); },
+        async text() { throw new Error('must not read oversized body'); },
+      } as unknown as Response;
+    });
+    await assert.rejects(
+      () => client.health({ maxRetries: 2, retryBaseDelayMs: 1 }),
+      (err: unknown) => err instanceof AvaServiceError
+        && err.kind === 'malformed_response'
+        && err.code === 'malformed_response'
+        && err.status === 200,
+    );
+    assert.equal(oversizedCalls, 1);
+    t.mock.restoreAll();
+
+    // Normal non-aborted GET only evaluates response.body once inside readBoundedText (checkAborted is lazy).
+    let normalBodyGets = 0;
+    t.mock.method(globalThis, 'fetch', async () => ({
+      ok: true,
+      status: 200,
+      type: 'basic',
+      redirected: false,
+      headers: new Headers(),
+      get body() {
+        normalBodyGets += 1;
+        return null;
+      },
+      async text() { return JSON.stringify({ status: 'synced', confirmations: 1 }); },
+    } as unknown as Response));
+    assert.deepEqual(await client.health(), { status: 'synced', confirmations: 1 });
+    assert.equal(normalBodyGets, 1);
+    t.mock.restoreAll();
+
+    // Rejecting body.cancel() on redirected and oversized responses must emit zero unhandledRejection.
+    let redirectRejectCalls = 0;
+    t.mock.method(globalThis, 'fetch', async () => {
+      redirectRejectCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        type: 'basic',
+        redirected: true,
+        headers: new Headers(),
+        body: { cancel: async () => { throw new Error('cancel-rejected-redirect'); } },
+      } as unknown as Response;
+    });
+    await assert.rejects(
+      () => client.health({ maxRetries: 2, retryBaseDelayMs: 1 }),
+      (err: unknown) => err instanceof AvaServiceError && err.kind === 'transport' && err.code === 'transport_error',
+    );
+    assert.equal(redirectRejectCalls, 1);
+    t.mock.restoreAll();
+
+    let oversizedRejectCalls = 0;
+    t.mock.method(globalThis, 'fetch', async () => {
+      oversizedRejectCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': String(8_388_608 + 1) }),
+        body: { cancel: async () => { throw new Error('cancel-rejected-oversized'); } },
+      } as unknown as Response;
+    });
+    await assert.rejects(
+      () => client.health({ maxRetries: 2, retryBaseDelayMs: 1 }),
+      (err: unknown) => err instanceof AvaServiceError && err.kind === 'malformed_response' && err.code === 'malformed_response',
+    );
+    assert.equal(oversizedRejectCalls, 1);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(unhandled.length, 0, 'rejecting body.cancel() must not emit unhandledRejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('service client cancels response bodies when body reading fails or aborts during retries', async t => {
+  const client = new AvaServiceClient('http://localhost:3000');
+
+  let retryAttempts = 0;
+  let retryCancelCount = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    retryAttempts += 1;
+    return {
+      ok: true,
+      status: 200,
+      type: 'basic',
+      redirected: false,
+      headers: new Headers(),
+      body: {
+        getReader() {
+          throw new TypeError('reader-unavailable');
+        },
+        async cancel() {
+          retryCancelCount += 1;
+        },
+      },
+    } as unknown as Response;
+  });
+  await assert.rejects(
+    () => client.health({ maxRetries: 1, retryBaseDelayMs: 1 }),
+    (err: unknown) => err instanceof AvaServiceError
+      && err.kind === 'transport'
+      && err.code === 'transport_error'
+      && err.status === 200,
+  );
+  assert.equal(retryAttempts, 2);
+  assert.equal(retryCancelCount, 2);
+  t.mock.restoreAll();
+
+  const ac = new AbortController();
+  let abortCancelCount = 0;
+  t.mock.method(globalThis, 'fetch', async () => ({
+    ok: true,
+    status: 200,
+    type: 'basic',
+    redirected: false,
+    headers: new Headers(),
+    body: {
+      async cancel() {
+        abortCancelCount += 1;
+      },
+    },
+    async text() {
+      ac.abort(new Error('caller-abort'));
+      throw new DOMException('aborted', 'AbortError');
+    },
+  } as unknown as Response));
+  await assert.rejects(
+    () => client.health({ signal: ac.signal }),
+    (err: unknown) => err instanceof AvaServiceError
+      && err.kind === 'cancelled'
+      && err.code === 'request_cancelled'
+      && err.status === 200,
+  );
+  assert.equal(abortCancelCount, 1);
+});
+
+test('events object mode rejects malformed query objects and fields before fetching', async t => {
+  const client = new AvaServiceClient('http://localhost:3000');
+  let fetchCalls = 0;
+  t.mock.method(globalThis, 'fetch', async () => { fetchCalls += 1; throw new Error('must not fetch'); });
+  for (const bad of [
+    null,
+    42,
+    [],
+    { appId: 'not-bytes32' },
+    { source: 'delegation', expectedSourceAddress: 'not-an-address' },
+    { arg: 'not-an-object' },
+    { arg: null },
+    { arg: { name: '', value: '1' } },
+    { arg: { name: 'assetId', value: 123 } },
+    { before: 'not-an-object' },
+    { at: 'not-an-object' },
+    { source: '' },
+    { source: 123 },
+    { event: '' },
+    { event: null },
+    { after: '' },
+    { after: 42 },
+  ] as const) {
+    await assert.rejects(() => client.events(bad as never), TypeError, String(JSON.stringify(bad)));
+  }
+  assert.equal(fetchCalls, 0);
+});
+
+test('service client ignores inherited filter keys and rejects inherited event/delegate args', async t => {
+  const client = new AvaServiceClient('http://localhost:3000');
+  const seenUrls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    seenUrls.push(`${url.pathname}${url.search}`);
+    return Response.json({ asOf: { status: 'synced', confirmations: 1 }, items: [] });
+  });
+  const inheritedFilter = Object.create({ after: 'injected', limit: 99 });
+  inheritedFilter.workflowKey = zeroHash;
+  await client.offchainReceipts(inheritedFilter);
+  assert.equal(seenUrls[0], `/v1/offchain/receipts?workflowKey=${zeroHash}`);
+
+  const appId = `0x${'ab'.repeat(32)}` as const;
+  const delegate = `0x${'22'.repeat(20)}` as const;
+  const blockHash = `0x${'cd'.repeat(32)}` as const;
+  const txHash = `0x${'ef'.repeat(32)}` as const;
+  const addr = `0x${'33'.repeat(20)}` as const;
+  const origParse = JSON.parse;
+  try {
+    JSON.parse = () => ({
+      asOf: { status: 'synced', confirmations: 1, indexedBlock: '10', indexedBlockHash: blockHash },
+      items: [{
+        source: 'delegation',
+        address: addr,
+        event: 'DelegatedActionExecuted',
+        args: Object.create({ appId, delegate }),
+        blockNumber: '10',
+        blockHash,
+        parentHash: zeroHash,
+        transactionHash: txHash,
+        logIndex: 0,
+      }],
+    });
+    await assert.rejects(
+      () => client.events({ appId }),
+      (err: unknown) => err instanceof AvaServiceError && err.kind === 'malformed_response',
+    );
+    await assert.rejects(
+      () => client.delegationExecutions({ delegate }),
+      (err: unknown) => err instanceof AvaServiceError && err.kind === 'malformed_response',
+    );
+  } finally {
+    JSON.parse = origParse;
+  }
+});
+
+test('AvaServiceClient rejects invalid bearer tokens upfront without triggering fetch retries', async t => {
+  let fetchCalls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    fetchCalls += 1;
+    return Response.json({ status: 'synced', confirmations: 1 });
+  });
+  for (const badToken of [
+    '',
+    '   ',
+    '\t ',
+    'tok\r\nX-Bad: 1',
+    'tok\nline2',
+    'tok\x00nul',
+    'tok\x7fdel',
+    'tok\u0100nonlatin',
+    'tok🔑',
+    123 as unknown as string,
+  ]) {
+    assert.throws(
+      () => new AvaServiceClient('https://example.com', badToken),
+      (err: unknown) => err instanceof TypeError
+        && (typeof badToken !== 'string' || badToken.length === 0 || !err.message.includes(badToken)),
+    );
+  }
+  assert.equal(fetchCalls, 0);
+
+  const valid = new AvaServiceClient('https://example.com', 'valid-token-123');
+  assert.equal((await valid.health({ maxRetries: 3 })).status, 'synced');
+  const anon = new AvaServiceClient('https://example.com');
+  assert.equal((await anon.health()).status, 'synced');
+  assert.equal(fetchCalls, 2);
+
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'cross_origin_forbidden' }, { status: 403 }));
+  await assert.rejects(
+    () => anon.health(),
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'http' && err.code === 'cross_origin_forbidden' && err.status === 403,
+  );
+});
+
+test('AvaServiceClient honors bounded Retry-After on 429/503 GET retries and supports abort', async t => {
+  const client = new AvaServiceClient('http://localhost:3000');
+  const origSetTimeout = globalThis.setTimeout;
+  const delays: number[] = [];
+  const spyTimers = () => {
+    delays.length = 0;
+    return t.mock.method(globalThis, 'setTimeout', ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      delays.push(ms ?? 0);
+      return origSetTimeout(fn, 0, ...args);
+    }) as typeof setTimeout);
+  };
+
+  // Valid delta-seconds (including 0 and fractional) on 429 and 503.
+  let mockTimers = spyTimers();
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls += 1;
+    if (calls === 1) return new Response('rate limited', { status: 429, headers: { 'retry-after': '2' } });
+    if (calls === 2) return new Response('unavailable', { status: 503, headers: { 'retry-after': '0.05' } });
+    if (calls === 3) return new Response('retry now', { status: 429, headers: { 'retry-after': '0' } });
+    return Response.json({ status: 'synced', confirmations: 1 });
+  });
+  assert.equal((await client.health({ maxRetries: 3, retryBaseDelayMs: 17 })).status, 'synced');
+  assert.deepEqual(delays, [2_000, 50, 0]);
+  assert.equal(calls, 4);
+
+  // HTTP-date (IMF-fixdate future and past, RFC 850, and asctime).
+  const futureMs = Date.now() + 5_000;
+  const futureDate = new Date(futureMs).toUTCString();
+  const pastDate = new Date(Date.now() - 5_000).toUTCString();
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const daysShort = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const daysLong = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const fd = new Date(futureMs);
+  const rfc850Future = `${daysLong[fd.getUTCDay()]}, ${pad2(fd.getUTCDate())}-${months[fd.getUTCMonth()]}-${String(fd.getUTCFullYear()).slice(-2)} ${pad2(fd.getUTCHours())}:${pad2(fd.getUTCMinutes())}:${pad2(fd.getUTCSeconds())} GMT`;
+  const asctimeDay = fd.getUTCDate() < 10 ? ` ${fd.getUTCDate()}` : String(fd.getUTCDate());
+  const asctimeFuture = `${daysShort[fd.getUTCDay()]} ${months[fd.getUTCMonth()]} ${asctimeDay} ${pad2(fd.getUTCHours())}:${pad2(fd.getUTCMinutes())}:${pad2(fd.getUTCSeconds())} ${fd.getUTCFullYear()}`;
+  calls = 0;
+  delays.length = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls += 1;
+    if (calls === 1) return new Response('slow down', { status: 429, headers: { 'retry-after': futureDate } });
+    if (calls === 2) return new Response('past date', { status: 503, headers: { 'retry-after': pastDate } });
+    if (calls === 3) return new Response('rfc850', { status: 429, headers: { 'retry-after': rfc850Future } });
+    if (calls === 4) return new Response('asctime', { status: 503, headers: { 'retry-after': asctimeFuture } });
+    return Response.json({ status: 'synced', confirmations: 1 });
+  });
+  assert.equal((await client.health({ maxRetries: 4, retryBaseDelayMs: 17 })).status, 'synced');
+  assert.equal(delays.length, 4);
+  assert.ok(delays[0]! > 0 && delays[0]! <= 5_500, `expected IMF-fixdate delay in (0, 5500], got ${delays[0]}`);
+  assert.equal(delays[1], 0);
+  assert.ok(delays[2]! > 0 && delays[2]! <= 5_500, `expected RFC 850 delay in (0, 5500], got ${delays[2]}`);
+  assert.ok(delays[3]! > 0 && delays[3]! <= 5_500, `expected asctime delay in (0, 5500], got ${delays[3]}`);
+
+  // Capped at 30_000 ms for oversized delta-seconds, overflow, and far-future HTTP-date.
+  const farFuture = new Date(Date.now() + 120_000).toUTCString();
+  calls = 0;
+  delays.length = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls += 1;
+    if (calls === 1) return new Response('capped', { status: 429, headers: { 'retry-after': '120' } });
+    if (calls === 2) return new Response('overflow', { status: 503, headers: { 'retry-after': '9'.repeat(400) } });
+    if (calls === 3) return new Response('far future', { status: 429, headers: { 'retry-after': farFuture } });
+    return Response.json({ status: 'synced', confirmations: 1 });
+  });
+  assert.equal((await client.health({ maxRetries: 3, retryBaseDelayMs: 17 })).status, 'synced');
+  assert.deepEqual(delays, [30_000, 30_000, 30_000]);
+
+  // Fallback to exponential backoff when Retry-After is missing, invalid, negative, non-RFC HTTP-date, or headers.get throws.
+  calls = 0;
+  delays.length = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls += 1;
+    if (calls === 1) return new Response('missing', { status: 429 });
+    if (calls === 2) return new Response('negative', { status: 503, headers: { 'retry-after': '-1' } });
+    if (calls === 3) return new Response('scientific', { status: 429, headers: { 'retry-after': '1e999' } });
+    if (calls === 4) return new Response('garbage', { status: 429, headers: { 'retry-after': 'not-a-date' } });
+    if (calls === 5) {
+      return {
+        ok: false,
+        status: 503,
+        body: null,
+        headers: { get: () => { throw new Error('header getter failed'); } },
+      } as unknown as Response;
+    }
+    return Response.json({ status: 'synced', confirmations: 1 });
+  });
+  assert.equal((await client.health({ maxRetries: 5, retryBaseDelayMs: 17 })).status, 'synced');
+  assert.deepEqual(delays, [17, 34, 68, 136, 272]);
+
+  calls = 0;
+  delays.length = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls += 1;
+    if (calls === 1) return new Response('bogus v8 date', { status: 429, headers: { 'retry-after': 'foo 2099' } });
+    if (calls === 2) return new Response('iso date', { status: 503, headers: { 'retry-after': '2099-01-01T00:00:00Z' } });
+    if (calls === 3) return new Response('non-gmt', { status: 429, headers: { 'retry-after': 'Thu, 01 Jan 2099 00:00:00 UTC' } });
+    if (calls === 4) return new Response('feb 31', { status: 429, headers: { 'retry-after': 'Thu, 31 Feb 2099 00:00:00 GMT' } });
+    if (calls === 5) return new Response('non-leap feb 29', { status: 503, headers: { 'retry-after': 'Mon, 29 Feb 2027 00:00:00 GMT' } });
+    return Response.json({ status: 'synced', confirmations: 1 });
+  });
+  assert.equal((await client.health({ maxRetries: 5, retryBaseDelayMs: 17 })).status, 'synced');
+  assert.deepEqual(delays, [17, 34, 68, 136, 272]);
+
+  // Invalid calendar rollover in Apr/RFC850/asctime falls back; valid leap year & RFC 9110 50-year sliding RFC 850 window work.
+  const nowYear = new Date().getUTCFullYear();
+  const leapYear = (() => {
+    let y = nowYear + 1;
+    while (!((y % 4 === 0 && y % 100 !== 0) || y % 400 === 0)) y += 1;
+    return y;
+  })();
+  const rfc850FutureYr = String((nowYear + 24) % 100).padStart(2, '0');
+  const rfc850PastYr = String((nowYear + 51) % 100).padStart(2, '0');
+  calls = 0;
+  delays.length = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls += 1;
+    if (calls === 1) return new Response('apr 31', { status: 429, headers: { 'retry-after': 'Thu, 31 Apr 2099 00:00:00 GMT' } });
+    if (calls === 2) return new Response('asctime feb 31', { status: 503, headers: { 'retry-after': 'Thu Feb 31 00:00:00 2099' } });
+    if (calls === 3) return new Response('valid leap', { status: 429, headers: { 'retry-after': `Tue, 29 Feb ${leapYear} 00:00:00 GMT` } });
+    if (calls === 4) return new Response('rfc850 +24y', { status: 503, headers: { 'retry-after': `Saturday, 01-Jan-${rfc850FutureYr} 00:00:00 GMT` } });
+    if (calls === 5) return new Response('rfc850 +51y->past', { status: 429, headers: { 'retry-after': `Thursday, 01-Jan-${rfc850PastYr} 00:00:00 GMT` } });
+    return Response.json({ status: 'synced', confirmations: 1 });
+  });
+  assert.equal((await client.health({ maxRetries: 5, retryBaseDelayMs: 17 })).status, 'synced');
+  assert.deepEqual(delays, [17, 34, 30_000, 30_000, 0]);
+
+  // 4-digit years < 100 (e.g. 0050) must not be coerced to 1950 and must reject non-leap Feb 29 on year 0050 while accepting leap year 0000.
+  calls = 0;
+  delays.length = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls += 1;
+    if (calls === 1) return new Response('year 0050 past', { status: 429, headers: { 'retry-after': 'Mon, 01 Jan 0050 00:00:00 GMT' } });
+    if (calls === 2) return new Response('year 0050 non-leap', { status: 503, headers: { 'retry-after': 'Mon, 29 Feb 0050 00:00:00 GMT' } });
+    if (calls === 3) return new Response('year 0000 leap', { status: 429, headers: { 'retry-after': 'Tue, 29 Feb 0000 00:00:00 GMT' } });
+    return Response.json({ status: 'synced', confirmations: 1 });
+  });
+  assert.equal((await client.health({ maxRetries: 3, retryBaseDelayMs: 17 })).status, 'synced');
+  assert.deepEqual(delays, [0, 34, 0]);
+
+  // Restore real setTimeout to verify abort interrupts a long Retry-After wait promptly.
+  mockTimers.mock.restore();
+  let abortCalls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    abortCalls += 1;
+    return new Response('wait 30s', { status: 429, headers: { 'retry-after': '30' } });
+  });
+  const ac = new AbortController();
+  const t0 = Date.now();
+  const pendingAbort = client.health({ maxRetries: 2, retryBaseDelayMs: 10, signal: ac.signal });
+  origSetTimeout(() => ac.abort(), 15);
+  await assert.rejects(
+    () => pendingAbort,
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'cancelled' && err.code === 'request_cancelled',
+  );
+  assert.equal(abortCalls, 1);
+  assert.ok(Date.now() - t0 < 500, 'abort must interrupt Retry-After sleep promptly');
+
+  const t1 = Date.now();
+  await assert.rejects(
+    () => client.health({ maxRetries: 2, retryBaseDelayMs: 10, timeoutMs: 25 }),
+    (err: unknown) => err instanceof AvaServiceError && err.kind === 'cancelled' && err.code === 'request_timeout',
+  );
+  assert.equal(abortCalls, 2);
+  assert.ok(Date.now() - t1 < 500, 'timeoutMs must interrupt Retry-After sleep promptly');
 });

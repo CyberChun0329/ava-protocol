@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -47,72 +46,101 @@ const evmRevert = async (id: Hex) => assert.equal(await client.request({ method:
 const findingStatuses = (report: { findings: { check: string; status: string }[] }) =>
   report.findings.map(finding => [finding.check, finding.status]);
 
-const processes: ChildProcess[] = [];
+const processes = new Set<ChildProcess>();
 const logs: Promise<unknown>[] = [];
+let service: Awaited<ReturnType<typeof buildAvaService>> | undefined;
 let terminating = false;
-const terminate = (signal: NodeJS.Signals) => {
-  if (terminating) return;
-  terminating = true;
-  const exitCode = signal === 'SIGINT' ? 130 : 143;
-  void Promise.allSettled([...processes].reverse().map(stopChild)).finally(() => process.exit(exitCode));
+const signalProcessGroup = (child: ChildProcess, signal: NodeJS.Signals) => {
+  if (child.pid === undefined) return false;
+  if (process.platform !== 'win32') {
+    try {
+      process.kill(-child.pid, signal);
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== 'ESRCH' && code !== 'EPERM') return false;
+    }
+  }
+  if (child.exitCode === null && child.signalCode === null) {
+    try { return Boolean(child.kill(signal)); } catch { return false; }
+  }
+  return false;
 };
-process.once('SIGINT', terminate);
-process.once('SIGTERM', terminate);
+const terminate = (signal: NodeJS.Signals) => {
+  const exitCode = signal === 'SIGINT' ? 130 : 143;
+  if (terminating) {
+    for (const child of [...processes]) signalProcessGroup(child, 'SIGKILL');
+    process.exit(exitCode);
+  }
+  terminating = true;
+  const activeService = service;
+  service = undefined;
+  void Promise.allSettled([
+    ...(activeService ? [activeService.app.close()] : []),
+    ...[...processes].reverse().map(stopChild),
+  ]).finally(() => process.exit(exitCode));
+};
+process.on('SIGINT', terminate);
+process.on('SIGTERM', terminate);
 
 const stopChild = async (child: ChildProcess) => {
   if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
-  const stopped = once(child, 'exit');
-  stopped.catch(() => {});
-  child.kill('SIGTERM');
-  let killTimer: ReturnType<typeof setTimeout> | undefined;
-  let forceTimer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await Promise.race([
-      stopped,
-      new Promise<void>(accept => {
-        killTimer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-          accept();
-        }, 3000);
-        killTimer.unref();
-      }),
-    ]);
-    if (child.exitCode === null && child.signalCode === null) {
-      await Promise.race([
-        stopped,
-        new Promise<void>(accept => {
-          forceTimer = setTimeout(accept, 1000);
-          forceTimer.unref();
-        }),
-      ]);
+  await new Promise<void>(resolveExit => {
+    let forceTimer: ReturnType<typeof setTimeout> | undefined;
+    const done = () => {
+      clearTimeout(killTimer);
+      if (forceTimer !== undefined) clearTimeout(forceTimer);
+      resolveExit();
+    };
+    const killTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        signalProcessGroup(child, 'SIGKILL');
+        forceTimer = setTimeout(() => {
+          child.off('exit', done);
+          resolveExit();
+        }, 1000);
+        forceTimer.unref();
+      } else {
+        child.off('exit', done);
+        resolveExit();
+      }
+    }, 3000);
+    killTimer.unref();
+    child.once('exit', done);
+    if (!signalProcessGroup(child, 'SIGTERM')) {
+      child.off('exit', done);
+      done();
     }
-  } catch {
-    // Spawn error already prevented the child from running.
-  } finally {
-    if (killTimer !== undefined) clearTimeout(killTimer);
-    if (forceTimer !== undefined) clearTimeout(forceTimer);
-  }
+  });
 };
 
 const start = (command: string, args: string[], logName: string, env: NodeJS.ProcessEnv = {}) => {
-  const child = spawn(command, args, { env: { ...process.env, RAYON_NUM_THREADS: '2', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(command, args, {
+    env: { ...process.env, RAYON_NUM_THREADS: '2', ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: true,
+  });
   const chunks: Buffer[] = [];
   child.stdout!.on('data', chunk => chunks.push(Buffer.from(chunk)));
   child.stderr!.on('data', chunk => chunks.push(Buffer.from(chunk)));
-  const log = new Promise<void>((accept, reject) => {
+  processes.add(child);
+  const done = new Promise<number | null>((accept, reject) => {
     let settled = false;
     const onError = (error: Error) => {
       if (settled) return;
       settled = true;
+      processes.delete(child);
       child.off('close', onClose);
       reject(error);
     };
-    const onClose = async () => {
+    const onClose = async (code: number | null) => {
       if (settled) return;
       settled = true;
+      processes.delete(child);
+      child.off('error', onError);
       try {
         await writeFile(logName, Buffer.concat(chunks));
-        accept();
+        accept(code);
       } catch (error) {
         reject(error);
       }
@@ -120,16 +148,15 @@ const start = (command: string, args: string[], logName: string, env: NodeJS.Pro
     child.once('error', onError);
     child.once('close', onClose);
   });
-  log.catch(() => {});
-  logs.push(log);
-  processes.push(child);
-  return child;
+  done.catch(() => {});
+  logs.push(done);
+  return { child, done };
 };
 
 const runForge = async (target: string, signature: string, args: string[], logName: string, extraFlags: string[] = []) => {
-  const child = start('forge', ['script', target, '--offline', ...extraFlags, '--sig', signature, ...args,
+  const { done } = start('forge', ['script', target, '--offline', ...extraFlags, '--sig', signature, ...args,
     '--rpc-url', rpcUrl, '--chain-id', '31337', '--sender', accounts[0], '--unlocked', '--broadcast', '--slow', '-vv'], logName);
-  const [exit] = await once(child, 'exit');
+  const exit = await done;
   assert.equal(exit, 0, `Forge failed; inspect ${resolve(logName)}`);
   const script = target.split('/').at(-1)!.split(':')[0];
   const entry = signature.slice(0, signature.indexOf('('));
@@ -195,11 +222,10 @@ const summarizePhases = (items: TxCost[], names: string[]) => Object.fromEntries
     feeWei: selected.reduce((sum, tx) => sum + tx.feeWei, 0n), calldataBytes: selected.reduce((sum, tx) => sum + tx.calldataBytes, 0) }];
 }));
 
-let service: Awaited<ReturnType<typeof buildAvaService>> | undefined;
 let mainSucceeded = false;
 try {
   // Start Anvil and compile the consumer project only if pre-compiled artifacts are not already present.
-  const node = start('anvil', ['--host', '127.0.0.1', '--port', String(port), '--chain-id', '31337', '--silent'], 'anvil.log');
+  const { child: node } = start('anvil', ['--host', '127.0.0.1', '--port', String(port), '--chain-id', '31337', '--silent'], 'anvil.log');
   const expectedAppArtifacts = [
     'out/WorkOrder.sol/WorkOrderLedger.json',
     'out/WorkOrder.sol/WorkOrderModule.json',
@@ -212,20 +238,33 @@ try {
       : []),
   ];
   const needsAppBuild = expectedAppArtifacts.some(path => !existsSync(path));
-  const buildExit = needsAppBuild
-    ? once(start('forge', ['build', '--offline', ...(ruleLifecycleMode ? [] : ['--skip', 'InstallRuleLifecycle.s.sol'])], 'compile.log'), 'exit')
-    : Promise.resolve([0]);
+  const buildExit: Promise<number | null> = needsAppBuild
+    ? start('forge', ['build', '--offline', ...(ruleLifecycleMode ? [] : ['--skip', 'InstallRuleLifecycle.s.sol'])], 'compile.log').done
+    : Promise.resolve(0);
   buildExit.catch(() => {});
   let ready = false;
-  for (let i = 0; i < 150; i++) {
-    try { ready = await client.getChainId() === 31337; if (ready) break; } catch {}
-    if (node.exitCode !== null) break;
-    await new Promise(accept => setTimeout(accept, 20));
+  const readinessDeadline = Date.now() + 15_000;
+  while (Date.now() < readinessDeadline) {
+    const remainingMs = readinessDeadline - Date.now();
+    if (remainingMs <= 0) break;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const chainId = await Promise.race([
+      client.getChainId().catch(() => null),
+      new Promise<null>(accept => {
+        timer = setTimeout(() => accept(null), remainingMs);
+        timer.unref?.();
+      }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+    if (chainId === 31337) { ready = true; break; }
+    if (node.exitCode !== null || node.signalCode !== null) break;
+    const sleepMs = Math.min(20, Math.max(0, readinessDeadline - Date.now()));
+    if (sleepMs > 0) await new Promise(accept => setTimeout(accept, sleepMs));
   }
   assert(ready, 'Local Anvil starts');
   const coreDeploySource = 'node_modules/@ava-protocol/contracts/script/DeployAVACore.s.sol';
   const [buildCode, core] = await Promise.all([
-    buildExit.then(([code]) => code),
+    buildExit,
     runForge(`${coreDeploySource}:DeployAVACore`, 'run(address)', [accounts[0]], 'core-deploy.log',
       ['--contracts', coreDeploySource, '--skip', 'script/*', '--out', 'out-core', '--cache-path', 'cache-core']),
   ]);
@@ -283,12 +322,11 @@ try {
       ['wrong-extension', [defaultPolicies.corePolicy, accounts[4]]],
     ] as const;
     await Promise.all(rejectedSpecs.map(async ([label, pair]) => {
-      const child = start('forge', ['script', 'script/InstallWorkOrder.s.sol:InstallWorkOrder', '--offline',
+      const { done } = start('forge', ['script', 'script/InstallWorkOrder.s.sol:InstallWorkOrder', '--offline',
         '--sig', reuseSignature, ...installArgs, ...pair, '--rpc-url', rpcUrl, '--sender', accounts[0], '-vv'], `rejected-${label}.log`);
-      const logWritten = logs.at(-1)!;
-      assert.notEqual((await once(child, 'exit'))[0], 0, `${label} cannot install`);
+      const exit = await done;
+      assert.notEqual(exit, 0, `${label} cannot install`);
       // Only a rejection of the substituted policy counts as a passing test.
-      await logWritten;
       assert.match(await readFile(`rejected-${label}.log`, 'utf8'), /InvalidDefaultPolicies/);
     }));
     rejectedPolicies.push(...rejectedSpecs.map(([label]) => label));
@@ -631,10 +669,10 @@ try {
       const proposalId = await propose(proposed), competingId = await propose({ ...proposed, uri: competingUri });
       await writeFile('rule-handoff.json', formatJson({ deployment: sdk.deployment, governor: controller,
         authority: authority(2), proposalId, competingId, competingUri, proposed, bindings, originalPackageId: packageId }));
-      const reviser = start(process.execPath, ['build/rule-reviser.js', 'rule-handoff.json', 'rule-revision.json'], 'rule-reviser.log', {
+      const { done: reviserDone } = start(process.execPath, ['build/rule-reviser.js', 'rule-handoff.json', 'rule-revision.json'], 'rule-reviser.log', {
         AVA_RULE_RPC_URL: rpcUrl, AVA_RULE_SERVICE_URL: service.app.listeningOrigin, AVA_RULE_SERVICE_TOKEN: token,
       });
-      assert.equal((await once(reviser, 'exit'))[0], 0, 'Independent rule reviser failed; inspect rule-reviser.log');
+      assert.equal(await reviserDone, 0, 'Independent rule reviser failed; inspect rule-reviser.log');
       const revision = JSON.parse(await readFile('rule-revision.json', 'utf8')) as {
         replacementPackageId: string; hash: Hex; checks: Record<string, boolean>;
       };
@@ -867,7 +905,7 @@ try {
     closeError = error;
     hasCloseError = true;
   } finally {
-    for (const child of processes.reverse()) await stopChild(child);
+    for (const child of [...processes].reverse()) await stopChild(child);
     for (const result of await Promise.allSettled(logs)) {
       if (result.status === 'rejected') {
         logError = result.reason;

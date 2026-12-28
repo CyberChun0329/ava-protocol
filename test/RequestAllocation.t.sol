@@ -9,12 +9,14 @@ import {AVACapabilityKeys} from "../src/core/AVACapabilityKeys.sol";
 import {AVACoreRulePackageRegistry} from "../src/core/AVACoreRulePackageRegistry.sol";
 import {IAVAAllocationPolicyModule} from "../src/core/interfaces/IAVACoreRuleModules.sol";
 import {IAVARequestPolicy} from "../src/core/interfaces/IAVARequestPolicy.sol";
+import {DefaultCoreAllocationPolicyModule} from "../src/core/modules/DefaultAVACoreRuleModules.sol";
 import {AVARequestAllocation} from "../src/extensions/requests/AVARequestAllocation.sol";
 import {RequestAllocationFixture} from "./helpers/RequestAllocationFixture.sol";
 import {PermissiveApplicationModule} from "./helpers/PermissiveApplicationModule.sol";
 
 interface ExactRequestRevertVm {
     function expectRevert(bytes calldata data) external;
+    function expectCall(address callee, bytes calldata data, uint64 count) external;
 }
 
 /// @notice Application vocabulary and actor checks run through the real package router.
@@ -82,6 +84,69 @@ contract RejectRequestAllocationPolicy is IAVAAllocationPolicyModule, IAVAReques
     }
 }
 
+contract NonOptedInSplitExactPolicy is IAVAAllocationPolicyModule, IAVARequestPolicy, RuleModuleIdentity {
+    error SupportOnlyCheckFailed(uint256 requestId);
+
+    bool public blockSupport;
+
+    function setBlockSupport(bool blocked) external {
+        blockSupport = blocked;
+    }
+
+    function validateResponseSupport(RequestContext calldata request, Witness[] calldata witness) external view {
+        require(request.exactCommitment && witness.length == 1, "exact support");
+        if (blockSupport) revert SupportOnlyCheckFailed(request.requestId);
+    }
+
+    function validateRequestAllocation(
+        RequestContext calldata request,
+        Witness[] calldata witness,
+        DecisionContext calldata decision
+    ) external view {
+        require(request.exactCommitment && witness.length == 1, "exact allocation");
+        require(
+            decision.roleKey != bytes32(0) && decision.authorityId != bytes32(0) && decision.actor != address(0)
+                && decision.evaluatedAt == block.timestamp,
+            "decision"
+        );
+    }
+
+    function validateAllocation(AllocationPolicyContext calldata) external pure {}
+}
+
+contract SupportPausingInheritedPolicy is DefaultCoreAllocationPolicyModule {
+    error SupportPaused(uint256 requestId);
+
+    bool public pauseSupport;
+
+    function setPauseSupport(bool paused) external {
+        pauseSupport = paused;
+    }
+
+    function _validateResponseSupport(RequestContext calldata request, Witness[] calldata witness)
+        internal
+        view
+        override
+    {
+        if (msg.sig == IAVARequestPolicy.validateResponseSupport.selector && pauseSupport) {
+            revert SupportPaused(request.requestId);
+        }
+        super._validateResponseSupport(request, witness);
+    }
+}
+
+contract AllowScopedRequestPolicy is IAVAAllocationPolicyModule, IAVARequestPolicy, RuleModuleIdentity {
+    function validateResponseSupport(RequestContext calldata, Witness[] calldata witness) external pure {
+        require(witness.length == 1, "test scoped support");
+    }
+
+    function validateRequestAllocation(RequestContext calldata, Witness[] calldata, DecisionContext calldata)
+        external
+        pure {}
+
+    function validateAllocation(AllocationPolicyContext calldata) external pure {}
+}
+
 /// @notice Exercises the kernel's public, identity-bound transition requester seam.
 contract RequestStateTransitionRequester is RuleModuleIdentity {
     function change(AVAGovernanceKernel kernel, AVAGovernanceKernel.SourceBoundTransitionInput calldata input)
@@ -145,12 +210,15 @@ contract RequestAllocationTest is RequestAllocationFixture {
         _approveRequest(consumedId);
         executor.execute(requestAllocation, consumedId, RESPONSE, PARAMETERS, false);
         requestVm.warp(block.timestamp + 1); // New expiry permits a distinct object commitment, not another effect.
-        uint256 freshId = _createRequest(_input());
-        require(freshId != consumedId, "fresh historical request");
+        AVARequestAllocation.RequestInput memory fresh = _input();
         ExactRequestRevertVm(address(requestVm))
-            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, freshId));
-        requestVm.prank(ALLOCATOR_ACTOR);
-        requestAllocation.approve(freshId, ROLE_ALLOCATOR, _authority(ROLE_ALLOCATOR));
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, fresh.recognisedStateId));
+        requestVm.prank(SOURCE_ACTOR);
+        requestAllocation.createRequest(fresh, ROLE_SOURCE, _authority(ROLE_SOURCE));
+        require(
+            requestAllocation.requestIdByRecognisedState(fresh.recognisedStateId) == 0,
+            "consumed meaning polluted latestRequests"
+        );
         require(requestAllocation.getRequest(consumedId).completed, "effect history lost");
     }
 
@@ -171,6 +239,51 @@ contract RequestAllocationTest is RequestAllocationFixture {
             .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, consumedId));
         requestVm.prank(SOURCE_ACTOR);
         requestAllocation.createSupportedRequest(fresh, witness, ROLE_SOURCE, _authority(ROLE_SOURCE));
+    }
+
+    function testConsumedScopedMeaningCannotCreateExactRequest() public {
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindings = _coreBindings(application);
+        bindings[9] = _coreBinding(AVACapabilityKeys.ALLOCATION, address(new AllowScopedRequestPolicy()));
+        requestPackageId = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                APP,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                2,
+                keccak256("request.compatibility"),
+                "test:allow-scoped"
+            ),
+            requestPackageId,
+            bindings
+        );
+        uint64 expiry = uint64(block.timestamp + 1 days);
+        IAVARequestPolicy.RecognitionScope memory scope =
+            IAVARequestPolicy.RecognitionScope(PARAMETERS, RESPONSE, BURDEN);
+        uint256 scopedStateId = _createStateForCommitment(requestAllocation.recognitionScopeHash(scope));
+        AVARequestAllocation.RequestInput memory scopedInput = AVARequestAllocation.RequestInput(
+            scopedStateId, address(executor), RESPONSE, PARAMETERS, BURDEN, expiry
+        );
+        IAVARequestPolicy.WitnessInput[] memory witness = new IAVARequestPolicy.WitnessInput[](1);
+        witness[0] = IAVARequestPolicy.WitnessInput(
+            scopedStateId, kernel.getRecognisedStateReference(scopedStateId).lastTransitionId, scope
+        );
+        requestVm.prank(SOURCE_ACTOR);
+        uint256 scopedId =
+            requestAllocation.createSupportedRequest(scopedInput, witness, ROLE_SOURCE, _authority(ROLE_SOURCE));
+        _approveRequest(scopedId);
+        executor.execute(requestAllocation, scopedId, RESPONSE, PARAMETERS, false);
+
+        requestVm.warp(block.timestamp + 1);
+        AVARequestAllocation.RequestInput memory freshExact = _input();
+        ExactRequestRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(AVACoreTypes.InvalidState.selector, freshExact.recognisedStateId));
+        requestVm.prank(SOURCE_ACTOR);
+        requestAllocation.createRequest(freshExact, ROLE_SOURCE, _authority(ROLE_SOURCE));
+        require(
+            requestAllocation.requestIdByRecognisedState(freshExact.recognisedStateId) == 0,
+            "consumed meaning polluted latestRequests"
+        );
     }
 
     function testCreationRequiresAppScopedAuthority() public {
@@ -695,6 +808,141 @@ contract RequestAllocationTest is RequestAllocationFixture {
         require(!record.consumed && !record.completed && record.triggeredBy == address(0), "consume not rolled back");
         executor.execute(requestAllocation, id, RESPONSE, PARAMETERS, false);
         require(requestAllocation.getRequest(id).completed, "retry did not complete");
+    }
+
+    function testExactCommitmentCombinedValidationOptInVsLegacyParity() public {
+        // 1. Default exact-commitment policy opts into COMBINED_DECISION_VALIDATION:
+        //    createRequest calls validateResponseSupport once, while approve and consume skip duplicate
+        //    validateResponseSupport and enforce full exact support inside validateRequestAllocation.
+        address defaultPolicy = packageRegistry.getModule(requestPackageId, AVACapabilityKeys.ALLOCATION);
+        uint256 id = _createRequest(_input());
+
+        // Across approve + consume, defaultPolicy receives 0 validateResponseSupport calls and 2 validateRequestAllocation calls.
+        ExactRequestRevertVm(address(requestVm))
+            .expectCall(defaultPolicy, abi.encodeWithSelector(IAVARequestPolicy.validateResponseSupport.selector), 0);
+        ExactRequestRevertVm(address(requestVm))
+            .expectCall(defaultPolicy, abi.encodeWithSelector(IAVARequestPolicy.validateRequestAllocation.selector), 2);
+        _approveRequest(id);
+        executor.execute(requestAllocation, id, RESPONSE, PARAMETERS, false);
+        require(requestAllocation.getRequest(id).completed, "opted-in exact request must complete");
+
+        // 2. Non-opted-in third-party exact policy retains dual-call semantics on approve and consume.
+        NonOptedInSplitExactPolicy legacyPolicy = new NonOptedInSplitExactPolicy();
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindings = _coreBindings(application);
+        bindings[9] = _coreBinding(AVACapabilityKeys.ALLOCATION, address(legacyPolicy));
+        requestPackageId = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                APP,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                2,
+                keccak256("request.compatibility"),
+                "test:non-opted-in-exact"
+            ),
+            requestPackageId,
+            bindings
+        );
+
+        requestVm.warp(block.timestamp + 1);
+        bytes32 legacyParams = keccak256("legacy.exact.parameters");
+        uint64 legacyExpiry = uint64(block.timestamp + 1 days);
+        uint256 legacyStateId = _createRequestState(address(executor), RESPONSE, legacyParams, BURDEN, legacyExpiry);
+        uint256 legacyId = _createRequest(
+            AVARequestAllocation.RequestInput(
+                legacyStateId, address(executor), RESPONSE, legacyParams, BURDEN, legacyExpiry
+            )
+        );
+
+        // Support-only rule enforced by non-opted-in policy must still block approve.
+        legacyPolicy.setBlockSupport(true);
+        ExactRequestRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(NonOptedInSplitExactPolicy.SupportOnlyCheckFailed.selector, legacyId));
+        _approveRequest(legacyId);
+
+        // Across succeeding approve + consume, legacyPolicy receives 2 validateResponseSupport calls (plus 1 reverting on consume)
+        // and 2 validateRequestAllocation calls. Verify on the clean approve + consume pair after revert check.
+        legacyPolicy.setBlockSupport(false);
+        _approveRequest(legacyId);
+
+        // Support-only rule enforced by non-opted-in policy must also still block consume.
+        legacyPolicy.setBlockSupport(true);
+        ExactRequestRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(NonOptedInSplitExactPolicy.SupportOnlyCheckFailed.selector, legacyId));
+        executor.execute(requestAllocation, legacyId, RESPONSE, legacyParams, false);
+
+        legacyPolicy.setBlockSupport(false);
+        ExactRequestRevertVm(address(requestVm))
+            .expectCall(
+                address(legacyPolicy), abi.encodeWithSelector(IAVARequestPolicy.validateResponseSupport.selector), 1
+            );
+        ExactRequestRevertVm(address(requestVm))
+            .expectCall(
+                address(legacyPolicy), abi.encodeWithSelector(IAVARequestPolicy.validateRequestAllocation.selector), 1
+            );
+        executor.execute(requestAllocation, legacyId, RESPONSE, legacyParams, false);
+        require(requestAllocation.getRequest(legacyId).completed, "legacy exact request must complete");
+    }
+
+    function testInheritedDefaultPolicyKeepsDualCallParity() public {
+        SupportPausingInheritedPolicy inheritedPolicy = _supersedeWithInheritedPolicy();
+
+        // (i) Subclass of open DefaultCoreAllocationPolicyModule must keep legacy dual-call parity across approve + consume.
+        uint256 id = _createRequest(_input());
+        ExactRequestRevertVm(address(requestVm))
+            .expectCall(
+                address(inheritedPolicy), abi.encodeWithSelector(IAVARequestPolicy.validateResponseSupport.selector), 2
+            );
+        ExactRequestRevertVm(address(requestVm))
+            .expectCall(
+                address(inheritedPolicy), abi.encodeWithSelector(IAVARequestPolicy.validateRequestAllocation.selector), 2
+            );
+        _approveRequest(id);
+        executor.execute(requestAllocation, id, RESPONSE, PARAMETERS, false);
+        require(requestAllocation.getRequest(id).completed, "inherited default policy request must complete");
+    }
+
+    function testInheritedDefaultPolicyEnforcesPausedSupportCheck() public {
+        SupportPausingInheritedPolicy inheritedPolicy = _supersedeWithInheritedPolicy();
+
+        // (ii) Pausing validateResponseSupport before approval reverts approve.
+        uint256 pausedId = _createRequest(_input());
+        inheritedPolicy.setPauseSupport(true);
+        ExactRequestRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(SupportPausingInheritedPolicy.SupportPaused.selector, pausedId));
+        _approveRequest(pausedId);
+
+        // (iii) Resuming lets approve succeed; pausing after approval reverts consume.
+        inheritedPolicy.setPauseSupport(false);
+        _approveRequest(pausedId);
+        inheritedPolicy.setPauseSupport(true);
+        ExactRequestRevertVm(address(requestVm))
+            .expectRevert(abi.encodeWithSelector(SupportPausingInheritedPolicy.SupportPaused.selector, pausedId));
+        executor.execute(requestAllocation, pausedId, RESPONSE, PARAMETERS, false);
+
+        // (iv) Resuming lets consume succeed and completes the request.
+        inheritedPolicy.setPauseSupport(false);
+        executor.execute(requestAllocation, pausedId, RESPONSE, PARAMETERS, false);
+        require(requestAllocation.getRequest(pausedId).completed, "resumed inherited policy request must complete");
+    }
+
+    function _supersedeWithInheritedPolicy() private returns (SupportPausingInheritedPolicy inheritedPolicy) {
+        inheritedPolicy = new SupportPausingInheritedPolicy();
+        AVACoreRulePackageRegistry.ModuleBinding[] memory bindings = _coreBindings(application);
+        bindings[9] = _coreBinding(AVACapabilityKeys.ALLOCATION, address(inheritedPolicy));
+        requestPackageId = packageRegistry.supersedeRulePackage(
+            _corePackageInput(
+                APP,
+                REQUEST_WORKFLOW,
+                ROLE_PACKAGE,
+                _authority(ROLE_PACKAGE),
+                2,
+                keccak256("request.compatibility"),
+                "test:inherited-default-policy"
+            ),
+            requestPackageId,
+            bindings
+        );
     }
 
     function _approved() private returns (uint256 id) {

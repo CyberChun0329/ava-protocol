@@ -7,6 +7,8 @@ import {AVAGovernanceKernel} from "../../core/AVAGovernanceKernel.sol";
 import {AVADecisionRegistry} from "../decisions/AVADecisionRegistry.sol";
 import {AVAOffchainAnchorExtension} from "../offchain/AVAOffchainAnchorExtension.sol";
 import {AVARequestAllocation} from "../requests/AVARequestAllocation.sol";
+import {IRuleModuleIdentity} from "../../interfaces/IRuleModuleIdentity.sol";
+import {IAVADelegationPolicy} from "./IAVADelegationPolicy.sol";
 
 /// @notice Shared pure and view helpers for single-hop and hierarchical delegation registries.
 library AVADelegationLib {
@@ -28,6 +30,54 @@ library AVADelegationLib {
     bytes32 internal constant EXPECTED_ACTION_REVISE_RULE = keccak256("ava.extension.rule-governance.revise.v1");
 
     uint256 internal constant PROBE_GAS_STIPEND = 50_000;
+
+    struct ScopeExpectation {
+        bytes32 appId;
+        bytes32 workflowKey;
+        bytes32 roleKey;
+        bytes32 actionKey;
+        bytes32 principalSubjectId;
+        bytes32 scopeHash;
+    }
+
+    function isDisallowedRootGranter(address account, address allowedRegistry, bytes4 allowedRegistryProbe)
+        internal
+        view
+        returns (bool)
+    {
+        // Deliberately checks `.code.length == 0` so EIP-7702 delegated EOAs are also probed.
+        if (account.code.length == 0) return false;
+        (bool hasSingleHop, bytes32 singleHopReg) = probeRaw(account, PROBE_DELEGATION_REGISTRY);
+        bool isSingleHop = hasSingleHop && singleHopReg != bytes32(0);
+        (bool hasHierarchical, bytes32 hierarchicalReg) = probeRaw(account, PROBE_HIERARCHICAL_DELEGATION);
+        bool isHierarchical = hasHierarchical && hierarchicalReg != bytes32(0);
+        if (!isSingleHop && !isHierarchical) return false;
+        if (isSingleHop && isHierarchical) return true;
+        bytes32 expectedWord = bytes32(uint256(uint160(allowedRegistry)));
+        bool matchesAllowed = (
+            isSingleHop && allowedRegistryProbe == PROBE_DELEGATION_REGISTRY && singleHopReg == expectedWord
+        ) || (isHierarchical && allowedRegistryProbe == PROBE_HIERARCHICAL_DELEGATION && hierarchicalReg == expectedWord);
+        if (!matchesAllowed) return true;
+        (bool hasOwner, bytes32 ownerWord) = probeRaw(account, PROBE_OWNER);
+        address owner = address(uint160(uint256(ownerWord)));
+        if (!hasOwner || owner == address(0) || uint256(ownerWord) >> 160 != 0) return true;
+        if (owner.code.length == 0) return false;
+        return probeNonZero(owner, PROBE_DELEGATION_REGISTRY) || probeNonZero(owner, PROBE_HIERARCHICAL_DELEGATION);
+    }
+
+    function matchesScope(
+        ScopeExpectation memory expected,
+        bytes32 appId,
+        bytes32 workflowKey,
+        bytes32 roleKey,
+        bytes32 authorityId,
+        bytes32 scopedValue
+    ) internal pure returns (bool) {
+        return appId == expected.appId && workflowKey != bytes32(0)
+            && (expected.workflowKey == bytes32(0) || workflowKey == expected.workflowKey)
+            && roleKey == expected.roleKey && authorityId == expected.principalSubjectId
+            && (expected.scopeHash == bytes32(0) || scopedValue == expected.scopeHash);
+    }
 
     function decisionRequestScopeHash(uint256 requestId) internal pure returns (bytes32 hash) {
         bytes32 scopeKey = SCOPE_DECISION_REQUEST;
@@ -269,6 +319,7 @@ library AVADelegationLib {
             bool ok,
             bytes32 signerWord,
             uint256 ts,
+            uint256 expiresAt,
             bytes32 appId,
             bytes32 workflowKey,
             bytes32 roleKey,
@@ -279,21 +330,127 @@ library AVADelegationLib {
     {
         uint256 minHead = isReceipt ? 32 : 4 * 32;
         uint256 minStruct = isReceipt ? 16 * 32 : 10 * 32;
-        if (encodedPreimage.length < minHead) return (false, 0, 0, 0, 0, 0, 0, 0, 0);
+        if (encodedPreimage.length < minHead) return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         uint256 off = uint256(readMemWord(encodedPreimage, 0));
         if (off > encodedPreimage.length || encodedPreimage.length - off < minStruct) {
-            return (false, 0, 0, 0, 0, 0, 0, 0, 0);
+            return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         }
         uint256 base = isReceipt ? off + 32 : off;
         ok = true;
         signerWord = readMemWord(encodedPreimage, isReceipt ? off + 7 * 32 : 1 * 32);
         ts = uint256(readMemWord(encodedPreimage, isReceipt ? off + 12 * 32 : 2 * 32));
+        expiresAt = isReceipt ? uint256(readMemWord(encodedPreimage, off + 13 * 32)) : 0;
         appId = readMemWord(encodedPreimage, base);
         workflowKey = readMemWord(encodedPreimage, base + 32);
         roleKey = readMemWord(encodedPreimage, base + 3 * 32);
         receiptActionKey = isReceipt ? readMemWord(encodedPreimage, off + 5 * 32) : bytes32(0);
         subjectId = readMemWord(encodedPreimage, isReceipt ? off + 6 * 32 : off + 8 * 32);
         scopedValue = readMemWord(encodedPreimage, isReceipt ? off + 10 * 32 : off + 6 * 32);
+    }
+
+    function verifyL1Preimage(
+        uint8 kind,
+        address verifyingContract,
+        bytes4 expectedSelector,
+        address governanceKernel,
+        address evidenceRegistry,
+        ScopeExpectation memory expected,
+        address principalAccount,
+        uint64 validAfter,
+        uint64 validUntil,
+        bytes memory encodedPreimage,
+        bytes32 digest
+    ) internal view returns (bool ok, bytes32 actualWorkflowKey) {
+        (bool targetOk, bool isReceipt) = checkL1Target(
+            kind, verifyingContract, expectedSelector, expected.actionKey, governanceKernel, evidenceRegistry
+        );
+        if (!targetOk) return (false, bytes32(0));
+
+        (
+            bool parsed,
+            bytes32 signerWord,
+            uint256 ts,
+            uint256 expiresAt,
+            bytes32 appId,
+            bytes32 workflowKey,
+            bytes32 roleKey,
+            bytes32 receiptActionKey,
+            bytes32 subjectId,
+            bytes32 scopedValue
+        ) = parseL1Preimage(isReceipt, encodedPreimage);
+        if (
+            !parsed || signerWord != bytes32(uint256(uint160(principalAccount))) || ts < validAfter || ts >= validUntil
+                || (
+                    isReceipt
+                        && (
+                            receiptActionKey != expected.actionKey || expiresAt == 0 || expiresAt < ts
+                                || expiresAt > validUntil
+                        )
+                ) || !matchesScope(expected, appId, workflowKey, roleKey, subjectId, scopedValue)
+        ) {
+            return (false, bytes32(0));
+        }
+
+        return (verifyL1Digest(isReceipt, verifyingContract, encodedPreimage, digest), workflowKey);
+    }
+
+    function validateBuiltinL2Calldata(
+        uint256 mandateId,
+        address governanceKernel,
+        address target,
+        bytes4 selector,
+        bytes calldata callData,
+        ScopeExpectation memory expected,
+        address principalAccount,
+        address delegate
+    ) internal view returns (bytes32 actualWorkflowKey) {
+        if (selector == SELECTOR_REGISTER_EVIDENCE || selector == SELECTOR_REGISTER_GOVERNED_OBJECT) {
+            bytes32 appId;
+            bytes32 roleKey;
+            bytes32 authorityId;
+            bytes32 scopedValue;
+            (appId, actualWorkflowKey, roleKey, authorityId, scopedValue) =
+                extractEvidenceOrObjectCalldata(mandateId, selector == SELECTOR_REGISTER_EVIDENCE, callData);
+            if (!matchesScope(expected, appId, actualWorkflowKey, roleKey, authorityId, scopedValue)) {
+                revert AVACoreTypes.InvalidState(mandateId);
+            }
+            return actualWorkflowKey;
+        }
+        if (selector == SELECTOR_DECISION_CHOOSE) {
+            (uint256 requestId, bytes32 optionKey, bytes32 roleKey, bytes32 authorityId) =
+                extractDecisionChooseCalldata(mandateId, callData);
+            if (
+                roleKey != expected.roleKey || authorityId != expected.principalSubjectId
+                    || (expected.scopeHash != bytes32(0) && decisionRequestScopeHash(requestId) != expected.scopeHash)
+            ) {
+                revert AVACoreTypes.InvalidState(mandateId);
+            }
+            (bool ok, bytes32 reqAppId, bytes32 reqWorkflowKey) = readDecisionRequestScope(target, requestId);
+            if (
+                !ok || reqAppId != expected.appId || reqWorkflowKey == bytes32(0)
+                    || (expected.workflowKey != bytes32(0) && reqWorkflowKey != expected.workflowKey)
+            ) {
+                revert AVACoreTypes.InvalidState(mandateId);
+            }
+            // Enforce option-level actionKey isolation: a procedural mandate cannot invoke a substantive Allocation option.
+            (bool optionMatched, bytes32 matchedActionKey) = findAdmissibleOptionActionKey(
+                target, requestId, principalAccount, roleKey, authorityId, optionKey
+            );
+            if (!optionMatched) revert AVACoreTypes.InvalidState(mandateId);
+            if (matchedActionKey != expected.actionKey) {
+                revert AVACoreTypes.NotAuthorised(delegate, matchedActionKey);
+            }
+            return reqWorkflowKey;
+        }
+        if (selector == SELECTOR_CREATE_REQUEST || selector == SELECTOR_CREATE_SUPPORTED_REQUEST) {
+            (uint256 stateId, bytes32 responseClass, bytes32 roleKey, bytes32 authorityId) =
+                extractCreateRequestCalldata(mandateId, selector == SELECTOR_CREATE_SUPPORTED_REQUEST, callData);
+            (, bytes32 appId, bytes32 workflowKey) = AVAGovernanceKernel(governanceKernel).fetchSourceStateTuple(stateId);
+            if (!matchesScope(expected, appId, workflowKey, roleKey, authorityId, responseClass)) {
+                revert AVACoreTypes.InvalidState(mandateId);
+            }
+            return workflowKey;
+        }
     }
 
     function verifyL1Digest(bool isReceipt, address verifyingContract, bytes memory encodedPreimage, bytes32 digest)
@@ -327,5 +484,125 @@ library AVADelegationLib {
         responseClass = readWordUnchecked(callData, 4, 2);
         roleKey = readWordUnchecked(callData, 4, supported ? 7 : 6);
         authorityId = readWordUnchecked(callData, 4, supported ? 8 : 7);
+    }
+
+    function _allocPolicyBuffer(uint256 payloadLen)
+        private
+        pure
+        returns (uint256 buf, uint256 totalLen, uint256 payloadDst)
+    {
+        bytes4 validateSel = IAVADelegationPolicy.validateDelegation.selector;
+        assembly ("memory-safe") {
+            buf := mload(0x40)
+            let paddedLen := and(add(payloadLen, 31), not(31))
+            totalLen := add(0x224, paddedLen)
+            mstore(0x40, add(buf, and(add(totalLen, 31), not(31))))
+            mstore(buf, validateSel)
+            mstore(add(buf, 0x04), 0x20)
+            let head := add(buf, 0x24)
+            mstore(add(head, 0x1c0), 0x1e0)
+            mstore(add(head, 0x1e0), payloadLen)
+            payloadDst := add(head, 0x200)
+            if and(payloadLen, 31) {
+                mstore(add(payloadDst, sub(paddedLen, 32)), 0)
+            }
+        }
+    }
+
+    function preparePolicyPayloadCalldata(bytes calldata payload)
+        internal
+        pure
+        returns (uint256 buf, uint256 totalLen)
+    {
+        uint256 payloadDst;
+        (buf, totalLen, payloadDst) = _allocPolicyBuffer(payload.length);
+        assembly ("memory-safe") {
+            calldatacopy(payloadDst, payload.offset, payload.length)
+        }
+    }
+
+    function preparePolicyPayloadMemory(bytes memory payload)
+        internal
+        pure
+        returns (uint256 buf, uint256 totalLen)
+    {
+        uint256 payloadDst;
+        (buf, totalLen, payloadDst) = _allocPolicyBuffer(payload.length);
+        assembly ("memory-safe") {
+            mcopy(payloadDst, add(payload, 32), mload(payload))
+        }
+    }
+
+    function hasPolicyIdentity(address policy, bytes32 expectedIdentity) internal view returns (bool matched) {
+        bytes4 sel = IRuleModuleIdentity.moduleIdentityHash.selector;
+        assembly ("memory-safe") {
+            mstore(0x00, sel)
+            let ok := staticcall(gas(), policy, 0x00, 0x04, 0x00, 0x20)
+            matched := and(
+                and(and(ok, iszero(lt(returndatasize(), 0x20))), iszero(iszero(expectedIdentity))),
+                eq(mload(0x00), expectedIdentity)
+            )
+        }
+    }
+
+    function writePolicyHeader(
+        uint256 buf,
+        bytes32 appId,
+        bytes32 workflowKey,
+        bytes32 roleKey,
+        bytes32 actionKey_,
+        address principalAccount,
+        bytes32 principalSubjectId,
+        address delegate,
+        address target,
+        bytes4 selector,
+        bytes32 callHash,
+        bool offchain
+    ) internal pure {
+        assembly ("memory-safe") {
+            let head := add(buf, 0x24)
+            mstore(add(head, 0x20), appId)
+            mstore(add(head, 0x40), workflowKey)
+            mstore(add(head, 0x60), roleKey)
+            mstore(add(head, 0x80), actionKey_)
+            mstore(add(head, 0xa0), and(principalAccount, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(head, 0xc0), principalSubjectId)
+            mstore(add(head, 0xe0), and(delegate, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(head, 0x100), and(target, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(head, 0x120), and(selector, shl(224, 0xffffffff)))
+            mstore(add(head, 0x160), callHash)
+            mstore(add(head, 0x1a0), iszero(iszero(offchain)))
+        }
+    }
+
+    function invokePreparedPolicy(
+        address policy,
+        uint256 buf,
+        uint256 totalLen,
+        uint256 mandateId,
+        bytes32 scopeHash,
+        uint32 useIndex,
+        bool bubbleRevert
+    ) internal view returns (bool ok) {
+        assembly ("memory-safe") {
+            let head := add(buf, 0x24)
+            mstore(head, mandateId)
+            mstore(add(head, 0x140), scopeHash)
+            mstore(add(head, 0x180), and(useIndex, 0xffffffff))
+            ok := staticcall(gas(), policy, buf, totalLen, 0, 0)
+            if and(iszero(ok), bubbleRevert) {
+                let rds := returndatasize()
+                returndatacopy(buf, 0, rds)
+                revert(buf, rds)
+            }
+        }
+    }
+
+    /// @dev Restores the free memory pointer to `buf`. Callers must not allocate escaping memory
+    ///      between `preparePolicyPayload*` and this call, nor read from `buf` afterwards.
+    function releasePolicyBuffer(uint256 buf) internal pure {
+        assembly ("memory-safe") {
+            mstore(0x40, buf)
+        }
     }
 }

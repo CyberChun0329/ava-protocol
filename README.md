@@ -1,16 +1,18 @@
 # AVA Protocol
 
-**Who approved this action, on what evidence, and did it happen only once?**
+**Who approved this action, what justified it, and what happened next?**
 
-AVA gives developers Solidity contracts and TypeScript tools to check authority before an action and trace its outcome back to the rules and evidence that justified it.
+AVA Protocol provides Solidity contracts and TypeScript tools for applications where people or agents make decisions under shared rules. You can check permission before acting, record the outcome and review a decision without erasing its history.
 
-**Developer preview · 0.2.0** · [Install the packages](#install-the-packages) · [Run WorkOrder](#run-it-locally) · [Explore the architecture](docs/architecture.md) · [Check the guarantees](#check-the-guarantees-and-costs)
+**Developer preview · 0.3.0** · [Install the packages](#install-the-packages) · [Run WorkOrder](#run-it-locally) · [Explore the architecture](docs/architecture.md) · [Check the guarantees](#check-the-guarantees-and-costs)
 
 ## Start here
 
 A pump passes a repair inspection. **Can the work order close?** The inspector can confirm the repair. Only a manager can approve closure. Neither decision certifies the pump for every future use.
 
-In [WorkOrder](examples/independent-app/README.md), the inspector's assessment becomes a **recognised state**. It identifies what the inspector accepted, under which rule and for what purpose. The manager's **Allocation** authorises a specific action. The executor checks that approval, closes the order once and records a receipt.
+In [WorkOrder](examples/independent-app/README.md), the inspector's assessment becomes a **recognised state**. It identifies what the inspector accepted, under which rule and for what purpose. The manager's **Allocation** authorises a specific action. The executor checks the approval and closes the order once.
+
+The application checks the recorded effect and the executor’s `WorkOrderClosed` event for that request. The inspection evidence supports the claim about the repair.
 
 ```mermaid
 flowchart TB
@@ -21,7 +23,7 @@ flowchart TB
 
 A later report reveals a limitation. The reviewer records a [finding about this closure](docs/governance.md#correction-and-history). Anyone inspecting the case can still see the original assessment, approval and receipt.
 
-**What if the manager leaves before the repair shop closes the order?** A new approval requires authority today. An earlier approval may survive a role change. The [fulfilment guide](docs/commitment-fulfillment.md) shows how to choose a rule, check for a pause and establish whether anyone still owes a notice.
+**What if the manager leaves before the repair shop closes the order?** A new approval requires authority today. WorkOrder checks the manager’s permission again at execution. Other applications can honour an earlier approval after a role change. The [fulfilment guide](docs/commitment-fulfillment.md) shows how to choose a rule, check for a pause and establish whether anyone still owes a notice.
 
 **Use AVA** when different parties need to verify a decision, enforce its limits or challenge its effects. Your application defines the terms, evidence policy and real-world action. For a private task list with a single trusted operator, a database may be enough.
 
@@ -37,11 +39,9 @@ A later report reveals a limitation. The reviewer records a [finding about this 
 
 ## Install the packages
 
-Use Node.js 24 or later. To build the four archives on your machine, [follow the source instructions](#run-it-locally). The Local Service includes a native executable for the build host.
+Use Node.js 24 or later. To build the packages yourself, [run WorkOrder from source](#run-it-locally). To install prebuilt packages, look for **0.3.0** on [GitHub Releases](https://github.com/CyberChun0329/ava-protocol/releases).
 
-For prebuilt packages, check the [GitHub releases](https://github.com/CyberChun0329/ava-protocol/releases) for a matching 0.2.0 preview. A complete release has one archive each for the contracts, SDK and agent SDK, plus two Local Service builds for Linux x64 and macOS on Apple Silicon.
-
-For a prebuilt installation, download all five archives and `SHA256SUMS` to one directory in your project. From that directory, verify the downloads and select the service for your host.
+A complete release has five archives and `SHA256SUMS`. The contracts, SDK and agent SDK are shared across platforms. The Local Service has separate Linux x64 and macOS arm64 builds. Download all six files to one directory, then run the commands there to check the files and install the four packages for your host.
 
 ```sh
 target=$(node -p 'process.platform + "-" + process.arch') &&
@@ -50,13 +50,13 @@ case "$target" in
   darwin-arm64) shasum -a 256 -c SHA256SUMS ;;
   *) echo "Build the service from source on a supported Unix host." >&2; false ;;
 esac &&
-npm install ./ava-protocol-contracts-0.2.0.tgz ./ava-protocol-sdk-0.2.0.tgz \
-  ./ava-protocol-agent-sdk-0.2.0.tgz "./ava-protocol-local-service-0.2.0-$target.tgz"
+npm install ./ava-protocol-contracts-0.3.0.tgz ./ava-protocol-sdk-0.3.0.tgz \
+  ./ava-protocol-agent-sdk-0.3.0.tgz "./ava-protocol-local-service-0.3.0-$target.tgz"
 ```
 
 If you only need the [SDK](packages/ava-sdk/README.md), install its archive alone. When adding the agent SDK or Local Service, include the matching SDK archive in the same command. Keep the referenced files available for future installs from your lockfile.
 
-Upgrading from the first preview? [Check your installation first](docs/migration-guide.md#upgrade-from-010-to-020). The new SDK can evaluate the fixed 12-configuration commitment decision table offline (failing closed whenever required facts are omitted). Reading revocation history requires a compatible authority matrix.
+**Upgrading an existing application?** [Check what changes in 0.3.0](docs/migration-guide.md#upgrade-from-020-to-030) before replacing a policy, changing a service or rebuilding a deployment.
 
 ## Run it locally
 
@@ -83,7 +83,7 @@ The [rule change example](examples/independent-app/README.md#compare-configurati
 
 ## Choose what your application needs
 
-`npm run pack:sdk` writes four archives to `.local/sdk-artifacts/`. Install the matching archives in your application. The local service includes a native binary for the build platform.
+`npm run pack:sdk` writes four archives to `.local/sdk-artifacts/`. The locally built service archive is named `ava-protocol-local-service-0.3.0.tgz` and runs on the build platform.
 
 | Package | Use it to |
 | --- | --- |
@@ -109,13 +109,13 @@ node --import tsx examples/decisions-agent/run.ts
 
 ## Check the guarantees and costs
 
-The [Lean models](formal/lean/README.md) cover selected properties of dependencies, execution, correction and delegation. The [proof map](docs/spec/lean-traceability.md) identifies the assumptions and corresponding Solidity code. Equivalence to deployed bytecode remains unproven.
+The [Lean models](formal/lean/README.md) cover selected properties of dependencies, execution, correction, delegation and commitment fulfilment. The [proof map](docs/spec/lean-traceability.md) identifies the assumptions and corresponding Solidity code. Equivalence to deployed bytecode remains unproven.
 
-The [local benchmark](docs/performance-benchmarks.md) measured **7 transactions** per workflow with separate actors for creation and approval. With stable terms, workflows 2–100 used a median of **1,910,218 gas**. The [WorkOrder example](docs/performance-benchmarks.md#workorder) also exercises permission changes and correction, bringing its business flow to 12 transactions. Deployment costs are listed separately.
+The [local benchmark](docs/performance-benchmarks.md) used **7 transactions** per workflow with separate actors for creation and approval. For consecutive recognised states with stable terms, workflows 2–100 used a median of **1,895,772 gas**. Deployment and sparse workloads have different costs.
 
-Use synthetic data and disposable accounts. Independent security review and production-network validation are pending. [Security policy](SECURITY.md)
+Use synthetic data and disposable accounts. Independent security review and production-network validation are pending.
 
-[Run the checks and contribute](CONTRIBUTING.md) · [Review scope](docs/audit-readiness.md) · [Compatibility](docs/versioning-and-stability.md) · [Migration](docs/migration-guide.md)
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Review scope](docs/audit-readiness.md) · [Compatibility](docs/versioning-and-stability.md) · [Migration](docs/migration-guide.md)
 
 ## Licence
 

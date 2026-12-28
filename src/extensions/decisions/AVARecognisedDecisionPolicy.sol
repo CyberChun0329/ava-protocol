@@ -11,7 +11,7 @@ interface IDecisionRequestOwner {
     function SUPPORT() external view returns (address);
 }
 
-/// @notice Require the request to match the decision selected from the policy’s catalogue.
+/// @notice Require the request to match the decision selected from the policy's catalogue.
 /// @dev Bind directly as `ALLOCATION` so `AVARequestSupport` can verify `DECISION_REGISTRY()` on decision bridges.
 ///      Decision-backed workflows that also require cross-kernel evidence bind `AVACrossKernelEvidencePolicy` as
 ///      `EVIDENCE_POLICY` rather than wrapping this contract as `INNER_REQUEST_POLICY`.
@@ -26,10 +26,12 @@ contract AVARecognisedDecisionPolicy is IAVARequestPolicy, IAVAAllocationPolicyM
         if (!AVACoreTypes.hasContractCode(address(registry))) revert InvalidDecisionBinding();
         address requests = registry.REQUEST_ALLOCATION();
         if (!AVACoreTypes.hasContractCode(requests)) revert InvalidDecisionBinding();
+        address support = IDecisionRequestOwner(requests).SUPPORT();
+        if (!AVACoreTypes.hasContractCode(support)) revert InvalidDecisionBinding();
         DECISION_REGISTRY = address(registry);
         REQUEST_ALLOCATION = requests;
-        REQUEST_SUPPORT = IDecisionRequestOwner(requests).SUPPORT();
-        MODULE_CONFIG_HASH = keccak256(abi.encode(address(registry), requests));
+        REQUEST_SUPPORT = support;
+        MODULE_CONFIG_HASH = keccak256(abi.encode(address(registry), requests, support));
     }
 
     function validateResponseSupport(RequestContext calldata request, Witness[] calldata witness) external view {

@@ -83,7 +83,6 @@ contract AVAFiniteDecisionPolicy is IAVADecisionPolicy, RuleModuleIdentity {
                 ++i;
             }
         }
-        return new uint256[](0);
     }
 
     function _moduleConfigurationHash() internal view virtual override returns (bytes32) {

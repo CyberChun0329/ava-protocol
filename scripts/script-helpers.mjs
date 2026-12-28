@@ -1,43 +1,185 @@
 import assert from 'node:assert/strict';
-import { lstatSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { isAbsolute, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-export function signalProcessGroup(child, signal = 'SIGTERM') {
-  if (!child?.pid) return;
-  try { process.kill(-child.pid, signal); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+export function isMainModule(metaUrl) {
+  return Boolean(
+    process.argv[1]
+    && existsSync(process.argv[1])
+    && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(metaUrl)),
+  );
+}
+
+const activeEscalations = new WeakMap();
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+export function signalProcessGroup(child, signal = 'SIGTERM', { processGroup = true } = {}) {
+  if (!child?.pid) return false;
+  if (processGroup && process.platform !== 'win32') {
+    try {
+      process.kill(-child.pid, signal);
+      return true;
+    } catch (error) {
+      if (error?.code !== 'ESRCH' && error?.code !== 'EPERM') throw error;
+    }
+  }
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      return Boolean(child.kill?.(signal));
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 const hasOpenStdio = child => Boolean(
-  (child.stdout && !child.stdout.destroyed && !child.stdout.readableEnded)
-  || (child.stderr && !child.stderr.destroyed && !child.stderr.readableEnded),
+  (child?.stdout && !child.stdout.destroyed && !child.stdout.readableEnded)
+  || (child?.stderr && !child.stderr.destroyed && !child.stderr.readableEnded),
 );
 
-export function stopProcessGroupWithEscalation(child, signal = 'SIGTERM', escalationMs = 3_000) {
-  if (!child?.pid) return () => {};
-  signalProcessGroup(child, signal);
-  const stillOpen = () => (child.exitCode === null && child.signalCode === null) || hasOpenStdio(child);
-  if (signal === 'SIGKILL' || !stillOpen() || !(escalationMs > 0)) {
+export const isChildOpen = child => Boolean(
+  child && ((child.exitCode === null && child.signalCode === null) || hasOpenStdio(child)),
+);
+
+export function classifyEscalationDelay(escalationMs) {
+  const isFiniteDelay = typeof escalationMs === 'number' && Number.isFinite(escalationMs);
+  return {
+    isFiniteDelay,
+    immediate: isFiniteDelay && escalationMs <= 0,
+    finitePositive: isFiniteDelay && escalationMs > 0,
+  };
+}
+
+export function stopProcessGroupWithEscalation(
+  child,
+  signal = 'SIGTERM',
+  escalationMs = 3_000,
+  { onEscalate, onNoTarget, processGroup = true } = {},
+) {
+  if (!child?.pid) {
+    onNoTarget?.();
     return () => {};
   }
-  let timer = null;
-  const clear = () => {
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
+  const { immediate, finitePositive } = classifyEscalationDelay(escalationMs);
+  if (activeEscalations.has(child)) {
+    const existing = activeEscalations.get(child);
+    if (processGroup === false) existing.processGroup = false;
+    if (!isChildOpen(child)) {
+      existing.finish();
+      onNoTarget?.();
+      return () => {};
     }
-    child.off?.('close', clear);
+    if (signal === 'SIGKILL' || immediate) {
+      const signaled = existing.escalate(signal === 'SIGKILL' ? undefined : onEscalate);
+      if (signal === 'SIGKILL' && !signaled && !hasOpenStdio(child)) onNoTarget?.();
+      return () => {};
+    }
+    if (!finitePositive) {
+      return () => {};
+    }
+    return existing.subscribe(onEscalate, performance.now() + escalationMs);
+  }
+  const signaled = signalProcessGroup(child, signal, { processGroup });
+  if (!signaled && !hasOpenStdio(child)) {
+    onNoTarget?.();
+    return () => {};
+  }
+  if (signal === 'SIGKILL' || !isChildOpen(child)) {
+    return () => {};
+  }
+  if (immediate) {
+    try { signalProcessGroup(child, 'SIGKILL', { processGroup }); } catch {}
+    onEscalate?.();
+    return () => {};
+  }
+  if (!finitePositive) {
+    return () => {};
+  }
+  const onClose = () => entry.finish();
+  const entry = {
+    timer: null,
+    deadlineMs: Infinity,
+    finished: false,
+    processGroup,
+    subscribers: new Set(),
+    finish() {
+      if (entry.finished) return;
+      entry.finished = true;
+      if (entry.timer !== null) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+      child.off?.('close', onClose);
+      if (activeEscalations.get(child) === entry) activeEscalations.delete(child);
+      entry.subscribers.clear();
+    },
+    escalate(extraOnEscalate) {
+      if (entry.finished) return false;
+      const listeners = [...entry.subscribers];
+      const useGroup = entry.processGroup;
+      entry.finish();
+      let escalatedSignal = false;
+      if (isChildOpen(child)) {
+        try { escalatedSignal = signalProcessGroup(child, 'SIGKILL', { processGroup: useGroup }); } catch {}
+        for (const listener of listeners) {
+          listener.onEscalate?.();
+        }
+        extraOnEscalate?.();
+      }
+      return escalatedSignal;
+    },
+    syncTimer() {
+      if (entry.finished) return;
+      if (entry.subscribers.size === 0) {
+        entry.finish();
+        return;
+      }
+      let nextDeadline = Infinity;
+      for (const sub of entry.subscribers) {
+        if (sub.deadlineMs < nextDeadline) nextDeadline = sub.deadlineMs;
+      }
+      if (entry.timer !== null && entry.deadlineMs === nextDeadline) {
+        return;
+      }
+      if (entry.timer !== null) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+      entry.deadlineMs = nextDeadline;
+      const remaining = nextDeadline - performance.now();
+      if (remaining <= 0) {
+        entry.escalate();
+        return;
+      }
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        if (entry.finished) return;
+        if (performance.now() >= entry.deadlineMs) {
+          entry.escalate();
+        } else {
+          entry.syncTimer();
+        }
+      }, Math.min(Math.ceil(remaining), MAX_TIMEOUT_MS));
+      entry.timer.unref?.();
+    },
+    subscribe(cb, deadlineMs) {
+      if (entry.finished) return () => {};
+      const sub = { onEscalate: cb, deadlineMs };
+      entry.subscribers.add(sub);
+      entry.syncTimer();
+      return () => {
+        if (entry.finished) return;
+        entry.subscribers.delete(sub);
+        entry.syncTimer();
+      };
+    },
   };
-  timer = setTimeout(() => {
-    timer = null;
-    child.off?.('close', clear);
-    if (stillOpen()) {
-      signalProcessGroup(child, 'SIGKILL');
-    }
-  }, escalationMs);
-  timer.unref?.();
-  child.once?.('close', clear);
-  return clear;
+  activeEscalations.set(child, entry);
+  child.once?.('close', onClose);
+  return entry.subscribe(onEscalate, performance.now() + escalationMs);
 }
 
 export function installSignalAbort(controller, onSignal) {
@@ -100,11 +242,17 @@ export function sleepAbortable(ms, signal) {
   });
 }
 
+export function throwIfAborted(signal, fallbackMessage = 'Operation aborted') {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error(fallbackMessage);
+  }
+}
+
 export async function runParallelFailFast(taskFactories, { signal } = {}) {
+  throwIfAborted(signal, 'Parallel execution aborted');
   const controller = new AbortController();
   const onExternalAbort = () => controller.abort(signal.reason);
   signal?.addEventListener('abort', onExternalAbort, { once: true });
-  if (signal?.aborted) onExternalAbort();
   let firstError;
   const wrapped = taskFactories.map(factory =>
     Promise.resolve()
@@ -191,6 +339,9 @@ export function parseGasSnapshot(text) {
     if (!line) continue;
     const match = line.match(/^([^:]+:[^(]+\([^)]*\))\s+\(gas:\s+(-?\d+)\)$/);
     if (!match) throw new Error(`Unexpected gas snapshot line: ${line}`);
+    if (entries.has(match[1])) {
+      throw new Error(`Duplicate gas snapshot entry: ${match[1]}`);
+    }
     entries.set(match[1], match[2]);
   }
   return entries;
@@ -198,7 +349,7 @@ export function parseGasSnapshot(text) {
 
 function tokenizeSolidity(source) {
   const tokens = [];
-  let i = 0;
+  let i = source.charCodeAt(0) === 0xFEFF ? 1 : 0;
   while (i < source.length) {
     const ch = source[i];
     const next = source[i + 1];

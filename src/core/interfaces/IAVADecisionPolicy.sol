@@ -28,6 +28,7 @@ interface IAVADecisionPolicy is IRuleModuleIdentity {
         uint64 validUntil;
     }
 
+    // Calldata/memory field order coupled to assembly reads in AVADecisionWitnessValidation._patchWitnessForOption.
     struct Option {
         bytes32 key;
         Kind kind;

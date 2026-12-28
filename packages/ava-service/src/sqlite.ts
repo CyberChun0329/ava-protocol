@@ -1,3 +1,5 @@
+import { chmodSync } from 'node:fs';
+import { chmod } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 
 export interface WalDatabaseOptions {
@@ -5,8 +7,34 @@ export interface WalDatabaseOptions {
   readonly synchronous?: 'NORMAL' | 'FULL';
 }
 
+const DB_FILE_SUFFIXES = ['', '-wal', '-shm'] as const;
+
+/** Validate that a SQLite databasePath is a non-empty, non-whitespace string without NUL bytes. */
+export function assertValidDatabasePath(databasePath: unknown): asserts databasePath is string {
+  if (typeof databasePath !== 'string' || databasePath.trim().length === 0 || databasePath.includes('\0')) {
+    throw new Error('databasePath must be a non-empty string without null bytes');
+  }
+}
+
+function chmodDbFilesBestEffort(databasePath: string): void {
+  if (databasePath === ':memory:') return;
+  for (const suffix of DB_FILE_SUFFIXES) {
+    try { chmodSync(`${databasePath}${suffix}`, 0o600); } catch { /* sidecar may not exist yet or chmod may be unsupported */ }
+  }
+}
+
+/** Ensure the main SQLite database file and any existing WAL/SHM sidecars are owner-only (0o600). */
+export async function chmodDbFiles(databasePath: string): Promise<void> {
+  if (databasePath === ':memory:') return;
+  await chmod(databasePath, 0o600);
+  for (const suffix of DB_FILE_SUFFIXES.slice(1)) {
+    try { await chmod(`${databasePath}${suffix}`, 0o600); } catch { /* sidecar may not exist yet */ }
+  }
+}
+
 /** Open a SQLite database with the standard WAL durability and concurrency pragmas. */
 export function openWalDatabase(databasePath: string, options?: WalDatabaseOptions): DatabaseSync {
+  assertValidDatabasePath(databasePath);
   const synchronous = options?.synchronous ?? 'NORMAL';
   if (synchronous !== 'NORMAL' && synchronous !== 'FULL') {
     throw new RangeError(`Invalid SQLite synchronous mode: ${String(synchronous)}`);
@@ -18,6 +46,7 @@ export function openWalDatabase(databasePath: string, options?: WalDatabaseOptio
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = ${synchronous};
     `);
+    chmodDbFilesBestEffort(databasePath);
   } catch (error) {
     try { db.close(); } catch { /* ignore close error during failed open */ }
     throw error;

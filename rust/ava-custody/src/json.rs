@@ -147,16 +147,6 @@ impl JsonValue {
         Ok(out)
     }
 
-    /// Serialize to compact canonical JSON UTF-8 bytes with `suffix` appended in a single allocation.
-    pub fn to_canonical_bytes_with_suffix(&self, suffix: &str) -> Result<Vec<u8>, JsonError> {
-        let cap = add_size(canonical_size_upper_bound(self)?, suffix.len())?;
-        let mut out = Vec::with_capacity(cap);
-        write_canonical_json(self, &mut out)?;
-        out.extend_from_slice(suffix.as_bytes());
-        debug_assert!(out.len() <= cap);
-        Ok(out)
-    }
-
     /// Serialize with `suffix` into a pre-sized zeroizing buffer. The buffer can hold
     /// the output without reallocating and is scrubbed on drop, including on errors.
     pub(crate) fn to_canonical_zeroizing_with_suffix(
@@ -295,9 +285,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(JsonError::DepthExceeded);
-        }
         self.skip_ws();
         match self.peek() {
             Some(b'n') => self.parse_null(),
@@ -907,20 +894,25 @@ fn canonical_size_bounds_inner(
     value: &JsonValue,
     depth: usize,
 ) -> Result<(usize, usize), JsonError> {
-    if depth > MAX_JSON_DEPTH {
-        return Err(JsonError::DepthExceeded);
-    }
     let bounds = match value {
         JsonValue::Null => (4, 4),
         JsonValue::Bool(true) => (4, 4),
         JsonValue::Bool(false) => (5, 5),
         JsonValue::Int(s) => (s.len(), s.len()),
-        JsonValue::Float(_) => (3, 24),
+        JsonValue::Float(f) => {
+            if !f.is_finite() {
+                return Err(JsonError::InvalidConstant);
+            }
+            (3, 24)
+        }
         JsonValue::String(s) => {
             let n = canonical_str_len(s)?;
             (n, n)
         }
         JsonValue::Array(arr) => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(JsonError::DepthExceeded);
+            }
             let mut min_total = 2usize;
             let mut max_total = 2usize;
             for (i, v) in arr.iter().enumerate() {
@@ -935,6 +927,9 @@ fn canonical_size_bounds_inner(
             (min_total, max_total)
         }
         JsonValue::Object(map) => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(JsonError::DepthExceeded);
+            }
             let mut min_total = 2usize;
             let mut max_total = 2usize;
             for (i, (k, v)) in map.iter().enumerate() {
@@ -977,11 +972,11 @@ fn write_inline<const SPACED: bool>(
     depth: usize,
     max_len: usize,
 ) -> Result<(), JsonError> {
-    if depth > MAX_JSON_DEPTH {
-        return Err(JsonError::DepthExceeded);
-    }
     match value {
         JsonValue::Array(arr) => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(JsonError::DepthExceeded);
+            }
             push_byte(out, b'[', max_len)?;
             for (i, item) in arr.iter().enumerate() {
                 if i > 0 {
@@ -992,6 +987,9 @@ fn write_inline<const SPACED: bool>(
             push_byte(out, b']', max_len)?;
         }
         JsonValue::Object(map) => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(JsonError::DepthExceeded);
+            }
             push_byte(out, b'{', max_len)?;
             for (i, (k, v)) in map.iter().enumerate() {
                 if i > 0 {
@@ -1009,11 +1007,11 @@ fn write_inline<const SPACED: bool>(
 }
 
 fn write_pretty(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(), JsonError> {
-    if depth > MAX_JSON_DEPTH {
-        return Err(JsonError::DepthExceeded);
-    }
     match value {
         JsonValue::Array(arr) => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(JsonError::DepthExceeded);
+            }
             if arr.is_empty() {
                 out.extend_from_slice(b"[]");
                 return Ok(());
@@ -1031,6 +1029,9 @@ fn write_pretty(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<()
             out.push(b']');
         }
         JsonValue::Object(map) => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(JsonError::DepthExceeded);
+            }
             if map.is_empty() {
                 out.extend_from_slice(b"{}");
                 return Ok(());
@@ -1416,5 +1417,99 @@ mod tests {
         assert!(!is_valid_policy_id_str("01"));
         assert!(!is_valid_policy_id_str("0"));
         assert!(!is_valid_policy_id_str("-1"));
+
+        // Non-finite floats fail fast during size-bound computation before allocation.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                canonical_size_bounds(&JsonValue::Float(bad)),
+                Err(JsonError::InvalidConstant)
+            );
+            let nested = json_obj! { "f" => JsonValue::Array(vec![JsonValue::Float(bad)]) };
+            assert_eq!(
+                canonical_size_bounds(&nested),
+                Err(JsonError::InvalidConstant)
+            );
+        }
+    }
+
+    #[test]
+    fn depth_boundary_matches_parser_for_empty_and_scalar_containers() {
+        let nest_array = |mut v: JsonValue, levels: usize| {
+            for _ in 0..levels {
+                v = JsonValue::Array(vec![v]);
+            }
+            v
+        };
+        let nest_object = |mut v: JsonValue, levels: usize| {
+            for _ in 0..levels {
+                v = json_obj! { "a" => v };
+            }
+            v
+        };
+
+        let ok_cases = [
+            nest_array(JsonValue::Array(Vec::new()), MAX_JSON_DEPTH - 1),
+            nest_array(JsonValue::int_u64(1), MAX_JSON_DEPTH),
+            nest_object(JsonValue::Object(BTreeMap::new()), MAX_JSON_DEPTH - 1),
+            nest_object(JsonValue::int_u64(1), MAX_JSON_DEPTH),
+        ];
+        for (idx, value) in ok_cases.iter().enumerate() {
+            let (lo, hi) = canonical_size_bounds(value).expect("depth 128 bounds");
+            let canon = canonical_json(value).expect("depth 128 canonical");
+            assert!(lo <= canon.len() && canon.len() <= hi, "case {idx}");
+            let mut bounded = Vec::new();
+            write_canonical_json_bounded(value, &mut bounded, canon.len())
+                .expect("depth 128 bounded write");
+            assert_eq!(bounded, canon);
+            let parsed = parse_unique_json(&canon).expect("depth 128 parse round-trip");
+            assert_eq!(&parsed, value, "case {idx}");
+            assert!(value.to_pretty_bytes().is_ok(), "case {idx}");
+            assert!(value.to_standard_string().is_ok(), "case {idx}");
+        }
+
+        let err_cases = [
+            nest_array(JsonValue::Array(Vec::new()), MAX_JSON_DEPTH),
+            nest_array(JsonValue::int_u64(1), MAX_JSON_DEPTH + 1),
+            nest_object(JsonValue::Object(BTreeMap::new()), MAX_JSON_DEPTH),
+            nest_object(JsonValue::int_u64(1), MAX_JSON_DEPTH + 1),
+        ];
+        for (idx, value) in err_cases.iter().enumerate() {
+            assert_eq!(
+                canonical_size_bounds(value),
+                Err(JsonError::DepthExceeded),
+                "size bounds case {idx}"
+            );
+            assert_eq!(
+                canonical_json(value),
+                Err(JsonError::DepthExceeded),
+                "canonical case {idx}"
+            );
+            let mut bounded = Vec::new();
+            assert_eq!(
+                write_canonical_json_bounded(value, &mut bounded, usize::MAX),
+                Err(JsonError::DepthExceeded),
+                "bounded case {idx}"
+            );
+            assert_eq!(
+                value.to_pretty_bytes(),
+                Err(JsonError::DepthExceeded),
+                "pretty case {idx}"
+            );
+            assert_eq!(
+                value.to_standard_string(),
+                Err(JsonError::DepthExceeded),
+                "standard case {idx}"
+            );
+        }
+
+        let raw_err_cases = [
+            format!("{}{}", "[".repeat(MAX_JSON_DEPTH + 1), "]".repeat(MAX_JSON_DEPTH + 1)),
+            format!("{}1{}", "[".repeat(MAX_JSON_DEPTH + 1), "]".repeat(MAX_JSON_DEPTH + 1)),
+            format!("{}{{}}{}", "{\"a\":".repeat(MAX_JSON_DEPTH), "}".repeat(MAX_JSON_DEPTH)),
+            format!("{}1{}", "{\"a\":".repeat(MAX_JSON_DEPTH + 1), "}".repeat(MAX_JSON_DEPTH + 1)),
+        ];
+        for raw in raw_err_cases {
+            assert_eq!(parse_unique_json(raw.as_bytes()), Err(JsonError::DepthExceeded));
+        }
     }
 }
